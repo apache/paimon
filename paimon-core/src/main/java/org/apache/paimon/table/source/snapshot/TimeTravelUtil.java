@@ -22,8 +22,10 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.OutOfRangeException;
 import org.apache.paimon.utils.ChangelogManager;
@@ -31,16 +33,14 @@ import org.apache.paimon.utils.FunctionWithException;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.apache.paimon.shade.guava30.com.google.common.math.IntMath;
 
 import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -52,26 +52,18 @@ import static org.apache.paimon.CoreOptions.SCAN_SNAPSHOT_ID;
 import static org.apache.paimon.CoreOptions.SCAN_TAG_NAME;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.SCAN_TIMESTAMP_MILLIS;
+import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
+import static org.apache.paimon.CoreOptions.TIME_TRAVEL_KEYS;
+import static org.apache.paimon.CoreOptions.TIME_TRAVEL_OPTIONS;
 import static org.apache.paimon.utils.DateTimeUtils.parseTimestampData;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
-import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.SnapshotManager.retryEarliestSnapshot;
 
 /** The util class of resolve snapshot from scan params for time travel. */
 public class TimeTravelUtil {
 
-    private static final Logger LOG = LoggerFactory.getLogger(TimeTravelUtil.class);
-
     private static final String WATERMARK_PREFIX = "watermark-";
-
-    private static final String[] SCAN_KEYS = {
-        SCAN_SNAPSHOT_ID.key(),
-        SCAN_TAG_NAME.key(),
-        SCAN_WATERMARK.key(),
-        SCAN_TIMESTAMP.key(),
-        SCAN_TIMESTAMP_MILLIS.key()
-    };
 
     @Nullable
     public static Snapshot tryTravelOrLatest(FileStoreTable table) {
@@ -79,32 +71,35 @@ public class TimeTravelUtil {
     }
 
     public static Optional<Snapshot> tryTravelToSnapshot(FileStoreTable table) {
-        return tryTravelToSnapshot(
-                table.coreOptions().toConfiguration(), table.snapshotManager(), table.tagManager());
+        Options options = table.coreOptions().toConfiguration();
+        if (options.contains(SCAN_VERSION)) {
+            options = new Options(options.toMap());
+        }
+        return tryTravelToSnapshot(options, table.snapshotManager(), table.tagManager());
     }
 
     public static Optional<Snapshot> tryTravelToSnapshot(
             Options options, SnapshotManager snapshotManager, TagManager tagManager) {
         adaptScanVersion(options, tagManager);
 
-        List<String> scanHandleKey = new ArrayList<>(1);
-        for (String key : SCAN_KEYS) {
-            if (options.containsKey(key)) {
-                scanHandleKey.add(key);
+        String key = null;
+        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
+            if (options.contains(option)) {
+                if (key != null) {
+                    throw new IllegalArgumentException(
+                            "Only one of the following parameters may be set : "
+                                    + TIME_TRAVEL_OPTIONS.stream()
+                                            .map(ConfigOption::key)
+                                            .collect(Collectors.toList()));
+                }
+                key = option.key();
             }
         }
 
-        if (scanHandleKey.isEmpty()) {
+        if (key == null) {
             return Optional.empty();
         }
 
-        checkArgument(
-                scanHandleKey.size() == 1,
-                String.format(
-                        "Only one of the following parameters may be set : %s",
-                        Arrays.toString(SCAN_KEYS)));
-
-        String key = scanHandleKey.get(0);
         CoreOptions coreOptions = new CoreOptions(options);
         Snapshot snapshot;
         if (key.equals(SCAN_SNAPSHOT_ID.key())) {
@@ -143,11 +138,7 @@ public class TimeTravelUtil {
     }
 
     public static boolean hasTimeTravelOptions(Options options) {
-        if (options.containsKey(CoreOptions.SCAN_VERSION.key())) {
-            return true;
-        }
-
-        for (String key : SCAN_KEYS) {
+        for (String key : TIME_TRAVEL_KEYS) {
             if (options.containsKey(key)) {
                 return true;
             }
@@ -155,8 +146,18 @@ public class TimeTravelUtil {
         return false;
     }
 
-    private static void adaptScanVersion(Options options, TagManager tagManager) {
-        String version = options.remove(CoreOptions.SCAN_VERSION.key());
+    /** Dynamic overrides to pin an existing read to one snapshot. */
+    public static Map<String, String> snapshotOptions(long snapshotId) {
+        Map<String, String> options = new HashMap<>();
+        TIME_TRAVEL_KEYS.forEach(key -> options.put(key, null));
+        options.put(CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
+        options.put(SCAN_SNAPSHOT_ID.key(), String.valueOf(snapshotId));
+        return options;
+    }
+
+    /** Replaces scan.version with the corresponding tag, watermark, or snapshot ID in place. */
+    public static void adaptScanVersion(Options options, TagManager tagManager) {
+        String version = options.remove(SCAN_VERSION.key());
         if (version == null) {
             return;
         }
@@ -164,8 +165,8 @@ public class TimeTravelUtil {
         if (tagManager.tagExists(version)) {
             options.set(SCAN_TAG_NAME, version);
         } else if (version.startsWith(WATERMARK_PREFIX)) {
-            long watermark = Long.parseLong(version.substring(WATERMARK_PREFIX.length()));
-            options.set(SCAN_WATERMARK, watermark);
+            // Keep the raw watermark so a failed schema lookup cannot drop the selector.
+            options.set(SCAN_WATERMARK.key(), version.substring(WATERMARK_PREFIX.length()));
         } else if (version.chars().allMatch(Character::isDigit)) {
             options.set(SCAN_SNAPSHOT_ID.key(), version);
         } else {
@@ -331,8 +332,22 @@ public class TimeTravelUtil {
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> startFiles,
             Snapshot end,
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> endFiles) {
+        rescaledDiffBuckets(schema, start, startFiles, end, endFiles, false);
+    }
+
+    /**
+     * Returns the common bucket count for each partition that changed its physical bucket count.
+     */
+    static Map<BinaryRow, Integer> rescaledDiffBuckets(
+            TableSchema schema,
+            Snapshot start,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> startFiles,
+            Snapshot end,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> endFiles,
+            boolean allowRescale) {
+        Map<BinaryRow, Integer> rescaled = new HashMap<>();
         if (schema.numBuckets() == -1) {
-            return;
+            return rescaled;
         }
 
         for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> entry :
@@ -359,6 +374,20 @@ public class TimeTravelUtil {
                 continue;
             }
 
+            if (allowRescale
+                    && startPartitionBucketNumber != null
+                    && endPartitionBucketNumber != null
+                    && startPartitionBucketNumber > 0
+                    && endPartitionBucketNumber > 0
+                    && !entry.getValue().containsKey(BucketMode.POSTPONE_BUCKET)
+                    && !endPartitionFiles.containsKey(BucketMode.POSTPONE_BUCKET)) {
+                // Both physical bucket ids for a key have the same remainder modulo gcd(m, n).
+                rescaled.put(
+                        entry.getKey(),
+                        IntMath.gcd(startPartitionBucketNumber, endPartitionBucketNumber));
+                continue;
+            }
+
             throw new InconsistentTagBucketException(
                     start.id(),
                     end.id(),
@@ -366,6 +395,7 @@ public class TimeTravelUtil {
                             "The bucket number of two snapshots are different (%s, %s), which is not supported in incremental diff query.",
                             startPartitionBucketNumber, endPartitionBucketNumber));
         }
+        return rescaled;
     }
 
     @Nullable

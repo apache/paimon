@@ -46,7 +46,7 @@ final class RESTCatalogModelHandler {
 
     private final Map<String, Database> databaseStore;
     private final Map<String, Object> databaseLifecycleLocks;
-    private final Map<String, Model> modelStore = new ConcurrentHashMap<>();
+    private final Map<Identifier, Model> modelStore = new ConcurrentHashMap<>();
 
     RESTCatalogModelHandler(
             Map<String, Database> databaseStore, Map<String, Object> databaseLifecycleLocks) {
@@ -70,7 +70,7 @@ final class RESTCatalogModelHandler {
     MockResponse handleModel(Identifier identifier, String method) throws Exception {
         synchronized (databaseLifecycleLock(identifier.getDatabaseName())) {
             requireDatabase(identifier.getDatabaseName());
-            Model model = modelStore.get(identifier.getFullName());
+            Model model = modelStore.get(identifier);
             if (model == null) {
                 Catalog.ModelNotExistException exception =
                         new Catalog.ModelNotExistException(identifier);
@@ -84,7 +84,7 @@ final class RESTCatalogModelHandler {
                 case "GET":
                     return response(toResponse(model), 200);
                 case "DELETE":
-                    modelStore.remove(identifier.getFullName());
+                    modelStore.remove(identifier);
                     return new MockResponse().setResponseCode(200);
                 default:
                     return new MockResponse().setResponseCode(404);
@@ -127,7 +127,7 @@ final class RESTCatalogModelHandler {
         Identifier identifier = Identifier.create(databaseName, request.getName());
         synchronized (databaseLifecycleLock(databaseName)) {
             requireDatabase(databaseName);
-            if (modelStore.containsKey(identifier.getFullName())) {
+            if (modelStore.containsKey(identifier)) {
                 Catalog.ModelAlreadyExistException exception =
                         new Catalog.ModelAlreadyExistException(identifier);
                 return error(
@@ -137,7 +137,7 @@ final class RESTCatalogModelHandler {
                         409);
             }
             Model model = new Model(identifier, request.getComment(), request.getDefinition());
-            modelStore.put(identifier.getFullName(), model);
+            modelStore.put(identifier, model);
             return response(toResponse(model), 200);
         }
     }

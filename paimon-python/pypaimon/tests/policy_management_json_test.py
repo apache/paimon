@@ -17,8 +17,8 @@
 import json
 import unittest
 
-from pypaimon.api.api_request import DropPolicyRequest, PolicyRequest
-from pypaimon.api.api_response import ListPoliciesResponse
+from pypaimon.execution.python.rest.api_request import DropPolicyRequest, PolicyRequest
+from pypaimon.execution.python.rest.api_response import ListPoliciesResponse
 from pypaimon.common.json_util import JSON
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy

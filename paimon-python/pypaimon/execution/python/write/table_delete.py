@@ -22,17 +22,19 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
@@ -51,31 +53,16 @@ class _AnchorRange:
     anchor_file: DataFileMeta
 
 
-@dataclass(frozen=True)
-class _AnchorRangesInfo:
-    snapshot_id: int
-    anchors: List[_AnchorRange]
-
-
 class PythonTableDeleteByRowId:
     """Write data-evolution deletes as deletion-vector index updates."""
 
-    def initialize(
-            self,
-            table,
-            _precomputed_anchor_ranges: Optional[_AnchorRangesInfo] = None,
-    ):
-        from pypaimon.table.file_store_table import FileStoreTable
+    def __init__(self, table, plan=None):
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.file_io = table.file_io
-        self._precomputed_anchor_ranges = _precomputed_anchor_ranges
-        self._path_factory = None
-        return self
-
-    def _snapshot_anchor_ranges(self) -> _AnchorRangesInfo:
-        snapshot_id, anchors = self._scan_anchor_ranges()
-        return _AnchorRangesInfo(snapshot_id=snapshot_id, anchors=anchors)
+        self._plan = plan
+        self._index_paths = None
 
     def delete(self, row_ids: Sequence[int]) -> List[CommitMessage]:
         self._validate_delete()
@@ -134,12 +121,13 @@ class PythonTableDeleteByRowId:
         return result
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
-        if self._precomputed_anchor_ranges is not None:
-            return (
-                self._precomputed_anchor_ranges.snapshot_id,
-                self._precomputed_anchor_ranges.anchors,
-            )
-        return self._scan_anchor_ranges()
+        if self._plan is None:
+            return self._scan_anchor_ranges()
+        anchors = []
+        for _, _, split in self._plan.groups:
+            anchor = retrieve_anchor_file(split.files)
+            anchors.append(_AnchorRange(anchor.row_id_range(), split.partition, split.bucket, anchor))
+        return self._plan.snapshot_id, anchors
 
     def _scan_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         scan = self.table.new_read_builder().new_scan()
@@ -205,6 +193,13 @@ class PythonTableDeleteByRowId:
             bucket,
             snapshot_id,
         )
+        # Every deletion vector of the bucket is rewritten below, and only 32-bit ones can be
+        # written in Python. Fail instead of rewriting a 64-bit one in another format.
+        if any(isinstance(dv, Bitmap64DeletionVector) for dv in deletion_vectors.values()):
+            raise NotImplementedError(
+                "Deleting rows from a bucket that has 64-bit deletion vectors "
+                "('deletion-vectors.bitmap64') is not supported in Python yet."
+            )
 
         changed = False
         for file_name, positions in file_positions.items():
@@ -292,9 +287,9 @@ class PythonTableDeleteByRowId:
             deletion_vectors: Dict[str, DeletionVector],
     ) -> IndexManifestEntry:
         file_name = f"{FileStorePathFactory.INDEX_PREFIX}{uuid.uuid4()}-1"
-        if self._path_factory is None:
-            self._path_factory = self.table.path_factory()
-        path, external = self._path_factory.new_bucket_index_path(
+        if self._index_paths is None:
+            self._index_paths = IndexPathProvider(self.table)
+        path, external = self._index_paths.new_bucket_index_path(
             tuple(partition.values), bucket, file_name)
 
         position = 1

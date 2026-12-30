@@ -23,14 +23,13 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
-import pyarrow.compute as pc
 import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import DeferredBlobResolveReader
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -61,57 +60,22 @@ class _BlobCountingFileIO:
         return getattr(self._inner, name)
 
 
-class _RejectScoreOneAuthResult(TableQueryAuthResult):
-    filter = [json.dumps({
+def _filter(index, name, field_type, function, literals):
+    return json.dumps({
         "kind": "LEAF",
         "transform": {
             "name": "FIELD_REF",
-            "fieldRef": {"index": 2, "name": "score", "type": "INT"},
+            "fieldRef": {"index": index, "name": name, "type": field_type},
         },
-        "function": "NOT_EQUAL",
-        "literals": [1],
-    })]
-
-    def __init__(self):
-        super().__init__(filter=_RejectScoreOneAuthResult.filter, column_masking=None)
-
-    @staticmethod
-    def get_extra_fields(read_fields, table_fields):
-        return []
-
-    @staticmethod
-    def extract_row_filter():
-        return lambda batch: pc.not_equal(batch.column("score"), 1)
+        "function": function,
+        "literals": literals,
+    })
 
 
-class _PayloadAuthResult(TableQueryAuthResult):
-
-    def __init__(self, expected_payload):
-        self._expected_payload = expected_payload
-        super().__init__(filter=[json.dumps({
-            "kind": "LEAF",
-            "transform": {
-                "name": "FIELD_REF",
-                "fieldRef": {
-                    "index": 1,
-                    "name": "payload",
-                    "type": "BYTES",
-                },
-            },
-            "function": "EQUAL",
-            "literals": [],
-        })], column_masking=None)
-
-    @staticmethod
-    def get_extra_fields(read_fields, table_fields):
-        return []
-
-    def extract_row_filter(self):
-        return lambda batch: pc.equal(
-            batch.column("payload"), self._expected_payload)
+_REJECT_SCORE_ONE = _filter(2, "score", "INT", "NOT_EQUAL", [1])
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class DeferredBlobResolveTest(unittest.TestCase):
 
     @classmethod
@@ -138,7 +102,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         cls.inline_blob_read_patch = patch.object(BlobRecordIterator, '_read_inline_blob', counted_inline_read)
         cls.inline_blob_read_patch.start()
         cls.catalog = CatalogFactory.create({
-            "warehouse": os.path.join(cls.tempdir, "warehouse")
+            "native.enabled": False, "warehouse": os.path.join(cls.tempdir, "warehouse")
         })
         cls.catalog.create_database("default", False)
         cls.schema = pa.schema([
@@ -324,7 +288,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         ).with_limit(2)
         counting_file_io = _BlobCountingFileIO(table.file_io)
         table.file_io = counting_file_io
-        auth_result = _RejectScoreOneAuthResult()
+        auth_result = TableQueryAuthResult([_REJECT_SCORE_ONE], None)
         splits = [
             QueryAuthSplit(split, auth_result)
             # Attach authorization after planning; do not push the reader's
@@ -349,7 +313,10 @@ class DeferredBlobResolveTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             ["sample_id", "payload", "score"]
         ).with_limit(1)
-        auth_result = _PayloadAuthResult(expected_payload)
+        auth_result = TableQueryAuthResult([
+            _filter(1, "payload", "BYTES", "IS_NOT_NULL", []),
+            _filter(2, "score", "INT", "EQUAL", [3]),
+        ], None)
         splits = [
             QueryAuthSplit(split, auth_result)
             for split in read_builder.new_scan().plan().splits()
@@ -372,7 +339,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             ["sample_id", "payload", "score"])
         splits = [
-            QueryAuthSplit(split, _RejectScoreOneAuthResult())
+            QueryAuthSplit(split, TableQueryAuthResult([_REJECT_SCORE_ONE], None))
             for split in read_builder.new_scan().plan().splits()
         ]
 
@@ -450,7 +417,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
 
     def test_post_mask_limit_follows_row_authorization(self):
         table = self._create_table('defer_post_mask_row_auth')
-        auth = TableQueryAuthResult(_RejectScoreOneAuthResult.filter, {'sample_id': json.dumps({
+        auth = TableQueryAuthResult([_REJECT_SCORE_ONE], {'sample_id': json.dumps({
             'name': 'UPPER', 'inputs': [{'index': 0, 'name': 'sample_id', 'type': 'STRING'}]})})
         table.catalog_environment.table_query_auth = lambda options, identifier: lambda select: auth
         predicate = table.new_read_builder().new_predicate_builder().is_not_null('sample_id')
@@ -492,7 +459,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             ["sample_id", "payload", "score"])
         splits = [
-            QueryAuthSplit(split, _RejectScoreOneAuthResult())
+            QueryAuthSplit(split, TableQueryAuthResult([_REJECT_SCORE_ONE], None))
             for split in read_builder.new_scan().plan().splits()
         ]
 
@@ -515,7 +482,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             ["sample_id", "payload"])
         auth_result = TableQueryAuthResult(
-            filter=_RejectScoreOneAuthResult.filter,
+            filter=[_REJECT_SCORE_ONE],
             column_masking=None,
         )
         splits = [
@@ -615,7 +582,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         )
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("options, expected_ranges", [
     ({}, [(0, 10)]),
     ({"file-io.read-coalesce.max-gap": "0b"}, [(0, 6), (8, 2)]),

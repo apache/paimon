@@ -78,6 +78,15 @@ public class FlinkAnalyzeTableITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testAnalyzeWideDecimalColumn() throws Catalog.TableNotExistException {
+        sql("CREATE TABLE T (id INT, amount STRING COMMENT '__DECIMAL_FIELD;76,38')");
+        sql("INSERT INTO T VALUES (1, '1'), (2, '1.00'), (3, CAST(NULL AS STRING))");
+        sql("ANALYZE TABLE T COMPUTE STATISTICS FOR ALL COLUMNS");
+        ColStats<?> stats = paimonTable("T").statistics().get().colStats().get("amount");
+        assertThat(stats).isEqualTo(ColStats.newColStats(1, 1L, null, null, 1L, null, null));
+    }
+
+    @Test
     public void testAnalyzeAllNullDecimalColumn() throws Catalog.TableNotExistException {
         sql("CREATE TABLE T (id INT, amount DECIMAL(10, 2))");
         sql("INSERT INTO T VALUES (1, CAST(NULL AS DECIMAL(10, 2)))");

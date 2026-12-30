@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, List
 
 import pyarrow as pa
 
+from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.bucket_mode import BucketMode
 
 if TYPE_CHECKING:
@@ -92,7 +93,7 @@ def maybe_apply_repartition(
             )
         )
 
-    bucket_mode = table.bucket_mode()
+    bucket_mode = BucketMode.from_table(table)
     is_primary_key_table = getattr(table, "is_primary_key_table", False)
 
     if bucket_mode != BucketMode.HASH_FIXED:
@@ -132,13 +133,13 @@ def _group_by_partition_bucket(
         table: "Table",
         router=None,
 ):
-    partition_keys = list(table.table_schema.partition_keys or [])
+    partition_keys = list(table.partition_keys or [])
     if router is None:
-        from pypaimon.write.backend_dispatch import create_input_router
+        from pypaimon.write.input_adapter import create_input_router
         router = create_input_router(table)
-    col_names = set(f.name for f in table.table_schema.fields)
+    col_names = set(f.name for f in table.fields)
     bucket_col = _pick_bucket_col_name(col_names)
-    bucket_udf = _make_bucket_udf(router, bucket_col)
+    bucket_udf = _make_bucket_udf(router, bucket_col, read_arrow_schema(table.fields))
 
     ds_with_bucket = dataset.map_batches(
         bucket_udf, batch_format="pyarrow", zero_copy_batch=True,
@@ -151,12 +152,16 @@ def _identity_batch(batch: pa.Table) -> pa.Table:
     return batch
 
 
-def _make_bucket_udf(router, bucket_col):
+def _make_bucket_udf(router, bucket_col, target_schema=None):
     """Build a map_batches UDF that appends a transient bucket column.
 
     The prepared router uses the writer's bucket assignment for each row.
     """
     def _udf(batch: pa.Table) -> pa.Table:
+        if target_schema is not None:
+            # Route and group by the values the writer will store.
+            from pypaimon.write.ray_datasink import _cast_to_table_schema
+            batch = _cast_to_table_schema(batch, target_schema)
         if batch.num_rows == 0:
             return batch.append_column(
                 bucket_col, pa.array([], type=pa.int32())

@@ -37,6 +37,7 @@ from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.datasets.compute_stats import aggregate_stats
 from lerobot.datasets.utils import DatasetInfo
 from lerobot.datasets.video_utils import VideoFrame, image_depth_units
+from lerobot.utils import constants
 
 from pypaimon.multimodal.lerobot.dataset import (
     PaimonDatasetReader,
@@ -46,6 +47,7 @@ from pypaimon.multimodal.lerobot.dataset import (
     _PaimonTableDatasetReader,
     _CONTROL_FEATURES,
     _EPISODE_CONTROL_COLUMNS,
+    _TEMPORAL_READER,
     _collate_lerobot_batch,
     _load_source_group,
     _read_arrow,
@@ -159,11 +161,20 @@ class _PaimonDatasetInit:
             else:
                 self.meta = _DatasetMetadata(self.reader.meta, depth_output_unit)
             depth_units = image_depth_units(self.meta)
+            # Newer LeRobot processors and policies expect pad.time.<feature>.
+            padding_format = self._padding_key_format
+            if hasattr(constants, "PAD_TIME"):
+                padding_format = constants.PAD_TIME + ".%s"
+            for key in getattr(self.reader, "delta_timestamps", None) or ():
+                mask = padding_format % key
+                if mask in self.reader.features:
+                    raise ValueError("Temporal padding key conflicts with feature: %s" % mask)
         except BaseException:
             if not external_reader:
                 self.reader.close()
             raise
         self.reader.meta = self.meta
+        self._padding_key_format = padding_format
         self.reader._depth_keys = self.meta.depth_keys
         self.reader._image_depth_units = depth_units
         self.reader._depth_output_unit = depth_output_unit
@@ -188,6 +199,45 @@ class PaimonLeRobotDataset(_PaimonDatasetInit, LeRobotDataset, _SingleDataset):
     """LeRobot Dataset backed by one Paimon source."""
 
     _paimon_init = _SingleDataset.__init__
+
+    def _ensure_reader(self):
+        reader = super()._ensure_reader()
+        if self._padding_key_format == reader._padding_key_format or not getattr(reader, "delta_timestamps", None):
+            return reader
+        return _TemporalReader(reader, self._padding_key_format)
+
+    def get_item(self, index):
+        """Read one frame with the dataset's temporal padding keys."""
+        return self._ensure_reader().get_item(index)
+
+    def get_items(self, indices):
+        """Read a batch with the dataset's temporal padding keys."""
+        return self._ensure_reader().get_items(indices)
+
+
+class _TemporalReader:
+    """Apply adapter-specific mask names without mutating a shared reader."""
+
+    def __init__(self, reader, padding_key_format):
+        self._reader = reader
+        self._padding_key_format = padding_key_format
+
+    def __getattr__(self, name):
+        return getattr(self._reader, name)
+
+    def _read(self, method, arg):
+        # Keep the public reader hooks and their signatures, even when a reader is shared.
+        token = _TEMPORAL_READER.set((self._reader, self._padding_key_format))
+        try:
+            return method(arg)
+        finally:
+            _TEMPORAL_READER.reset(token)
+
+    def get_item(self, index):
+        return self._read(self._reader.get_item, index)
+
+    def get_items(self, indices):
+        return self._read(self._reader.get_items, indices)
 
 
 class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
@@ -334,7 +384,8 @@ class PaimonMultiLeRobotDataset(MultiLeRobotDataset, _MultiDataset):
             local_indices = [index for _, index in positions]
             if self._excluded:
                 items = dataset.reader._get_items(
-                    local_indices, return_batch=False, share_memory=False, excluded=self._excluded)
+                    local_indices, return_batch=False, share_memory=False, excluded=self._excluded,
+                    padding_key_format=dataset._padding_key_format)
             else:
                 items = dataset.__getitems__(local_indices)
             for (position, _), item in zip(positions, items):

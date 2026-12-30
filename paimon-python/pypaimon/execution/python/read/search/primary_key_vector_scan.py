@@ -18,20 +18,25 @@
 
 from collections import namedtuple
 from copy import copy
+from functools import reduce
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
 
 from pypaimon.common.options.options import Options
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
@@ -56,8 +61,6 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             return PrimaryKeyVectorScanPlan(0, [])
 
         scan_table = table_at_snapshot(self._table, snapshot)
-        scan_table = scan_table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
         builder = scan_table.new_read_builder()
         if self._partition_filter is not None:
             builder = builder.with_partition_filter(self._partition_filter)
@@ -104,7 +107,7 @@ def _matches(entry, field_id, index_type, partition_filter):
     return (entry.kind == 0 and entry.index_file.index_type == index_type
             and meta is not None and meta.source_meta is not None
             and meta.index_field_id == field_id
-            and (partition_filter is None or partition_filter.test(entry.partition)))
+            and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
 
 def _bucket_splits(source_splits, entries, snapshot_id=None, allow_pruned_sources=False):
@@ -248,65 +251,114 @@ def _select_bucket_payloads(split, active, payloads, allow_pruned_sources):
     return current, covered
 
 
+_INTEGER_COMPARISONS = {
+    'equal': pc.equal,
+    'lessThan': pc.less,
+    'lessOrEqual': pc.less_equal,
+    'greaterThan': pc.greater,
+    'greaterOrEqual': pc.greater_equal,
+}
+
+
+def _is_integer_comparison(predicate, schema):
+    if not predicate.literals:
+        return False
+    if predicate.method == 'and':
+        return all(_is_integer_comparison(child, schema) for child in predicate.literals)
+    if predicate.method != 'between' and predicate.method not in _INTEGER_COMPARISONS:
+        return False
+    return (pa.types.is_signed_integer(schema.field(predicate.field).type)
+            and all(type(value) is int and -2 ** 63 <= value < 2 ** 63
+                    for value in predicate.literals))
+
+
+def _integer_mask(predicate, data):
+    if predicate.method == 'and':
+        return reduce(pc.and_kleene, (_integer_mask(child, data) for child in predicate.literals))
+    column = data.column(predicate.field)
+    if predicate.method == 'between':
+        lower, upper = predicate.literals
+        return pc.and_kleene(pc.greater_equal(column, lower), pc.less_equal(column, upper))
+    return _INTEGER_COMPARISONS[predicate.method](column, predicate.literals[0])
+
+
+def _residual_matches(predicate, fields, data):
+    if _is_integer_comparison(predicate, data.schema):
+        # Run the kernels on the file's chunked columns once, even for small read batches.
+        # NULLs and non-matches still consume one live physical position each.
+        mask = _integer_mask(predicate, data)
+        if mask.null_count:
+            mask = mask.fill_null(False)
+        return mask.to_numpy()
+    return (evaluate(predicate, GenericRow([row[field.name] for field in fields], fields))
+            for batch in data.to_batches() for row in batch.to_pylist())
+
+
+def _live_positions(vector, selected):
+    """Return the positions in the selected ranges that the deletion vector keeps."""
+    deleted = vector.bit_map()
+    # The deletion vector may use a 32-bit or a 64-bit bitmap.
+    candidates = type(deleted)()
+    for r in selected:
+        candidates.add_range(r.from_, r.to)
+    return type(deleted).remove_all(candidates, deleted)
+
+
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
+    from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
     from pypaimon.read.push_down_utils import (
         predicate_field_names, rewrite_predicate_indices)
 
     field_names = predicate_field_names(predicate)
     fields = [field for field in table.fields if field.name in field_names]
     residual = rewrite_predicate_indices(predicate, fields)
-    read_table = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    read_table = table
     reader = read_table.new_read_builder().with_projection(
         [field.name for field in fields]).new_read()
     result = {}
     deletions = split.data_deletion_files or []
     for index, data_file in enumerate(split.files):
-        ranges = candidate_ranges.get(data_file.file_name)
-        if ranges is not None:
-            ranges = tuple(Range.sort_and_merge_overlap(list(ranges), True))
-            if not ranges:
-                result[data_file.file_name] = tuple()
-                continue
+        result[data_file.file_name] = ()
         deletion_file = deletions[index] if index < len(deletions) else None
-        deleted = set()
-        if deletion_file is not None:
-            deleted = set(DeletionVector.read(
-                table.file_io, deletion_file).bit_map())
+        if data_file.row_count == 0 or (
+                deletion_file is not None and deletion_file.cardinality == data_file.row_count):
+            continue
 
-        def physical_positions():
-            range_index = 0
-            for position in range(data_file.row_count):
-                while (ranges is not None and range_index < len(ranges)
-                       and ranges[range_index].to < position):
-                    range_index += 1
-                if position in deleted:
-                    continue
-                if (ranges is None or (range_index < len(ranges)
-                                       and ranges[range_index].contains(position))):
-                    yield position
+        ranges = candidate_ranges.get(data_file.file_name)
+        selected = [Range(0, data_file.row_count - 1)]
+        if ranges is not None:
+            selected = Range.sort_and_merge_overlap(Range.and_(selected, ranges))
+            if not selected:
+                continue
 
-        single = DataSplit(
-            [data_file], split.partition, split.bucket, True,
-            [deletion_file] if deletion_file is not None else None)
-        read_split = IndexedSplit(single, list(ranges), None) \
-            if ranges is not None else single
-        positions = physical_positions()
+        if deletion_file is not None and deletion_file.cardinality != 0:
+            # Use the same deletion vector for the predicate reader and the
+            # physical positions of the rows it returns, in file order.
+            vector = DeletionVector.read(table.file_io, deletion_file)
+            live = _live_positions(vector, selected)
+            if live.is_empty():
+                continue
+            positions = iter(live)
+            single = _PreloadedDeletionVectorSplit(
+                data_file, split.partition, split.bucket, deletion_file, vector)
+        else:
+            positions = (pos for r in selected for pos in range(r.from_, r.to + 1))
+            single = DataSplit([data_file], split.partition, split.bucket, True)
+
+        read_split = IndexedSplit(single, selected, None) if ranges is not None else single
         matched = []
-        for batch in reader.to_arrow([read_split]).to_batches():
-            for row in batch.to_pylist():
-                try:
-                    position = next(positions)
-                except StopIteration:
-                    raise ValueError(
-                        "Residual filter row count does not match physical positions.")
-                if residual.test(GenericRow(
-                        [row[field.name] for field in fields], fields)):
-                    if matched and matched[-1].to + 1 == position:
-                        matched[-1] = Range(matched[-1].from_, position)
-                    else:
-                        matched.append(Range(position, position))
+        for matches in _residual_matches(residual, fields, reader.to_arrow([read_split])):
+            try:
+                position = next(positions)
+            except StopIteration:
+                raise ValueError(
+                    "Residual filter row count does not match physical positions.")
+            if matches:
+                if matched and matched[-1].to + 1 == position:
+                    matched[-1] = Range(matched[-1].from_, position)
+                else:
+                    matched.append(Range(position, position))
         try:
             next(positions)
             raise ValueError(

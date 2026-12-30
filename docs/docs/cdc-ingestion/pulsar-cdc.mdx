@@ -147,6 +147,10 @@ Command syntax (square brackets indicate optional arguments):
     [--table_conf <paimon-table-sink-conf> [--table_conf <paimon-table-sink-conf> ...]]
 ```
 
+`--type_mapping` accepts a comma-separated list of
+[mapping options](./schema-evolution#mapping-options). `date-to-string` and `timestamp-to-string` are
+applied to `debezium-avro` events; `debezium-json` events keep `DATE` and `TIMESTAMP` columns.
+
 <ConfigTable html={pulsarSyncTableHtml} />
 
 ## Synchronizing Databases
@@ -220,6 +224,10 @@ Command syntax (square brackets indicate optional arguments):
     [--catalog_conf <paimon-catalog-conf> [--catalog_conf <paimon-catalog-conf> ...]] \
     [--table_conf <paimon-table-sink-conf> [--table_conf <paimon-table-sink-conf> ...]]
 ```
+
+`--type_mapping` accepts a comma-separated list of
+[mapping options](./schema-evolution#mapping-options). `date-to-string` and `timestamp-to-string` are
+applied to `debezium-avro` events; `debezium-json` events keep `DATE` and `TIMESTAMP` columns.
 
 <ConfigTable html={pulsarSyncDatabaseHtml} />
 

@@ -17,6 +17,8 @@
 
 from contextlib import closing
 from dataclasses import replace
+from datetime import time
+from decimal import Decimal
 from typing import Dict, List, Optional
 from unittest.mock import Mock, patch
 
@@ -37,7 +39,8 @@ def catalog_options(tmp_path):
     catalog = CatalogFactory.create(options)
     catalog.create_database("default", True)
     data = pa.table({"id": list(range(5))})
-    catalog.create_table("default.data", Schema.from_pyarrow_schema(data.schema), False)
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(
+        data.schema, options={"file.format": "parquet"}), False)
     table = catalog.get_table("default.data")
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -72,6 +75,151 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
     assert rows == expected
 
 
+@pytest.mark.execution_defaults
+def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
+    provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
+    source = RayDatasource(provider)
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        assert source.estimate_inmemory_data_size() > 0
+        task, = source.get_read_tasks(1)
+        restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+        assert [x for block in restored.read_fn() for x in block["id"].to_pylist()] == list(range(5))
+
+    provider.splits().clear()
+    assert source.estimate_inmemory_data_size() == 0
+    assert source.get_read_tasks(1) == []
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.utils.range import Range
+
+    class Selected(PreResolvedSplitProvider if resolved else CatalogSplitProvider):
+        def splits(self):
+            split, = super().splits()
+            return [] if empty else [IndexedSplit(split, [Range(1, 2)])]
+
+    if resolved:
+        table = CatalogFactory.create(catalog_options).get_table("default.data")
+        builder = table.new_read_builder()
+        provider = Selected(table, builder.new_scan().plan(), builder.read_type())
+    else:
+        provider = Selected("default.data", catalog_options)
+    source = RayDatasource(provider)
+    tasks = source.get_read_tasks(1)
+    if empty:
+        assert tasks == []
+        assert source.estimate_inmemory_data_size() == 0
+    else:
+        task, = tasks
+        assert [i for batch in task.read_fn() for i in batch["id"].to_pylist()] == [1, 2]
+        assert source.estimate_inmemory_data_size() == task.metadata.size_bytes
+
+
+def test_custom_grouping_receives_public_splits(catalog_options):
+    class CustomGroups(RayDatasource):
+        def _distribute_splits_into_equal_chunks(self, splits, n_chunks):
+            return [sorted(splits, key=lambda split: split.file_size)]
+
+    provider = CatalogSplitProvider("default.data", catalog_options)
+    task, = CustomGroups(provider).get_read_tasks(1)
+    split, = provider.splits()
+    assert task.metadata.size_bytes == split.file_size
+    assert list(task.metadata.input_files) == split.file_paths
+
+
+def test_task_metadata_preserves_escaped_partition_paths(rest_catalog):
+    import pyarrow.fs as fs
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+
+    catalog, _ = rest_catalog
+    data = pa.table({"id": [1], "p": ["a/b"]})
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(data.schema, partition_keys=["p"]), False)
+    table = catalog.get_table("default.data")
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    task, = RayDatasource(PreResolvedSplitProvider(table, plan, builder.read_type())).get_read_tasks(1)
+    path, = task.metadata.input_files
+    file_system, local_path = fs.FileSystem.from_uri(path)
+    assert file_system.get_file_info(local_path).type == fs.FileType.File
+    assert path == plan.splits()[0].file_paths[0]
+
+
+def test_catalog_task_uses_the_system_tables_reader(catalog_options):
+    provider = CatalogSplitProvider("default.data$snapshots", catalog_options, projection=["snapshot_id"])
+    task, = RayDatasource(provider).get_read_tasks(1)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+    assert [block.to_pydict() for block in restored()] == [{"snapshot_id": [1]}]
+
+
+def test_system_table_mapping_uses_sources_even_when_alias_is_a_column(catalog_options):
+    def read(projection):
+        provider = CatalogSplitProvider("default.data$options", catalog_options, projection=projection)
+        task, = RayDatasource(provider).get_read_tasks(1)
+        restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+        return pa.concat_tables(list(restored())).to_pydict()
+
+    source = read(["key", "value"])
+    assert source["key"] != source["value"]
+    assert read({"key": "value", "alias": "value", "option": "key"}) == {
+        "key": source["value"], "alias": source["value"], "option": source["key"]}
+    with pytest.raises(ValueError, match="missing"):
+        read({"key": "missing"})
+
+
+def test_format_time_mapping_keeps_precision_on_worker(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    data = pa.table({"id": [1], "clock": [time(1, 2, 3, 123456)]})
+    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(data.schema))
+    with patch.object(CatalogFactory, "create") as create:
+        create.return_value.get_table.return_value = table
+        projection = {"id": "clock"}
+        empty = CatalogSplitProvider("default.data", {}, projection=projection)
+        assert not empty.splits()
+        expected_schema = empty.arrow_schema()
+        builder = table.new_batch_write_builder()
+        with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+            writer.write_arrow(data)
+            commit.commit(writer.prepare_commit())
+        provider = CatalogSplitProvider("default.data", {}, projection=projection)
+        task, = RayDatasource(provider).get_read_tasks(1)
+    restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+    block, = restored()
+    assert block.schema == expected_schema
+    assert block.to_pydict() == {"id": data["clock"].to_pylist()}
+
+
+def test_format_decimal_partition_uses_typed_equality(tmp_path):
+    from pypaimon.tests.format_write_execution_test import _table
+
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.decimal128(9, 2))])
+    table = _table(tmp_path, pa_schema=schema)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(pa.table({'id': [1, 2], 'pt': [Decimal('1.00'), Decimal('2.00')]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', Decimal('1'))
+    with patch.object(CatalogFactory, 'create') as create:
+        create.return_value.get_table.return_value = table
+        provider = CatalogSplitProvider('default.data', {}, predicate=predicate, projection=['id'])
+        assert len(provider.splits()) == 1
+        task, = RayDatasource(provider).get_read_tasks(1)
+    assert [block.to_pydict() for block in task()] == [{'id': [1]}]
+
+
 def test_filter_keeps_unknown_row_count_with_limit(catalog_options):
     table = CatalogFactory.create(catalog_options).get_table("default.data")
     predicate = table.new_read_builder().new_predicate_builder().greater_than("id", 1)
@@ -96,6 +244,23 @@ def test_ray_limit_is_applied_inside_worker_reader(catalog_options):
     with patch.object(TableRead, "to_arrow_batch_reader", track_reader):
         assert sum(block.num_rows for block in task()) == 2
     assert limits == [2]
+
+
+def test_read_task_aligns_map_after_take():
+    values = pa.array([[('key', 'value')], None], pa.map_(pa.large_string(), pa.large_string()))
+    data = pa.table({'m': values.take([0, 0, 1])})
+    schema = pa.schema([('m', pa.map_(pa.string(), pa.string()))])
+    provider = Mock()
+    provider.splits.return_value = [object()]
+    provider.arrow_schema.return_value = schema
+    read = Mock()
+    read.to_arrow_batch_reader.return_value = data.to_reader()
+    provider.reader_factory.return_value = lambda: read
+
+    task, = RayDatasource(provider).get_read_tasks(1)
+    block, = task.read_fn()
+    assert block.schema == schema
+    assert block.to_pylist() == data.to_pylist()
 
 
 @pytest.mark.parametrize("finish", ["exhausted", "cancelled", "failed", "empty"])

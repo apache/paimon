@@ -32,6 +32,7 @@ import org.apache.paimon.data.columnar.ColumnarRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatWriter;
+import org.apache.paimon.format.parquet.reader.ParquetColumnVector;
 import org.apache.paimon.format.parquet.writer.RowDataParquetBuilder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -113,6 +114,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.format.parquet.ParquetSchemaConverter.computeMinBytesForDecimalPrecision;
+import static org.apache.paimon.utils.ReflectionUtils.getPrivateFieldValue;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
@@ -322,7 +324,7 @@ public class ParquetReadWriteTest {
     }
 
     @Test
-    void testDynamicReadBatchSizeForNestedTypes() throws IOException {
+    void testDynamicReadBatchSizeForNestedTypes() throws Exception {
         List<InternalRow> records = prepareNestedData(20);
         Path path = createTempParquetFileByPaimon(folder, records, 10, NESTED_ARRAY_MAP_TYPE);
         ParquetReaderFactory factory =
@@ -338,9 +340,11 @@ public class ParquetReadWriteTest {
                         new FormatReaderContext(
                                 fileIO, path, fileIO.getFileSize(path), null, sizer))) {
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(5);
+            assertArrayLevelReuse(reader);
 
             sizer.setBatchSize(2);
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(2);
+            assertArrayLevelReuse(reader);
 
             sizer.setBatchSize(8);
             assertThat(readNestedBatch(reader, serializer, results)).isEqualTo(8);
@@ -348,6 +352,8 @@ public class ParquetReadWriteTest {
         }
 
         compareNestedRow(records, results);
+        assertThat(results).extracting(row -> row.getArray(1).size()).containsOnly(2);
+        assertThat(results).extracting(row -> row.getArray(2).size()).containsOnly(4);
     }
 
     @Test
@@ -408,6 +414,20 @@ public class ParquetReadWriteTest {
         }
         batch.releaseBatch();
         return capacity;
+    }
+
+    private static void assertArrayLevelReuse(RecordReader<InternalRow> reader) throws Exception {
+        // ARRAY<INT> and ARRAY<ARRAY<INT>> share levels. ARRAY<MAP> and ARRAY<ROW> do not.
+        ParquetColumnVector[] columns = getPrivateFieldValue(reader, "columnVectors");
+        for (String field : Arrays.asList("repetitionLevels", "definitionLevels")) {
+            Object levels = getPrivateFieldValue(columns[1], field);
+            assertThat(levels)
+                    .as(field)
+                    .isNotNull()
+                    .isSameAs(getPrivateFieldValue(columns[2], field))
+                    .isNotSameAs(getPrivateFieldValue(columns[3], field))
+                    .isNotSameAs(getPrivateFieldValue(columns[4], field));
+        }
     }
 
     private static class BatchResult {

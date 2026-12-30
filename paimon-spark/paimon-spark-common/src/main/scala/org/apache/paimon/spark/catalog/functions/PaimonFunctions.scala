@@ -27,7 +27,7 @@ import org.apache.paimon.spark.SparkTypeUtils.toPaimonRowType
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions._
 import org.apache.paimon.spark.function.{BlobViewUnbound, DescriptorToPresignedUrlUnbound, DescriptorToStringUnbound, PathToDescriptorUnbound}
 import org.apache.paimon.table.{BucketMode, FileStoreTable}
-import org.apache.paimon.types.{ArrayType, DataType => PaimonDataType, LocalZonedTimestampType, MapType, RowType, TimestampType}
+import org.apache.paimon.types.{ArrayType, DataType => PaimonDataType, DataTypeChecks, LocalZonedTimestampType, MapType, RowType, TimestampType}
 import org.apache.paimon.utils.ProjectedRow
 
 import org.apache.spark.sql.catalyst.InternalRow
@@ -152,12 +152,9 @@ object BucketFunction {
   }
 
   /**
-   * The reason of this is that Spark's timestamp precision is fixed to 6, and in
-   * [[BucketFunction.bind]], we use `InternalRowSerializer(bucketKeyRowType)` to convert paimon
-   * rows, but the `bucketKeyRowType` is derived from Spark's StructType which will lose the true
-   * precision of timestamp, leading to anomalies in bucket calculations.
-   *
-   * todo: find a way get the correct paimon type in BucketFunction, then remove this checker
+   * [[BucketFunction.bind]] derives its serializer from Spark's schema. Spark exposes wide decimals
+   * as strings and timestamps at precision 6. Use Paimon's bucket assigner when the original key
+   * type cannot be recovered from that schema.
    */
   private def supportsType(t: PaimonDataType): Boolean = t match {
     case arrayType: ArrayType =>
@@ -170,7 +167,7 @@ object BucketFunction {
       timestamp.getPrecision == SPARK_TIMESTAMP_PRECISION
     case localZonedTimestamp: LocalZonedTimestampType =>
       localZonedTimestamp.getPrecision == SPARK_TIMESTAMP_PRECISION
-    case _ => true
+    case _ => !DataTypeChecks.isDecimal256(t)
   }
 }
 

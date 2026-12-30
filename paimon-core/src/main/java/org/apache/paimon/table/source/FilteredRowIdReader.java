@@ -20,27 +20,41 @@ package org.apache.paimon.table.source;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexReadThreadPool;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
+import org.apache.paimon.predicate.GreaterOrEqual;
+import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.Like;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -57,8 +71,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
+import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /**
  * Evaluates a row predicate on the data for a given set of row ids and returns the ids that satisfy
@@ -67,6 +89,13 @@ import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
  * touching the index corpus.
  */
 class FilteredRowIdReader {
+
+    private static final long WORKER_START_WAIT_MILLIS = 100L;
+    private static final long WORKER_CANCEL_DRAIN_MILLIS = 1_000L;
+    private static final int WORKER_PENDING = 0;
+    private static final int WORKER_RUNNING = 1;
+    private static final int WORKER_DONE = 2;
+    private static final int WORKER_CANCELLED = 3;
 
     private final FileStoreTable table;
     @Nullable private final Snapshot planSnapshot;
@@ -82,6 +111,234 @@ class FilteredRowIdReader {
         this.planSnapshot = planSnapshot;
         this.partitionFilter = partitionFilter;
         this.filter = filter;
+    }
+
+    /** Recover confirmed rows from an OR without treating unverified candidates as hits. */
+    static RoaringNavigableMap64 exactOrMatches(
+            DataEvolutionGlobalIndexScanner scanner,
+            RowType rowType,
+            Predicate filter,
+            Set<IndexFileMeta> indexFiles,
+            RoaringNavigableMap64 eligibleRows,
+            DataEvolutionIndexSchema schema) {
+        if (!containsOr(filter)) {
+            return new RoaringNavigableMap64();
+        }
+        // ES can return a whole shard for unsupported predicates. Leave those branches
+        // to the normal post-filter instead of treating candidates as confirmed matches.
+        Set<Integer> esFields = new HashSet<>();
+        for (IndexFileMeta file : indexFiles) {
+            if ("es-index".equals(file.indexType())
+                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
+                    && schema.isCompatible(file)) {
+                esFields.add(file.globalIndexMeta().indexFieldId());
+            }
+        }
+        Function<Predicate, RoaringNavigableMap64> lookup =
+                term -> {
+                    if (!esFields.isEmpty()
+                            && !Collections.disjoint(esFields, collectFieldIds(rowType, term))) {
+                        return new RoaringNavigableMap64();
+                    }
+                    return scanner.scanWithCoverage(term, eligibleRows)
+                            .filter(e -> isExact(rowType, term, e, indexFiles, schema))
+                            .map(e -> e.result().results())
+                            .orElseGet(RoaringNavigableMap64::new);
+                };
+
+        // A matching array predicate proves non-nullness for its own rows anywhere in
+        // the filter. Resolve guards before combining branches so their order is irrelevant.
+        Map<Predicate, RoaringNavigableMap64> cache = new HashMap<>();
+        Map<String, Set<LeafPredicate>> arrays = new HashMap<>();
+        collectArrayPredicates(filter, arrays);
+        for (Set<LeafPredicate> leaves : arrays.values()) {
+            if (leaves.stream().noneMatch(leaf -> leaf.function() instanceof IsNotNull)) {
+                continue;
+            }
+            RoaringNavigableMap64 nonNullRows = new RoaringNavigableMap64();
+            for (LeafPredicate leaf : leaves) {
+                nonNullRows.or(cache.computeIfAbsent(leaf, lookup));
+                if (leaf.function() instanceof IsNotNull) {
+                    cache.put(leaf, nonNullRows);
+                }
+            }
+        }
+        RoaringNavigableMap64 matches =
+                exactMatches(
+                        filter,
+                        term -> {
+                            RoaringNavigableMap64 cached = cache.get(term);
+                            return cached == null ? lookup.apply(term) : cached;
+                        });
+        matches.and(eligibleRows);
+        return matches;
+    }
+
+    private static void collectArrayPredicates(
+            Predicate predicate, Map<String, Set<LeafPredicate>> arrays) {
+        if (predicate instanceof CompoundPredicate) {
+            for (Predicate child : ((CompoundPredicate) predicate).children()) {
+                collectArrayPredicates(child, arrays);
+            }
+        } else if (predicate instanceof LeafPredicate) {
+            LeafPredicate leaf = (LeafPredicate) predicate;
+            LeafFunction function = leaf.function();
+            if (leaf.transform().outputType() instanceof ArrayType
+                    && (function instanceof IsNotNull
+                            || function instanceof ArrayContains
+                            || function instanceof ArrayContainsAll
+                            || function instanceof ArraysOverlap)) {
+                leaf.fieldRefOptional()
+                        .ifPresent(
+                                ref ->
+                                        arrays.computeIfAbsent(ref.name(), k -> new HashSet<>())
+                                                .add(leaf));
+            }
+        }
+    }
+
+    private static boolean containsOr(Predicate predicate) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return false;
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        return compound.function() instanceof Or
+                || compound.children().stream().anyMatch(FilteredRowIdReader::containsOr);
+    }
+
+    private static RoaringNavigableMap64 exactMatches(
+            Predicate predicate, Function<Predicate, RoaringNavigableMap64> lookup) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return lookup.apply(predicate);
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        boolean union = compound.function() instanceof Or;
+        List<Predicate> children =
+                union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        Map<Predicate, RoaringNavigableMap64> bounds = new HashMap<>();
+        if (!union) {
+            // Keep range bounds and composite keys together, but consume array guards
+            // separately so their proven rows also apply inside nested conjunctions.
+            List<Predicate> terms = new ArrayList<>();
+            List<Predicate> branches = new ArrayList<>();
+            for (Predicate child : children) {
+                boolean guard =
+                        child instanceof LeafPredicate
+                                && ((LeafPredicate) child).function() instanceof IsNotNull
+                                && ((LeafPredicate) child).transform().outputType()
+                                        instanceof ArrayType;
+                if (guard || child instanceof CompoundPredicate) {
+                    branches.add(child);
+                } else if (child instanceof LeafPredicate
+                        && ((LeafPredicate) child).function() instanceof Between) {
+                    // withFilter can fold the two outer bounds before we pair them with OR arms.
+                    LeafPredicate between = (LeafPredicate) child;
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    GreaterOrEqual.INSTANCE,
+                                    between.literals().subList(0, 1)));
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    LessOrEqual.INSTANCE,
+                                    between.literals().subList(1, 2)));
+                } else {
+                    terms.add(child);
+                }
+            }
+            if (branches.isEmpty()) {
+                return lookup.apply(predicate);
+            }
+            lookup = pairRangeBounds(terms, branches, lookup, bounds);
+            terms.removeAll(bounds.keySet());
+            children = branches;
+            if (!terms.isEmpty()) {
+                children.add(0, PredicateBuilder.and(terms));
+            }
+        }
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        for (int i = 0; i < children.size(); i++) {
+            // Keep expanded IN lists in one scan, including the evaluator's equality fallback.
+            LeafPredicate in =
+                    union
+                            ? GlobalIndexEvaluator.sameColumnIn(compound.function(), children, i)
+                            : null;
+            RoaringNavigableMap64 rows;
+            if (in != null) {
+                int end = i + in.literals().size();
+                rows = lookup.apply(PredicateBuilder.or(children.subList(i, end)));
+                i = end - 1;
+            } else {
+                rows = exactMatches(children.get(i), lookup);
+            }
+            if (union || i == 0) {
+                result.or(rows);
+            } else {
+                result.and(rows);
+            }
+            if (!union && result.isEmpty()) {
+                return result;
+            }
+        }
+        // Only probe a one-sided range if another arm matched rows outside its known hits.
+        for (Map.Entry<Predicate, RoaringNavigableMap64> entry : bounds.entrySet()) {
+            RoaringNavigableMap64 confirmed = entry.getValue();
+            if (confirmed.getLongCardinality() < result.getLongCardinality()
+                    || !RoaringNavigableMap64.and(result, confirmed).equals(result)) {
+                result.and(RoaringNavigableMap64.or(confirmed, lookup.apply(entry.getKey())));
+            }
+        }
+        return result;
+    }
+
+    // Each bounded scan proves both leaves. Share its rows across sibling ORs, keeping
+    // closed outer ranges together and checking other outer bounds after the intersection.
+    private static Function<Predicate, RoaringNavigableMap64> pairRangeBounds(
+            List<Predicate> terms,
+            List<Predicate> branches,
+            Function<Predicate, RoaringNavigableMap64> lookup,
+            Map<Predicate, RoaringNavigableMap64> bounds) {
+        if (terms.stream().noneMatch(GlobalIndexEvaluator::isRangeBound)) {
+            return lookup;
+        }
+        Set<Predicate> arms = new HashSet<>();
+        for (Predicate branch : branches) {
+            if (branch instanceof CompoundPredicate) {
+                PredicateBuilder.splitOr(branch).stream()
+                        .filter(GlobalIndexEvaluator::isRangeBound)
+                        .forEach(arms::add);
+            }
+        }
+        Map<Predicate, RoaringNavigableMap64> paired = new HashMap<>();
+        for (Predicate term : terms) {
+            if (!GlobalIndexEvaluator.isRangeBound(term)) {
+                continue;
+            }
+            boolean closed = terms.stream().anyMatch(other -> complementaryBounds(term, other));
+            for (Predicate arm : arms) {
+                if (complementaryBounds(term, arm)) {
+                    RoaringNavigableMap64 rows = lookup.apply(PredicateBuilder.and(term, arm));
+                    paired.merge(arm, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    if (!closed) {
+                        bounds.merge(term, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    }
+                }
+            }
+        }
+        return leaf -> {
+            RoaringNavigableMap64 known = paired.get(leaf);
+            return known == null ? lookup.apply(leaf) : known;
+        };
+    }
+
+    private static boolean complementaryBounds(Predicate bound, Predicate other) {
+        return GlobalIndexEvaluator.isRangeBound(other)
+                && ((LeafPredicate) bound)
+                        .fieldRefOptional()
+                        .equals(((LeafPredicate) other).fieldRefOptional())
+                && GlobalIndexEvaluator.isLowerBound((LeafPredicate) bound)
+                        != GlobalIndexEvaluator.isLowerBound((LeafPredicate) other);
     }
 
     /**
@@ -200,6 +457,14 @@ class FilteredRowIdReader {
 
     RoaringNavigableMap64 matchingRowIds(
             RoaringNavigableMap64 rows, @Nullable List<Split> candidateSplits) {
+        return matchingRowIds(rows, candidateSplits, null);
+    }
+
+    @VisibleForTesting
+    RoaringNavigableMap64 matchingRowIds(
+            RoaringNavigableMap64 rows,
+            @Nullable List<Split> candidateSplits,
+            @Nullable ExecutorService executorOverride) {
         RoaringNavigableMap64 matching = new RoaringNavigableMap64();
         if (rows.isEmpty()) {
             return matching;
@@ -217,22 +482,360 @@ class FilteredRowIdReader {
                             .plan()
                             .splits();
         }
-        try (RecordReader<InternalRow> reader =
-                readBuilder(readTable, readType, true)
-                        .newRead()
-                        .executeFilter()
-                        .createReader(candidateSplits)) {
-            reader.forEachRemaining(
-                    row -> {
+        if (candidateSplits.isEmpty()) {
+            return matching;
+        }
+        ReadBuilder filteredReadBuilder = readBuilder(readTable, readType, true);
+        int parallelism = table.coreOptions().toConfiguration().get(GLOBAL_INDEX_THREAD_NUM);
+        checkArgument(
+                parallelism > 0,
+                "Option '%s' must be greater than 0.",
+                GLOBAL_INDEX_THREAD_NUM.key());
+        int workerCount = Math.min(parallelism, candidateSplits.size());
+        if (workerCount <= 1) {
+            TableRead tableRead = filteredReadBuilder.newRead().executeFilter();
+            for (Split split : candidateSplits) {
+                readSplit(tableRead, split, rowIdIndex, rows, matching, null);
+            }
+            return matching;
+        }
+        ExecutorService executor =
+                executorOverride != null
+                        ? executorOverride
+                        : GlobalIndexReadThreadPool.getExecutorService(workerCount);
+        return matchingRowIdsConcurrently(
+                filteredReadBuilder, candidateSplits, rowIdIndex, rows, workerCount, executor);
+    }
+
+    private RoaringNavigableMap64 matchingRowIdsConcurrently(
+            ReadBuilder filteredReadBuilder,
+            List<Split> candidateSplits,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows,
+            int workerCount,
+            ExecutorService executor) {
+        AtomicInteger nextSplit = new AtomicInteger(0);
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        ClassLoader contextClassLoader = Thread.currentThread().getContextClassLoader();
+        ConcurrentReadState state = new ConcurrentReadState(workerCount);
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                if (firstFailure.get() != null) {
+                    break;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new RuntimeException(
+                            "Interrupted while evaluating the row filter on table data.",
+                            new InterruptedException());
+                }
+                int workerIndex = i;
+                Future<?> future =
+                        executor.submit(
+                                () -> {
+                                    synchronized (state.lock) {
+                                        if (state.states[workerIndex] != WORKER_PENDING
+                                                || firstFailure.get() != null) {
+                                            if (state.states[workerIndex] == WORKER_PENDING) {
+                                                state.states[workerIndex] = WORKER_CANCELLED;
+                                            }
+                                            state.lock.notifyAll();
+                                            return;
+                                        }
+                                        state.states[workerIndex] = WORKER_RUNNING;
+                                        state.startedCount++;
+                                        state.runningCount++;
+                                        state.lock.notifyAll();
+                                    }
+                                    Thread currentThread = Thread.currentThread();
+                                    ClassLoader previous = currentThread.getContextClassLoader();
+                                    currentThread.setContextClassLoader(contextClassLoader);
+                                    RoaringNavigableMap64 localMatching = null;
+                                    try {
+                                        localMatching =
+                                                readSplitsConcurrently(
+                                                        filteredReadBuilder,
+                                                        candidateSplits,
+                                                        nextSplit,
+                                                        firstFailure,
+                                                        rowIdIndex,
+                                                        rows);
+                                    } catch (Throwable t) {
+                                        if (firstFailure.compareAndSet(null, t)) {
+                                            cancelWorkers(state, workerIndex, true);
+                                        }
+                                    } finally {
+                                        currentThread.setContextClassLoader(previous);
+                                        synchronized (state.lock) {
+                                            state.results[workerIndex] = localMatching;
+                                            state.states[workerIndex] = WORKER_DONE;
+                                            state.runningCount--;
+                                            state.lock.notifyAll();
+                                        }
+                                    }
+                                });
+                boolean cancelSubmitted = false;
+                synchronized (state.lock) {
+                    state.futures[workerIndex] = future;
+                    if (firstFailure.get() != null) {
+                        if (state.states[workerIndex] == WORKER_PENDING) {
+                            state.states[workerIndex] = WORKER_CANCELLED;
+                        }
+                        cancelSubmitted = true;
+                    }
+                }
+                if (cancelSubmitted) {
+                    future.cancel(true);
+                    break;
+                }
+            }
+
+            boolean fallbackToCaller = false;
+            List<Future<?>> unstartedToCancel = null;
+            long startWaitDeadlineNanos =
+                    System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WORKER_START_WAIT_MILLIS);
+            synchronized (state.lock) {
+                while (firstFailure.get() == null && state.startedCount == 0) {
+                    long remainingNanos = startWaitDeadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0L) {
+                        unstartedToCancel = cancelPendingLocked(state);
+                        fallbackToCaller = true;
+                        break;
+                    }
+                    waitLocked(state.lock, remainingNanos);
+                }
+            }
+
+            Throwable failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+
+            if (fallbackToCaller) {
+                cancelFutures(unstartedToCancel, false);
+                return readSplitsConcurrently(
+                        filteredReadBuilder,
+                        candidateSplits,
+                        nextSplit,
+                        firstFailure,
+                        rowIdIndex,
+                        rows);
+            }
+
+            synchronized (state.lock) {
+                while (firstFailure.get() == null) {
+                    if (state.runningCount == 0
+                            && (nextSplit.get() >= candidateSplits.size()
+                                    || !hasPendingWorkersLocked(state))) {
+                        unstartedToCancel = cancelPendingLocked(state);
+                        break;
+                    }
+                    waitLocked(state.lock, 0L);
+                }
+            }
+
+            failure = firstFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+
+            cancelFutures(unstartedToCancel, false);
+            RoaringNavigableMap64 matching = new RoaringNavigableMap64();
+            for (RoaringNavigableMap64 partial : state.results) {
+                if (partial != null) {
+                    matching.or(partial);
+                }
+            }
+            return matching;
+        } catch (Throwable t) {
+            firstFailure.compareAndSet(null, t);
+            cancelWorkers(state, -1, true);
+            awaitWorkersStop(state, WORKER_CANCEL_DRAIN_MILLIS);
+            rethrow(firstFailure.get());
+            throw new AssertionError("Unreachable");
+        }
+    }
+
+    private static void cancelWorkers(
+            ConcurrentReadState state, int excludeIndex, boolean mayInterrupt) {
+        List<Future<?>> toCancel = new ArrayList<>(state.futures.length);
+        synchronized (state.lock) {
+            for (int i = 0; i < state.states.length; i++) {
+                if (i == excludeIndex) {
+                    continue;
+                }
+                if (state.states[i] == WORKER_PENDING) {
+                    state.states[i] = WORKER_CANCELLED;
+                }
+                if (state.futures[i] != null) {
+                    toCancel.add(state.futures[i]);
+                }
+            }
+            state.lock.notifyAll();
+        }
+        cancelFutures(toCancel, mayInterrupt);
+    }
+
+    private static List<Future<?>> cancelPendingLocked(ConcurrentReadState state) {
+        List<Future<?>> toCancel = new ArrayList<>();
+        for (int i = 0; i < state.states.length; i++) {
+            if (state.states[i] == WORKER_PENDING) {
+                state.states[i] = WORKER_CANCELLED;
+                if (state.futures[i] != null) {
+                    toCancel.add(state.futures[i]);
+                }
+            }
+        }
+        return toCancel;
+    }
+
+    private static boolean hasPendingWorkersLocked(ConcurrentReadState state) {
+        for (int workerState : state.states) {
+            if (workerState == WORKER_PENDING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void cancelFutures(@Nullable List<Future<?>> futures, boolean mayInterrupt) {
+        if (futures == null) {
+            return;
+        }
+        for (Future<?> future : futures) {
+            future.cancel(mayInterrupt);
+        }
+    }
+
+    private static void waitLocked(Object lock, long timeoutNanos) {
+        try {
+            if (timeoutNanos <= 0L) {
+                lock.wait();
+            } else {
+                long millis = timeoutNanos / 1_000_000L;
+                int nanos = (int) (timeoutNanos % 1_000_000L);
+                lock.wait(millis, nanos);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(
+                    "Interrupted while evaluating the row filter on table data.", e);
+        }
+    }
+
+    private static void awaitWorkersStop(ConcurrentReadState state, long timeoutMillis) {
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        try {
+            synchronized (state.lock) {
+                while (state.runningCount > 0) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0L) {
+                        break;
+                    }
+                    long millis = remainingNanos / 1_000_000L;
+                    int nanos = (int) (remainingNanos % 1_000_000L);
+                    try {
+                        state.lock.wait(millis, nanos);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static final class ConcurrentReadState {
+        final Object lock = new Object();
+        final int[] states;
+        final Future<?>[] futures;
+        final RoaringNavigableMap64[] results;
+        int startedCount;
+        int runningCount;
+
+        ConcurrentReadState(int workerCount) {
+            this.states = new int[workerCount];
+            this.futures = new Future<?>[workerCount];
+            this.results = new RoaringNavigableMap64[workerCount];
+        }
+    }
+
+    private RoaringNavigableMap64 readSplitsConcurrently(
+            ReadBuilder filteredReadBuilder,
+            List<Split> candidateSplits,
+            AtomicInteger nextSplit,
+            AtomicReference<Throwable> firstFailure,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows) {
+        RoaringNavigableMap64 localMatching = new RoaringNavigableMap64();
+        TableRead tableRead = null;
+        while (firstFailure.get() == null) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new RuntimeException(
+                        "Interrupted while evaluating the row filter on table data.",
+                        new InterruptedException());
+            }
+            int index = nextSplit.getAndIncrement();
+            if (index >= candidateSplits.size()) {
+                break;
+            }
+            if (tableRead == null) {
+                tableRead = filteredReadBuilder.newRead().executeFilter();
+            }
+            readSplit(
+                    tableRead,
+                    candidateSplits.get(index),
+                    rowIdIndex,
+                    rows,
+                    localMatching,
+                    firstFailure);
+        }
+        return localMatching;
+    }
+
+    private void readSplit(
+            TableRead tableRead,
+            Split split,
+            int rowIdIndex,
+            RoaringNavigableMap64 rows,
+            RoaringNavigableMap64 matching,
+            @Nullable AtomicReference<Throwable> firstFailure) {
+        try (RecordReader<InternalRow> reader = tableRead.createReader(split)) {
+            RecordReader.RecordIterator<InternalRow> batch;
+            while (!shouldStop(firstFailure) && (batch = reader.readBatch()) != null) {
+                try {
+                    InternalRow row;
+                    while (!shouldStop(firstFailure) && (row = batch.next()) != null) {
                         long rowId = row.getLong(rowIdIndex);
                         if (rows.contains(rowId)) {
                             matching.add(rowId);
                         }
-                    });
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
         } catch (IOException e) {
             throw new RuntimeException("Failed to evaluate the row filter on table data.", e);
         }
-        return matching;
+    }
+
+    private static boolean shouldStop(@Nullable AtomicReference<Throwable> firstFailure) {
+        return firstFailure != null
+                && (firstFailure.get() != null || Thread.currentThread().isInterrupted());
+    }
+
+    private static void rethrow(Throwable failure) {
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        }
+        if (failure instanceof RuntimeException) {
+            throw (RuntimeException) failure;
+        }
+        throw new RuntimeException("Failed to evaluate the row filter on table data.", failure);
     }
 
     RowType readType() {
@@ -263,15 +866,6 @@ class FilteredRowIdReader {
         if (planSnapshot == null) {
             return table;
         }
-        Map<String, String> pinOptions = new HashMap<>();
-        pinOptions.put(
-                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
-        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
-        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
-        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-        return table.copyWithoutTimeTravel(pinOptions);
+        return table.copyWithoutTimeTravel(TimeTravelUtil.snapshotOptions(planSnapshot.id()));
     }
 }

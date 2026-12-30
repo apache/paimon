@@ -19,7 +19,6 @@
 from typing import Callable, Dict, List
 
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
 
 __all__ = ["process_row_id_ranges"]
 
@@ -57,7 +56,7 @@ def process_row_id_ranges(
 
     pending_ranges = []
     pending_rows = 0
-    for row_id_range in _file_group_ranges(table):
+    for row_id_range in table.new_read_builder().new_scan().file_group_ranges():
         pending_ranges.append(row_id_range)
         pending_rows += row_id_range.count()
         if pending_rows >= rows_per_commit:
@@ -78,24 +77,3 @@ def _validate_arguments(rows_per_commit, processor) -> None:
         raise ValueError("rows_per_commit must be a positive integer.")
     if not callable(processor):
         raise ValueError("processor must be callable.")
-
-
-def _file_group_ranges(table) -> List[Range]:
-    plan = table.new_read_builder().new_scan().plan_all()
-    files = [data_file for split in plan.splits() for data_file in split.files]
-    file_groups = RangeHelper(
-        lambda data_file: data_file.non_null_row_id_range()
-    ).merge_overlapping_ranges(files)
-
-    ranges = []
-    for file_group in file_groups:
-        group_ranges = [
-            data_file.non_null_row_id_range() for data_file in file_group
-        ]
-        ranges.append(
-            Range(
-                min(row_range.from_ for row_range in group_ranges),
-                max(row_range.to for row_range in group_ranges),
-            )
-        )
-    return sorted(ranges, key=lambda row_range: row_range.from_)

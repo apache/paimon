@@ -24,6 +24,7 @@ import pytest
 
 pytest.importorskip("ray")
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
@@ -99,7 +100,7 @@ def test_indexed_batch_and_raw_fallback_use_persisted_metric(table, ray_cluster,
     assert ("_search_batch_raw_split", 1) in dispatched
 
 
-def test_native_query_blocks_and_shared_final_lookup(table, ray_cluster):
+def test_query_blocks_and_shared_final_lookup(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)
     vectors = (QUERIES * 22)[:65]
@@ -136,8 +137,8 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
             closed.append(True)
 
     source = batches()
-    arrow = pa.RecordBatchReader.from_batches(schema, source)
-    table_read = SimpleNamespace(table=reader._table, _new_arrow_batch_reader=Mock(return_value=(arrow, source)))
+    arrow = _ClosableArrowBatchReader.from_batches(schema, source)
+    table_read = SimpleNamespace(table=reader._table, _to_managed_arrow_batch_reader=Mock(return_value=arrow))
     context = (table_read, reader._vector_column, QUERIES, 1, "l2")
     if fail_read:
         with pytest.raises(RuntimeError, match="injected read failure"):
@@ -145,7 +146,7 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
     else:
         results = search_module._search_batch_raw_split(context, "split")
         assert [list(scores) for scores in results] == [[0]] * 3
-    table_read._new_arrow_batch_reader.assert_called_once_with(["split"])
+    table_read._to_managed_arrow_batch_reader.assert_called_once_with(["split"])
     assert closed == [True]
     assert source.gi_frame is None
 
@@ -165,7 +166,7 @@ def test_filters_deletions_and_column_updates(table, ray_cluster):
 
 
 def test_partition_filter(tmp_path, ray_cluster):
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "partitioned", schema=fixtures.SCHEMA, partitioned=["category"],
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full"})
@@ -230,9 +231,9 @@ def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search_vectors(QUERIES).select(["id"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_scan(search_scan):
+    def append_before_scan(search_scan, **kwargs):
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return scan(search_scan, **kwargs)
 
     with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):

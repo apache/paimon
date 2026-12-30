@@ -25,12 +25,22 @@ import org.apache.paimon.utils.SupplierWithIOException;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.InterruptedByTimeoutException;
+import java.nio.file.NoSuchFileException;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.ToLongFunction;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -40,6 +50,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * key share a load. Only completed loads count towards the budget and I/O runs outside the lock.
  */
 public final class FileReadCache {
+
+    /** Let waiters compete for a fresh load using their own streams. */
+    private static final Object RETRY_SIGNAL = new Object();
 
     private final long maxBytes;
     private final LinkedHashMap<Key<?>, Entry> entries = new LinkedHashMap<>(32, 0.75f, true);
@@ -58,6 +71,14 @@ public final class FileReadCache {
     @VisibleForTesting
     public synchronized long retainedBytes() {
         return retainedBytes;
+    }
+
+    @VisibleForTesting
+    synchronized int waitingReaders(Path path) {
+        return loading.entrySet().stream()
+                .filter(entry -> entry.getKey().path.equals(path))
+                .mapToInt(entry -> entry.getValue().getNumberOfDependents())
+                .sum();
     }
 
     /** Check residency without updating the eviction order, for read-ahead planning. */
@@ -83,42 +104,112 @@ public final class FileReadCache {
         }
 
         CompletableFuture<Object> load;
-        boolean owner;
-        synchronized (this) {
-            T hit = get(key);
-            if (hit != null) {
-                return hit;
+        while (true) {
+            synchronized (this) {
+                T hit = get(key);
+                if (hit != null) {
+                    return hit;
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("Interrupted waiting for a file cache load.");
+                }
+                load = loading.get(key);
+                if (load == null) {
+                    load = new CompletableFuture<>();
+                    loading.put(key, load);
+                    break;
+                }
             }
-            load = loading.get(key);
-            owner = load == null;
-            if (owner) {
-                load = new CompletableFuture<>();
-                loading.put(key, load);
-            }
-        }
 
-        if (!owner) {
             try {
-                return key.type.cast(load.join());
-            } catch (CompletionException e) {
+                Object result = load.get();
+                if (result == RETRY_SIGNAL) {
+                    continue;
+                }
+                return key.type.cast(result);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                InterruptedIOException interrupted =
+                        new InterruptedIOException("Interrupted waiting for a file cache load.");
+                interrupted.initCause(e);
+                throw interrupted;
+            } catch (ExecutionException e) {
                 ExceptionUtils.rethrowIOException(e.getCause());
-                throw e;
+                throw new AssertionError("Unreachable");
             }
         }
 
+        T value = null;
+        Throwable failure = null;
         try {
-            T value = loader.get();
+            value = loader.get();
             put(key, value, size.applyAsLong(value));
-            load.complete(value);
             return value;
         } catch (IOException | RuntimeException | Error e) {
-            load.completeExceptionally(e);
+            failure = e;
             throw e;
         } finally {
+            // Release the key before waking waiters so retries never see the stale future.
             synchronized (this) {
                 loading.remove(key);
             }
+            if (failure == null) {
+                load.complete(value);
+            } else {
+                boolean retry = false;
+                try {
+                    retry = shouldRetry(failure);
+                } finally {
+                    if (retry) {
+                        load.complete(RETRY_SIGNAL);
+                    } else {
+                        load.completeExceptionally(failure);
+                    }
+                }
+            }
         }
+    }
+
+    private static boolean shouldRetry(Throwable failure) {
+        if (failure instanceof Error) {
+            return false;
+        }
+
+        boolean retryable = Thread.currentThread().isInterrupted();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = failure;
+                cause != null && seen.add(cause);
+                cause = cause.getCause()) {
+            // Avoid repeating a timeout or a missing-file open for every waiter.
+            if (isTimeout(cause)
+                    || cause instanceof FileNotFoundException
+                    || cause instanceof NoSuchFileException) {
+                return false;
+            }
+            // Some file systems report a cancelled or closed stream as a plain IOException.
+            if (cause instanceof IOException
+                    || cause instanceof InterruptedException
+                    || cause instanceof CancellationException) {
+                retryable = true;
+            }
+        }
+        return retryable;
+    }
+
+    private static boolean isTimeout(Throwable cause) {
+        if (cause instanceof SocketTimeoutException
+                || cause instanceof TimeoutException
+                || cause instanceof InterruptedByTimeoutException) {
+            return true;
+        }
+        for (Class<?> type = cause.getClass();
+                type != null && type != Throwable.class;
+                type = type.getSuperclass()) {
+            if (type.getSimpleName().endsWith("TimeoutException")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public synchronized <T> void put(Key<T> key, T value, long size) {

@@ -30,9 +30,9 @@ from pypaimon.data.map_shared_shredding import (
     map_selected_keys,
 )
 from pypaimon.execution.python.read.map_shared_shredding import assemble_normal_map_selected_keys
-from pypaimon.read.partition_info import PartitionInfo
+from pypaimon.execution.python.read.partition_info import PartitionInfo
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, PyarrowFieldParser, RowType)
 from pypaimon.table.special_fields import SpecialFields

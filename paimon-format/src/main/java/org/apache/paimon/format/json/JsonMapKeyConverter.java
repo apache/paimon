@@ -21,8 +21,14 @@ package org.apache.paimon.format.json;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.DateTimeUtils;
+
+import java.time.Instant;
 
 /** Converts JSON object field names to Paimon map keys. */
 final class JsonMapKeyConverter {
@@ -30,6 +36,12 @@ final class JsonMapKeyConverter {
     private JsonMapKeyConverter() {}
 
     static Object convert(String value, DataType dataType) {
+        // Offset-free legacy timestamps still use the default-zone cast below.
+        if (dataType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) && value.endsWith("Z")) {
+            return DateTimeUtils.truncate(
+                    Timestamp.fromInstant(Instant.parse(value)),
+                    DataTypeChecks.getPrecision(dataType));
+        }
         switch (dataType.getTypeRoot()) {
             case TINYINT:
                 return Byte.parseByte(value);

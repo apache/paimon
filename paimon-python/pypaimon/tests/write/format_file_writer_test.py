@@ -26,7 +26,7 @@ from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobR
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.write.format_file_writer import write_blob_file, write_row_file
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.common.options import Options
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -106,11 +106,11 @@ def test_python_format_closes_output_and_removes_failed_unpublished_file(tmp_pat
 ])
 @pytest.mark.parametrize('destination_scheme', ['file', 'oss'])
 def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destination_scheme):
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+    from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.table.row.blob import BlobDescriptor
 
     source = tmp_path / 'source-bucket' / 'shared' / 'source.bin'
@@ -135,7 +135,7 @@ def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destinati
 
     # Use ordinary FileIO URI resolution and path conversion, with each OSS
     # bucket backed by a real, separate directory instead of a network service.
-    with patch('pypaimon.filesystem.pyarrow_file_io.JINDO_AVAILABLE', True), \
+    with patch('pypaimon.execution.python.filesystem.pyarrow_file_io.JINDO_AVAILABLE', True), \
             patch.object(PyArrowFileIO, '_initialize_jindo_fs', local_bucket_filesystem), \
             patch.object(RESTTokenFileIO, 'try_to_refresh_token'):
         options = Options({})
@@ -161,7 +161,7 @@ def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destinati
 def test_explicit_source_file_io_preserves_token_refresh_and_denial(tmp_path, denied):
     from unittest.mock import Mock
 
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.uri_reader import UriReaderFactory

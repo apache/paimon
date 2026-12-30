@@ -81,8 +81,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def inputPartitions: Seq[PaimonInputPartition] = getInputPartitions(inputSplits)
 
   protected def getInputSplits: Array[Split]
+  protected def parquetPrefetchDepth: Int = 0
+
   protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
-    BinPackingSplits(coreOptions, readRowSizeRatio).pack(splits)
+    BinPackingSplits(coreOptions, readRowSizeRatio).pack(splits, parquetPrefetchDepth)
   }
 
   val coreOptions: CoreOptions = CoreOptions.fromMap(table.options())

@@ -23,6 +23,7 @@ from unittest import mock
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges
 from pypaimon.utils.range import Range
@@ -66,7 +67,7 @@ class ProcessRowIdRangesTest(unittest.TestCase):
             "name": ["n{}".format(i) for i in range(row_count)],
         }, schema=self.schema)
         # Keep fixture file groups stable for writers that roll at batch boundaries.
-        chunk_size = min(row_count, table.options.target_file_row_num())
+        chunk_size = min(row_count, table.options.get(py_options.TARGET_FILE_ROW_NUM))
         for batch in data.to_batches(max_chunksize=chunk_size):
             writer.write_arrow_batch(batch)
         commit = builder.new_commit()
@@ -79,6 +80,7 @@ class ProcessRowIdRangesTest(unittest.TestCase):
             "row-tracking.enabled": "true",
             "data-evolution.enabled": "true",
             "target-file-row-num": "3",
+            "write-only": "true",
         })
         self._write(target, 10)
 

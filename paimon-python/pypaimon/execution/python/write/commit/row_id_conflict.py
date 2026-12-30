@@ -17,7 +17,7 @@
 
 """Read-only logical conflict checks for the selected Python backend."""
 
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
@@ -25,6 +25,18 @@ from pypaimon.table.row.generic_row import GenericRow
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
+    found = False
+    for message in messages:
+        baseline = message.check_from_snapshot
+        if baseline is None:
+            if all(file.first_row_id is None for file in message.new_files + message.deleted_files):
+                continue
+        elif baseline == check_from_snapshot:
+            found = True
+            continue
+        raise ValueError('Row-ID conflict check baseline must match the commit messages')
+    if not found:
+        raise ValueError('Row-ID conflict check baseline must match the commit messages')
     if not table.options.data_evolution_enabled():
         raise NotImplementedError('Row-ID conflict checks require a data-evolution table')
     if any(message.compact_before or message.compact_after or message.compact_changelog_files
@@ -50,6 +62,6 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
     manifests = ManifestListManager(table)
     detection = ConflictDetection(True, manager, manifests, table, CommitScanner(table, manifests))
     detection._row_id_check_from_snapshot = check_from_snapshot
-    conflict = detection.check_row_id_from_snapshot(latest, entries, check_compaction=False)
+    conflict = detection.check_row_id_from_snapshot(latest, entries)
     if conflict is not None:
         raise conflict

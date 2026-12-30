@@ -93,11 +93,8 @@ and BLOB APIs. See
 ### Batch reading (recommended)
 
 Use `to_arrow_batch_reader` to read blob data in batches. When
-`blob_parallelism` is omitted, native reads use the Rust reader's default
-(currently 8 concurrent BLOB range reads per active split group) when the installed
-extension supports HTTP BLOB retries. Older extensions retain a default of 1,
-so upgrading PyPaimon alone does not introduce failures on throttled HTTP origins.
-Python reads, including native preparation fallback, also default to 1. Set
+`blob_parallelism` is omitted, Rust uses 8 concurrent BLOB range reads per active split group.
+Python reads default to 1. Set
 `blob_parallelism=1` explicitly to keep BLOB reads serial within each split.
 
 Native execution that materializes BLOB payloads caps the combined range-read
@@ -211,9 +208,10 @@ The factory auto-dispatches based on the bytes content (`BLOBDESC`,
 
 ## Python BLOB index cache
 
-Set `cache.blob-index.max-size` in Catalog options to limit parsed indexes per
-Catalog context (default: `64 mb`; `0 b` disables). The cache is process-local
-and only used by the Python BLOB reader.
+Set `cache.blob-index.max-size` in catalog options to limit parsed indexes per
+Python catalog. The default is `64 mb`. Use `0 b` to disable caching.
+Tables and dependency reads in the same Python catalog share the cache within
+each process. Native execution ignores this option.
 With caching enabled, concurrent readers of the same file share one in-flight
 index load. Failed loads can be retried; indexes exceeding the budget are shared
 only with current waiters and are not retained.

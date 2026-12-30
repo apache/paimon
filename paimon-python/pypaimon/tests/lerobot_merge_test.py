@@ -537,7 +537,7 @@ def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomp
 
 def test_merge_failure_preserves_commit_after_empty_snapshot_check(tmp_path):
     from pypaimon.multimodal.lerobot.metadata import _append_arrow
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     conn, _, _ = stored(tmp_path)
     row = rows(conn, "stored_frames").slice(0, 1)
@@ -663,7 +663,7 @@ def test_merge_rejects_null_sampled_episode_statistics_before_creation(tmp_path)
     assert set(conn.catalog.list_tables("default")) == before
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_merge_aborts_prepared_files_after_read_failure(tmp_path):
     conn, ids, _ = stored(tmp_path)
     original = _PaimonTableFrameReader.read_keys
@@ -1210,8 +1210,7 @@ def test_merge_without_source_stats_allows_later_append(tmp_path):
     assert rows(conn, "merged_frames").num_rows == 15
 
 
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("wide", [False, True])
 def test_merge_reuses_decoded_parquet_row_groups(tmp_path, wide):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader

@@ -15,8 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from abc import ABCMeta
-from typing import TYPE_CHECKING, List, Optional
+from typing import List
 
 import pyarrow as pa
 
@@ -24,35 +23,19 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.row_input import RowIdUpdateInputMixin
 
-if TYPE_CHECKING:
-    from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 
-
-class TableUpdateByRowId(RowIdUpdateInputMixin, metaclass=ABCMeta):
+class TableUpdateByRowId(RowIdUpdateInputMixin):
     """Incrementally prepare updates addressed by stable row IDs."""
 
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
     def __init__(self, table, commit_user: str, commit_identifier: int,
-                 _precomputed_files_info: Optional['RowIdFileIndex'] = None):
+                 _precomputed_files_info=None):
         self.table = table
         self.commit_user = commit_user
         self.commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.write.backend_dispatch import create_row_id_update_execution
         self._execution = create_row_id_update_execution(
             table, commit_user, self.commit_identifier, _precomputed_files_info)
-
-    @classmethod
-    def _from_python(cls, table, commit_user, commit_identifier, _precomputed_files_info=None):
-        """Create within an operation that has already selected Python execution."""
-        owner = cls.__new__(cls)
-        owner.table = table
-        owner.commit_user = commit_user
-        owner.commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.write.backend_dispatch import create_python_row_id_update
-        owner._execution = create_python_row_id_update(
-            table, commit_user, owner.commit_identifier, _precomputed_files_info)
-        return owner
 
     @property
     def commit_messages(self):
@@ -66,7 +49,10 @@ class TableUpdateByRowId(RowIdUpdateInputMixin, metaclass=ABCMeta):
     def _write_row_columns(self, update_data, column_names, blob_object_columns):
         return self._execution._write_row_columns(update_data, column_names, blob_object_columns)
 
-    def _snapshot_files_info(self):
-        # Internal Python metadata coordinators select _from_python before
-        # requesting the broadcast index. Never initialize a second backend.
-        return self._execution._snapshot_files_info()
+
+def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
+    """Select one incremental updater before capturing target files."""
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
+    if isinstance(precomputed, CapturedRowIdPlan):
+        _validate_captured_row_id_plan(table, precomputed)
+    return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

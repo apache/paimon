@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import (
     CoreOptions,
     GlobalIndexSearchMode,
@@ -33,8 +34,8 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import require_columns
-from pypaimon.write.update_validation import _authorize_update
-from pypaimon.write.backend_dispatch import create_python_write
+from pypaimon.execution.python.read.auth_support import _authorize_update
+from pypaimon.execution.python.write.builder import new_writer
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
@@ -87,10 +88,10 @@ class PythonTableUpsert:
 
     def _new_row_id_updater(self):
         context = self._context
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
         _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
+        return PythonTableUpdateByRowId(
             context.table, context.commit_user, context.commit_identifier)
 
     def _group_rows_by_partition(
@@ -360,8 +361,8 @@ class PythonTableUpsert:
                  else predicate_builder.equal(k, v))
                 for k, v in partition_spec.items()
             ])
-        if scan_table.options.global_index_enabled():
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        if scan_table.options.get(py_options.GLOBAL_INDEX_ENABLED):
+            from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
             snapshot = TimeTravelUtil.resolve_snapshot(scan_table)
             scan_table = scan_table._copy_with_snapshot(snapshot)
@@ -369,7 +370,7 @@ class PythonTableUpsert:
                     scan_table, snapshot, match_keys,
                     predicate_builder.and_predicates(sub_predicates)):
                 scan_table = scan_table.copy_without_time_travel({
-                    CoreOptions.GLOBAL_INDEX_ENABLED.key(): 'false',
+                    py_options.GLOBAL_INDEX_ENABLED.key(): 'false',
                 })
             read_builder = scan_table.new_read_builder()
         for i, key in enumerate(match_keys):
@@ -454,7 +455,7 @@ class PythonTableUpsert:
         all_ordered_cols = [c for c in context.table.field_names if c in new_data.column_names]
         new_data = new_data.select(all_ordered_cols)
 
-        table_write = create_python_write(context.table, context.commit_user, stream=True)
+        table_write = new_writer(context.table, context.commit_user, stream=True)
         try:
             table_write.with_write_type(all_ordered_cols)
             table_write.write_arrow(new_data)
@@ -469,7 +470,7 @@ class PythonTableUpsert:
         context = self._context
         all_ordered_cols = self._append_row_column_names(row_items)
 
-        table_write = create_python_write(context.table, context.commit_user, stream=True)
+        table_write = new_writer(context.table, context.commit_user, stream=True)
         try:
             table_write.with_write_type(all_ordered_cols)
             for row, _ in row_items:

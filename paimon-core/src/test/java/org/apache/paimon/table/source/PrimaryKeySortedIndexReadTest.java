@@ -34,6 +34,7 @@ import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.operation.FileStoreWrite;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -48,6 +49,8 @@ import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DVMetaCache;
+import org.apache.paimon.utils.SegmentsCache;
 
 import org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors;
 
@@ -326,6 +329,12 @@ class PrimaryKeySortedIndexReadTest extends TableTestBase {
             compact(table, BinaryRow.EMPTY_ROW, bucket, ioManager, true);
         }
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
+
+        table.setManifestCache(
+                new SegmentsCache<>(4096, MemorySize.ofMebiBytes(8), Long.MAX_VALUE));
+        table.setDVMetaCache(new DVMetaCache(100));
+        assertThat(readIds(table, builder.equal(0, 5))).containsExactly(5);
+        assertThat(readIds(table, builder.equal(0, 199))).containsExactly(199);
 
         // more than 20 literals stay a single IN predicate; 200..240 do not exist
         List<Object> keys = new ArrayList<>();

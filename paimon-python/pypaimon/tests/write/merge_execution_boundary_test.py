@@ -17,29 +17,22 @@
 
 """Local and distributed MERGE use the same Python action execution."""
 
-import importlib
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
-from pypaimon.execution.python.write.merge_transform import _build_insert_transform
+from pypaimon.execution.python.write.merge_transform import for_inserts
 from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
-@pytest.mark.parametrize('module', [
-    'pypaimon.execution.python.write.merge_transform',
-    'pypaimon.ray.data_evolution_merge_join',
-])
-def test_matched_actions_consume_first_match_and_preserve_null_fallthrough(module):
+def test_matched_actions_consume_first_match_and_preserve_null_fallthrough():
     pytest.importorskip('datafusion')
-    if '.ray.' in module:
-        pytest.importorskip('ray')
-    execution = importlib.import_module(module)
+    from pypaimon.execution.python.write import merge_transform as execution
+
     batch = pa.table({
         't._ROW_ID': pa.array([0, 1, 2, 3], type=pa.int64()),
         't.value': pa.array([90, 91, 92, 93], type=pa.int32()),
@@ -57,10 +50,8 @@ def test_matched_actions_consume_first_match_and_preserve_null_fallthrough(modul
         _NormalizedClause(spec={'value': fallback}),
     ]
     update_schema = build_update_schema(pa.schema([('value', pa.int32())]), ['value'], '_ROW_ID')
-    update = execution._build_matched_transform(
-        clauses, {}, [], ['value'], '_ROW_ID', update_schema)(batch)
-    delete = execution._build_matched_delete_transform(
-        clauses, {}, '_ROW_ID', build_delete_schema('_ROW_ID'))(batch)
+    update = execution.for_updates(clauses, [], update_schema)(batch)
+    delete = execution.for_deletes(clauses, [], build_delete_schema('_ROW_ID'))(batch)
 
     assert update.to_pylist() == [
         {'_ROW_ID': 2, 'value': 15}, {'_ROW_ID': 0, 'value': 7}, {'_ROW_ID': 1, 'value': 7},
@@ -75,11 +66,11 @@ def test_insert_actions_choose_first_match_across_arrow_chunks():
         pa.array([None, 5], type=pa.int32()), pa.array([15, 25], type=pa.int32()),
     ])})
     schema = pa.schema([('value', pa.int32())])
-    transform = _build_insert_transform([
+    transform = for_inserts([
         _NormalizedClause(spec={'value': LiteralValue(20)}, condition='s.value >= 20'),
         _NormalizedClause(spec={'value': LiteralValue(10)}, condition='s.value >= 10'),
         _NormalizedClause(spec={'value': SourceColumnRef('value')}),
-    ], ['value'], schema)
+    ], schema)
 
     assert transform(batch).to_pylist() == [
         {'value': 20}, {'value': 10}, {'value': None}, {'value': 5},
@@ -98,8 +89,6 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     catalog.create_table('default.actions', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.actions')
     builder = table.new_batch_write_builder()
@@ -111,15 +100,12 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
         writer.close()
         commit.close()
 
-    # Native may be unavailable for the whole MERGE request. Its chosen Python
-    # executor must not attempt another Native selection for individual actions.
-    table = table.copy({'write.native.enabled': 'true'})
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     commit = builder.new_commit()
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
-    with patch('pypaimon.write.backend_dispatch.prepare_native_merge_into', return_value=None) as select, \
-            patch('pypaimon.write.backend_dispatch.prepare_native_write_operation',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
+            patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_row_id_delete',
                   side_effect=AssertionError('Python MERGE tried to select Native delete')) as select_delete, \
@@ -136,7 +122,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
                 commit.commit(messages)
         finally:
             commit.close()
-        select.assert_called_once()
+        select.assert_not_called()
         select_update.assert_not_called()
         select_delete.assert_not_called()
         select_insert.assert_not_called()

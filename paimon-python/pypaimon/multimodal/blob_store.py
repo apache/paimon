@@ -22,10 +22,12 @@ from datetime import timedelta
 from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.filesystem.uri_utils import table_relative_path
-from pypaimon.schema.data_types import is_blob_type
+from pypaimon.common.uri_utils import table_relative_path
+from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
@@ -75,36 +77,43 @@ class BlobObject:
 
     def open(self) -> BinaryIO:
         descriptor = self.to_descriptor()
-        if self.table_root is not None:
-            parsed = urlparse(descriptor.uri)
-            if not (parsed.params or parsed.query or parsed.fragment):
-                try:
-                    relative_path = table_relative_path(
-                        self.table_root, descriptor.uri)
-                except ValueError:
-                    pass
-                else:
-                    # Use the table root's exact spelling for FUSE prefix mapping.
-                    managed_uri = self.table_root.rstrip("/") + "/" + relative_path
-                    return Blob.from_file(
-                        self.file_io, managed_uri, descriptor.offset,
-                        descriptor.length).new_input_stream()
-        uri_reader = self.file_io.uri_reader_factory.create(descriptor.uri)
-        return Blob.from_descriptor(uri_reader, descriptor).new_input_stream()
+        from pypaimon.common.file_io import FileIO
+        if isinstance(self.file_io, FileIO):
+            return self.file_io._open_blob(descriptor, self.table_root)
+        return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 
     def read(self) -> bytes:
         with self.open() as stream:
             return stream.read()
 
-    def to_presigned_url(self, validity: timedelta) -> str:
+    def to_presigned_url(self, validity: timedelta, *, endpoint: Optional[str] = None) -> str:
         """Create a temporary URL for this object, honoring its selected byte range.
 
         Requires a table-bound object and a FileIO that supports presigning.
+        Set endpoint to a same-region OSS hostname or HTTPS endpoint to override
+        the download address for this call.
         """
         if self.table_root is None:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
         return self.file_io.create_blob_presigned_url(
-            self.table_root, self.to_descriptor(), validity)
+            self.table_root, self.to_descriptor(), validity, endpoint=endpoint)
+
+
+def _resolve_blob_ref(file_io, table_root, descriptor):
+    if table_root is not None:
+        parsed = urlparse(descriptor.uri)
+        if not (parsed.params or parsed.query or parsed.fragment):
+            try:
+                relative_path = table_relative_path(table_root, descriptor.uri)
+            except ValueError:
+                pass
+            else:
+                # Use the table root's exact spelling for FUSE prefix mapping.
+                managed_uri = table_root.rstrip("/") + "/" + relative_path
+                return Blob.from_file(file_io, managed_uri, descriptor.offset, descriptor.length)
+
+    reader = file_io.uri_reader_factory.create(descriptor.uri)
+    return Blob.from_descriptor(reader, descriptor)
 
 
 class BlobStore:
@@ -180,10 +189,7 @@ class BlobStore:
             return []
         self._validate_unique_keys(keys)
         self._commit_column_updates(updates)
-        return [
-            self.head_object(key)
-            for key in keys
-        ]
+        return self._head_objects(keys)
 
     def get_object(
             self,
@@ -201,7 +207,7 @@ class BlobStore:
             columns=info.columns,
             file_io=self._raw_table.file_io,
             range_header=range,
-            table_root=self._raw_table.table_path,
+            table_root=self._raw_table.location(),
         )
 
     def head_object(
@@ -209,16 +215,25 @@ class BlobStore:
             key,
             *,
             columns: Optional[Sequence[str]] = None) -> ObjectInfo:
-        rows = self._read_rows(
-            keys=[key],
-            include_blob=True,
-            columns=columns,
-        )
+        rows = self._read_rows(keys=[key], include_blob=True, columns=columns)
         if not rows:
             raise NoSuchKey(key)
         if len(rows) > 1:
             raise ValueError("Multiple rows found for blob key %r." % key)
         return self._row_to_info(rows[0])
+
+    def _head_objects(self, keys):
+        rows = self._read_rows(keys=keys, include_blob=True)
+        by_key = {}
+        for row in rows:
+            key = row[self.key_column]
+            if key in by_key:
+                raise ValueError("Multiple rows found for blob key %r." % key)
+            by_key[key] = row
+        for key in keys:
+            if key not in by_key:
+                raise NoSuchKey(key)
+        return [self._row_to_info(by_key[key]) for key in keys]
 
     def list_objects(
             self,
@@ -234,12 +249,21 @@ class BlobStore:
         read_table = self._raw_table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         read_builder = read_table.new_read_builder().with_projection(
             self._projection(True, columns))
-        # A prefix filters the exposed key's string representation, including
-        # non-string keys. Only push the limit when every row is a match.
-        if limit is not None and prefix is None:
+        if prefix:
+            key_type = PyarrowFieldParser.from_paimon_type(read_table.field_dict[self.key_column].type)
+            if pa.types.is_string(key_type) or pa.types.is_large_string(key_type):
+                builder = PredicateBuilder(read_table.fields)
+                predicate = builder.startswith(self.key_column, prefix)
+                # Object keys expose str(None) for null values.
+                if "None".startswith(prefix):
+                    predicate = builder.or_predicates([predicate, builder.is_null(self.key_column)])
+                read_builder = read_builder.with_filter(predicate)
+                prefix = None
+        # Non-string keys still need Python's string conversion before limiting.
+        if limit is not None and not prefix:
             read_builder = read_builder.with_limit(limit)
         reader = read_builder.new_read()._to_managed_arrow_batch_reader(
-            read_builder.new_scan().plan().splits())
+            read_builder.new_scan().plan())
         objects = []
         try:
             for batch in reader:
@@ -247,7 +271,7 @@ class BlobStore:
                 for values in zip(*data.values()):
                     row = dict(zip(data, values))
                     key = row[self.key_column]
-                    if prefix is not None and not str(key).startswith(prefix):
+                    if prefix and not str(key).startswith(prefix):
                         continue
                     objects.append(self._row_to_info(row))
                     if limit is not None and len(objects) >= limit:
@@ -304,23 +328,28 @@ class BlobStore:
         return unique_keys
 
     def _commit_upsert_once(self, rows: List[Mapping[str, object]]) -> None:
-        generic_rows = self._rows_to_generic_rows(rows)
+        # PUT replaces the entire object, including omitted metadata.
+        rows = [{name: row.get(name) for name in self._raw_table.field_names} for row in rows]
         write_builder = self._raw_table.new_batch_write_builder()
         table_update = write_builder.new_update()
         table_commit = write_builder.new_commit()
         try:
             messages = table_update.upsert_by_key(
-                generic_rows, [self.key_column])
+                rows, [self.key_column])
             table_commit.commit(messages)
         finally:
             table_commit.close()
 
     def _commit_column_updates(self, updates: Sequence[tuple]) -> None:
+        from pypaimon.write.row_id_plan import capture_row_id_plan
+
         update_columns = self._column_update_names(updates)
-        targets = self._read_update_targets(
+        targets, plan = self._read_update_targets(
             [key for key, _ in updates],
             update_columns,
         )
+        # Bind the update to the snapshot that supplied the keys and unchanged values.
+        captured = capture_row_id_plan(self._raw_table, plan)
         rows = []
         row_ids_by_row = []
         for key, columns in updates:
@@ -334,7 +363,7 @@ class BlobStore:
         write_builder = self._raw_table.new_batch_write_builder()
         table_commit = write_builder.new_commit()
         try:
-            updater = write_builder.new_update().new_update_by_row_id()
+            updater = write_builder.new_update().new_update_by_row_id(captured)
             messages = updater.update_rows_columns(
                 rows, row_ids_by_row, update_columns)
             if messages:
@@ -354,7 +383,8 @@ class BlobStore:
     def _read_update_targets(
             self,
             keys: Sequence[object],
-            columns: Sequence[str]) -> Dict[object, dict]:
+            columns: Sequence[str]):
+
         read_builder = self._raw_table.new_read_builder()
         projection = [self.key_column, SpecialFields.ROW_ID.name]
         projection.extend(columns)
@@ -362,7 +392,7 @@ class BlobStore:
         read_builder = read_builder.with_filter(self._keys_predicate(keys))
         scan = read_builder.new_scan()
         plan = scan.plan_all()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
 
         targets = {}
         duplicates = []
@@ -384,7 +414,7 @@ class BlobStore:
             raise NoSuchKey(missing[0])
         if duplicates:
             raise ValueError("Multiple rows found for blob keys: %s" % duplicates)
-        return targets
+        return targets, plan
 
     def _put_result_from_row(self, row: Mapping[str, object]) -> PutObjectResult:
         blob = row.get(self.column)
@@ -392,12 +422,6 @@ class BlobStore:
             key=row[self.key_column],
             size=_blob_size(blob),
         )
-
-    def _rows_to_generic_rows(self, rows: List[Mapping[str, object]]) -> List[GenericRow]:
-        return [
-            self._row_to_generic_row(row)
-            for row in rows
-        ]
 
     def _row_to_generic_row(self, row: Mapping[str, object]) -> GenericRow:
         return GenericRow(
@@ -419,7 +443,7 @@ class BlobStore:
         if keys is not None:
             read_builder = read_builder.with_filter(self._keys_predicate(keys))
         plan = read_builder.new_scan().plan()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
         return table.to_pylist()
 
     def _projection(

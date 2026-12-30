@@ -25,18 +25,102 @@ a table identifier + catalog options) and the legacy ``TableRead.to_ray()``
 bridge (which already has a fully resolved ``TableRead``).
 """
 
+import heapq
 from abc import ABC, abstractmethod
-from typing import Dict, List, Optional, Union
+from copy import copy
+from functools import partial
+from operator import itemgetter
+from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.read.split import Split
+from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.plan import Plan
+from pypaimon.read.split import DataSplit, Split
+from pypaimon.table.table import Table
+from pypaimon.utils.path import to_file_io_path
+
+
+def estimate_split_size(split: Split) -> int:
+    """Estimate selected bytes using the average on-disk row size."""
+    file_size = max(0, getattr(split, "file_size", 0))
+    if not isinstance(split, IndexedSplit) or not file_size:
+        return file_size
+    selected = split.row_count
+    if not selected:
+        return 0
+    total = DataSplit.row_count_before_deletions(split.files)
+    if selected >= total:
+        return file_size
+    return (file_size * selected + total - 1) // total
+
+
+def _estimated_size(splits):
+    if hasattr(splits, "estimated_size"):
+        return splits.estimated_size()
+    return sum(estimate_split_size(split) for split in splits)
+
+
+def _chunk_metadata(splits):
+    if hasattr(splits, "estimated_size"):
+        paths = [to_file_io_path(path) for path in splits.file_paths()]
+        return splits.merged_row_count(), splits.estimated_size(), paths
+
+    # Compatibility for callers supplying their own split list.
+    total_rows = 0
+    for split in splits:
+        count = getattr(split, "merged_row_count", None)
+        rows = count() if count is not None else None
+        if rows is None:
+            total_rows = None
+            break
+        total_rows += rows
+    return (total_rows, _estimated_size(splits),
+            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
+
+
+def _split_by_size(
+        splits: Iterable[Split], n_chunks: int
+) -> List[List[Split]]:
+    """
+    Implement a greedy knapsack algorithm to distribute the splits across tasks,
+    based on their file size, as evenly as possible.
+    """
+    if hasattr(splits, "split_by_size"):
+        return splits.split_by_size(n_chunks)
+    chunks = [list() for _ in range(n_chunks)]
+    chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
+    heapq.heapify(chunk_sizes)
+
+    # From largest to smallest, add the splits to the smallest chunk one at a time
+    sized_splits = ((estimate_split_size(split), split) for split in splits)
+    for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
+        smallest_chunk = heapq.heappop(chunk_sizes)
+        chunks[smallest_chunk[1]].append(split)
+        heapq.heappush(
+            chunk_sizes,
+            (smallest_chunk[0] + split_size, smallest_chunk[1]),
+        )
+
+    return chunks
 
 
 class SplitProvider(ABC):
     """Source of the planning artefacts required by ``RayDatasource``."""
 
+    def _read_schema(self):
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+
+    def arrow_schema(self):
+        from pypaimon.read.read_type import output_schema
+        schema = output_schema(self._read_schema(), self.output_projection())
+        if self.include_row_kind():
+            from pypaimon.read.table_read import TableRead
+            schema = TableRead._add_row_kind_to_schema(schema)
+        return schema
+
     @abstractmethod
-    def table(self):
-        """Return the ``FileStoreTable`` to read."""
+    def table(self) -> Table:
+        """Return the table to read."""
 
     @abstractmethod
     def splits(self) -> List[Split]:
@@ -71,9 +155,21 @@ class SplitProvider(ABC):
         """Whether Arrow output should include the row kind column."""
         return False
 
+    def reader_factory(self, limit):
+        """Create a worker reader without serializing the provider or its full split list."""
+        return partial(_resolved_reader, self.table(), self.predicate(), self.read_type(),
+                       limit, self.output_projection(), self.include_row_kind())
+
     def output_projection(self):
         """Final result aliases/order, separate from the canonical reader type."""
         return None
+
+
+def _resolved_reader(table, predicate, read_type, limit, output_projection, include_row_kind):
+    # TableRead.to_ray() already resolved its physical fields and output mapping.
+    from pypaimon.read.table_read import TableRead
+    return TableRead(table, predicate, read_type, limit=limit,
+                     output_projection=output_projection, include_row_kind=include_row_kind)
 
 
 class CatalogSplitProvider(SplitProvider):
@@ -95,6 +191,7 @@ class CatalogSplitProvider(SplitProvider):
         tag_name: Optional[str] = None,
         dynamic_options: Optional[Dict[str, str]] = None,
         preserve_current_schema: bool = False,
+        for_merge: bool = False,
     ):
         if not table_identifier:
             raise ValueError("table_identifier is required")
@@ -131,10 +228,11 @@ class CatalogSplitProvider(SplitProvider):
         self._tag_name = tag_name
         self._dynamic_options = dynamic_options
         self._preserve_current_schema = preserve_current_schema
+        self._for_merge = for_merge
         self._table_cached = None
         self._splits_cached = None
         self._read_type_cached = None
-        self._output_projection_cached = None
+        self._read_builder = None
 
     def _ensure_table(self):
         if self._table_cached is None:
@@ -159,8 +257,7 @@ class CatalogSplitProvider(SplitProvider):
     def _ensure_planned(self):
         if self._splits_cached is not None and self._read_type_cached is not None:
             return
-        from pypaimon.read.read_builder import ReadBuilder
-        rb = ReadBuilder(self._ensure_table())
+        rb = self._ensure_table().new_read_builder()
         if self._predicate is not None:
             rb = rb.with_filter(self._predicate)
         if self._projection is not None:
@@ -168,8 +265,9 @@ class CatalogSplitProvider(SplitProvider):
         if self._limit is not None:
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
-        self._output_projection_cached = rb._output_projection
-        self._splits_cached = rb.new_scan().plan().splits()
+        self._read_builder = rb
+        plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
+        self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
 
     @property
     def table_identifier(self) -> str:
@@ -180,7 +278,13 @@ class CatalogSplitProvider(SplitProvider):
 
     def splits(self) -> List[Split]:
         self._ensure_planned()
-        return self._splits_cached
+        splits = self._splits_cached
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        self._ensure_planned()
+        splits = self._splits_cached
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         self._ensure_planned()
@@ -188,7 +292,19 @@ class CatalogSplitProvider(SplitProvider):
 
     def output_projection(self):
         self._ensure_planned()
-        return self._output_projection_cached
+        return self._read_builder.output_projection()
+
+    def _read_schema(self):
+        self._ensure_planned()
+        return self._read_builder.arrow_schema()
+
+    def reader_factory(self, limit):
+        self._ensure_planned()
+        # A per-task limit must not change the cached plan or other tasks.
+        builder = self._read_builder
+        if limit is not None:
+            builder = copy(builder).with_limit(limit)
+        return builder.new_merge_read if self._for_merge else builder.new_read
 
     def predicate(self):
         return self._predicate
@@ -223,7 +339,12 @@ class PreResolvedSplitProvider(SplitProvider):
         return self._table
 
     def splits(self) -> List[Split]:
-        return self._splits
+        splits = self._splits
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        splits = self._splits
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         return self._read_type

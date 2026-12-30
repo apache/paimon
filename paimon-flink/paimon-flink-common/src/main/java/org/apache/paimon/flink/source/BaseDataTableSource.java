@@ -31,7 +31,6 @@ import org.apache.paimon.flink.sink.AdaptiveParallelism;
 import org.apache.paimon.flink.source.aggregate.AggregatePushDownUtils;
 import org.apache.paimon.flink.source.aggregate.PushedAggregateResult;
 import org.apache.paimon.flink.utils.RuntimeContextUtils;
-import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.TableSchema;
@@ -95,16 +94,6 @@ public abstract class BaseDataTableSource extends FlinkTableSource
                 SupportsAggregatePushDown,
                 SupportsLookupCustomShuffle {
     private static final Logger LOG = LoggerFactory.getLogger(BaseDataTableSource.class);
-
-    private static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
-            Arrays.asList(
-                    CoreOptions.SCAN_TIMESTAMP,
-                    CoreOptions.SCAN_TIMESTAMP_MILLIS,
-                    CoreOptions.SCAN_WATERMARK,
-                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
-                    CoreOptions.SCAN_SNAPSHOT_ID,
-                    CoreOptions.SCAN_TAG_NAME,
-                    CoreOptions.SCAN_VERSION);
 
     protected final ObjectIdentifier tableIdentifier;
     protected final boolean unbounded;
@@ -340,7 +329,8 @@ public abstract class BaseDataTableSource extends FlinkTableSource
 
     private FileStoreTable timeTravelDisabledTable(FileStoreTable table) {
         Map<String, String> newOptions = new HashMap<>(table.options());
-        TIME_TRAVEL_OPTIONS.stream().map(ConfigOption::key).forEach(newOptions::remove);
+        CoreOptions.TIME_TRAVEL_KEYS.forEach(newOptions::remove);
+        newOptions.remove(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key());
 
         CoreOptions.StartupMode startupMode = CoreOptions.fromMap(newOptions).startupMode();
         if (startupMode != CoreOptions.StartupMode.COMPACTED_FULL) {

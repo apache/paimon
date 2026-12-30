@@ -133,12 +133,15 @@ public class SparkFileIndexITCase extends SparkWriteITCase {
         foreachIndexReader(
                 "T2",
                 fileIndexReader -> {
-                    FileIndexResult fileIndexResult =
-                            fileIndexReader.visitEqual(
-                                    new FieldRef(0, "", new VarCharType()), null);
-                    assert fileIndexResult instanceof BitmapIndexResult;
-                    RoaringBitmap32 roaringBitmap32 = ((BitmapIndexResult) fileIndexResult).get();
-                    assert roaringBitmap32.equals(RoaringBitmap32.bitmapOf(3));
+                    FieldRef fieldRef = new FieldRef(0, "", new VarCharType());
+                    FileIndexResult isNullResult = fileIndexReader.visitIsNull(fieldRef);
+                    assert isNullResult instanceof BitmapIndexResult;
+                    RoaringBitmap32 nullRows = ((BitmapIndexResult) isNullResult).get();
+                    assert nullRows.equals(RoaringBitmap32.bitmapOf(3));
+                    FileIndexResult eqNullResult = fileIndexReader.visitEqual(fieldRef, null);
+                    assert eqNullResult instanceof BitmapIndexResult;
+                    RoaringBitmap32 eqNullRows = ((BitmapIndexResult) eqNullResult).get();
+                    assert eqNullRows.isEmpty();
                 });
     }
 

@@ -25,9 +25,11 @@ import org.apache.paimon.types.DataTypes;
 
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericData;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -49,6 +51,22 @@ public class DebeziumSchemaUtilsTest {
                         () -> DebeziumSchemaUtils.avroToPaimonDataType(unionSchema));
 
         Assertions.assertEquals("Generic unions are not supported", exception.getMessage());
+    }
+
+    @Test
+    public void testDecimalExceedingFlinkPrecision() {
+        Schema schema = Schema.create(Schema.Type.BYTES);
+        LogicalTypes.decimal(76, 38).addToSchema(schema);
+        Assertions.assertEquals(
+                DataTypes.STRING(), DebeziumSchemaUtils.avroToPaimonDataType(schema));
+
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("connect.decimal.precision", "76");
+        parameters.put("scale", "38");
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.toDataType(
+                        "bytes", DebeziumSchemaUtils.decimalLogicalName(), parameters));
     }
 
     @Test
@@ -173,5 +191,191 @@ public class DebeziumSchemaUtilsTest {
                                 new String[] {
                                     TypeMapping.TypeMappingMode.TINYINT1_NOT_BOOL.configString()
                                 })));
+    }
+
+    @Test
+    public void testAvroToPaimonDataTypeWithSourceType() {
+        TypeMapping dateMapping = TypeMapping.parse(new String[] {"date-to-string"});
+        TypeMapping timestampMapping = TypeMapping.parse(new String[] {"timestamp-to-string"});
+
+        // DATE column described by debezium with "column.propagate.source.type"
+        Schema dateSchema = Schema.create(Schema.Type.INT);
+        Map<String, String> dateParameters = new HashMap<>();
+        dateParameters.put("__debezium.source.column.type", "DATE");
+        dateSchema.addProp("connect.parameters", dateParameters);
+
+        // TIMESTAMP(6) column described by debezium with "column.propagate.source.type"
+        Schema timestampSchema = Schema.create(Schema.Type.LONG);
+        Map<String, String> timestampParameters = new HashMap<>();
+        timestampParameters.put("__debezium.source.column.type", "TIMESTAMP");
+        timestampParameters.put("__debezium.source.column.length", "26");
+        timestampParameters.put("__debezium.source.column.scale", "6");
+        timestampSchema.addProp("connect.parameters", timestampParameters);
+
+        Assertions.assertEquals(
+                DataTypes.DATE(), DebeziumSchemaUtils.avroToPaimonDataType(dateSchema));
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(dateSchema, dateMapping));
+        // date-to-string only affects DATE
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP(6),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampSchema, dateMapping));
+
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP(6), DebeziumSchemaUtils.avroToPaimonDataType(timestampSchema));
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampSchema, timestampMapping));
+        // timestamp-to-string only affects DATETIME / TIMESTAMP
+        Assertions.assertEquals(
+                DataTypes.DATE(),
+                DebeziumSchemaUtils.avroToPaimonDataType(dateSchema, timestampMapping));
+    }
+
+    @Test
+    public void testAvroLogicalTypesMapping() {
+        TypeMapping dateMapping = TypeMapping.parse(new String[] {"date-to-string"});
+        TypeMapping timestampMapping = TypeMapping.parse(new String[] {"timestamp-to-string"});
+
+        // schemas without "column.propagate.source.type", mapped by avro logical types
+        Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        Schema timestampMillisSchema =
+                LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG));
+        Schema timestampMicrosSchema =
+                LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+        Schema nullableTimestampSchema =
+                Schema.createUnion(
+                        Schema.create(Schema.Type.NULL),
+                        LogicalTypes.timestampMillis()
+                                .addToSchema(Schema.create(Schema.Type.LONG)));
+
+        Assertions.assertEquals(
+                DataTypes.DATE(), DebeziumSchemaUtils.avroToPaimonDataType(dateSchema));
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP_MILLIS(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampMillisSchema));
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampMicrosSchema));
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP_MILLIS().copy(true),
+                DebeziumSchemaUtils.avroToPaimonDataType(nullableTimestampSchema));
+
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(dateSchema, dateMapping));
+        Assertions.assertEquals(
+                DataTypes.TIMESTAMP_MILLIS(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampMillisSchema, dateMapping));
+
+        Assertions.assertEquals(
+                DataTypes.DATE(),
+                DebeziumSchemaUtils.avroToPaimonDataType(dateSchema, timestampMapping));
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampMillisSchema, timestampMapping));
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(timestampMicrosSchema, timestampMapping));
+        Assertions.assertEquals(
+                DataTypes.STRING().copy(true),
+                DebeziumSchemaUtils.avroToPaimonDataType(
+                        nullableTimestampSchema, timestampMapping));
+    }
+
+    @Test
+    public void testTransformAvroRawValueWithOptions() {
+        TypeMapping dateMapping = TypeMapping.parse(new String[] {"date-to-string"});
+        TypeMapping timestampMapping = TypeMapping.parse(new String[] {"timestamp-to-string"});
+
+        // values of schemas which do not carry the debezium connect name
+        Assertions.assertEquals(
+                "2023-01-01",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "19358",
+                        LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)),
+                        dateMapping,
+                        19358,
+                        ZoneOffset.UTC));
+        Assertions.assertEquals(
+                "2023-01-01 00:00:00.000",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "1672531200000",
+                        LogicalTypes.timestampMillis().addToSchema(Schema.create(Schema.Type.LONG)),
+                        timestampMapping,
+                        1672531200000L,
+                        ZoneOffset.UTC));
+        Assertions.assertEquals(
+                "2023-01-01 00:00:00.123456",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "1672531200123456",
+                        LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG)),
+                        timestampMapping,
+                        1672531200123456L,
+                        ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testDefaultMappingKeepsRawValues() {
+        // avro int annotated as date, connect.parameters only carries the column name, so the
+        // default mapping infers INT and the raw value must be kept
+        Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("__debezium.source.column.name", "d");
+        dateSchema.addProp("connect.parameters", parameters);
+
+        Assertions.assertEquals(
+                DataTypes.INT(), DebeziumSchemaUtils.avroToPaimonDataType(dateSchema));
+        Assertions.assertEquals(
+                "19358",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "19358", dateSchema, TypeMapping.defaultMapping(), 19358, ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testToStringKeepsRawValuesWithoutNewOptions() {
+        // existing "to-string" jobs must keep their previous output when the new options are absent
+        TypeMapping toStringMapping = TypeMapping.parse(new String[] {"to-string"});
+        Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("__debezium.source.column.type", "DATE");
+        dateSchema.addProp("connect.parameters", parameters);
+
+        Assertions.assertEquals(
+                DataTypes.STRING(),
+                DebeziumSchemaUtils.avroToPaimonDataType(dateSchema, toStringMapping));
+        Assertions.assertEquals(
+                "19358",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        "19358", dateSchema, toStringMapping, 19358, ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testNestedTemporalValues() {
+        TypeMapping dateMapping = TypeMapping.parse(new String[] {"date-to-string"});
+        Schema elementSchema =
+                Schema.createUnion(
+                        Schema.create(Schema.Type.NULL),
+                        LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)));
+        Schema arraySchema = Schema.createArray(elementSchema);
+        GenericData.Array<Object> array =
+                new GenericData.Array<>(arraySchema, Arrays.asList(19358, null));
+
+        Assertions.assertEquals(
+                DataTypes.ARRAY(DataTypes.STRING().copy(true)),
+                DebeziumSchemaUtils.avroToPaimonDataType(arraySchema, dateMapping));
+        Assertions.assertEquals(
+                "[\"2023-01-01\",null]",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        array.toString(), arraySchema, dateMapping, array, ZoneOffset.UTC));
+        Assertions.assertEquals(
+                "[19358,null]",
+                DebeziumSchemaUtils.transformAvroRawValue(
+                        array.toString(),
+                        arraySchema,
+                        TypeMapping.defaultMapping(),
+                        array,
+                        ZoneOffset.UTC));
     }
 }

@@ -22,6 +22,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.predicate.TextMatch;
 
 import org.apache.paimon.shade.guava30.com.google.common.io.BaseEncoding;
 
@@ -66,7 +67,8 @@ class CentroidIndexMetaTest {
 
     @Test
     void routedFilesRoundTripOpaqueMetadataAndRoles() {
-        for (byte[] payload : Arrays.asList(null, new byte[] {0, 2, -1})) {
+        for (byte[] payload :
+                Arrays.asList(null, new byte[] {0, 2, -1}, new byte[] {'l', '2', 0, 'T'})) {
             ResultEntry source = new ResultEntry("index", 7, payload);
             ResultEntry shard = CentroidIndexMeta.shard(source, 4, 3, 10);
             ResultEntry router = CentroidIndexMeta.router(source, 5);
@@ -163,9 +165,9 @@ class CentroidIndexMetaTest {
 
         ResultEntry emptyRouter = CentroidIndexMeta.router(new ResultEntry("router", 0, null), 0);
         GlobalIndexMeta meta = new GlobalIndexMeta(0, 9, 1, new int[] {2}, emptyRouter.meta());
-        assertThat(CentroidIndexMeta.hasBitmapFields(meta)).isTrue();
+        assertThat(CentroidIndexMeta.hasScalarFields(meta)).isTrue();
         assertThat(
-                        CentroidIndexMeta.hasBitmapFields(
+                        CentroidIndexMeta.hasScalarFields(
                                 new GlobalIndexMeta(0, 9, 1, null, emptyRouter.meta())))
                 .isFalse();
         assertThat(CentroidIndexMeta.matchesIndexFields(meta, Collections.singletonList(1)))
@@ -175,5 +177,26 @@ class CentroidIndexMetaTest {
         GlobalIndexMeta composite = new GlobalIndexMeta(0, 9, 1, new int[] {2}, null);
         assertThat(CentroidIndexMeta.matchesIndexFields(composite, Collections.singletonList(1)))
                 .isFalse();
+    }
+
+    @Test
+    void fullTextUsesItsOwnRoleInV1() {
+        ResultEntry index =
+                CentroidIndexMeta.fullTextIndex(
+                        new ResultEntry("text", 2, new byte[] {'{', '}'}), 7, 3, 4);
+        byte[] expected =
+                CentroidIndexMeta.scalarIndex(
+                                new ResultEntry("text", 2, new byte[] {'{', '}'}), 7, 3, 4)
+                        .meta();
+        expected[9] = 'T';
+        assertThat(index.meta()).containsExactly(expected);
+        CentroidIndexFile decoded =
+                (CentroidIndexFile) CentroidIndexMeta.decode(path, 100, 2, index.meta());
+        assertThat(decoded.scalarIndex()).isTrue();
+        assertThat(decoded.scalarIndexType()).isEqualTo(TextMatch.INDEX_TYPE);
+        assertThat(decoded.fieldId()).isEqualTo(7);
+        assertThat(decoded.rowIdOffset()).isEqualTo(3);
+        assertThat(decoded.rowRangeSize()).isEqualTo(4);
+        assertThat(decoded.metadata()).containsExactly((byte) '{', (byte) '}');
     }
 }

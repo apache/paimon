@@ -15,62 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Field identity validation and structured row-ID conflicts shared by both backends."""
+"""Structured row-ID conflicts shared by both backends."""
 
-from pypaimon.schema.data_types import RowType, collect_field_ids
-from pypaimon.table.special_fields import SpecialFields
-
-
-def resolve_write_fields(schema, write_cols):
-    """Resolve file write paths in their historical schema, matching Java ROW paths."""
-    if write_cols is None:
-        fields = schema.data_file_fields(None) if hasattr(schema, 'data_file_fields') else schema.fields
-        return [field for field in fields if not SpecialFields.is_system_field(field.name)]
-    top_fields = {field.name: field for field in schema.fields}
-    result = []
-    for name in write_cols:
-        if SpecialFields.is_system_field(name):
-            continue
-        # Exact names containing dots take precedence at every ROW level.
-        fields, path = top_fields, name
-        while True:
-            field = fields.get(path)
-            if field is not None:
-                break
-            head, separator, path = path.partition('.')
-            parent = fields.get(head)
-            if not separator or parent is None or not isinstance(parent.type, RowType):
-                break
-            fields = {child.name: child for child in parent.type.fields}
-        if field is None:
-            raise RuntimeError("Column '{}' not found in schema {}".format(name, schema.id))
-        result.append(field)
-    return result
+from typing import TYPE_CHECKING, List, NamedTuple
 
 
-def validate_row_id_update_fields(current_schema, schema_manager, files):
-    """Reject staged updates whose written field IDs are absent from this schema."""
-    current_ids = set()
-    for field in current_schema.fields:
-        current_ids.add(field.id)
-        collect_field_ids(field.type, current_ids)
-    checked = set()
-    for file in files:
-        if file.first_row_id is None:
-            continue
-        key = (file.schema_id, None if file.write_cols is None else tuple(file.write_cols))
-        if key in checked:
-            continue
-        schema = current_schema if file.schema_id == current_schema.id else schema_manager.get_schema(file.schema_id)
-        if schema is None:
-            raise RuntimeError('Schema {} not found'.format(file.schema_id))
-        written_ids = set()
-        for field in resolve_write_fields(schema, file.write_cols):
-            written_ids.add(field.id)
-            collect_field_ids(field.type, written_ids)
-        if not written_ids.issubset(current_ids):
-            raise RuntimeError('Row-id update cannot restore a dropped field')
-        checked.add(key)
+if TYPE_CHECKING:
+    from pypaimon.read.plan import Plan
+    from pypaimon.write.commit_message import CommitMessage
+
+
+class RowIdRewriteGroup(NamedTuple):
+    columns: List[str]
+    staged: 'Plan'
+    current: 'Plan'
+
+
+class RowIdRewritePlan(NamedTuple):
+    remaining_messages: List['CommitMessage']
+    rewritten_file_count: int
+    groups: List[RowIdRewriteGroup]
 
 
 class RowIdExistenceConflict(RuntimeError):
@@ -145,23 +109,16 @@ def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
     """Check logical writes before a rebase, without opening a publisher."""
-    from pypaimon.write.update_validation import _authorize_update
-
     if (any(not isinstance(value, int) or isinstance(value, bool)
             or value <= 0 or value > (1 << 63) - 1
             for value in (latest_snapshot_id, check_from_snapshot))
             or check_from_snapshot > latest_snapshot_id):
         raise ValueError('Row-ID conflict checks require 0 < check-from snapshot <= latest snapshot')
-    baselines = [message.check_from_snapshot for message in messages if message.check_from_snapshot is not None]
-    invalid_baseline = any(
-        not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > (1 << 63) - 1
-        for value in baselines)
-    missing_baseline = any(
-        message.check_from_snapshot is None and any(
-            file.first_row_id is not None for file in message.new_files + message.deleted_files)
-        for message in messages)
-    if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
-        raise ValueError('Row-ID conflict check baseline must match the commit messages')
-    _authorize_update(table)
-    from pypaimon.write.backend_dispatch import execute_row_id_conflict_check
-    execute_row_id_conflict_check(table, messages, latest_snapshot_id, check_from_snapshot)
+    # Java v14 writes a nullable long. Reject values struct.pack would coerce or overflow.
+    if iter(messages) is messages:
+        messages = list(messages)
+    for message in messages:
+        baseline = message.check_from_snapshot
+        if baseline is not None and (type(baseline) is not int or not 0 <= baseline < 1 << 63):
+            raise ValueError('Invalid row-ID conflict check snapshot')
+    return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)

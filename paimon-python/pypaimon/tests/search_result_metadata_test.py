@@ -15,12 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pickle
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.query import ScanQuery
 
 
@@ -80,6 +82,52 @@ def test_metadata_only_skips_final_lookup(docs, batch, projection, indexed):
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
 
 
+@pytest.mark.parametrize("column", ["id", "_ROW_ID"])
+def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column, monkeypatch):
+    from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+    from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+    ids = {row["id"]: row["_ROW_ID"] for row in docs.scan().select(["id"]).with_row_id().to_list()}
+    single = query(docs).select([column]).with_score().order_by_score()._for_execution()
+    batch = query(docs, batch=True).select([column]).with_score().order_by_score()._for_execution()
+    live = single._execute_vector(single)
+    encoded = pickle.dumps(live)
+    transported = pickle.loads(encoded)
+    edited = pickle.loads(encoded)
+    removed = RoaringBitmap64()
+    removed.add(ids[1])
+    edited.results().remove_all_inplace(removed)
+    supplied = DictBasedScoredIndexResult({ids[0]: .25, ids[1]: .75})
+
+    if is_rust_table(single._table):
+        assert "_id_to_scores" not in vars(transported)
+        assert transported._native_result.snapshot_id() == live._native_result.snapshot_id()
+
+        def unexpected(*args):
+            raise AssertionError("Native lookup used Python for union or score ordering")
+
+        monkeypatch.setattr(live, "results", unexpected)
+        monkeypatch.setattr(transported, "results", unexpected)
+        monkeypatch.setattr(RoaringBitmap64, "or_", unexpected)
+        monkeypatch.setattr("pypaimon.globalindex.vector_search_result.vector_score_order", unexpected)
+
+    def check(table, rows, scores):
+        assert table[column].to_pylist() == [ids[i] if column == "_ROW_ID" else i for i in rows]
+        assert table["_score"].to_pylist() == pytest.approx(scores)
+
+    check(single._read_global_index_result(transported), [1, 3, 2, 0], [1., 1., .5, .2])
+    check(single._read_global_index_result(edited), [3, 2, 0], [1., .5, .2])
+    original, subset, external = batch._read_batch_results([live, edited, supplied])
+    check(original, [1, 3, 2, 0], [1., 1., .5, .2])
+    check(subset, [3, 2, 0], [1., .5, .2])
+    check(external, [1, 0], [.75, .25])
+
+    # The caller can keep editing the same bitmap after a completed lookup.
+    removed.add(ids[3])
+    edited.results().remove_all_inplace(removed)
+    check(single._read_global_index_result(edited), [2, 0], [.5, .2])
+
+
 def test_ordering_does_not_require_score_projection(docs):
     actual = query(docs).select(["id"]).order_by_score().to_list()
     assert actual == [{"id": 1}, {"id": 3}, {"id": 2}, {"id": 0}]
@@ -118,8 +166,9 @@ def test_post_filter_and_deleted_rows_keep_score_alignment(docs, batch):
             query(docs, batch).select(["_ROW_ID"]).where("id >= 2").with_score().to_arrow()
 
 
+@pytest.mark.python_only
 def test_query_authorization_keeps_final_lookup(docs):
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
     from pypaimon.tests.table_query_auth_test import _simple_filter_json

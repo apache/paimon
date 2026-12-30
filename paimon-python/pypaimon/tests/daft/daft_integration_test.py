@@ -312,7 +312,7 @@ def test_read_paimon_drop_readd_same_column_isolates_field_ids(
     }
 
 
-def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
+def test_read_handles_name_aligned_schema_evolution(catalog_options):
     old_schema = pa.schema([
         pa.field("id", pa.int32(), nullable=False),
         pa.field("value", pa.string()),
@@ -360,7 +360,7 @@ def test_native_read_handles_name_aligned_schema_evolution(catalog_options):
     assert filtered_result == {"id": [2]}
 
 
-def test_native_read_handles_nested_type_widening(catalog_options):
+def test_read_handles_nested_type_widening(catalog_options):
     old_schema = pa.schema([
         ("id", pa.int64()),
         ("payload", pa.struct([
@@ -586,6 +586,7 @@ def test_read_paimon_filter_pruning_matches_explain(catalog_options, monkeypatch
         pa_schema,
         options={
             "bucket": "1",
+            "bucket-key": "id",
             "file.format": "parquet",
             "metadata.stats-mode": "full",
         },
@@ -683,6 +684,18 @@ def test_read_paimon_with_timestamp(catalog_options):
     assert latest["id"] == [1, 2]
     assert at_millis == {"id": [1], "name": ["first"]}
     assert at_datetime == {"id": [1], "name": ["first"]}
+
+
+def test_timestamp_scan_option_exact_millis():
+    local = datetime.datetime.fromtimestamp(1).replace(microsecond=1000)
+    assert _timestamp_scan_option(local) == {"scan.timestamp-millis": "1001"}
+    offset = datetime.timezone(datetime.timedelta(hours=8))
+    assert _timestamp_scan_option(
+        datetime.datetime(1970, 1, 1, 8, 0, 1, 1000, tzinfo=offset)
+    ) == {"scan.timestamp-millis": "1001"}
+    assert _timestamp_scan_option(
+        datetime.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=datetime.timezone.utc)
+    ) == {"scan.timestamp-millis": "-1"}
 
 
 def test_timestamp_scan_option_mapping():

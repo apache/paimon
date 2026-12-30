@@ -15,31 +15,50 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Materialize REST metadata through the Rust core system reader."""
+"""Read system tables with Rust's projection, filter and limit pushdown."""
 
 import pyarrow
 
-from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-
-_NATIVE_TABLES = frozenset((
-    'snapshots', 'schemas', 'options', 'manifests', 'files', 'buckets',
-    'tags', 'branches', 'file_key_ranges', 'table_indexes', 'consumers', 'partitions',
-))
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
+from pypaimon.execution.native.table import _native_table
+from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
+from pypaimon.table.system.system_table import SystemTable
 
 
-def try_read_native_system_table(system_table):
-    base = system_table.base_table
-    name = system_table.system_table_name()
-    if (name not in _NATIVE_TABLES or not base.options.native_read_enabled()
-            or not native_runtime_available()
-            or not _rest_catalog_supported(base)):
-        return None
-    # Capture the full result for the existing in-memory SystemSplit. Reading
-    # or pickling that split never recreates REST credentials or file IO.
-    batch = _native_table(base).new_system_read(name).read()
-    table = pyarrow.Table.from_batches([batch])
-    schema = PyarrowFieldParser.from_paimon_schema(system_table.row_type().fields)
-    return table.cast(schema)
+class RustSystemTable(SystemTable):
+    """System tables with a schema supplied entirely by Core."""
+
+    def __init__(self, base_table, name):
+        self._name = name
+        super().__init__(base_table)
+
+    def system_table_name(self):
+        return self._name
+
+    def _with_base(self, base):
+        return RustSystemTable(base, self._name)
+
+
+def system_table_type(table):
+    # A declared schema is available before a query grant is issued. The read
+    # itself always goes through SystemRead with the table's authorization.
+    if table._schema is not None and table.base_table.options.query_auth_enabled:
+        return table._schema
+    reader = _native_table(table.base_table).new_system_read(table.system_table_name())
+    return RowType(False, [
+        DataField(field.id(), field.name(), DataTypeParser.parse_data_type(field.data_type()),
+                  field.description(), field.default_value())
+        for field in reader.read_type()
+    ])
+
+
+def read_system_table(read, split):
+    table = read.system_table
+    base = read._base_table(split)
+    reader = _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
+    if read.predicate is not None:
+        reader.with_filter(_predicate_to_native(read.predicate))
+    reader.with_projection([field.name for field in read.read_type])
+    if read.limit is not None:
+        reader.with_limit(read.limit)
+    return pyarrow.Table.from_batches([reader.read()])

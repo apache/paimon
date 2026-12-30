@@ -27,7 +27,10 @@ import org.apache.paimon.format.parquet.type.ParquetGroupField;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.utils.Preconditions;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -60,7 +63,8 @@ public class ParquetColumnVector {
             WritableColumnVector vector,
             int capacity,
             Set<ParquetField> missingColumns,
-            boolean isTopLevel) {
+            boolean isTopLevel,
+            @Nullable ArrayLevels arrayLevels) {
         this.column = column;
         this.vector = vector;
         this.children = new ArrayList<>();
@@ -73,7 +77,15 @@ public class ParquetColumnVector {
         }
 
         if (isPrimitive) {
-            if (column.getRepetitionLevel() > 0) {
+            boolean repeated = column.getRepetitionLevel() > 0;
+            if (repeated && !isTopLevel && arrayLevels != null) {
+                arrayLevels.initIfNeeded(capacity);
+                repetitionLevels = arrayLevels.repetition;
+                definitionLevels = arrayLevels.definition;
+                return;
+            }
+
+            if (repeated) {
                 repetitionLevels = new HeapIntVector(capacity);
             }
             // We don't need to create and store definition levels if the column is top-level.
@@ -85,6 +97,10 @@ public class ParquetColumnVector {
             Preconditions.checkArgument(
                     groupField.getChildren().size() == vector.getChildren().length
                             || groupField.getChildren().size() == vector.getChildren().length + 1);
+            ArrayLevels childLevels =
+                    column.getType().is(DataTypeRoot.ARRAY) && groupField.getChildren().size() == 1
+                            ? arrayLevels
+                            : null;
             boolean allChildrenAreMissing = true;
 
             for (int i = 0; i < groupField.getChildren().size(); i++) {
@@ -95,7 +111,7 @@ public class ParquetColumnVector {
                                 : createParquetWritableColumnVector(capacity, child.getType());
                 ParquetColumnVector childCv =
                         new ParquetColumnVector(
-                                child, childVector, capacity, missingColumns, false);
+                                child, childVector, capacity, missingColumns, false, childLevels);
                 children.add(childCv);
 
                 // Only use levels from non-missing child, this can happen if only some but not all
@@ -378,5 +394,31 @@ public class ParquetColumnVector {
             }
         }
         return size;
+    }
+
+    /** Shared by top-level arrays whose innermost element type is primitive. */
+    static final class ArrayLevels {
+        private HeapIntVector repetition;
+        private HeapIntVector definition;
+
+        private void initIfNeeded(int capacity) {
+            if (repetition == null) {
+                repetition = new LevelVector(capacity);
+                definition = new LevelVector(capacity);
+            }
+        }
+    }
+
+    private static final class LevelVector extends HeapIntVector {
+        private LevelVector(int capacity) {
+            super(capacity);
+        }
+
+        @Override
+        public void reset() {
+            // Avoid clearing the capacity of the largest array for every column.
+            Arrays.fill(vector, 0, elementsAppended, 0);
+            elementsAppended = 0;
+        }
     }
 }

@@ -21,6 +21,7 @@ from typing import Dict, List, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
@@ -47,9 +48,9 @@ class FileStoreWrite:
     """Base class for file store write operations."""
 
     def __init__(self, table, commit_user):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.common.options.core_options import MergeEngine
-        from pypaimon.read.merge_engine_support import check_sequence_field_supported
+        from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported
 
         # TableWrite constructs this before the row-key extractor, whose
         # dynamic bucket index must not retain hashes for rejected writes.
@@ -75,25 +76,25 @@ class FileStoreWrite:
         self.blob_consumer = None
         self.blob_uri_reader_factory = None
         self.commit_identifier = 0
-        self.options = CoreOptions.copy(table.options)
-        self.changelog_producer = self.options.changelog_producer()
+        self.options = CoreOptions(table.options.options.copy())
+        self.changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER)
         self._configure_data_file_prefix(commit_user)
 
     def _configure_data_file_prefix(self, commit_user):
         if self.table.bucket_mode() == BucketMode.POSTPONE_MODE:
-            self.options.set(CoreOptions.DATA_FILE_PREFIX,
-                             (f"{self.options.data_file_prefix()}-u-{commit_user}"
+            self.options.set(py_options.DATA_FILE_PREFIX,
+                             (f"{self.options.get(py_options.DATA_FILE_PREFIX)}-u-{commit_user}"
                               f"-s-{random.randint(0, 2 ** 31 - 2)}-w-"))
 
     def disable_rolling(self):
         """Disable size- and row-based file rolling."""
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         self.options.set(
-            CoreOptions.TARGET_FILE_SIZE, str(max_value))
+            py_options.TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.VECTOR_TARGET_FILE_SIZE, str(max_value))
+            py_options.VECTOR_TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.TARGET_FILE_ROW_NUM, str(max_value))
+            py_options.TARGET_FILE_ROW_NUM, str(max_value))
 
     def write(
         self,
@@ -158,12 +159,12 @@ class FileStoreWrite:
             else:
                 data = row_values_to_arrow_table(
                     values_by_name, self.table.table_schema.fields, column_names)
-                from pypaimon.write.row_kind import with_row_kind
+                from pypaimon.execution.python.write.row_kind import with_row_kind
                 data = with_row_kind(self.table, data, row)
         elif writer is None or not hasattr(writer, 'write_row'):
             data = row_values_to_arrow_table(
                 values_by_name, self.table.table_schema.fields, column_names)
-            from pypaimon.write.row_kind import with_row_kind
+            from pypaimon.execution.python.write.row_kind import with_row_kind
             data = with_row_kind(self.table, data, row)
 
         self._check_runtime_bucket(partition, bucket, total_buckets)
@@ -224,8 +225,8 @@ class FileStoreWrite:
                 part_info, expected, previous))
 
     def _create_data_writer(self, partition: Tuple, bucket: int, options: CoreOptions) -> DataWriter:
-        row_limit = options.target_file_row_num()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        row_limit = options.get(py_options.TARGET_FILE_ROW_NUM)
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         if row_limit < 1:
             raise ValueError(
                 "target-file-row-num should be at least 1")
@@ -249,8 +250,8 @@ class FileStoreWrite:
             self._check_bucket_count(partition)
 
         def max_seq_number():
-            default = -1 if self.table.is_primary_key_table else 1
-            return self._seq_number_stats(partition).get(bucket, default)
+            # DataFileMeta.getMaxSequenceNumber returns -1 for an empty bucket.
+            return self._seq_number_stats(partition).get(bucket, -1)
 
         # Dedicated Blob files are an append-table layout. PK tables with
         # managed BLOB columns require packs and references attached to their
@@ -272,7 +273,7 @@ class FileStoreWrite:
         elif self._has_managed_blob_columns() and self.table.is_primary_key_table:
             raise NotImplementedError(
                 'Primary-key Blob writes require the native writer; '
-                'enable write.native.enabled and write Arrow batches')
+                'enable native.enabled and write Arrow batches')
         elif self._has_vector_columns() and options.with_vector_format():
             return DataVectorWriter(
                 table=self.table,
@@ -285,13 +286,22 @@ class FileStoreWrite:
         elif self.table.is_primary_key_table:
             writer_type = (PostponeDataWriter if bucket == BucketMode.POSTPONE_BUCKET.value
                            else KeyValueDataWriter)
+            from pypaimon.execution.python.read.reader.aggregation_merge_function import (
+                AggregateMergeFunction)
+            from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+                ReducerMergeFunctionWrapper)
+            merge_function = self._build_pk_merge_function()
+            if writer_type is KeyValueDataWriter and isinstance(merge_function, AggregateMergeFunction):
+                # Like Java SortBufferWriteBuffer. The postpone writer validates
+                # retracts with the unwrapped function, as Java does.
+                merge_function = ReducerMergeFunctionWrapper(merge_function)
             return writer_type(
                 table=self.table,
                 partition=partition,
                 bucket=bucket,
                 max_seq_number=(0 if bucket == BucketMode.POSTPONE_BUCKET.value else max_seq_number()),
                 options=options,
-                merge_function=self._build_pk_merge_function(),
+                merge_function=merge_function,
                 changelog_producer=self.changelog_producer)
         else:
             seq_number = 0 if self.table.bucket_mode() == BucketMode.BUCKET_UNAWARE else max_seq_number()

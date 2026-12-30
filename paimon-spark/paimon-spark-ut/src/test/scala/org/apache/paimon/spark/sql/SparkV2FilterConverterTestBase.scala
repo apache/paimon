@@ -656,8 +656,7 @@ abstract class SparkV2FilterConverterTestBase extends PaimonSparkTestBase {
     checkAnswer(
       sql(s"SELECT string_col from test_tbl WHERE $filter ORDER BY string_col"),
       Seq(Row("hello")))
-    // EndWith does not have file skipping effect now.
-    assert(scanFilesCount(filter) == 4)
+    assert(scanFilesCount(filter) == 1)
   }
 
   test("V2Filter: Contains") {
@@ -667,8 +666,7 @@ abstract class SparkV2FilterConverterTestBase extends PaimonSparkTestBase {
     checkAnswer(
       sql(s"SELECT string_col from test_tbl WHERE $filter ORDER BY string_col"),
       Seq(Row("hello")))
-    // Contains does not have file skipping effect now.
-    assert(scanFilesCount(filter) == 4)
+    assert(scanFilesCount(filter) == 1)
   }
 
   test("V2Filter: Not string predicates") {

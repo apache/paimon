@@ -25,8 +25,10 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.iceberg.metadata.IcebergMetadata;
 import org.apache.paimon.iceberg.metadata.IcebergSchema;
 import org.apache.paimon.iceberg.metadata.IcebergSnapshot;
+import org.apache.paimon.iceberg.metadata.IcebergSnapshotSummary;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Preconditions;
 
 import org.apache.hadoop.conf.Configuration;
@@ -37,6 +39,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -84,6 +87,9 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private static final Logger LOG = LoggerFactory.getLogger(IcebergRestMetadataCommitter.class);
 
     private static final String REST_CATALOG_NAME = "rest-catalog";
+
+    @VisibleForTesting static volatile Runnable onCatalogOpen;
+    @VisibleForTesting static volatile Runnable onCatalogClose;
 
     private final RESTCatalog restCatalog;
     private final FileIO fileIO;
@@ -144,6 +150,17 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     @Override
     public String identifier() {
         return "rest";
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (restCatalog != null) {
+            Runnable closeHook = onCatalogClose;
+            if (closeHook != null) {
+                closeHook.run();
+            }
+            restCatalog.close();
+        }
     }
 
     @Override
@@ -330,29 +347,32 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
                     "the schema id for newly created iceberg table should be 0, but is %s",
                     schemaId);
             // add all schemas
-            addAndSetCurrentSchema(
-                    newMetadata.schemas(), newMetadata.currentSchemaId(), updateBuilder);
+            Map<Integer, Integer> schemaIdMap =
+                    addAndSetCurrentSchema(
+                            base,
+                            newMetadata.schemas(),
+                            newMetadata.currentSchemaId(),
+                            updateBuilder);
             updateBuilder.setDefaultPartitionSpec(newMetadata.spec());
 
             // add snapshot
-            addNewSnapshot(newMetadata.currentSnapshot(), updateBuilder);
+            addNewSnapshot(
+                    remapSnapshotSchemaId(newMetadata.currentSnapshot(), schemaIdMap),
+                    updateBuilder);
 
         } else {
-            // add new schema if needed
-            if (newMetadata.currentSchemaId() > schemaId) {
-                addAndSetCurrentSchema(
-                        newMetadata.schemas().stream()
-                                .filter(schema -> schema.schemaId() > schemaId)
-                                .collect(Collectors.toList()),
-                        newMetadata.currentSchemaId(),
-                        updateBuilder);
-            } else if (newMetadata.currentSchemaId() < schemaId) {
-                // a rollback moved the current schema back; only the pointer moves
-                updateBuilder.setCurrentSchema(newMetadata.currentSchemaId());
-            }
+            // add new schema or move current schema pointer if needed
+            Map<Integer, Integer> schemaIdMap =
+                    addAndSetCurrentSchema(
+                            base,
+                            newMetadata.schemas(),
+                            newMetadata.currentSchemaId(),
+                            updateBuilder);
 
             // add snapshot
-            addNewSnapshot(newMetadata.currentSnapshot(), updateBuilder);
+            addNewSnapshot(
+                    remapSnapshotSchemaId(newMetadata.currentSnapshot(), schemaIdMap),
+                    updateBuilder);
 
             // remove snapshots not in new metadata
             Set<Long> snapshotIdsToRemove = new HashSet<>();
@@ -381,6 +401,10 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
     private RESTCatalog initRestCatalog(Map<String, String> restConfigs, Configuration conf) {
         restConfigs.put(ICEBERG_CATALOG_TYPE, "rest");
         Catalog catalog = CatalogUtil.buildIcebergCatalog(REST_CATALOG_NAME, restConfigs, conf);
+        Runnable openHook = onCatalogOpen;
+        if (openHook != null) {
+            openHook.run();
+        }
         return (RESTCatalog) catalog;
     }
 
@@ -705,13 +729,65 @@ public class IcebergRestMetadataCommitter implements IcebergMetadataCommitter {
         update.removeSnapshots(snapshotIds);
     }
 
-    // add schemas and set the current schema id
-    private void addAndSetCurrentSchema(
-            List<Schema> schemas, int currentSchemaId, TableMetadata.Builder update) {
+    // Add any schemas not already present in base (matching Iceberg's sameSchema() deduplication),
+    // update the current schema pointer, and return a map from input schemaId to catalog schemaId.
+    private Map<Integer, Integer> addAndSetCurrentSchema(
+            TableMetadata base,
+            List<Schema> schemas,
+            int currentSchemaId,
+            TableMetadata.Builder update) {
+        List<Schema> catalogSchemas = new ArrayList<>(base.schemas());
+        int maxCatalogId = catalogSchemas.stream().mapToInt(Schema::schemaId).max().orElse(-1);
+        Map<Integer, Integer> schemaIdMap = new HashMap<>();
         for (Schema schema : schemas) {
-            update.addSchema(schema);
+            Schema existing =
+                    catalogSchemas.stream()
+                            .filter(s -> s.sameSchema(schema))
+                            .findFirst()
+                            .orElse(null);
+            if (existing != null) {
+                schemaIdMap.put(schema.schemaId(), existing.schemaId());
+            } else {
+                int assignedId = ++maxCatalogId;
+                update.addSchema(schema);
+                catalogSchemas.add(
+                        new Schema(assignedId, schema.columns(), schema.identifierFieldIds()));
+                schemaIdMap.put(schema.schemaId(), assignedId);
+            }
         }
-        update.setCurrentSchema(currentSchemaId);
+        int targetCurrentSchemaId = schemaIdMap.getOrDefault(currentSchemaId, currentSchemaId);
+        if (targetCurrentSchemaId != base.currentSchemaId()) {
+            update.setCurrentSchema(targetCurrentSchemaId);
+        }
+        return schemaIdMap;
+    }
+
+    private static Snapshot remapSnapshotSchemaId(
+            Snapshot snapshot, Map<Integer, Integer> schemaIdMap) {
+        Integer schemaId = snapshot.schemaId();
+        if (schemaId == null) {
+            return snapshot;
+        }
+        int mappedSchemaId = schemaIdMap.getOrDefault(schemaId, schemaId);
+        if (mappedSchemaId == schemaId) {
+            return snapshot;
+        }
+        Map<String, String> summary = new HashMap<>(snapshot.summary());
+        if (snapshot.operation() != null) {
+            summary.putIfAbsent("operation", snapshot.operation());
+        }
+        IcebergSnapshot remapped =
+                new IcebergSnapshot(
+                        snapshot.sequenceNumber(),
+                        snapshot.snapshotId(),
+                        snapshot.parentId(),
+                        snapshot.timestampMillis(),
+                        new IcebergSnapshotSummary(summary),
+                        snapshot.manifestListLocation(),
+                        mappedSchemaId,
+                        snapshot.firstRowId(),
+                        snapshot.addedRows());
+        return SnapshotParser.fromJson(JsonSerdeUtil.toJson(remapped));
     }
 
     // Update Iceberg REST table properties from current IcebergOptions, but only

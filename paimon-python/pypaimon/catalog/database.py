@@ -26,6 +26,10 @@ class Database:
         self.options = options
         self.comment = comment
 
+    @property
+    def location(self) -> Optional[str]:
+        return self.options.get('location')
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Database):
             return False

@@ -35,6 +35,18 @@ def _read_row_id(input_: MemorySliceInput) -> int:
     return row_id
 
 
+def posting_rows(data: bytes, version: int):
+    """Avoid allocating a bitmap for each unique key in an ordered scan."""
+    if data and ((version == BTreeFileFooter.VERSION_1 and data[0] == 1)
+                 or (version == BTreeFileFooter.VERSION_2 and data[0] == _SINGLE)):
+        input_ = MemorySliceInput(data)
+        input_.read_unsigned_byte()
+        return (_read_row_id(input_),)
+    rows = RoaringBitmap64()
+    add_row_ids(data, version, rows)
+    return rows
+
+
 def add_row_ids(data: bytes, version: int, target: RoaringBitmap64) -> None:
     """Accumulate a posting; malformed input raises instead of returning a result."""
     input_ = MemorySliceInput(data)

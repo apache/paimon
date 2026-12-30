@@ -231,6 +231,51 @@ public class SparkPartitionMetadataAuthTest {
         }
     }
 
+    @ParameterizedTest(name = "policy={0}")
+    @ValueSource(strings = {"constant", "field"})
+    public void testDynamicPruningOnMaskedPartitionKeyUsesVisibleValues(
+            String mode, @TempDir Path warehouse) throws IOException {
+        try (SparkSession spark = createSession(warehouse)) {
+            forceDynamicPruning(spark);
+            createTable(spark, false);
+            setPolicy(spark, false, mode, "id,dt,region");
+
+            // The constant mask matches both rows. Only row 1 matches by payload.
+            assertRows(
+                    spark,
+                    "SELECT l.id, r.id FROM spark_test.default.T l "
+                            + "JOIN spark_test.default.T r ON l.dt = r.dt "
+                            + "WHERE r.id = 1",
+                    "constant".equals(mode)
+                            ? Arrays.asList(RowFactory.create(1, 1), RowFactory.create(2, 1))
+                            : Collections.singletonList(RowFactory.create(1, 1)));
+        }
+    }
+
+    @Test
+    public void testDynamicPruningOnUnmaskedPartitionKeyReadsPlannedSnapshot(
+            @TempDir Path warehouse) throws IOException {
+        try (SparkSession spark = createSession(warehouse)) {
+            forceDynamicPruning(spark);
+            createTable(spark, false);
+            setPolicy(spark, false, "constant", "id,dt,region");
+
+            // dt is masked, the runtime filter is on region only.
+            Dataset<Row> joined =
+                    spark.sql(
+                            "SELECT l.id, r.id FROM spark_test.default.T l "
+                                    + "JOIN spark_test.default.T r ON l.region = r.region "
+                                    + "WHERE r.id = 1");
+            joined.queryExecution().executedPlan();
+            spark.sql(
+                    "INSERT OVERWRITE spark_test.default.T "
+                            + "PARTITION (region = 'CN', dt = '20250810') VALUES (2, 'moved', 2)");
+            assertThat(joined.collectAsList()).containsExactly(RowFactory.create(1, 1));
+            assertThat(joined.queryExecution().executedPlan().toString())
+                    .contains("RuntimePartitionFilters");
+        }
+    }
+
     @ParameterizedTest(name = "chain={0}")
     @ValueSource(booleans = {false, true})
     public void testDynamicPartitionPruningOnMaskedJoinKey(boolean chain, @TempDir Path warehouse)
@@ -607,6 +652,15 @@ public class SparkPartitionMetadataAuthTest {
                         "spark.sql.extensions",
                         "org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions")
                 .getOrCreate();
+    }
+
+    private static void forceDynamicPruning(SparkSession spark) {
+        spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.enabled", "true");
+        spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.reuseBroadcastOnly", "false");
+        spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.useStats", "false");
+        spark.conf().set("spark.sql.optimizer.dynamicPartitionPruning.fallbackFilterRatio", "100");
+        spark.conf().set("spark.sql.autoBroadcastJoinThreshold", "-1");
+        spark.conf().set("spark.sql.adaptive.enabled", "false");
     }
 
     private static void createTable(SparkSession spark, boolean chain) {

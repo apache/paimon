@@ -30,6 +30,7 @@ import pytest
 pypaimon = pytest.importorskip("pypaimon")
 ray = pytest.importorskip("ray")
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import read_paimon, update_by_row_id
 
@@ -75,7 +76,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         wb = t.new_batch_write_builder()
         w = wb.new_write()
         # These fixtures use the file count to derive Ray shuffle parallelism.
-        chunk_size = min(max(1, data.num_rows), t.options.target_file_row_num())
+        chunk_size = min(max(1, data.num_rows), t.options.get(py_options.TARGET_FILE_ROW_NUM))
         for batch in data.to_batches(max_chunksize=chunk_size):
             w.write_arrow_batch(batch)
         wb.new_commit().commit(w.prepare_commit())
@@ -313,6 +314,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         ])
         options = dict(self.de_options)
         options["target-file-row-num"] = "1"
+        options["write-only"] = "true"
         self.catalog.create_table(
             target,
             Schema.from_pyarrow_schema(schema, options=options),
@@ -661,15 +663,19 @@ class RayUpdateByRowIdTest(unittest.TestCase):
                 )
             ])
 
-            @property
-            def schema_manager(self):
-                return types.SimpleNamespace(latest=lambda: self.table_schema)
+            fields = table_schema.fields
 
-            def snapshot_manager(self):
-                return types.SimpleNamespace(get_latest_snapshot=lambda: types.SimpleNamespace(
-                    id=1,
-                    total_record_count=1,
-                ))
+            def schema(self):
+                return self.table_schema
+
+            def metadata_reader(self):
+                return types.SimpleNamespace(schema=lambda schema_id: self.table_schema)
+
+            def copy_with_latest_schema(self):
+                return self
+
+            def latest_snapshot(self):
+                return types.SimpleNamespace(id=1, total_record_count=1)
 
             def new_batch_write_builder(self):
                 return FakeWriteBuilder()

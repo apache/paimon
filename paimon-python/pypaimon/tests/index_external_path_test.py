@@ -18,6 +18,8 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.external_path_provider import global_index_external_paths
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -28,13 +30,11 @@ pytestmark = pytest.mark.execution_defaults
 _OPTION = 'global-index.external-paths'
 
 
-def _table(tmp_path, *, dynamic=False, partitioned=False, options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+def _table(tmp_path, *, dynamic=False, partitioned=False, options=None, native=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': native})
     catalog.create_database('db', True)
     table_options = {
         'bucket': '-1', 'file.format': 'parquet',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }
     if not dynamic:
         table_options.update({
@@ -75,22 +75,20 @@ def test_global_index_external_paths(tmp_path):
     roots = [(tmp_path / name).as_uri() for name in ('index-a', 'index-b')]
     options = Options({'global-index.external-path': legacy})
     core = CoreOptions(options)
-    assert core.global_index_external_paths() == [legacy]
-    options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, _multiple_paths(tmp_path))
-    assert core.global_index_external_paths() == roots
-    options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, '')
-    assert core.global_index_external_paths() == []
+    assert global_index_external_paths(core) == [legacy]
+    options.set(py_options.GLOBAL_INDEX_EXTERNAL_PATHS, _multiple_paths(tmp_path))
+    assert global_index_external_paths(core) == roots
+    options.set(py_options.GLOBAL_INDEX_EXTERNAL_PATHS, '')
+    assert global_index_external_paths(core) == []
 
 
-@pytest.mark.parametrize('native', ['false', 'true'])
-def test_partition_delete_with_external_index_paths(tmp_path, native):
+def test_partition_delete_with_external_index_paths(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         pa.schema([('p', pa.string()), ('id', pa.int64())]),
         partition_keys=['p'], options={
-            'bucket': '-1', 'file.format': 'parquet', 'write.native.enabled': 'false',
-            'commit.native.enabled': 'false', _OPTION: _multiple_paths(tmp_path),
+            'bucket': '-1', 'file.format': 'parquet', _OPTION: _multiple_paths(tmp_path),
         }), False)
     table = catalog.get_table('db.t')
     builder = table.new_batch_write_builder()
@@ -102,7 +100,6 @@ def test_partition_delete_with_external_index_paths(tmp_path, native):
         writer.close()
         commit.close()
 
-    table = table.copy({'write.native.enabled': native})
     builder = table.new_batch_write_builder()
     update = builder.new_update()
     messages = update.delete_by_predicate(update.new_predicate_builder().equal('p', 'drop'))
@@ -129,7 +126,7 @@ def test_python_external_bucket_index_writes_and_reads(tmp_path, dynamic, use_pa
     if use_path_list:
         options[_OPTION] = _multiple_paths(tmp_path)
         roots = {(tmp_path / name).as_uri() for name in ('index-a', 'index-b')}
-    table = _table(tmp_path, dynamic=dynamic, partitioned=use_path_list, options=options)
+    table = _table(tmp_path, dynamic=dynamic, partitioned=use_path_list, options=options, native=False)
     _append(table)
     if not dynamic:
         builder = table.new_batch_write_builder()

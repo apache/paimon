@@ -127,7 +127,6 @@ public class LuminaVectorIndexOptions {
         this.dimensionExplicitlyConfigured = options.contains(DIMENSION);
         this.metric = parseMetric(options.get(DISTANCE_METRIC));
         this.indexType = options.get(INDEX_TYPE);
-        validateEncodingMetricCombination(options.get(ENCODING_TYPE), this.metric);
         this.luminaOptions = buildLuminaOptions(options);
         // Persist the canonical native metric name so LuminaIndexMeta.metric() can read it
         // back, regardless of whether the user configured "L2" (enum) or "l2" (native).
@@ -213,7 +212,9 @@ public class LuminaVectorIndexOptions {
     }
 
     /**
-     * Lumina's QuantizerTrainer rejects a non-positive {@code numChunks} — {@code "Invalid
+     * Rejects PQ encoding with the cosine metric, which the native builder does not support.
+     *
+     * <p>Lumina's QuantizerTrainer rejects a non-positive {@code numChunks} — {@code "Invalid
      * numChunks [%d] for PQ encoding, must be > 0 and <= dimension [%d]."} in liblumina — but only
      * once it is reached, which is after a build has spilled every vector of the shard to disk.
      * Rejecting the option up front names the Paimon key instead.
@@ -222,6 +223,13 @@ public class LuminaVectorIndexOptions {
         String encoding = opts.get(toLuminaKey(ENCODING_TYPE));
         if (!"pq".equalsIgnoreCase(encoding)) {
             return;
+        }
+        if (LuminaVectorMetric.COSINE
+                .getLuminaName()
+                .equals(opts.get(toLuminaKey(DISTANCE_METRIC)))) {
+            throw new IllegalArgumentException(
+                    "Lumina does not support PQ encoding with cosine metric. "
+                            + "Please use 'rawf32' or 'sq8' encoding, or switch to 'l2' or 'inner_product' metric.");
         }
         String pqMStr = opts.get(toLuminaKey(ENCODING_PQ_M));
         if (pqMStr != null) {
@@ -344,15 +352,6 @@ public class LuminaVectorIndexOptions {
             return LuminaVectorMetric.fromLuminaName(value);
         } catch (IllegalArgumentException e) {
             return LuminaVectorMetric.fromString(value);
-        }
-    }
-
-    private static void validateEncodingMetricCombination(
-            String encoding, LuminaVectorMetric metric) {
-        if ("pq".equalsIgnoreCase(encoding) && metric == LuminaVectorMetric.COSINE) {
-            throw new IllegalArgumentException(
-                    "Lumina does not support PQ encoding with cosine metric. "
-                            + "Please use 'rawf32' or 'sq8' encoding, or switch to 'l2' or 'inner_product' metric.");
         }
     }
 

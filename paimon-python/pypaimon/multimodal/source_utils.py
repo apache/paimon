@@ -20,41 +20,7 @@ import os
 import re
 from pathlib import Path, PureWindowsPath
 from typing import Mapping
-from urllib.parse import quote, unquote, urlparse, urlunparse
-
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-
-
-class _SourceFileIO:
-    """Resolve external source URIs without using target warehouse options."""
-
-    def __init__(self, options):
-        self._resolver = ResolvingFileIO(options)
-
-    def _resolve(self, path):
-        file_io = self._resolver._get_fileio(path)
-        native_path = file_io.to_filesystem_path(path)
-        if urlparse(path).scheme.lower() != "file":
-            native_path = unquote(native_path)
-        return file_io, native_path
-
-    def get_file_status(self, path):
-        file_io, native_path = self._resolve(path)
-        return file_io.get_file_status(native_path)
-
-    def list_status(self, path):
-        file_io, native_path = self._resolve(path)
-        return file_io.list_status(native_path)
-
-    def new_input_stream(self, path):
-        file_io, native_path = self._resolve(path)
-        return file_io.new_input_stream(native_path)
-
-    def to_filesystem_path(self, path):
-        return self._resolve(path)[1]
-
-    def close(self):
-        self._resolver.close()
+from urllib.parse import quote, urlparse, urlunparse
 
 
 def _source_path_text(value):
@@ -81,18 +47,19 @@ def _normalize_source_path(value):
     return _quote_uri_path(path)
 
 
-def _quote_uri_path(uri):
+def _quote_uri_path(uri, safe="/:%"):
     match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://[^/]*)(.*)$", uri)
     if match is None:
         return uri
-    return match.group(1) + quote(match.group(2), safe="/:%")
+    return match.group(1) + quote(match.group(2), safe=safe)
 
 
 def _qualified_status_path(parent_path, status):
     status_path = str(status.path)
     status_uri = urlparse(status_path)
     if status_uri.scheme and not _is_windows_drive_path(status_uri):
-        return _quote_uri_path(status_path)
+        # FileIO reports raw object names, even when the scheme is present.
+        return _quote_uri_path(status_path, safe="/:")
 
     parent_uri = urlparse(parent_path)
     scheme = parent_uri.scheme.lower()

@@ -21,9 +21,10 @@ Manifest entries scanner for commit operations.
 from typing import Optional, List
 
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.snapshot.snapshot import Snapshot
@@ -122,7 +123,7 @@ class CommitScanner:
         entries = []
         for mf in delta_manifests:
             for entry in mfm.read(mf.file_name, file_size=mf.file_size):
-                if partition_filter is not None and not partition_filter.test(entry.partition):
+                if partition_filter is not None and not evaluate(partition_filter, entry.partition):
                     continue
                 entries.append(entry)
         return entries

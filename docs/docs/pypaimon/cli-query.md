@@ -78,6 +78,10 @@ The `--where` option supports SQL-like filter expressions:
 | `BETWEEN ... AND ...` | `age BETWEEN 20 AND 30` |
 | `LIKE` | `name LIKE 'A%'` |
 
+An unquoted `NULL` is case-insensitive and represents a null value. Use `name IS NULL` to find
+missing names and `name = 'NULL'` to match the text `NULL`. The filter `name IN ('Alice', NULL)`
+matches only Alice, and `name NOT IN ('Alice', NULL)` matches no rows.
+
 Multiple conditions can be combined with `AND` and `OR` (AND has higher precedence). Parentheses are supported for grouping:
 
 ```shell
@@ -104,6 +108,7 @@ paimon table read mydb.users -w "email IS NOT NULL"
 ```
 
 Literal values are automatically cast to the appropriate Python type based on the table schema (e.g., `INT` fields cast to `int`, `DOUBLE` to `float`).
+For a `TIMESTAMP` column, use a date alone for midnight or a date and time such as `created_at >= '2024-01-01T12:30:00.123456'`, with a space or `T` separator, up to six fractional digits, and no time zone offset.
 
 Output:
 ```
@@ -114,6 +119,47 @@ Output:
   4   David   28  Shenzhen
   5     Eve   32  Hangzhou
 ```
+
+### Reading typed values as JSON
+
+Use `--format json` to get an array of row objects. A query with no matching
+rows returns `[]`. A null column value appears as JSON `null`.
+
+For example, suppose snapshot 1 of `test_db.orders_json` contains one order
+with a `BIGINT` ID, a `DATE` and a `DECIMAL(20, 2)` amount.
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json
+```
+
+```json
+[{"id": 9007199254740993, "ordered_on": "2024-01-02", "amount": "1234567890123456.70"}]
+```
+
+The CLI emits the ID as an integer. Use a JSON parser that preserves large
+integers, since converting this ID to a double rounds it to `9007199254740992`.
+Dates use ISO 8601 strings. Decimal values are strings so the reader can
+recover the exact amount, including the trailing zero.
+
+```python
+import json
+import sys
+from decimal import Decimal
+
+for order in json.load(sys.stdin):
+    if order["amount"] is not None:
+        print(order["id"], Decimal(order["amount"]))
+```
+
+Save the script as `orders.py` and pipe the command output to it:
+
+```shell
+paimon table read test_db.orders_json --snapshot-id 1 --format json | python orders.py
+```
+
+Binary values use an object such as `{"encoding":"base64","data":"AQI="}`.
+Non-finite floating-point values use the strings `"NaN"`, `"Infinity"` and
+`"-Infinity"`.
 
 ## Table Explain
 
@@ -575,6 +621,33 @@ snapshot_id partition bucket                                                    
           2        {}      0 /warehouse/mydb.db/orders/bucket-0/data-dae2b679-f133-4b02-b54d-8affc2e18a4c-0.parquet     parquet         0     0            3               1128       -       -            0
 ```
 
+## Table List Row Ranges
+
+List the row ID ranges that can be rewritten independently in a Data Evolution table.
+The command reads the [`$row_ranges` system table](./system-tables#row_ranges) without
+scanning data file contents.
+
+```shell
+paimon table list-row-ranges default.samples
+paimon table list-row-ranges default.samples --snapshot-id 3 --format json
+paimon table list-row-ranges default.samples --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of row ID ranges to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and a `row_ranges` array.
+Tables with `query-auth.enabled=true` do not support this command.
+
+```text
+snapshot_id partition start_row_id end_row_id file_count file_size_in_bytes
+          3        {}            0          1          2               1335
+          3        {}            2          3          1                822
+```
+
 ## Table List Partitions
 
 List partitions of a Paimon table. Supports optional pattern filtering to match specific partitions.
@@ -585,7 +658,7 @@ paimon table list-partitions mydb.orders
 
 **Options:**
 
-- `--pattern, -p`: Partition name pattern to filter partitions
+- `--pattern, -p` filters partition names in REST catalogs. Filesystem catalogs return all partitions and reject this option.
 - `--format, -f`: Output format: `table` (default) or `json`
 
 **Examples:**
@@ -594,7 +667,7 @@ paimon table list-partitions mydb.orders
 # List all partitions
 paimon table list-partitions mydb.orders
 
-# List partitions matching a pattern
+# List partitions matching a pattern in a REST catalog
 paimon table list-partitions mydb.orders --pattern "dt=2024*"
 
 # Output as JSON (for programmatic use)

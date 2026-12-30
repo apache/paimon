@@ -24,7 +24,9 @@ import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.DataFormatTestUtil;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.fs.Path;
@@ -58,6 +60,8 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -915,6 +919,163 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameColumnPreservesStatsMode() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("score.raw", DataTypes.INT())
+                        .column("quality.raw", DataTypes.INT())
+                        .option("metadata.stats-mode", "none")
+                        .option("fields.score.raw.stats-mode", "counts")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("score", "quality"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.quality.raw.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full")
+                .containsEntry("fields.score.raw.stats-mode", "counts");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2, 3)))
+                .containsExactly("quality", "score.raw");
+    }
+
+    @Test
+    public void testRenameColumnsKeepsExplicitStatsModes() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("rating", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .option("fields.rating.stats-mode", "full")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.setOption("fields.quality.stats-mode", "none"),
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.renameColumn("rating", "rank"),
+                        SchemaChange.setOption("fields.rank.stats-mode", "none"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.rating.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "none")
+                .containsEntry("fields.rank.stats-mode", "none");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2, 3))).containsExactly("id");
+    }
+
+    @Test
+    public void testRenameColumnDoesNotInheritDroppedStatsMode() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("quality", DataTypes.INT())
+                        .option("fields.quality.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.dropColumn("quality"),
+                        SchemaChange.renameColumn("score", "quality"));
+        assertThat(renamed.options())
+                .doesNotContainKey("fields.score.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    @Test
+    public void testRenameDottedColumnPreservesStatsMode() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("score", DataTypes.INT())
+                        .column("score.raw", DataTypes.INT())
+                        .option("fields.score.raw.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("score.raw", "quality.raw"));
+        assertThat(renamed.options())
+                .doesNotContainKey("fields.score.raw.stats-mode")
+                .containsEntry("fields.quality.raw.stats-mode", "none");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2))).containsExactly("score");
+    }
+
+    @Test
+    public void testRenameColumnRejectsAmbiguousStatsPath() throws Exception {
+        TableSchema original =
+                schemaManager.createTable(
+                        scoreSchema()
+                                .column(
+                                        "data",
+                                        DataTypes.ROW(DataTypes.FIELD(2, "raw", DataTypes.INT())))
+                                .build());
+
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.renameColumn("score", "data.raw")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Nested-field path is not supported on ROW field 'data'");
+        assertThat(schemaManager.listAllIds()).containsExactly(original.id());
+    }
+
+    @Test
+    public void testRenameColumnAndResetStatsMode() throws Exception {
+        schemaManager.createTable(scoreSchema().build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.removeOption("fields.score.stats-mode"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.quality.stats-mode");
+    }
+
+    @Test
+    public void testRenameColumnAndReuseNameWithSameStatsMode() throws Exception {
+        schemaManager.createTable(scoreSchema().build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.addColumn("score", DataTypes.INT()),
+                        SchemaChange.setOption("fields.score.stats-mode", "full"));
+        assertThat(renamed.options())
+                .containsEntry("fields.score.stats-mode", "full")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    @Test
+    public void testResetStatsModeAfterSwappingColumnNames() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("quality", DataTypes.INT())
+                        .option("fields.quality.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "tmp"),
+                        SchemaChange.renameColumn("quality", "score"),
+                        SchemaChange.renameColumn("tmp", "quality"),
+                        SchemaChange.removeOption("fields.score.stats-mode"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.tmp.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    private Schema.Builder scoreSchema() {
+        return Schema.newBuilder()
+                .column("score", DataTypes.INT())
+                .option("fields.score.stats-mode", "full");
+    }
+
+    private List<String> writeAndGetStatsColumns(GenericRow row) throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(row);
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+        List<DataSplit> splits = table.newSnapshotReader().read().dataSplits();
+        return splits.get(0).dataFiles().get(0).valueStatsCols();
+    }
+
+    @Test
     public void testRenamePrimaryKeyColumn() throws Exception {
         Schema schema =
                 new Schema(
@@ -957,6 +1118,65 @@ public class SchemaEvolutionTest {
         TableSchema newSchema = schemaManager.latest().get();
 
         assertThat(newSchema.options().get(CoreOptions.BUCKET_KEY.key())).isEqualTo("f1,f0_");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"sku, items", "items, history"})
+    public void testRenameArrayPreservesAggregationOptions(String nestedKey, String sequenceField)
+            throws Exception {
+        RowType item =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, nestedKey, DataTypes.INT()),
+                        DataTypes.FIELD(1, sequenceField, DataTypes.INT()));
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.ARRAY(item))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.items.aggregate-function", "nested_update")
+                        .option("fields.items.nested-key", nestedKey)
+                        .option("fields.items.count-limit", "10")
+                        .option("fields.items.nested-sequence-field", sequenceField)
+                        .option("fields.items.nested-key-null-strategy", "ignore")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("items", "history"));
+        assertThat(renamed.options())
+                .doesNotContainKeys(
+                        "fields.items.aggregate-function",
+                        "fields.items.nested-key",
+                        "fields.items.count-limit",
+                        "fields.items.nested-sequence-field",
+                        "fields.items.nested-key-null-strategy")
+                .containsEntry("fields.history.aggregate-function", "nested_update")
+                .containsEntry("fields.history.nested-key", nestedKey)
+                .containsEntry("fields.history.count-limit", "10")
+                .containsEntry("fields.history.nested-sequence-field", sequenceField)
+                .containsEntry("fields.history.nested-key-null-strategy", "ignore");
+    }
+
+    @Test
+    public void testRenameCollectPreservesCountLimit() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("scores", DataTypes.ARRAY(DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.scores.aggregate-function", "collect")
+                        .option("fields.scores.count-limit", "-2")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("scores", "ratings"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.scores.aggregate-function", "fields.scores.count-limit")
+                .containsEntry("fields.ratings.aggregate-function", "collect")
+                .containsEntry("fields.ratings.count-limit", "-2");
     }
 
     @Test
@@ -1245,6 +1465,63 @@ public class SchemaEvolutionTest {
                         .toArray(new Map.Entry[0]);
 
         assertThat(newSchema.options()).contains(entries);
+    }
+
+    @Test
+    public void testRenameTopLevelColumnPreservesNestedKey() throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(), tablePath)) {
+            Identifier orders = new Identifier("db", "orders");
+            catalog.createDatabase(orders.getDatabaseName(), false);
+            RowType item =
+                    DataTypes.ROW(
+                            DataTypes.FIELD(0, "sku", DataTypes.INT()),
+                            DataTypes.FIELD(1, "category", DataTypes.INT()));
+            catalog.createTable(
+                    orders,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("sku", DataTypes.INT())
+                            .column("items", DataTypes.ARRAY(item))
+                            .primaryKey("id")
+                            .option("bucket", "1")
+                            .option("merge-engine", "aggregation")
+                            .option("write-only", "true")
+                            .option("file.format", "parquet")
+                            .option("fields.items.aggregate-function", "nested_update")
+                            .option("fields.items.nested-key", "sku")
+                            .build(),
+                    false);
+
+            FileStoreTable table = (FileStoreTable) catalog.getTable(orders);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                for (int sku : new int[] {11, 22}) {
+                    GenericArray items = new GenericArray(new Object[] {GenericRow.of(sku, 7)});
+                    write.write(GenericRow.of(1, 42, items));
+                    commit.commit(sku, write.prepareCommit(false, sku));
+                }
+            }
+
+            assertThat(readItemSkus(table)).containsExactlyInAnyOrder(11, 22);
+            catalog.alterTable(orders, SchemaChange.renameColumn("sku", "category"), false);
+            FileStoreTable renamed = (FileStoreTable) catalog.getTable(orders);
+            assertThat(readItemSkus(renamed)).containsExactlyInAnyOrder(11, 22);
+            assertThat(renamed.options()).containsEntry("fields.items.nested-key", "sku");
+        }
+    }
+
+    private List<Integer> readItemSkus(FileStoreTable table) throws IOException {
+        List<Integer> skus = new ArrayList<>();
+        forEachRemaining(
+                table,
+                null,
+                row -> {
+                    InternalArray items = row.getArray(2);
+                    for (int i = 0; i < items.size(); i++) {
+                        skus.add(items.getRow(i, 2).getInt(0));
+                    }
+                });
+        return skus;
     }
 
     @Test

@@ -20,15 +20,20 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import pyarrow as pa
 
 from pypaimon.table.row.blob import BlobConsumer
-from pypaimon.write.backend_dispatch import (
-    initialize_write, prepare_batch_write, prepare_write_commit,
-)
+from pypaimon.table import sink
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import validate_write_columns
 
 if TYPE_CHECKING:
     from ray.data import Dataset
+
+
+def _batch_callback(writer, default):
+    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
+    callback = writer.write_arrow_batch
+    return None if getattr(callback, '__func__', None) is default else callback
 
 
 class TableWrite:
@@ -40,7 +45,8 @@ class TableWrite:
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        return self._execution.write_arrow(data, bucket)
+        callback = _batch_callback(self, TableWrite.write_arrow_batch)
+        return self._execution.write_arrow(data, bucket, write_batch=callback)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         return self._execution.write_arrow_batch(data, bucket)
@@ -53,7 +59,7 @@ class TableWrite:
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
-        return self._execution.write_pandas(dataframe)
+        return self._execution.write_pandas(dataframe, write_batch=self.write_arrow_batch)
 
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)
@@ -110,17 +116,24 @@ class TableWrite:
         return {}
 
     def _prepare_commit(self, commit_identifier):
-        return prepare_write_commit(self, commit_identifier)
+        if isinstance(self._execution, sink.BatchTableWrite):
+            return self._execution.prepare_commit()
+        return self._execution.prepare_commit(commit_identifier)
 
 
-class BatchTableWrite(TableWrite):
+class BatchTableWrite(TableWrite, sink.BatchTableWrite):
     def __init__(self, table, commit_user, static_partition: Optional[dict] = None,
                  *, restore_snapshot_id=None):
         super().__init__(table, commit_user, static_partition,
                          restore_snapshot_id=restore_snapshot_id)
 
     def prepare_commit(self) -> List[CommitMessage]:
-        return prepare_batch_write(self)
+        if isinstance(self._execution, sink.BatchTableWrite):
+            return self._execution.prepare_commit()
+        if self._batch_committed:
+            raise RuntimeError('BatchTableWrite only supports one-time committing.')
+        self._batch_committed = True
+        return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
 class StreamTableWrite(TableWrite):
@@ -131,3 +144,10 @@ class StreamTableWrite(TableWrite):
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         return self._prepare_commit(validate_commit_identifier(commit_identifier))
+
+
+def initialize_write(owner, table, commit_user, static_partition=None, stream=False,
+                     restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+    # Direct public constructors and subclasses keep their own hooks.
+    table._write.initialize_write(owner, table, commit_user, static_partition, stream,
+                                  restore_snapshot_id, fixed_bucket, bucket_plan)

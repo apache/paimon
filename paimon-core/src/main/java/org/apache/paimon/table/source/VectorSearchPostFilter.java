@@ -35,11 +35,29 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
-/** One ANN request per query followed by exact filtering on its shard's data. */
+/** Filters ANN candidates against shard data before selecting Top-K. */
 final class VectorSearchPostFilter {
     private static final int MAX_BATCH_CANDIDATES = 1 << 20;
 
     private VectorSearchPostFilter() {}
+
+    @FunctionalInterface
+    interface AnnSearch {
+        CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> search(
+                float[][] queries, int limit, @Nullable RoaringNavigableMap64 rows);
+    }
+
+    static <T, R> CompletableFuture<R> mapBatchResult(
+            CompletableFuture<T> batch, Function<T, R> mapper) {
+        CompletableFuture<R> result = batch.thenApply(mapper);
+        result.whenComplete(
+                (ignored, failure) -> {
+                    if (result.isCancelled()) {
+                        batch.cancel(false);
+                    }
+                });
+        return result;
+    }
 
     static int candidateLimit(int topK, int factor, int required, long shardSize) {
         if (topK <= 0 || factor <= 0 || required <= 0 || shardSize <= 0) {
@@ -57,12 +75,18 @@ final class VectorSearchPostFilter {
             int required,
             Range range,
             @Nullable RoaringNavigableMap64 include,
-            Function<float[][], CompletableFuture<List<Optional<ScoredGlobalIndexResult>>>>
-                    retrieve,
+            @Nullable RoaringNavigableMap64 exactMatches,
+            AnnSearch retrieve,
             Function<RoaringNavigableMap64, RoaringNavigableMap64> check,
             Runnable close) {
         List<Optional<ScoredGlobalIndexResult>> results = new ArrayList<>(vectors.length);
         AtomicBoolean cancelled = new AtomicBoolean();
+        Runnable checkCancelled =
+                () -> {
+                    if (cancelled.get()) {
+                        throw new CancellationException();
+                    }
+                };
         int chunkSize = Math.max(1, MAX_BATCH_CANDIDATES / candidates);
         CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
         for (int start = 0; start < vectors.length; start += chunkSize) {
@@ -72,26 +96,31 @@ final class VectorSearchPostFilter {
             // the only permit of a SemaphoredDelegatingExecutor.
             chain =
                     chain.thenComposeAsync(
-                            ignored -> {
-                                if (cancelled.get()) {
-                                    throw new CancellationException();
-                                }
-                                return retrieve.apply(batch)
-                                        .thenAcceptAsync(
-                                                values -> {
-                                                    if (cancelled.get()) {
-                                                        throw new CancellationException();
-                                                    }
-                                                    if (values.size() != batch.length) {
-                                                        throw new IllegalStateException(
-                                                                "Vector index returned the wrong query count");
-                                                    }
-                                                    results.addAll(
-                                                            filter(
-                                                                    values, required, range,
-                                                                    include, check));
-                                                });
-                            });
+                                    ignored ->
+                                            searchBatch(
+                                                    batch,
+                                                    candidates,
+                                                    required,
+                                                    include,
+                                                    exactMatches,
+                                                    retrieve,
+                                                    checkCancelled))
+                            .thenAcceptAsync(
+                                    values -> {
+                                        checkCancelled.run();
+                                        if (values.size() != batch.length) {
+                                            throw new IllegalStateException(
+                                                    "Vector index returned the wrong query count");
+                                        }
+                                        results.addAll(
+                                                filter(
+                                                        values,
+                                                        required,
+                                                        range,
+                                                        include,
+                                                        exactMatches,
+                                                        check));
+                                    });
         }
         // Expose only a downstream stage. Cancelling it cannot skip cleanup or
         // close the reader while an in-flight native request still uses it.
@@ -106,11 +135,64 @@ final class VectorSearchPostFilter {
         return output;
     }
 
-    static List<Optional<ScoredGlobalIndexResult>> filter(
+    private static CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> searchBatch(
+            float[][] batch,
+            int candidates,
+            int required,
+            @Nullable RoaringNavigableMap64 include,
+            @Nullable RoaringNavigableMap64 exactMatches,
+            AnnSearch retrieve,
+            Runnable checkCancelled) {
+        checkCancelled.run();
+        CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> ann =
+                retrieve.search(batch, candidates, include);
+        if (exactMatches == null || exactMatches.isEmpty()) {
+            return ann;
+        }
+        // The native completion thread may still hold the only search permit.
+        return ann.thenComposeAsync(
+                hits -> {
+                    for (Optional<ScoredGlobalIndexResult> hit : hits) {
+                        if (!hit.isPresent() || !covers(hit.get().results(), exactMatches)) {
+                            checkCancelled.run();
+                            return retrieve.search(batch, required, exactMatches)
+                                    .thenApply(extra -> mergeCandidates(hits, extra));
+                        }
+                    }
+                    return CompletableFuture.completedFuture(hits);
+                });
+    }
+
+    private static boolean covers(RoaringNavigableMap64 hits, RoaringNavigableMap64 exactMatches) {
+        return hits.getLongCardinality() >= exactMatches.getLongCardinality()
+                && RoaringNavigableMap64.and(hits, exactMatches).equals(exactMatches);
+    }
+
+    private static List<Optional<ScoredGlobalIndexResult>> mergeCandidates(
+            List<Optional<ScoredGlobalIndexResult>> hits,
+            List<Optional<ScoredGlobalIndexResult>> indexed) {
+        if (indexed.size() != hits.size()) {
+            throw new IllegalStateException("Vector index returned the wrong query count");
+        }
+        List<Optional<ScoredGlobalIndexResult>> merged = new ArrayList<>(hits.size());
+        for (int i = 0; i < hits.size(); i++) {
+            Optional<ScoredGlobalIndexResult> hit = hits.get(i);
+            Optional<ScoredGlobalIndexResult> extra = indexed.get(i);
+            if (hit.isPresent() && extra.isPresent()) {
+                merged.add(Optional.of(hit.get().or(extra.get())));
+            } else {
+                merged.add(hit.isPresent() ? hit : extra);
+            }
+        }
+        return merged;
+    }
+
+    private static List<Optional<ScoredGlobalIndexResult>> filter(
             List<Optional<ScoredGlobalIndexResult>> values,
             int required,
             Range range,
             @Nullable RoaringNavigableMap64 include,
+            @Nullable RoaringNavigableMap64 exactMatches,
             Function<RoaringNavigableMap64, RoaringNavigableMap64> check) {
         RoaringNavigableMap64 candidates = new RoaringNavigableMap64();
         for (Optional<ScoredGlobalIndexResult> value : values) {
@@ -125,10 +207,15 @@ final class VectorSearchPostFilter {
                 }
             }
         }
-        RoaringNavigableMap64 matched =
-                candidates.isEmpty()
-                        ? candidates
-                        : RoaringNavigableMap64.and(check.apply(candidates), candidates);
+        // Only read filter columns for candidates not already confirmed by the scalar index.
+        RoaringNavigableMap64 matched = new RoaringNavigableMap64();
+        if (exactMatches != null && !exactMatches.isEmpty()) {
+            matched = RoaringNavigableMap64.and(candidates, exactMatches);
+            candidates.andNot(exactMatches);
+        }
+        if (!candidates.isEmpty()) {
+            matched.or(RoaringNavigableMap64.and(check.apply(candidates), candidates));
+        }
         List<Optional<ScoredGlobalIndexResult>> filtered = new ArrayList<>(values.size());
         for (Optional<ScoredGlobalIndexResult> value : values) {
             if (!value.isPresent()) {

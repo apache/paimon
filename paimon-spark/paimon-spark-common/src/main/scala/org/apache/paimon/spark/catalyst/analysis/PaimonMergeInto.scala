@@ -19,13 +19,14 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.SparkTable
+import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
 import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
 import org.apache.paimon.table.Table
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{AssertTrue, Attribute, AttributeSet, EqualNullSafe, Expression, If, Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
@@ -95,12 +96,13 @@ case class PaimonMergeInto(spark: SparkSession)
       aligned: MergeIntoTable): LogicalPlan = {
     val notMatchedBySource = resolveNotMatchedBySourceActions(aligned)
     if (v2Table.coreOptions.dataEvolutionEnabled()) {
+      val partitionKeys = v2Table.getTable.partitionKeys().asScala.toSeq
       MergeIntoPaimonDataEvolutionTable(
         v2Table,
         resolvedMerge.targetTable,
         resolvedMerge.sourceTable,
         resolvedMerge.mergeCondition,
-        aligned.matchedActions,
+        validatePartitionAssignments(aligned.matchedActions, partitionKeys),
         aligned.notMatchedActions,
         notMatchedBySource
       )
@@ -114,6 +116,35 @@ case class PaimonMergeInto(spark: SparkSession)
         aligned.notMatchedActions,
         notMatchedBySource
       )
+    }
+  }
+
+  private def validatePartitionAssignments(
+      actions: Seq[MergeAction],
+      partitionKeys: Seq[String]): Seq[MergeAction] = {
+    if (partitionKeys.isEmpty) {
+      return actions
+    }
+    val resolver = conf.resolver
+    actions.map {
+      case action @ PaimonUpdateAction(condition, assignments) =>
+        val validated = assignments.map {
+          case Assignment(key: Attribute, value)
+              if partitionKeys.exists(resolver(_, key.name)) && !key.semanticEquals(value) =>
+            // Partial writes use the original file group's partition. Evaluate the assignment
+            // for each matched row so an unchanged partition value remains valid.
+            val message =
+              Literal(s"Cannot change partition column '${key.name}' in Data Evolution MERGE.")
+            val fail = new AssertTrue(Literal.FalseLiteral, message)
+            Assignment(
+              key,
+              If(EqualNullSafe(key, value), key, Compatibility.cast(fail, key.dataType)))
+          case assignment => assignment
+        }
+        PaimonMergeActionTags.carryFromStar(
+          action,
+          SparkShimLoader.shim.createUpdateAction(condition, validated))
+      case action => action
     }
   }
 

@@ -30,13 +30,16 @@ from ray.util.annotations import DeveloperAPI
 from ray.data.block import BlockAccessor, Block
 from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
+import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, read_arrow_schema
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.commit_callback import CommitCallback
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
-    from pypaimon.write.write_builder import WriteBuilder
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.table.sink import BatchCommitMessage, BatchWriteBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -66,34 +69,96 @@ class _TaskCommitMessages(list):
         self.row_count = row_count
 
 
-def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
-    """Restore binary layouts using the table's BYTES/BLOB contract.
+def _is_list_like(data_type):
+    return (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)
+            or pa.types.is_fixed_size_list(data_type))
 
-    Python dict inference loses BLOB's large_binary layout, while Ray block
-    promotion may widen BYTES. Neither transformation changes the table type.
+
+def _is_convertible(source, target) -> bool:
+    """Whether the types can hold the same value, leaving lossy values to the cast."""
+    types = pa.types
+    if source == target or types.is_null(source):
+        return True
+    if _is_list_like(source) and _is_list_like(target):
+        return _is_convertible(source.value_type, target.value_type)
+    if types.is_struct(source) and types.is_struct(target):
+        return ([field.name for field in source] == [field.name for field in target]
+                and all(_is_convertible(s.type, t.type) for s, t in zip(source, target)))
+    if types.is_timestamp(source):
+        if types.is_timestamp(target):
+            return (source.tz is None) == (target.tz is None)
+        return source.tz is None and types.is_date32(target)
+    return any(all(any(check(t) for check in family) for t in (source, target)) for family in (
+        (types.is_integer, types.is_floating),
+        (types.is_decimal,),
+        (types.is_time,),
+        (types.is_string, types.is_large_string),
+        (types.is_binary, types.is_large_binary),
+    ))
+
+
+def _is_exact(source, result) -> bool:
+    """Detect the rounding that Arrow's safe cast allows, e.g. DOUBLE to FLOAT."""
+    if source.type == result.type or pa.types.is_null(source.type):
+        return True
+    if _is_list_like(source.type):
+        return _is_exact(pc.list_flatten(source), pc.list_flatten(result))
+    if pa.types.is_struct(source.type):
+        return all(_is_exact(pc.struct_field(source, [i]), pc.struct_field(result, [i]))
+                   for i in range(source.type.num_fields))
+    if not (pa.types.is_floating(source.type) or pa.types.is_date32(result.type)):
+        return True
+    same = pc.equal(cast_arrow(result, source.type), source)
+    if pa.types.is_floating(source.type):
+        same = pc.or_(same, pc.is_nan(source))
+    return pc.all(same).as_py() is not False
+
+
+def _tensor_to_list(column: pa.ChunkedArray) -> pa.ChunkedArray:
+    """Expose the list storage of Ray's one-dimensional tensor columns."""
+    data_type = column.type
+    if not isinstance(data_type, pa.BaseExtensionType):
+        return column
+    # Variable-shaped tensor types report the rank as ndim, fixed-shape ones as shape.
+    if getattr(data_type, 'ndim', None) != 1 and len(getattr(data_type, 'shape', ())) != 1:
+        return column
+    storage = pa.chunked_array([chunk.storage for chunk in column.chunks], type=data_type.storage_type)
+    return pc.struct_field(storage, 'data') if pa.types.is_struct(storage.type) else storage
+
+
+def _cast_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
+    """Restore the table's column types, which Ray re-infers from Python and NumPy values.
+
+    Only exact conversions apply. Any other column stays as it is, so that the
+    writer's schema check still rejects it.
     """
-    cast_indices = []
     for i, field in enumerate(table.schema):
-        target_field = target_schema.field(field.name) if field.name in target_schema.names else None
-        if (target_field and field.type != target_field.type
-                and all(pa.types.is_binary(t) or pa.types.is_large_binary(t)
-                        for t in (field.type, target_field.type))):
-            cast_indices.append(i)
-
-    if not cast_indices:
-        return table
-
-    columns = table.columns
-    for i in cast_indices:
-        columns[i] = columns[i].cast(target_schema.field(table.schema[i].name).type, safe=True)
-    fields = [target_schema.field(f.name) if i in cast_indices else f
-              for i, f in enumerate(table.schema)]
-    return pa.table(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
+        if field.name not in target_schema.names:
+            continue
+        target = target_schema.field(field.name).with_nullable(field.nullable)
+        if arrow_schemas_compatible(pa.schema([field]), pa.schema([target]), check_nested_nullability=False):
+            continue
+        source = _tensor_to_list(table.column(i))
+        if not _is_convertible(source.type, target.type):
+            continue
+        try:
+            result = cast_arrow(source, target.type)
+            exact = _is_exact(source, result)
+        except pa.ArrowException as error:
+            exact, reason = False, error
+        else:
+            reason = "values would be rounded"
+        if exact:
+            table = table.set_column(i, field.with_type(target.type), result)
+        else:
+            logger.warning("Column '%s' cannot be converted exactly from %s to %s: %s",
+                           field.name, field.type, target.type, reason)
+    return table
 
 
 # Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
 try:
-    _DatasinkBase = Datasink[List["CommitMessage"]]
+    _DatasinkBase = Datasink[List["BatchCommitMessage"]]
 except TypeError:
     _DatasinkBase = Datasink
 
@@ -112,7 +177,7 @@ class PaimonDatasink(_DatasinkBase):
         self.static_partition = static_partition
         self._postpone_bucket_plan = postpone_bucket_plan
         self._table_name = table.identifier.get_full_name()
-        self._writer_builder: Optional["WriteBuilder"] = None
+        self._writer_builder: Optional["BatchWriteBuilder"] = None
         self.commit_result: Optional[PaimonWriteResult] = None
 
     def _is_overwrite(self) -> bool:
@@ -138,6 +203,8 @@ class PaimonDatasink(_DatasinkBase):
         logger.info(f"Starting write job for table {self._table_name}")
 
         self._writer_builder = self.table.new_batch_write_builder()
+        if schema is not None:
+            self._writer_builder.validate_input_columns(schema.names)
         if self._is_overwrite():
             self._writer_builder = self._writer_builder.overwrite(self.static_partition)
 
@@ -145,36 +212,37 @@ class PaimonDatasink(_DatasinkBase):
         self,
         blocks: Iterable[Block],
         ctx: TaskContext,
-    ) -> List["CommitMessage"]:
-        commit_messages_list: List["CommitMessage"] = []
+    ) -> List["BatchCommitMessage"]:
+        commit_messages_list: List["BatchCommitMessage"] = []
         row_count = 0
         table_write = None
 
         try:
-            writer_builder = (
-                self.table.new_postpone_fixed_bucket_write_builder()
-                if self._postpone_bucket_plan is not None
-                else self.table.new_batch_write_builder()
-            )
-            if self._is_overwrite():
-                writer_builder = writer_builder.overwrite(self.static_partition)
-
-            if self._postpone_bucket_plan is not None:
-                writer_builder.with_bucket_plan(self._postpone_bucket_plan)
+            # Keep the driver's commit user across tasks. Postpone writers need the worker's bucket plan.
+            writer_builder = self._writer_builder if self._postpone_bucket_plan is None else None
+            if writer_builder is None:
+                writer_builder = (self.table.new_postpone_fixed_bucket_write_builder()
+                                  if self._postpone_bucket_plan is not None
+                                  else self.table.new_batch_write_builder())
+                if self._is_overwrite():
+                    writer_builder = writer_builder.overwrite(self.static_partition)
+                if self._postpone_bucket_plan is not None:
+                    writer_builder.with_bucket_plan(self._postpone_bucket_plan)
             table_write = writer_builder.new_write()
+            table_write.prepare_for_task()
 
-            table_schema = self.table.table_schema
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            target_pa_schema = PyarrowFieldParser.from_paimon_schema(table_schema.fields)
+            target_pa_schema = read_arrow_schema(self.table.fields)
 
             for block in blocks:
                 block_arrow: pa.Table = BlockAccessor.for_block(block).to_arrow()
 
                 if block_arrow.num_rows == 0:
+                    if block_arrow.num_columns:
+                        writer_builder.validate_input_columns(block_arrow.column_names)
                     continue
                 row_count += block_arrow.num_rows
 
-                block_arrow = _cast_binary_to_table_schema(block_arrow, target_pa_schema)
+                block_arrow = _cast_to_table_schema(block_arrow, target_pa_schema)
 
                 table_write.write_arrow(block_arrow)
 
@@ -228,17 +296,10 @@ class PaimonDatasink(_DatasinkBase):
         table_commit = None
         try:
             write_returns = self._extract_write_returns(write_result)
-            all_commit_messages = [
-                commit_message
-                for commit_messages in write_returns
-                for commit_message in commit_messages
-            ]
+            from pypaimon.write.table_commit import messages_for_commit
+            messages = messages_for_commit(self.table, (msg for batch in write_returns for msg in batch))
 
-            non_empty_messages = [
-                msg for msg in all_commit_messages if not msg.is_empty()
-            ]
-
-            if not non_empty_messages and not self._is_overwrite():
+            if not messages and not self._is_overwrite():
                 logger.info("No data to commit (all commit messages are empty)")
                 return
 
@@ -247,14 +308,18 @@ class PaimonDatasink(_DatasinkBase):
                 self.on_write_start()
 
             logger.info(
-                f"Committing {len(non_empty_messages)} commit messages "
+                f"Committing {len(messages)} commit messages "
                 f"for table {self._table_name}"
             )
 
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
-            table_commit.add_commit_callback(recorder)
-            table_commit.commit(non_empty_messages)
+            # Only snapshot-producing commits report a snapshot ID.
+            from pypaimon.table.table import Table
+            if (self.table._table_type_name != Table.FORMAT_TABLE
+                    and hasattr(table_commit, "add_commit_callback")):
+                table_commit.add_commit_callback(recorder)
+            table_commit.commit(messages)
             if recorder.snapshot_id is not None:
                 self.commit_result = PaimonWriteResult(
                     row_count=self._extract_row_count(
@@ -317,16 +382,16 @@ def write_paimon_dataset(
         )
 
     if (
-        table.bucket_mode() == BucketMode.POSTPONE_MODE
+        BucketMode.from_table(table) == BucketMode.POSTPONE_MODE
         and (
             postpone_bucket_planner is not None
             or (
-                table.options.postpone_batch_write_fixed_bucket()
+                table.options.get(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET)
                 and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF
             )
         )
     ):
-        from pypaimon.write.backend_dispatch import create_input_router, create_postpone_bucket_planner
+        from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 
         planner = (
             postpone_bucket_planner
@@ -338,7 +403,7 @@ def write_paimon_dataset(
         plan = planner.current_plan()
         if table.partition_keys or not plan.contains(()):
             dataset, partition_stats = _collect_partition_stats(
-                dataset, planner
+                dataset, planner, table
             )
             plan = planner.plan(
                 partition_stats,
@@ -356,7 +421,7 @@ def write_paimon_dataset(
 
     if (
         hash_fixed_precluster == HASH_FIXED_PRECLUSTER_MAP_GROUPS
-        and table.bucket_mode() == BucketMode.HASH_FIXED
+        and BucketMode.from_table(table) == BucketMode.HASH_FIXED
         and getattr(table, "is_primary_key_table", False)
     ):
         return _write_primary_key_groups(
@@ -374,6 +439,12 @@ def write_paimon_dataset(
         overwrite=overwrite,
         static_partition=static_partition,
     )
+    if datasink._is_overwrite():
+        # Ray may go directly to on_write_complete([]) for a filtered dataset.
+        # Use its known schema without executing a lazy source a second time.
+        schema = dataset.schema(fetch_if_missing=False)
+        if schema is not None and isinstance(schema.names, (list, tuple)):
+            table.new_batch_write_builder().validate_input_columns(schema.names)
     dataset.write_datasink(
         datasink,
         concurrency=concurrency,
@@ -437,47 +508,13 @@ def _consume_write_results(
         raise
 
 
-def _collect_partition_stats(dataset, planner):
-    import pickle
-
-    partition_col = "__paimon_partition__"
-    rows_col = "__paimon_rows__"
-    size_col = "__paimon_size__"
-
-    def _stats(batch: pa.Table) -> pa.Table:
-        stats = planner.input_partition_stats(batch)
-        items = list(stats.items())
-        return pa.table({
-            partition_col: pa.array(
-                [pickle.dumps(partition) for partition, _ in items],
-                type=pa.binary(),
-            ),
-            rows_col: pa.array(
-                [value[0] for _, value in items], type=pa.int64()
-            ),
-            size_col: pa.array(
-                [value[1] for _, value in items], type=pa.int64()
-            ),
-        })
-
+def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
-    stats_dataset = materialized.map_batches(
-        _stats, batch_format="pyarrow", zero_copy_batch=True
-    )
-    combined = {}
-    for batch in stats_dataset.iter_batches(batch_format="pyarrow"):
-        for partition, rows, size in zip(
-            batch.column(partition_col).to_pylist(),
-            batch.column(rows_col).to_pylist(),
-            batch.column(size_col).to_pylist(),
-        ):
-            key = pickle.loads(partition)
-            previous_rows, previous_size = combined.get(key, (0, 0))
-            combined[key] = (
-                previous_rows + rows,
-                previous_size + size,
-            )
-    return materialized, combined
+    schema = read_arrow_schema(table.fields)
+    partials = materialized.map_batches(
+        lambda batch: planner.partition_statistics(_cast_to_table_schema(batch, schema)),
+        batch_format="pyarrow", zero_copy_batch=True)
+    return materialized, planner.combine_statistics(partials.iter_batches(batch_format="pyarrow"))
 
 
 def _write_primary_key_groups(

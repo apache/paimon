@@ -127,6 +127,9 @@ Command syntax (square brackets indicate optional arguments):
     [--table_conf <paimon-table-sink-conf> [--table_conf <paimon-table-sink-conf> ...]]
 ```
 
+`--type_mapping` accepts a comma-separated list of
+[mapping options](./schema-evolution#mapping-options).
+
 <ConfigTable html={mysqlSyncTableHtml} />
 
 ## Synchronizing Databases
@@ -302,6 +305,9 @@ Command syntax (square brackets indicate optional arguments):
     [--table_conf <paimon-table-sink-conf> [--table_conf <paimon-table-sink-conf> ...]] \
     [--table_conf_by_table <source-table>:<key>=<value> [--table_conf_by_table <source-table>:<key>=<value> ...]]
 ```
+
+`--type_mapping` accepts a comma-separated list of
+[mapping options](./schema-evolution#mapping-options).
 
 <ConfigTable html={mysqlSyncDatabaseHtml} />
 

@@ -761,7 +761,7 @@ public final class VectorRangeRead implements Serializable {
                             range.from,
                             range.to);
             IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
-                    CentroidBitmapFilter.create(
+                    CentroidScalarFilter.create(
                             table, filter, index.vectorIndexFiles(), new HashMap<>());
             if (shardFilter != null || filter == null) {
                 return new IndexCandidates(live, shardFilter);

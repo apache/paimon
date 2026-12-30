@@ -399,11 +399,9 @@ class ChunkShuffleSplitGeneratorAlgoTest(unittest.TestCase):
             ),
             [(1, 2), (5, 5), (6, 8)],
         )
-        self.assertEqual(
-            sorted(s.merged_row_count() for s in splits),
-            [3, 3],
-        )
+        self.assertEqual(sorted(split.row_count for split in splits), [3, 3])
         for split in splits:
+            self.assertIsNone(split.merged_row_count())
             self.assertEqual(
                 split.data_split().data_deletion_files,
                 [deletion_file],
@@ -429,7 +427,7 @@ class ChunkShuffleSplitGeneratorAlgoTest(unittest.TestCase):
         self.assertIsInstance(splits[0], IndexedSplit)
         self.assertEqual(splits[0].row_ranges(), [Range(1, 2), Range(5, 8)])
         self.assertEqual(splits[0].row_count, 6)
-        self.assertEqual(splits[0].merged_row_count(), 6)
+        self.assertIsNone(splits[0].merged_row_count())
         read.assert_called_once_with(gen.table.file_io, deletion_file)
 
     def test_two_deletion_vector_files_share_one_live_row_chunk(self):
@@ -772,7 +770,7 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         table = self._append_table('cs_slice')
         scan = table.new_read_builder().new_scan()
         scan.with_slice(0, 100).with_chunk_shuffle(seed=1, chunk_size=100)
-        with self.assertRaisesRegex(ValueError, "with_slice"):
+        with self.assertRaisesRegex(ValueError, "with_slice|row-position selection"):
             scan.plan()
 
     def test_limit_with_chunk_shuffle_rejected(self):
@@ -798,7 +796,7 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         col_pred = rb.new_predicate_builder().equal('id', 5)
         rb = rb.with_filter(col_pred)
         scan = rb.new_scan().with_chunk_shuffle(seed=1, chunk_size=10)
-        with self.assertRaisesRegex(ValueError, "partition keys"):
+        with self.assertRaisesRegex(ValueError, "partition (keys|predicates)"):
             scan.plan()
 
     def test_partition_predicate_allowed(self):
@@ -964,11 +962,9 @@ class DataEvolutionChunkShuffleAlgoTest(unittest.TestCase):
             ranges,
             [(100, 100), (103, 104), (105, 106), (108, 108)],
         )
-        self.assertEqual(
-            sorted(split.merged_row_count() for split in splits),
-            [3, 3],
-        )
+        self.assertEqual(sorted(split.row_count for split in splits), [3, 3])
         for split in splits:
+            self.assertIsNone(split.merged_row_count())
             self.assertEqual(
                 sorted(f.file_name for f in split.files),
                 ['anchor.parquet', 'field.blob'],
@@ -1040,7 +1036,8 @@ class DataEvolutionChunkShuffleAlgoTest(unittest.TestCase):
             splits[0].data_deletion_files,
             [first_deletion_file, second_deletion_file],
         )
-        self.assertEqual(splits[0].merged_row_count(), 6)
+        self.assertEqual(splits[0].row_count, 6)
+        self.assertIsNone(splits[0].merged_row_count())
         self.assertEqual(read.call_count, 2)
         self.assertEqual(
             {mock_call.args[1] for mock_call in read.call_args_list},

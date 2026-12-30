@@ -91,12 +91,12 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
             for partition in self._planner.input_partition_stats(data)
         )
 
-    def write_arrow(self, table: pa.Table, bucket=None):
+    def write_arrow(self, table: pa.Table, bucket=None, *, write_batch=None):
         if bucket is not None:
             raise ValueError('Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables')
         table = self._prepare_arrow_data(table)
         if not self._buffer_input(table):
-            return super().write_arrow(table)
+            return super().write_arrow(table, write_batch=write_batch)
         self._pending_inputs.extend(
             ("batch", batch, self.file_store_write.write_cols) for batch in table.to_batches())
 
@@ -120,7 +120,7 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         )
         require_columns(values_by_name, column_names, "write_row")
         require_columns(values_by_name, self.table.partition_keys, "write_row")
-        from pypaimon.write.row_kind import skip_write_row
+        from pypaimon.execution.python.write.row_kind import skip_write_row
 
         if skip_write_row(self.table, values_by_name, row.get_row_kind(), self.file_store_write.write_cols):
             return

@@ -21,10 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -33,7 +36,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
 
@@ -99,6 +102,7 @@ class DataEvolutionGlobalIndexScanner:
                 file_size=index_file.file_size,
                 metadata=global_index_meta.index_meta,
                 external_path=index_file.external_path,
+                row_count=index_file.row_count,
             )
             range_key = Range(
                 global_index_meta.row_range_start,
@@ -157,7 +161,7 @@ class DataEvolutionGlobalIndexScanner:
                 index_path=table.path_factory().global_index_path_factory().index_path(),
                 index_files=scalar_files,
                 composite_files=composite_files,
-                thread_num=core_options.global_index_thread_num(),
+                thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
                 options=core_options,
                 table=table,
                 snapshot=_resolve_snapshot(table, snapshot),
@@ -174,7 +178,7 @@ class DataEvolutionGlobalIndexScanner:
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             if not (is_supported_scalar_index(entry.index_file)
                     or allow_composite and _is_composite_btree(entry.index_file)):
@@ -184,8 +188,7 @@ class DataEvolutionGlobalIndexScanner:
                 return False
             return global_index_meta.index_field_id in filter_field_ids
 
-        if snapshot is None:
-            snapshot = _resolve_snapshot(table, None)
+        snapshot = _resolve_snapshot(table, snapshot)
         index_file_handler = IndexFileHandler(table=table)
         entries = index_file_handler.scan(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
@@ -200,15 +203,17 @@ class DataEvolutionGlobalIndexScanner:
             index_files=scanned_index_files,
             composite_files=[file for file in scanned_index_files
                              if allow_composite and _is_composite_btree(file)],
-            thread_num=core_options.global_index_thread_num(),
+            thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
             options=core_options,
             table=table,
             snapshot=snapshot,
             partition_filter=partition_filter,
         )
 
-    def scan(self, predicate: Optional[Predicate]) -> Optional[GlobalIndexResult]:
+    def scan(self, predicate: Optional[Predicate], eligible_rows=None) -> Optional[GlobalIndexResult]:
         """Scan the global index with the given predicate."""
+        if eligible_rows is not None:
+            return self._evaluator.evaluate(predicate, eligible_rows)
         evaluation = self.scan_with_coverage(predicate)
         return evaluation.result if evaluation is not None else None
 
@@ -216,8 +221,39 @@ class DataEvolutionGlobalIndexScanner:
         self, predicate: Optional[Predicate]
     ) -> Optional[GlobalIndexEvaluation]:
         if not self._composite_groups or predicate is None:
-            return self._evaluator.evaluate_with_contributing_fields(predicate)
+            return self._evaluator.evaluate_with_contributing_fields(self._integer_interval(predicate))
         return self._evaluate(predicate)
+
+    def _integer_interval(self, predicate):
+        """Read one closed BTree/Bitmap interval for a half-open integer filter.
+
+        Only the scalar index sees the rewrite. Residual filters, coverage
+        checks and composite index planning retain the original predicate.
+        """
+        if (not isinstance(predicate, Predicate) or predicate.method != 'and'
+                or len(predicate.literals or ()) != 2):
+            return predicate
+        lower, upper = predicate.literals
+        if not isinstance(lower, Predicate) or not isinstance(upper, Predicate):
+            return predicate
+        if lower.method == 'lessThan':
+            lower, upper = upper, lower
+        if (lower.method != 'greaterOrEqual' or upper.method != 'lessThan'
+                or lower.field != upper.field or lower.index != upper.index
+                or lower.field_path or upper.field_path
+                or len(lower.literals or ()) != 1 or len(upper.literals or ()) != 1):
+            return predicate
+        field = next((f for f in self._fields if f.name == lower.field), None)
+        if field is None or not isinstance(field.type, AtomicType):
+            return predicate
+        bits = {'TINYINT': 8, 'SMALLINT': 16, 'INT': 32, 'BIGINT': 64}.get(field.type.type)
+        lo, hi = lower.literals[0], upper.literals[0]
+        if bits is None or type(lo) is not int or type(hi) is not int:
+            return predicate
+        limit = 1 << (bits - 1)
+        if not -limit <= lo < hi < limit:
+            return predicate
+        return Predicate('between', lower.index, lower.field, [lo, hi - 1])
 
     def _evaluate(self, predicate):
         from pypaimon.execution.python.globalindex.btree.composite_btree import (
@@ -356,7 +392,7 @@ class DataEvolutionGlobalIndexScanner:
             return []
         serializer = CompositeKeySerializer(fields)
         selected = []
-        budget = self._options.btree_index_fallback_scan_max_size()
+        budget = self._options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes()
         for row_range, metas in files.items():
             shard = []
             for meta in metas:
@@ -474,29 +510,8 @@ class _IndexMetaFileGroup:
 def _resolve_snapshot(table, snapshot):
     if snapshot is not None:
         return snapshot
-    if hasattr(table, "_read_snapshot"):
-        return table._read_snapshot
-    snapshot_manager = table.snapshot_manager()
-    if snapshot_manager is None:
-        return None
-    try:
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        table_options = getattr(table.table_schema, "options", {})
-        scan_keys = getattr(TimeTravelUtil, "SCAN_KEYS", None)
-        if scan_keys is None:
-            from pypaimon.snapshot.time_travel_util import SCAN_KEYS as scan_keys
-        has_time_travel = any(key in table_options for key in scan_keys)
-        resolved = TimeTravelUtil.try_travel_to_snapshot(
-            Options(table.table_schema.options),
-            table.tag_manager(),
-            snapshot_manager,
-        )
-        if resolved is not None and (
-                has_time_travel or getattr(resolved, "next_row_id", None) is not None):
-            return resolved
-    except Exception:
-        pass
-    return snapshot_manager.get_latest_snapshot()
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+    return TimeTravelUtil.resolve_snapshot(table)
 
 
 def is_supported_scalar_index(index_file):
@@ -571,7 +586,8 @@ def _create_readers(
         offset_readers = []
         for range_key, io_metas in range_metas.items():
             inner_readers = _create_inner_readers(
-                index_type, file_io, index_path, field, io_metas, executor, options)
+                index_type, file_io, index_path, field, io_metas, executor, options,
+                total_row_count=range_key.count())
             for inner in inner_readers:
                 offset_readers.append(
                     OffsetGlobalIndexReader(
@@ -582,10 +598,11 @@ def _create_readers(
 
 
 def _create_inner_readers(
-        index_type, file_io, index_path, field, io_metas, executor=None, options=None):
+        index_type, file_io, index_path, field, io_metas, executor=None, options=None,
+        total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
     core_options = options or CoreOptions(Options.from_none())
-    core_options = CoreOptions(core_options.global_index_options(index_type, field.name))
+    core_options = CoreOptions(IndexOptions(core_options.options).global_index_options(index_type, field.name))
     if index_type == 'btree':
         from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer
@@ -596,7 +613,8 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.btree_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
+            total_row_count=total_row_count,
         )]
 
     if index_type == 'bitmap':
@@ -609,7 +627,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
         )]
 
     raise ValueError(

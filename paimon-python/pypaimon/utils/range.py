@@ -76,6 +76,7 @@ class Range:
 
     @staticmethod
     def to_ranges(values: List[int]) -> List['Range']:
+        """Group unordered, possibly repeated row IDs into sorted, non-overlapping ranges."""
         if not values:
             return []
         sorted_ids = sorted(values)
@@ -83,6 +84,8 @@ class Range:
         range_start = sorted_ids[0]
         range_end = range_start
         for current in sorted_ids[1:]:
+            if current == range_end:
+                continue
             if current != range_end + 1:
                 result.append(Range(range_start, range_end))
                 range_start = current

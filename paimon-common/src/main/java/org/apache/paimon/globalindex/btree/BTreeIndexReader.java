@@ -51,6 +51,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -321,7 +322,7 @@ public class BTreeIndexReader implements Closeable {
     public Optional<GlobalIndexResult> visitStartsWith(Object literal) {
         return createResult(
                 () -> {
-                    if (minKey == null) {
+                    if (minKey == null || literal == null) {
                         return new RoaringNavigableMap64();
                     }
                     byte[] upperBound =
@@ -361,8 +362,11 @@ public class BTreeIndexReader implements Closeable {
     public Optional<GlobalIndexResult> visitNotEqual(Object literal) {
         return createResult(
                 () -> {
+                    if (literal == null) {
+                        return new RoaringNavigableMap64();
+                    }
                     RoaringNavigableMap64 result = allNonNullRows();
-                    result.andNot(rangeQuery(literal, literal, true, true));
+                    result.andNot(pointQuery(literal));
                     return result;
                 });
     }
@@ -436,10 +440,15 @@ public class BTreeIndexReader implements Closeable {
     public Optional<GlobalIndexResult> visitNotIn(List<Object> literals) {
         return createResult(
                 () -> {
+                    for (Object literal : literals) {
+                        if (literal == null) {
+                            return new RoaringNavigableMap64();
+                        }
+                    }
                     RoaringNavigableMap64 result = allNonNullRows();
                     RoaringNavigableMap64 inResult = new RoaringNavigableMap64();
                     for (Object literal : literals) {
-                        inResult.or(rangeQuery(literal, literal, true, true));
+                        inResult.or(pointQuery(literal));
                     }
                     result.andNot(inResult);
                     return result;
@@ -493,6 +502,9 @@ public class BTreeIndexReader implements Closeable {
     }
 
     private RoaringNavigableMap64 pointQuery(Object key) throws IOException {
+        if (minKey == null || key == null) {
+            return new RoaringNavigableMap64();
+        }
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         byte[] rowIds = reader.lookup(keySerializer.serialize(key));
         if (rowIds != null) {
@@ -526,10 +538,14 @@ public class BTreeIndexReader implements Closeable {
     }
 
     private int addNullRows(List<KeyRowIds> result, int remaining) {
-        int count = (int) Math.min(nullBitmap.get().getLongCardinality(), remaining);
+        RoaringNavigableMap64 nulls =
+                rowIdFilter == null
+                        ? nullBitmap.get()
+                        : RoaringNavigableMap64.and(nullBitmap.get(), rowIdFilter);
+        int count = (int) Math.min(nulls.getLongCardinality(), remaining);
         long[] rowIds = new long[count];
         int position = 0;
-        for (long rowId : nullBitmap.get()) {
+        for (long rowId : nulls) {
             rowIds[position++] = rowId;
             if (position == count) {
                 break;
@@ -551,8 +567,11 @@ public class BTreeIndexReader implements Closeable {
         while (remaining > 0 && (dataIterator = fileIterator.readBatch()) != null) {
             while (remaining > 0 && dataIterator.hasNext()) {
                 Map.Entry<MemorySlice, MemorySlice> entry = dataIterator.next();
+                long[] rowIds = deserializeRowIds(entry.getValue(), remaining, rowIdFilter);
+                if (rowIds.length == 0) {
+                    continue;
+                }
                 Object key = keySerializer.deserialize(entry.getKey());
-                long[] rowIds = deserializeRowIds(entry.getValue(), remaining);
                 result.add(new KeyRowIds(key, rowIds));
                 remaining -= rowIds.length;
             }
@@ -570,8 +589,11 @@ public class BTreeIndexReader implements Closeable {
         while (remaining > 0 && (dataIterator = fileIterator.readBatch()) != null) {
             while (remaining > 0 && dataIterator.hasNext()) {
                 Map.Entry<MemorySlice, MemorySlice> entry = dataIterator.next();
+                long[] rowIds = deserializeRowIds(entry.getValue(), remaining, rowIdFilter);
+                if (rowIds.length == 0) {
+                    continue;
+                }
                 Object key = keySerializer.deserialize(entry.getKey());
-                long[] rowIds = deserializeRowIds(entry.getValue(), remaining);
                 result.add(new KeyRowIds(key, rowIds));
                 remaining -= rowIds.length;
             }
@@ -590,7 +612,7 @@ public class BTreeIndexReader implements Closeable {
      */
     private RoaringNavigableMap64 rangeQuery(
             Object from, Object to, boolean fromInclusive, boolean toInclusive) throws IOException {
-        if (minKey == null) {
+        if (minKey == null || from == null || to == null) {
             return new RoaringNavigableMap64();
         }
         SstFileReader.SstFileIterator fileIter = reader.createIterator();
@@ -620,13 +642,15 @@ public class BTreeIndexReader implements Closeable {
     }
 
     private long[] deserializeRowIds(MemorySlice slice) throws IOException {
-        return deserializeRowIds(slice, Integer.MAX_VALUE);
+        return deserializeRowIds(slice, Integer.MAX_VALUE, null);
     }
 
-    private long[] deserializeRowIds(MemorySlice slice, int maxRowIds) throws IOException {
+    private long[] deserializeRowIds(
+            MemorySlice slice, int maxRowIds, @Nullable RoaringNavigableMap64 rowIdFilter)
+            throws IOException {
         return fileVersion == BTreeFileFooter.VERSION_1
-                ? deserializeVersion1RowIds(slice, maxRowIds)
-                : BTreePostingList.deserialize(slice, maxRowIds);
+                ? deserializeVersion1RowIds(slice, maxRowIds, rowIdFilter)
+                : BTreePostingList.deserialize(slice, maxRowIds, rowIdFilter);
     }
 
     private void addRowIdsTo(MemorySlice slice, RoaringNavigableMap64 target) throws IOException {
@@ -645,15 +669,24 @@ public class BTreeIndexReader implements Closeable {
     }
 
     static long[] deserializeVersion1RowIds(MemorySlice slice, int maxRowIds) {
+        return deserializeVersion1RowIds(slice, maxRowIds, null);
+    }
+
+    static long[] deserializeVersion1RowIds(
+            MemorySlice slice, int maxRowIds, @Nullable RoaringNavigableMap64 rowIdFilter) {
         Preconditions.checkArgument(maxRowIds >= 0, "Max row id count must not be negative.");
         MemorySliceInput input = slice.toInput();
         int count = readVersion1Count(input);
         int resultLength = Math.min(count, maxRowIds);
         long[] result = new long[resultLength];
-        for (int i = 0; i < resultLength; i++) {
-            result[i] = input.readVarLenLong();
+        int matched = 0;
+        for (int i = 0; i < count && matched < resultLength; i++) {
+            long rowId = input.readVarLenLong();
+            if (rowIdFilter == null || rowIdFilter.contains(rowId)) {
+                result[matched++] = rowId;
+            }
         }
-        return result;
+        return matched == result.length ? result : Arrays.copyOf(result, matched);
     }
 
     private static int readVersion1Count(MemorySliceInput input) {

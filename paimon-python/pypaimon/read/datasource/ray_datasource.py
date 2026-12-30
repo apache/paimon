@@ -18,11 +18,8 @@
 """
 Module to read a Paimon table into a Ray Dataset, by using the Ray Datasource API.
 """
-import heapq
-import itertools
 import logging
 from functools import partial
-from operator import itemgetter
 from typing import Iterable, List, Optional
 
 import pyarrow
@@ -30,31 +27,21 @@ from packaging.version import parse
 import ray
 from ray.data.datasource import Datasource
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.read_support import close_read_source
-from pypaimon.read.datasource.split_provider import SplitProvider
-from pypaimon.read.split import DataSplit, Split
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.read.datasource.split_provider import (
+    CatalogSplitProvider, PreResolvedSplitProvider, SplitProvider,
+    _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
+)
+from pypaimon.read.split import Split
+from pypaimon.schema.arrow_schema import cast_arrow_read_table
+
+__all__ = ["RayDatasource", "estimate_split_size"]
 
 logger = logging.getLogger(__name__)
 
 # Ray version constants for compatibility
 RAY_VERSION_SCHEMA_IN_READ_TASK = "2.48.0"  # Schema moved from BlockMetadata to ReadTask
 RAY_VERSION_PER_TASK_ROW_LIMIT = "2.52.0"  # per_task_row_limit parameter introduced
-
-
-def estimate_split_size(split: Split) -> int:
-    """Estimate selected bytes using the average on-disk row size."""
-    file_size = max(0, getattr(split, "file_size", 0))
-    if not isinstance(split, IndexedSplit) or not file_size:
-        return file_size
-    selected = split.row_count
-    if not selected:
-        return 0
-    total = DataSplit.row_count_before_deletions(split.files)
-    if selected >= total:
-        return file_size
-    return (file_size * selected + total - 1) // total
 
 
 class RayDatasource(Datasource):
@@ -91,37 +78,22 @@ class RayDatasource(Datasource):
     def get_name(self) -> str:
         return f"PaimonTable({self._split_provider.display_name()})"
 
+    def _read_input(self):
+        provider = self._split_provider
+        # Custom providers and grouping hooks own the public list of Split objects.
+        if (type(provider) in (CatalogSplitProvider, PreResolvedSplitProvider)
+                and self._distribute_splits_into_equal_chunks is _split_by_size):
+            return provider.read_input()
+        return provider.splits()
+
     def estimate_inmemory_data_size(self) -> Optional[int]:
-        splits = self._split_provider.splits()
+        splits = self._read_input()
         if not splits:
             return 0
+        return _estimated_size(splits) or None
 
-        total_size = sum(estimate_split_size(split) for split in splits)
-        return total_size if total_size > 0 else None
-
-    @staticmethod
-    def _distribute_splits_into_equal_chunks(
-            splits: Iterable[Split], n_chunks: int
-    ) -> List[List[Split]]:
-        """
-        Implement a greedy knapsack algorithm to distribute the splits across tasks,
-        based on their file size, as evenly as possible.
-        """
-        chunks = [list() for _ in range(n_chunks)]
-        chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
-        heapq.heapify(chunk_sizes)
-
-        # From largest to smallest, add the splits to the smallest chunk one at a time
-        sized_splits = ((estimate_split_size(split), split) for split in splits)
-        for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
-            smallest_chunk = heapq.heappop(chunk_sizes)
-            chunks[smallest_chunk[1]].append(split)
-            heapq.heappush(
-                chunk_sizes,
-                (smallest_chunk[0] + split_size, smallest_chunk[1]),
-            )
-
-        return chunks
+    # Existing datasources can override grouping without changing the provider.
+    _distribute_splits_into_equal_chunks = staticmethod(_split_by_size)
 
     def get_read_tasks(self, parallelism: int, **kwargs) -> List:
         """Return a list of read tasks that can be executed in parallel."""
@@ -138,25 +110,15 @@ class RayDatasource(Datasource):
         # provider-method dispatch over all chunks.
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
-        read_type = self._split_provider.read_type()
-        output_projection = self._split_provider.output_projection()
-        splits = self._split_provider.splits()
+        splits = self._read_input()
         limit = self._split_provider.limit()
         if per_task_row_limit is not None:
             limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)
-        include_row_kind = self._split_provider.include_row_kind()
         if not splits:
             return []
 
         if self._schema is None:
-            self._schema = PyarrowFieldParser.from_paimon_schema(read_type)
-            if output_projection is not None:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._apply_output_projection_to_schema(
-                    self._schema, output_projection)
-            if include_row_kind:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._add_row_kind_to_schema(self._schema)
+            self._schema = self._split_provider.arrow_schema()
         schema = self._schema
 
         if parallelism > len(splits):
@@ -165,26 +127,11 @@ class RayDatasource(Datasource):
                 f"Reducing the parallelism to {parallelism}, as that is the number of splits"
             )
 
-        # Create a partial function to avoid capturing self in closure
-        # This reduces serialization overhead (see https://github.com/ray-project/ray/issues/49107)
-        def _get_read_task(
-                splits: List[Split],
-                table=table,
-                predicate=predicate,
-                read_type=read_type,
-                schema=schema,
-                limit=limit,
-                output_projection=output_projection,
-                include_row_kind=include_row_kind,
-        ) -> Iterable[pyarrow.Table]:
-            """Read function that will be executed by Ray workers."""
-            from pypaimon.read.table_read import TableRead
-            worker_table_read = TableRead(
-                table, predicate, read_type, limit=limit,
-                output_projection=output_projection,
-                include_row_kind=include_row_kind)
+        new_read = self._split_provider.reader_factory(limit)
 
-            batch_reader = worker_table_read.to_arrow_batch_reader(splits)
+        def _get_read_task(splits: List[Split]) -> Iterable[pyarrow.Table]:
+            """Build a reader matching the driver's scan, without capturing the provider."""
+            batch_reader = new_read().to_arrow_batch_reader(splits)
             failure = None
             try:
                 has_data = False
@@ -193,9 +140,7 @@ class RayDatasource(Datasource):
                         continue
                     has_data = True
                     table = pyarrow.Table.from_batches([batch])
-                    if table.schema != schema:
-                        table = table.cast(schema)
-                    yield table
+                    yield cast_arrow_read_table(table, schema)
 
                 if not has_data:
                     yield pyarrow.Table.from_arrays(
@@ -208,18 +153,6 @@ class RayDatasource(Datasource):
             finally:
                 close_read_source(batch_reader, failure)
 
-        # Use partial to create read function without capturing self
-        get_read_task = partial(
-            _get_read_task,
-            table=table,
-            predicate=predicate,
-            read_type=read_type,
-            schema=schema,
-            limit=limit,
-            output_projection=output_projection,
-            include_row_kind=include_row_kind,
-        )
-
         read_tasks = []
 
         # Distribute splits across tasks using load balancing algorithm
@@ -227,25 +160,7 @@ class RayDatasource(Datasource):
             if not chunk_splits:
                 continue
 
-            # Calculate metadata for this chunk
-            total_rows: Optional[int] = 0
-            total_size = 0
-
-            for split in chunk_splits:
-                if predicate is None and total_rows is not None:
-                    row_count = split.merged_row_count()
-                    if row_count is None:
-                        # Physical rows cannot replace unknown counts after filtering or merging.
-                        total_rows = None
-                    else:
-                        total_rows += row_count
-                total_size += estimate_split_size(split)
-
-            input_files = list(itertools.chain.from_iterable(
-                split.file_paths
-                for split in chunk_splits
-                if hasattr(split, 'file_paths') and split.file_paths
-            ))
+            total_rows, total_size, input_files = _chunk_metadata(chunk_splits)
 
             # For PrimaryKey tables, we can't accurately estimate num_rows before merge
             if table and table.is_primary_key_table:
@@ -270,7 +185,7 @@ class RayDatasource(Datasource):
 
             metadata = BlockMetadata(**metadata_kwargs)
 
-            read_fn = partial(get_read_task, chunk_splits)
+            read_fn = partial(_get_read_task, chunk_splits)
             read_fn.__name__ = "read_paimon_table"
             read_task_kwargs = {
                 'read_fn': read_fn,

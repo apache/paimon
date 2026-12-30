@@ -82,7 +82,8 @@ def test_parallel_open_search_close_and_ordered_results(batch):
                 active.remove(self.index)
                 closed.add(self.index)
 
-    def factory(index_type, file_io, path, metas, options):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert not metric_only
         return Reader(int(metas[0].file_name))
 
     with mock.patch(MODULE + "._create_vector_reader", side_effect=factory), \
@@ -112,7 +113,8 @@ def test_raw_fallback_reads_index_metrics_in_parallel():
 
     readers = [mock.Mock(vector_metric=metric) for _ in splits]
 
-    def factory(index_type, file_io, path, metas, options):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert metric_only
         return readers[int(metas[0].file_name)]
 
     with mock.patch(MODULE + "._create_vector_reader", side_effect=factory), \
@@ -158,8 +160,11 @@ def test_parallel_failure_closes_all_started_readers(batch, failure):
         Reader.visit_vector_search = lambda self, q: _completed_future(None)
         Reader.visit_batch_vector_search = lambda self, q: _completed_future([None, None])
 
-    with mock.patch(MODULE + "._create_vector_reader", side_effect=lambda t, f, p, m, o:
-                    Reader(int(m[0].file_name))):
+    def factory(index_type, file_io, path, metas, options, *, metric_only):
+        assert not metric_only
+        return Reader(int(metas[0].file_name))
+
+    with mock.patch(MODULE + "._create_vector_reader", side_effect=factory):
         with pytest.raises(ValueError) as exc:
             list(read._search_index_splits(
                 splits, [[1.0], [2.0]] if batch else [1.0], 2, None, batch=batch))

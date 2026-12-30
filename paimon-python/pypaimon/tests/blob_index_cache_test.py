@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.format_file_writer import write_blob_file
-from pypaimon.common.blob_index_cache import BlobIndexCache
+from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -122,7 +122,7 @@ def test_hot_cache_does_not_create_a_future():
     cache = BlobIndexCache(MemorySize.of_mebi_bytes(1))
     cache.put('a.blob', (1,), (0,))
     loader = Mock(side_effect=AssertionError('hot cache invoked loader'))
-    with patch('pypaimon.common.blob_index_cache.Future',
+    with patch('pypaimon.execution.python.common.blob_index_cache.Future',
                side_effect=AssertionError('hot cache created future')):
         assert cache.get_or_load('a.blob', loader) == ((1,), (0,))
 
@@ -246,7 +246,7 @@ def test_forked_cache_concurrent_first_access_avoids_parent_lock(fork_context):
             results.append(cache.get_or_load('child.blob', loader))
 
         try:
-            with patch('pypaimon.common.blob_index_cache.Lock', side_effect=new_lock):
+            with patch('pypaimon.execution.python.common.blob_index_cache.Lock', side_effect=new_lock):
                 first = threading.Thread(target=access, name='first', daemon=True)
                 second = threading.Thread(target=access, name='second', daemon=True)
                 first.start()
@@ -287,8 +287,7 @@ def test_forked_cache_concurrent_first_access_avoids_parent_lock(fork_context):
     assert cache.get('child.blob') is None
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('blob_parallelism', [1, 4])
 def test_public_shard_reads_share_index_and_keep_payloads(tmp_path, blob_parallelism):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})

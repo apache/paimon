@@ -97,9 +97,11 @@ under the License.
         <scala213.version>2.13.16</scala213.version>
         <scala.version>${scala212.version}</scala.version>
         <codegen.scala.version>${scala212.version}</codegen.scala.version>
-        <snappy.version>1.1.10.8</snappy.version>
+        <!-- Avro allocates from Snappy's declared length before decompressing the block. -->
+        <snappy.version>1.1.10.12</snappy.version>
         <airlift.version>2.0.3</airlift.version>
-        <lz4.version>1.10.4</lz4.version>
+        <!-- JNI fallback must extract its native library into an exclusively created file. -->
+        <lz4.version>1.14.1</lz4.version>
         <slf4j.version>1.7.32</slf4j.version>
         <log4j.version>2.25.5</log4j.version>
         <junit4.version>4.13.2</junit4.version>
@@ -118,7 +120,7 @@ under the License.
         <protobuf-java.version>3.19.6</protobuf-java.version>
         <roaringbitmap.version>1.2.1</roaringbitmap.version>
         <arrow.version>15.0.0</arrow.version>
-        <paimon.full-text-index.version>0.2.0</paimon.full-text-index.version>
+        <paimon.full-text-index.version>0.3.0</paimon.full-text-index.version>
 
         <!-- Can be set to any value to reproduce a specific build. -->
         <test.randomization.seed/>

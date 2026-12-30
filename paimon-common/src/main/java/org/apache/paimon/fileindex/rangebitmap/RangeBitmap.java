@@ -95,7 +95,7 @@ public class RangeBitmap {
     }
 
     public RoaringBitmap32 eq(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
 
@@ -115,14 +115,14 @@ public class RangeBitmap {
     }
 
     public RoaringBitmap32 neq(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
         return not(eq(key));
     }
 
     public RoaringBitmap32 lte(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
 
@@ -138,7 +138,7 @@ public class RangeBitmap {
     }
 
     public RoaringBitmap32 lt(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
 
@@ -154,7 +154,7 @@ public class RangeBitmap {
     }
 
     public RoaringBitmap32 gte(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
 
@@ -173,7 +173,7 @@ public class RangeBitmap {
     }
 
     public RoaringBitmap32 gt(Object key) {
-        if (cardinality <= 0) {
+        if (key == null || cardinality <= 0) {
             return new RoaringBitmap32();
         }
 
@@ -198,12 +198,19 @@ public class RangeBitmap {
 
         RoaringBitmap32 bitmap = new RoaringBitmap32();
         for (Object key : keys) {
-            bitmap.or(eq(key));
+            if (key != null) {
+                bitmap.or(eq(key));
+            }
         }
         return bitmap;
     }
 
     public RoaringBitmap32 notIn(List<Object> keys) {
+        for (Object key : keys) {
+            if (key == null) {
+                return new RoaringBitmap32();
+            }
+        }
         if (cardinality <= 0) {
             return new RoaringBitmap32();
         }
@@ -224,12 +231,17 @@ public class RangeBitmap {
     }
 
     private RoaringBitmap32 isNull(@Nullable RoaringBitmap32 foundSet) {
-        if (cardinality <= 0) {
-            return rid > 0 ? RoaringBitmap32.bitmapOfRange(0, rid) : new RoaringBitmap32();
+        if (foundSet != null && foundSet.isEmpty()) {
+            return new RoaringBitmap32();
         }
 
-        if (foundSet != null && foundSet.isEmpty()) {
-            return foundSet;
+        if (cardinality <= 0) {
+            RoaringBitmap32 bitmap =
+                    rid > 0 ? RoaringBitmap32.bitmapOfRange(0, rid) : new RoaringBitmap32();
+            if (foundSet != null) {
+                bitmap.and(foundSet);
+            }
+            return bitmap;
         }
 
         RoaringBitmap32 bitmap = isNotNull();
@@ -311,8 +323,15 @@ public class RangeBitmap {
             @Nullable RoaringBitmap32 foundSet,
             BiFunction<Integer, RoaringBitmap32, RoaringBitmap32> function,
             boolean strict) {
+        if (k < 0) {
+            throw new IllegalArgumentException("the k param can not be negative, k=" + k);
+        }
+        if (k == 0 || (foundSet != null && foundSet.isEmpty())) {
+            return new RoaringBitmap32();
+        }
         if (cardinality <= 0) {
-            return rid > 0 ? RoaringBitmap32.bitmapOfRange(0, rid) : new RoaringBitmap32();
+            RoaringBitmap32 nulls = isNull(foundSet);
+            return strict ? nulls.limit(k) : nulls;
         }
 
         RoaringBitmap32 bitmap;

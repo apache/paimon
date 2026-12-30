@@ -32,7 +32,6 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemReadBuilder, SystemTable
 from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
@@ -59,10 +58,12 @@ class _DummySystemTable(SystemTable):
 
 
 def _fake_base():
+    from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
+        _read_builder_type=PythonReadBuilder,
         identifier=Identifier.create("db", "t"),
         file_io=object(),
-        table_path="/tmp/db/t",
+        location=lambda: "/tmp/db/t",
     )
 
 
@@ -77,12 +78,12 @@ class SystemReadPipelineTest(unittest.TestCase):
     def test_new_read_builder_returns_system_read_builder(self):
         self.assertIsInstance(self.table.new_read_builder(), SystemReadBuilder)
 
-    def test_scan_produces_single_in_memory_split(self):
+    def test_scan_produces_single_metadata_task(self):
         rb = self.table.new_read_builder()
         splits = rb.new_scan().plan().splits()
         self.assertEqual(1, len(splits))
         self.assertIsInstance(splits[0], SystemSplit)
-        self.assertEqual(3, splits[0].row_count)
+        self.assertEqual(1, splits[0].row_count)
         self.assertEqual([], splits[0].files)
         self.assertIsNone(splits[0].partition)
         self.assertEqual(-1, splits[0].bucket)
@@ -144,11 +145,11 @@ class SystemReadPipelineTest(unittest.TestCase):
                     rb.with_projection(['c1'])
                     read, splits = self._splits_and_read(rb)
                     if leaf_count == 256:
-                        guard = patch.object(read, '_filter_rows',
-                                             side_effect=AssertionError('Safe filter left Arrow'))
+                        guard = patch('pypaimon.execution.python.read.system.reader._filter_rows',
+                                      side_effect=AssertionError('Safe filter left Arrow'))
                     else:
-                        guard = patch.object(Predicate, 'to_arrow',
-                                             side_effect=AssertionError('Unsafe Arrow conversion'))
+                        guard = patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
+                                      side_effect=AssertionError('Unsafe Arrow conversion'))
                     with guard:
                         self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
 
@@ -184,8 +185,7 @@ class SystemReadPipelineTest(unittest.TestCase):
         pb = rb.new_predicate_builder()
         predicate = pb.and_predicates([pb.greater_than('c2', 1) for _ in range(257)])
         rb.with_filter(predicate).with_projection(['c1']).with_limit(1)
-        rows = self.table._build_arrow_table()
-        splits = [SystemSplit(rows.slice(0, 2)), SystemSplit(rows.slice(2))]
+        splits = rb.new_scan().plan().splits()
         read = rb.new_read()
         self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
         self.assertEqual({'c1': ['b']}, read.to_pandas(splits).to_dict('list'))
@@ -229,7 +229,7 @@ class SystemReadPipelineTest(unittest.TestCase):
         rb = self.table.new_read_builder()
         self.assertIsInstance(rb.new_read(), SystemTableRead)
 
-    def test_arrow_result_adaptation_needs_neither_execution_backend(self):
+    def test_python_system_read_loads_only_its_executor_on_demand(self):
         result = subprocess.run(
             [sys.executable, "-c", textwrap.dedent("""
                 import importlib.abc
@@ -237,14 +237,14 @@ class SystemReadPipelineTest(unittest.TestCase):
                 import sys
                 from types import SimpleNamespace
 
-                class NoExecutionBackend(importlib.abc.MetaPathFinder):
+                class NoNativeBackend(importlib.abc.MetaPathFinder):
                     def find_spec(self, fullname, path=None, target=None):
                         if fullname.startswith((
-                            'pypaimon.execution.python', 'pypaimon.execution.native',
+                            'pypaimon.execution.native', 'pypaimon_rust',
                         )):
                             raise AssertionError('Unexpected execution backend: ' + fullname)
 
-                sys.meta_path.insert(0, NoExecutionBackend())
+                sys.meta_path.insert(0, NoNativeBackend())
                 import pyarrow as pa
                 from pypaimon.common.predicate_builder import PredicateBuilder
                 from pypaimon.schema.data_types import AtomicType, DataField, RowType
@@ -255,21 +255,26 @@ class SystemReadPipelineTest(unittest.TestCase):
                     DataField(0, 'name', AtomicType('STRING', nullable=False)),
                     DataField(1, 'id', AtomicType('BIGINT', nullable=False)),
                 ]
+                from pypaimon.execution.python.file_store_table import PythonReadBuilder
                 table = SimpleNamespace(
+                    base_table=SimpleNamespace(_read_builder_type=PythonReadBuilder),
+                    system_table_name=lambda: "dummy",
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({
                         'name': ['first', 'second', 'third'], 'id': [1, 2, 3],
                     }),
                 )
-                splits = pickle.loads(pickle.dumps(SystemTableScan(table).plan().splits()))
+                splits = pickle.loads(pickle.dumps(SystemTableScan().plan().splits()))
                 predicate = PredicateBuilder(fields).greater_than('id', 1)
                 reader = SystemTableRead(table, [fields[0]], predicate, 1)
+                assert 'pypaimon.execution.python.read.system.reader' not in sys.modules
                 assert reader.to_arrow(splits).to_pylist() == [{'name': 'second'}]
                 assert list(reader.to_iterator(splits)) == [{'name': 'second'}]
                 batches = list(reader.to_record_batch_iterator(splits))
                 assert len(batches) == 1
                 assert batches[0].to_pylist() == [{'name': 'second'}]
                 assert reader.to_arrow([]).num_rows == 0
+                assert 'pypaimon.execution.python.read.system.reader' in sys.modules
                 assert 'pypaimon_rust' not in sys.modules
             """)],
             capture_output=True,

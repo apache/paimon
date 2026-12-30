@@ -40,8 +40,10 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.junit.jupiter.api.TestTemplate;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 
 import static org.apache.paimon.predicate.SortValue.NullOrdering.NULLS_FIRST;
@@ -172,21 +174,16 @@ public class BTreeIndexReaderTest extends AbstractIndexReaderTest {
                                             .join()
                                             .get()
                                             .results()));
-            assertThat(
-                            RoaringNavigableMap64.and(
-                                    allowed,
-                                    local.visitNotEqual(field, literal).join().get().results()))
+            assertThat(local.visitNotEqual(field, literal).join().get().results())
                     .containsExactlyElementsOf(
                             RoaringNavigableMap64.and(
                                     allowed,
                                     full.visitNotEqual(field, literal).join().get().results()));
             assertThat(
-                            RoaringNavigableMap64.and(
-                                    allowed,
-                                    local.visitNotIn(field, Collections.singletonList(literal))
-                                            .join()
-                                            .get()
-                                            .results()))
+                            local.visitNotIn(field, Collections.singletonList(literal))
+                                    .join()
+                                    .get()
+                                    .results())
                     .containsExactlyElementsOf(
                             RoaringNavigableMap64.and(
                                     allowed,
@@ -194,13 +191,151 @@ public class BTreeIndexReaderTest extends AbstractIndexReaderTest {
                                             .join()
                                             .get()
                                             .results()));
-            assertThat(
-                            RoaringNavigableMap64.and(
-                                    allowed, local.visitIsNotNull(field).join().get().results()))
+            assertThat(local.visitIsNotNull(field).join().get().results())
                     .containsExactlyElementsOf(
                             RoaringNavigableMap64.and(
                                     allowed, full.visitIsNotNull(field).join().get().results()));
+            Object[] valuesByRowId = valuesByRowId();
+            for (boolean ascending : new boolean[] {true, false}) {
+                for (boolean nullsFirst : new boolean[] {true, false}) {
+                    TopN topN =
+                            new TopN(
+                                    field,
+                                    ascending ? ASCENDING : DESCENDING,
+                                    nullsFirst ? NULLS_FIRST : NULLS_LAST,
+                                    5);
+                    RoaringNavigableMap64 topNResult = local.visitTopN(topN).join().get().results();
+                    assertThat(topNResult).hasSize(5);
+                    for (long rowId : topNResult) {
+                        assertThat(allowed.contains(rowId)).isTrue();
+                    }
+                    List<Long> expectedTopN =
+                            expectedTopN(
+                                    allowed, valuesByRowId, ascending, nullsFirst, 5, comparator);
+                    assertThat(topNResult).containsExactlyInAnyOrderElementsOf(expectedTopN);
+                }
+            }
         }
+    }
+
+    @TestTemplate
+    public void testDirectReaderNullLiteralsAndTopNFilter() throws Exception {
+        for (int version : new int[] {BTreeFileFooter.VERSION_1, BTreeFileFooter.VERSION_2}) {
+            Options versionOptions = new Options();
+            versionOptions.set(BTreeIndexOptions.BTREE_INDEX_FILE_VERSION, version);
+            BTreeGlobalIndexer indexer =
+                    new BTreeGlobalIndexer(
+                            Collections.singletonList(new DataField(1, "testField", dataType)),
+                            versionOptions);
+            Object v0 = data.get(0).getKey();
+            Object v1 = data.get(dataNum / 2).getKey();
+            Object v2 = data.get(dataNum - 1).getKey();
+            List<Pair<Object, Long>> rows =
+                    Arrays.asList(
+                            Pair.of(v0, 0L),
+                            Pair.of(null, 1L),
+                            Pair.of(v1, 2L),
+                            Pair.of(v2, 3L),
+                            Pair.of(null, 4L));
+            GlobalIndexIOMeta written = writeData(rows, indexer.createWriter(fileWriter));
+            RoaringNavigableMap64 filter = new RoaringNavigableMap64();
+            filter.add(2L);
+            filter.add(4L);
+            GlobalIndexCache cache = new GlobalIndexCache();
+            try (BTreeIndexReader reader =
+                    new BTreeIndexReader(keySerializer, fileReader, written, cache, filter)) {
+                assertThat(reader.visitEqual(null).get().results()).isEmpty();
+                assertThat(reader.visitNotEqual(null).get().results()).isEmpty();
+                assertThat(reader.visitLessThan(null).get().results()).isEmpty();
+                assertThat(reader.visitLessOrEqual(null).get().results()).isEmpty();
+                assertThat(reader.visitGreaterThan(null).get().results()).isEmpty();
+                assertThat(reader.visitGreaterOrEqual(null).get().results()).isEmpty();
+                assertThat(reader.visitStartsWith(null).get().results()).isEmpty();
+                assertThat(reader.visitRange(null, v2, true, true).get().results()).isEmpty();
+                assertThat(reader.visitRange(v0, null, true, true).get().results()).isEmpty();
+                assertThat(reader.visitBetween(null, v2).get().results()).isEmpty();
+                assertThat(reader.visitBetween(v0, null).get().results()).isEmpty();
+                assertThat(reader.visitNotIn(Arrays.asList(v0, null)).get().results()).isEmpty();
+
+                if (comparator.compare(v1, v0) != 0) {
+                    assertThat(reader.visitNotEqual(v0).get().results()).containsExactly(2L);
+                    assertThat(reader.visitNotIn(Collections.singletonList(v0)).get().results())
+                            .containsExactly(2L);
+                }
+                assertThat(reader.visitNotEqual(v1).get().results()).isEmpty();
+                assertThat(reader.visitNotIn(Collections.singletonList(v1)).get().results())
+                        .isEmpty();
+
+                FieldRef field = new FieldRef(1, "testField", dataType);
+                TopN nullsFirst = new TopN(field, ASCENDING, NULLS_FIRST, 2);
+                assertThat(reader.visitTopN(nullsFirst).get().results())
+                        .containsExactlyInAnyOrder(4L, 2L);
+                TopN nullsLast = new TopN(field, DESCENDING, NULLS_LAST, 1);
+                assertThat(reader.visitTopN(nullsLast).get().results()).containsExactly(2L);
+
+                // EntryIterator must remain unfiltered.
+                List<Long> allIterated = new ArrayList<>();
+                BTreeIndexReader.EntryIterator iter = reader.entryIterator();
+                while (iter.hasNext()) {
+                    for (long rowId : iter.next().rowIds()) {
+                        allIterated.add(rowId);
+                    }
+                }
+                assertThat(allIterated).containsExactlyInAnyOrder(0L, 2L, 3L);
+            }
+        }
+    }
+
+    @TestTemplate
+    public void testVersion1TopNRespectsRowIdFilter() {
+        MemorySliceOutput output = new MemorySliceOutput(32);
+        output.writeVarLenInt(4);
+        output.writeVarLenLong(10);
+        output.writeVarLenLong(20);
+        output.writeVarLenLong(30);
+        output.writeVarLenLong(40);
+        RoaringNavigableMap64 filter = new RoaringNavigableMap64();
+        filter.add(20L);
+        filter.add(40L);
+        assertThat(BTreeIndexReader.deserializeVersion1RowIds(output.toSlice(), 1, filter))
+                .containsExactly(20L);
+        assertThat(BTreeIndexReader.deserializeVersion1RowIds(output.toSlice(), 5, filter))
+                .containsExactly(20L, 40L);
+    }
+
+    private static List<Long> expectedTopN(
+            RoaringNavigableMap64 allowed,
+            Object[] valuesByRowId,
+            boolean ascending,
+            boolean nullsFirst,
+            int limit,
+            Comparator<Object> keyComparator) {
+        List<Long> candidates = new ArrayList<>();
+        for (long rowId : allowed) {
+            if (rowId >= 0 && rowId < valuesByRowId.length) {
+                candidates.add(rowId);
+            }
+        }
+        candidates.sort(
+                (a, b) -> {
+                    Object va = valuesByRowId[a.intValue()];
+                    Object vb = valuesByRowId[b.intValue()];
+                    if (va == null && vb == null) {
+                        return Long.compare(a, b);
+                    }
+                    if (va == null) {
+                        return nullsFirst ? -1 : 1;
+                    }
+                    if (vb == null) {
+                        return nullsFirst ? 1 : -1;
+                    }
+                    int cmp = keyComparator.compare(va, vb);
+                    if (cmp == 0) {
+                        return Long.compare(a, b);
+                    }
+                    return ascending ? cmp : -cmp;
+                });
+        return candidates.subList(0, Math.min(limit, candidates.size()));
     }
 
     @TestTemplate

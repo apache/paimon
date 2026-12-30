@@ -111,24 +111,25 @@ Key points about streaming reads:
 
 ### Parallel Consumption
 
-For high-throughput streaming, you can run multiple consumers in parallel, each reading a disjoint subset of buckets.
-This is similar to Kafka consumer groups.
-
-**Using `with_buckets()` for explicit bucket assignment**:
+For a table with six fixed buckets, assign a disjoint set of buckets to each worker.
+Create a separate builder and scan for each worker. Calling `with_buckets()` twice on
+the same builder replaces the first filter with the second.
 
 ```python
-# Consumer 0 reads buckets 0, 1, 2
-stream_builder.with_buckets([0, 1, 2])
+# Worker 0
+builder0 = table.new_stream_read_builder().with_buckets([0, 1, 2])
+scan0 = builder0.new_streaming_scan()
 
-# Consumer 1 reads buckets 3, 4, 5
-stream_builder.with_buckets([3, 4, 5])
+# Worker 1
+builder1 = table.new_stream_read_builder().with_buckets([3, 4, 5])
+scan1 = builder1.new_streaming_scan()
 ```
 
-**Using `with_bucket_filter()` for custom filtering**:
+Alternatively, use `with_bucket_filter()` to assign even and odd buckets:
 
 ```python
-# Read only even buckets
-stream_builder.with_bucket_filter(lambda b: b % 2 == 0)
+even = table.new_stream_read_builder().with_bucket_filter(lambda b: b % 2 == 0)
+odd = table.new_stream_read_builder().with_bucket_filter(lambda b: b % 2 == 1)
 ```
 
 ### Row Kind Support

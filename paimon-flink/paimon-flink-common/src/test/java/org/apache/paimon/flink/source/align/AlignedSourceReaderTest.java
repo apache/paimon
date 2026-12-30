@@ -225,7 +225,7 @@ public class AlignedSourceReaderTest extends FileStoreSourceReaderTest {
                 IOManager.create(tempDir.toString()),
                 null,
                 null,
-                null,
+                READ_TYPE,
                 false);
     }
 

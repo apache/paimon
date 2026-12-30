@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import sys
@@ -33,6 +33,7 @@ from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -79,7 +80,7 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_target_file_row_num_fails_fast(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema, partition_keys=['dt'],
@@ -112,18 +113,51 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
+    def test_avro_ao_reader_nullable_array_elements(self):
+        tags = [['a', None], None, [], [None], ['b', 'c']]
+        batch = pa.table({'tags': pa.array(tags, type=pa.list_(pa.string()))})
+        schema = Schema.from_pyarrow_schema(batch.schema, options={'file.format': 'avro'})
+        name = 'default.test_avro_nullable_array_elements'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+
+        write_builder = table.new_batch_write_builder()
+        writer = write_builder.new_write()
+        committer = write_builder.new_commit()
+        try:
+            writer.write_arrow(batch)
+            committer.commit(writer.prepare_commit())
+        except Exception:
+            writer.abort()
+            raise
+        finally:
+            committer.close()
+            writer.close()
+
+        actual = self._read_test_table(table.new_read_builder())
+        self.assertCountEqual(actual.column('tags').to_pylist(), tags)
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_avro_reader_with_resolving_file_io(self):
+        from pypaimon.execution.python.file_store_table import FileStoreTable
+
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
+        name = 'default.resolved_avro'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+
+        resolved = FileStoreTable.from_path(table.table_path, {'resolving-file-io.enabled': 'true'})
+        read_builder = resolved.new_read_builder()
+        self.assertEqual(self._read_test_table(read_builder).sort_by('user_id'), self.expected)
+
     @parameterized.expand(['row', 'avro', 'parquet', 'orc', 'vortex', 'mosaic'])
-    @pytest.mark.python_plan
-    @pytest.mark.python_read
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_zero_column_projection(self, file_format):
         if file_format in ('vortex', 'mosaic'):
             pytest.importorskip(file_format)
         schema = Schema.from_pyarrow_schema(self.pa_schema, options={
             'bucket': '-1', 'file.format': file_format,
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         })
         identifier = 'default.zero_columns_' + file_format
         self.catalog.create_table(identifier, schema, False)
@@ -422,8 +456,9 @@ class AoReaderTest(unittest.TestCase):
 
     def test_commit_retry_filter(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
-        self.catalog.create_table('default.test_commit_retry_filter', schema, False)
-        table = self.catalog.get_table('default.test_commit_retry_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        catalog.create_table('default.test_commit_retry_filter', schema, False)
+        table = catalog.get_table('default.test_commit_retry_filter')
         write_builder = table.new_batch_write_builder()
 
         table_write = write_builder.new_write()
@@ -688,7 +723,8 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(expected, actual)
 
     def test_incremental_read_multi_snapshots(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
+        # Snapshot numbers in this test count appends, excluding automatic compactions.
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'write-only': 'true'})
         self.catalog.create_table('default.test_incremental_100', schema, False)
         table = self.catalog.get_table('default.test_incremental_100')
 
@@ -839,9 +875,9 @@ class AoReaderTest(unittest.TestCase):
 
             print(f"✓ Iteration {test_iteration + 1}/{iter_num} completed successfully")
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_is_in_with_partitions(self):
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from io import BytesIO
         import fastavro
 
@@ -919,7 +955,7 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(entry_counts['constructed'], in_size * 2)
 
     def test_partition_filter_test_handles_isnull(self):
-        # The early filter keeps/drops an entry via Predicate.test on its exact
+        # The early filter keeps/drops an entry by evaluating its exact
         # partition value: isNull keeps null, drops non-null; equal is the reverse.
         from pypaimon.table.row.generic_row import GenericRow
         from pypaimon.table.row.row_kind import RowKind
@@ -934,15 +970,15 @@ class AoReaderTest(unittest.TestCase):
         row_x = GenericRow([2, 'x'], fields, RowKind.INSERT)
 
         pb = table.new_read_builder().new_predicate_builder()
-        self.assertTrue(pb.is_null('pt').test(row_null))
-        self.assertFalse(pb.is_null('pt').test(row_x))
-        self.assertFalse(pb.equal('pt', 'x').test(row_null))
-        self.assertTrue(pb.equal('pt', 'x').test(row_x))
+        self.assertTrue(evaluate(pb.is_null('pt'), row_null))
+        self.assertFalse(evaluate(pb.is_null('pt'), row_x))
+        self.assertFalse(evaluate(pb.equal('pt', 'x'), row_null))
+        self.assertTrue(evaluate(pb.equal('pt', 'x'), row_x))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_early_partition_filter_isnull_scan(self):
         # Black-box: drive the early manifest partition filter through an actual
-        # scan (not just Predicate.test), over a null + non-null partition mix.
+        # scan (including predicate evaluation), over a null + non-null partition mix.
         # isNull must keep only the null partition, and the non-matching entries
         # must be skipped before their _FILE block is deserialized.
         from pypaimon.manifest.schema.data_file_meta import DataFileMeta

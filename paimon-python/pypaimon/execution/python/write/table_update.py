@@ -30,30 +30,32 @@ from pypaimon.common.options.core_options import (
 )
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
-from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.update_validation import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
+from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.execution.python.read.auth_support import _authorize_update
 
 logger = logging.getLogger(__name__)
 
@@ -145,10 +147,10 @@ class PythonTableUpdate:
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
     def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
         context = self._context
         _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
+        return PythonTableUpdateByRowId(
             context.table, context.commit_user, commit_identifier,
             _precomputed_files_info=_precomputed_files_info)
 
@@ -291,13 +293,7 @@ class PythonTableUpdate:
         if array.type != data_type:
             PythonTableUpdate._validate_assignment_struct_fields(
                 array.type, data_type)
-            if isinstance(array, pa.ChunkedArray):
-                array = pa.chunked_array(
-                    [chunk.cast(data_type) for chunk in array.chunks],
-                    type=data_type,
-                )
-            else:
-                array = array.cast(data_type)
+            array = cast_arrow(array, data_type)
         return array
 
     @staticmethod
@@ -387,7 +383,7 @@ class PythonTableUpdate:
         return [
             entry for entry in IndexManifestFile(context.table).read(
                 snapshot.index_manifest)
-            if partition_filter.test(entry.partition)
+            if evaluate(partition_filter, entry.partition)
         ]
 
     def _partition_only_delete_filter(
@@ -491,7 +487,7 @@ class PythonTableUpdate:
 
     def _delete_rows_with_python(self, row_ids):
         context = self._context
-        return TableDeleteByRowId._from_python(context.table).delete(row_ids)
+        return PythonTableDeleteByRowId(context.table).delete(row_ids)
 
 
 class _ShardBatchIterator:
@@ -536,7 +532,7 @@ class ShardTableUpdator:
             *,
             splits: Optional[List[DataSplit]] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         self.table: FileStoreTable = table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,
@@ -625,8 +621,7 @@ class ShardTableUpdator:
                     raise
 
         iterator = _ShardBatchIterator(batches(), source)
-        reader = pa.ipc.RecordBatchReader.from_batches(output_schema, iterator)
-        self._reader = _ClosableArrowBatchReader(reader, iterator)
+        self._reader = _ClosableArrowBatchReader.from_batches(output_schema, iterator)
         return self._reader
 
     def prepare_commit(self) -> List[CommitMessage]:
@@ -680,8 +675,8 @@ class ShardTableUpdator:
 
     def _init_writer(self):
         if self.writer is None:
-            from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-            self.writer = TableUpdateByRowId._from_python(
+            from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+            self.writer = PythonTableUpdateByRowId(
                 self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER,
                 _precomputed_files_info=self._files_info)
 

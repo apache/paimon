@@ -259,20 +259,12 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         )
 
     def test_first_row_with_sequence_field_rejected(self):
-        """sequence.field on the first-row merge engine is an invalid
-        configuration that Java rejects at schema validation
-        (SchemaValidation.validateSequenceField). pypaimon has no
-        schema-creation validation, so the read-builder guard must reject
-        it rather than silently apply a sequence ordering first-row never
-        honors on write.
-        """
-        table = self._create_pk_table(
-            'seq_fr', merge_engine='first-row',
-            extra_options={'sequence.field': 'ts'})
+        """Read and write guards also apply to options set after CREATE."""
+        table = self._create_pk_table('seq_fr', merge_engine='first-row').copy({'sequence.field': 'ts'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('FIRST_ROW', str(ctx.exception))
 
     def test_aggregation_last_value_respects_sequence_field(self):
@@ -301,24 +293,22 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         invalid (Java SchemaValidation). The guard must reject it with a
         clear message before any read execution.
         """
-        table = self._create_pk_table(
-            'seq_missing', extra_options={'sequence.field': 'nope'})
+        table = self._create_pk_table('seq_missing').copy({'sequence.field': 'nope'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('nope', str(ctx.exception))
 
     def test_duplicate_sequence_field_rejected(self):
         """A sequence.field listing the same column twice is invalid
         (Java SchemaValidation rejects repeated sequence fields).
         """
-        table = self._create_pk_table(
-            'seq_dup', extra_options={'sequence.field': 'ts,ts'})
+        table = self._create_pk_table('seq_dup').copy({'sequence.field': 'ts,ts'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('ts', str(ctx.exception))
 
     def test_empty_segment_sequence_field_rejected(self):
@@ -328,12 +318,11 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         empty segments -- and must be rejected by validation rather than
         silently accepted as ``['ts', 'ts2']``.
         """
-        table = self._create_pk_table(
-            'seq_empty_seg', extra_options={'sequence.field': 'ts,,ts2'})
+        table = self._create_pk_table('seq_empty_seg').copy({'sequence.field': 'ts,,ts2'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         # The empty field name is the one that can't be found in the schema.
         self.assertIn('can not be found', str(ctx.exception))
 
@@ -342,13 +331,11 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         does not include all partition fields), matching Java
         SchemaValidation.
         """
-        table = self._create_pk_table(
-            'seq_xpart', extra_options={'sequence.field': 'ts'},
-            partition_keys=['ts2'])
+        table = self._create_pk_table('seq_xpart', partition_keys=['ts2']).copy({'sequence.field': 'ts'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('cross partition', str(ctx.exception).lower())
 
     def test_aggregate_function_on_sequence_field_rejected(self):
@@ -358,17 +345,15 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         must reject it rather than silently override the user's
         aggregator with last_value.
         """
-        table = self._create_pk_table(
-            'seq_agg_on_seq', merge_engine='aggregation',
-            extra_options={'sequence.field': 'ts',
-                           'fields.ts.aggregate-function': 'sum'})
+        table = self._create_pk_table('seq_agg_on_seq', merge_engine='aggregation').copy({
+            'sequence.field': 'ts', 'fields.ts.aggregate-function': 'sum'})
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('fields.ts.aggregate-function', str(ctx.exception))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_sequence_group_still_rejected(self):
         """Top-level sequence.field is supported, but per-field
         sequence-group is not -- it must still be rejected. The shared
@@ -411,7 +396,28 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}],
         )
 
-    @pytest.mark.python_read
+    @pytest.mark.execution_defaults
+    def test_array_sequence_field_across_files(self):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if not native_runtime_available():
+            self.skipTest("Requires the native comparator")
+        schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('seq', pa.list_(pa.int64()))])
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': 'true'})
+        catalog.create_table('default.array_seq', Schema.from_pyarrow_schema(
+            schema, primary_keys=['id'], options={'bucket': '1', 'sequence.field': 'seq'}), False)
+        table = catalog.get_table('default.array_seq')
+        for seq in ([1, 10], [1, 5]):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({'id': [1], 'seq': [seq]}, schema=schema))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        self.assertEqual(self._read(table), [{'id': 1, 'seq': [1, 10]}])
+
+    @pytest.mark.usefixtures("python_catalog")
     def test_complex_type_sequence_field_rejected(self):
         """A complex (non-atomic) sequence field is valid in Java (handled
         via RecordComparator) but unimplemented in pypaimon's atomic-only

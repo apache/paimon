@@ -38,7 +38,6 @@ class IndexFileHandler:
         table
     ):
         self._table = table
-        self._snapshot_manager = table.snapshot_manager()
 
     def scan(
         self,
@@ -46,20 +45,12 @@ class IndexFileHandler:
         entry_filter: Optional[Callable[['IndexManifestEntry'], bool]] = None
     ) -> List['IndexManifestEntry']:
         if snapshot is None:
-            snapshot = self._snapshot_manager.get_latest_snapshot()
+            snapshot = self._table.latest_snapshot()
 
         if snapshot is None:
             return []
 
-        index_manifest = snapshot.index_manifest
-        if not index_manifest:
-            return []
-
-        # Use IndexManifestFile to read Avro format
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
-
-        manifest_file = IndexManifestFile(self._table)
-        entries = manifest_file.read(index_manifest)
+        entries = self._table.index_manifest_file_reader().read_snapshot(snapshot)
 
         if entry_filter is not None:
             entries = [e for e in entries if entry_filter(e)]

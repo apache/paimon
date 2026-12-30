@@ -25,10 +25,10 @@ if sys.version_info[:2] < (3, 8):
         pass
 
 if sys.version_info[:2] < (3, 7):
-    # Module-level __getattr__ is unavailable before Python 3.7.
     from pypaimon.catalog.catalog_factory import CatalogFactory
     from pypaimon.filesystem.pvfs import PaimonVirtualFileSystem
     from pypaimon.schema.schema import Schema
+    from pypaimon.table.table import Table
     from pypaimon.tag.tag import Tag
     from pypaimon.tag.tag_manager import TagManager
 
@@ -36,6 +36,7 @@ __all__ = [
     "PaimonVirtualFileSystem",
     "CatalogFactory",
     "Schema",
+    "Table",
     "Tag",
     "TagManager",
     "SQLContext",
@@ -47,6 +48,7 @@ _LAZY_EXPORTS = {
         "pypaimon.filesystem.pvfs", "PaimonVirtualFileSystem",
     ),
     "Schema": ("pypaimon.schema.schema", "Schema"),
+    "Table": ("pypaimon.table.table", "Table"),
     "Tag": ("pypaimon.tag.tag", "Tag"),
     "TagManager": ("pypaimon.tag.tag_manager", "TagManager"),
     "SQLContext": ("pypaimon_rust.datafusion", "SQLContext"),

@@ -56,7 +56,7 @@ public class BlobView implements Blob, Serializable {
 
     /** Resolves this blob view in place by setting the reader and descriptor. */
     public void resolve(UriReader reader, BlobDescriptor desc) {
-        this.resolvedBlob = new BlobRef(reader, desc);
+        this.resolvedBlob = new BlobRef(reader, desc, viewStruct);
     }
 
     @Override

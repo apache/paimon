@@ -61,6 +61,29 @@ class BucketedTableQueryTest extends PaimonSparkTestBase with AdaptiveSparkPlanH
     }
   }
 
+  test("wide decimal primary keys do not advertise string ordering") {
+    assume(gteqSpark3_4)
+    withTable("k", "v") {
+      val options = "TBLPROPERTIES ('primary-key'='id,a','bucket'='2','bucket-key'='id')"
+      sql(s"CREATE TABLE k (id INT, a STRING COMMENT '__DECIMAL_FIELD;40,2') $options")
+      sql(s"CREATE TABLE v (id INT, a STRING) $options")
+      sql("INSERT INTO k SELECT /*+ COALESCE(1) */ * FROM VALUES (1,'2'),(1,'10') AS t(id,a)")
+      sql("INSERT INTO v SELECT /*+ COALESCE(1) */ * FROM VALUES (1,'2.00'),(1,'10.00') AS t(id,a)")
+      withSparkSQLConf(
+        "spark.sql.sources.v2.bucketing.enabled" -> "true",
+        "spark.paimon.scan.preserve-data-grouping" -> "true",
+        "spark.sql.requireAllClusterKeysForCoPartition" -> "false",
+        "spark.sql.adaptive.enabled" -> "false",
+        "spark.sql.autoBroadcastJoinThreshold" -> "-1"
+      ) {
+        checkAnswer(sql("SELECT * FROM k JOIN v USING(id,a)"), Seq(Row(1, "2.00"), Row(1, "10.00")))
+        checkAnswer(
+          sql("SELECT a,row_number() OVER (PARTITION BY id ORDER BY a) FROM k"),
+          Seq(Row("10.00", 1), Row("2.00", 2)))
+      }
+    }
+  }
+
   test("Query on a rescaled bucket table") {
     assume(gteqSpark3_3)
 

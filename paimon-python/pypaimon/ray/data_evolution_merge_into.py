@@ -20,17 +20,16 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
-    _resolve_source_projection,
-    build_matched_delete_ds,
-    build_matched_update_ds,
+    build_matched_ds,
     build_not_matched_insert_ds,
     build_self_merge_delete_ds,
     _SelfMergeUpdatePlan,
@@ -40,17 +39,9 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_transform import (
-    LiteralValue,
-    OnSpec,
-    SetSpec,
-    SourceColumnRef,
-    TargetColumnRef,
-    WhenMatched,
-    WhenNotMatched,
-    _NormalizedClause,
-)
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.write.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
+from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
+from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,
@@ -67,10 +58,7 @@ class _PrepareCtx:
     """Bag of values _prepare hands to _build_datasets."""
     target_on_cols: List[str]
     source_on_cols: List[str]
-    settable_field_names: List[str]
-    full_target_field_names: List[str]
-    update_pa_schema: pa.Schema
-    full_pa_schema: pa.Schema
+    plan: Any
     catalog_options: Dict[str, str]
     is_self_merge: bool = False
     self_merge_scan_predicate: Optional[Predicate] = None
@@ -101,7 +89,7 @@ def merge_into(
     materialize_matched_before_routing = (
         _has_upstream_join_or_shuffle(source_ds)
     )
-    base_snapshot = table.snapshot_manager().get_latest_snapshot()
+    base_snapshot = table.latest_snapshot()
     target_empty = _is_target_empty(base_snapshot)
     estimated_size_bytes = None
     if num_partitions is None:
@@ -129,7 +117,7 @@ def merge_into(
         data_context=data_context,
     )
 
-    update_ds, delete_ds, insert_ds, update_cols_union = _build_datasets(
+    update_ds, delete_ds, insert_ds = _build_datasets(
         table, target, source_ds, matched_specs, not_matched_specs,
         ctx, base_snapshot, source_num_partitions, ray_remote_args,
         requested_num_partitions=requested_num_partitions,
@@ -152,7 +140,7 @@ def merge_into(
             )
 
     return _execute_and_commit(
-        table, update_ds, delete_ds, insert_ds, update_cols_union,
+        table, update_ds, delete_ds, insert_ds, ctx.plan.updates,
         base_snapshot, source_num_partitions,
         ray_remote_args, concurrency,
         update_num_partitions=update_num_partitions,
@@ -165,26 +153,13 @@ def _prepare(
     target, source, catalog_options, when_matched, when_not_matched, on,
     read_columns=None,
 ):
-    if not when_matched and not when_not_matched:
-        raise ValueError(
-            "At least one of when_matched or when_not_matched must be non-empty."
-        )
-    for label, clauses in [("when_matched", when_matched),
-                           ("when_not_matched", when_not_matched)]:
-        for i, clause in enumerate(clauses[:-1]):
-            if clause.condition is None:
-                raise ValueError(
-                    f"Only the last {label} clause may omit its condition. "
-                    f"Clause at index {i} has no condition, making subsequent "
-                    f"clauses unreachable."
-                )
     target_on_cols, source_on_cols = _normalize_on(on)
 
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
-    _authorize_update(table)
+    check_update_access(table)
     if not table.options.data_evolution_enabled():
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
@@ -202,72 +177,10 @@ def _prepare(
         )
 
     full_target_field_names = list(table.field_names)
-    settable_field_names = list(full_target_field_names)
-    on_map = dict(zip(target_on_cols, source_on_cols))
-    is_self_merge = _is_self_merge(
-        target, source, target_on_cols, source_on_cols
+    is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
+    matched_specs, not_matched_specs = _prepare_clauses(
+        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
     )
-    matched_specs = []
-    for c in when_matched:
-        spec = {}
-        if not c.delete:
-            spec = _normalize_set_spec(
-                c.update,
-                settable_field_names,
-                on_map,
-                allow_callables=True,
-            )
-        matched_specs.append(
-            _NormalizedClause(
-                spec=spec,
-                condition=c.condition,
-                delete=c.delete,
-            )
-        )
-    if matched_specs and table.partition_keys:
-        partition_set = set(table.partition_keys)
-        for clause in matched_specs:
-            modified_partition_cols = partition_set & set(clause.spec.keys())
-            if modified_partition_cols:
-                raise ValueError(
-                    f"merge_into does not support updating partition columns "
-                    f"{sorted(modified_partition_cols)}; cross-partition row "
-                    f"movement is not implemented."
-                )
-    has_condition = any(
-        c.condition is not None
-        for c in list(when_matched) + list(when_not_matched)
-    )
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_target_columns
-        for c in when_not_matched:
-            if c.condition is not None:
-                t_refs = extract_target_columns(c.condition)
-                if t_refs:
-                    raise ValueError(
-                        f"WhenNotMatched condition must not reference "
-                        f"target columns (t.*), but found: {sorted(t_refs)}"
-                    )
-    not_matched_specs = []
-    for c in when_not_matched:
-        spec = _normalize_set_spec(
-            c.insert, settable_field_names, on_map,
-            allow_target_refs=False,
-            allow_callables=True,
-        )
-        for tk, sk in on_map.items():
-            if tk in settable_field_names and tk not in spec:
-                spec[tk] = SourceColumnRef(sk)
-        not_matched_specs.append(
-            _NormalizedClause(spec=spec, condition=c.condition)
-        )
-
-    if is_self_merge and not_matched_specs:
-        raise ValueError(
-            "Self-merge (source == target with ON _ROW_ID) does not "
-            "support WHEN NOT MATCHED clauses."
-        )
-
     read_columns = tuple(dict.fromkeys(read_columns or ()))
     has_callable = any(
         callable(value) and not isinstance(value, type)
@@ -283,87 +196,42 @@ def _prepare(
                     f"Read column {col!r} is not in target '{target}'."
                 )
 
-    if is_self_merge:
-        source_ds = None
-        source_col_names = set(full_target_field_names) | set(source_on_cols)
-    else:
-        source_snapshot_id = None
-        source_read_projection = None
+    # Ray may execute the source pipeline to discover its schema.
+    source_ds = source_table = source_names = None
+    if not is_self_merge:
         if isinstance(source, str):
             source_table = catalog.get_table(source)
-            _authorize_update(source_table)
-            source_read_projection = _resolve_source_projection(
-                matched_specs + not_matched_specs,
-                source_on_cols,
-                source_table.field_names,
-            )
-            source_snapshot = source_table.snapshot_manager().get_latest_snapshot()
-            if source_snapshot is not None:
-                source_snapshot_id = source_snapshot.id
-        source_ds = _normalize_source(
-            source, catalog_options, source_snapshot_id=source_snapshot_id,
-            projection=source_read_projection,
-        )
-        _validate_source_on_cols(source_ds, source_on_cols)
-        source_col_names = set(_source_schema_or_raise(source_ds).names)
-    _validate_source_has_target_cols(
-        source_col_names, matched_specs + not_matched_specs,
-    )
-
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_columns
-        target_names = set(full_target_field_names)
-        if is_self_merge:
-            target_names |= set(target_on_cols)
-        for c in list(when_matched) + list(when_not_matched):
-            if c.condition is not None:
-                for ref in extract_columns(c.condition):
-                    prefix, col = ref.split(".", 1)
-                    if prefix == "s" and col not in source_col_names:
-                        raise ValueError(
-                            f"condition references unknown source "
-                            f"column '{col}'"
-                        )
-                    if prefix == "t" and col not in target_names:
-                        raise ValueError(
-                            f"condition references unknown target "
-                            f"column '{col}'"
-                        )
+            check_update_access(source_table)
+            source_names = list(source_table.field_names)
+        else:
+            source_ds = _normalize_source(source, catalog_options)
+            source_names = list(_source_schema_or_raise(source_ds).names)
+    _validate_source_columns(table, source_names, source_on_cols, matched_specs, not_matched_specs)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
-    full_pa_schema = PyarrowFieldParser.from_paimon_schema(
-        table.table_schema.fields
+    full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    transforms = table._write.merge_transforms()
+    plan = transforms.plan_merge(
+        full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
+        matched_specs, not_matched_specs, read_columns,
     )
-    update_pa_schema = pa.schema(
-        [full_pa_schema.field(c) for c in settable_field_names]
-    )
-    self_merge_scan_predicate = None
-    if (is_self_merge and matched_specs
-            and all(c.condition is not None for c in matched_specs)):
-        from pypaimon.common.predicate_builder import PredicateBuilder
-        from pypaimon.write.merge_condition import (
-            try_parse_self_merge_predicate,
+    if source_table is not None:
+        snapshot = source_table.latest_snapshot()
+        source_ds = _normalize_source(
+            source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
+            projection=plan.source_projection,
         )
-        predicates = [
-            try_parse_self_merge_predicate(
-                c.condition, table.table_schema.fields,
-            )
-            for c in matched_specs
-        ]
-        if all(predicate is not None for predicate in predicates):
-            self_merge_scan_predicate = PredicateBuilder.or_predicates(
-                predicates
-            )
+
     ctx = _PrepareCtx(
         target_on_cols=target_on_cols,
         source_on_cols=source_on_cols,
-        settable_field_names=settable_field_names,
-        full_target_field_names=full_target_field_names,
-        update_pa_schema=update_pa_schema,
-        full_pa_schema=full_pa_schema,
+        plan=plan,
         catalog_options=catalog_options,
         is_self_merge=is_self_merge,
-        self_merge_scan_predicate=self_merge_scan_predicate,
+        self_merge_scan_predicate=(
+            transforms.scan_predicate(plan, table.fields)
+            if is_self_merge and table.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
+        ),
         read_columns=read_columns,
     )
     return table, source_ds, matched_specs, not_matched_specs, ctx
@@ -392,102 +260,56 @@ def _build_datasets(
     update_ds = None
     delete_ds = None
     insert_ds = None
-    update_cols_union: List[str] = []
+    plan = ctx.plan
     target_empty = _is_target_empty(base_snapshot)
-    native_enabled = table.options.native_write_enabled()
+    transforms = table._write.merge_transforms()
+    updates = None if target_empty else plan.updates
+    deletes = None if target_empty else plan.deletes
 
     if ctx.is_self_merge:
-        if matched_specs and not target_empty:
-            update_cols_union = _union_update_cols(matched_specs)
-            if update_cols_union:
-                update_ds = build_self_merge_update_plan(
-                    table=table,
-                    clauses=matched_specs,
-                    target_field_names=ctx.full_target_field_names,
-                    target_pa_schema=ctx.update_pa_schema,
-                    update_cols=update_cols_union,
-                    resolve_target_projection=_resolve_target_projection,
-                    snapshot_id=base_snapshot_id,
-                    scan_predicate=ctx.self_merge_scan_predicate,
-                    read_columns=ctx.read_columns,
-                    native_enabled=native_enabled,
-                )
-            if any(c.delete for c in matched_specs):
-                delete_ds = build_self_merge_delete_ds(
-                    target_identifier=target,
-                    clauses=matched_specs,
-                    target_field_names=ctx.full_target_field_names,
-                    catalog_options=ctx.catalog_options,
-                    resolve_target_projection=_resolve_target_projection,
-                    snapshot_id=base_snapshot_id,
-                    scan_predicate=ctx.self_merge_scan_predicate,
-                    ray_remote_args=ray_remote_args,
-                    native_enabled=native_enabled,
-                )
-        return update_ds, delete_ds, insert_ds, update_cols_union
-
-    # Mirror Spark: matched/not-matched run as two independent joins
-    # (inner / left_anti). One unified left_outer join would force
-    # joined.materialize() to feed both branches, which can OOM on large merges.
-    if matched_specs and not target_empty:
-        update_cols_union = _union_update_cols(matched_specs)
-        if update_cols_union:
-            update_ds = build_matched_update_ds(
-                target_identifier=target,
-                source_ds=source_ds,
-                target_on=ctx.target_on_cols,
-                source_on=ctx.source_on_cols,
-                clauses=matched_specs,
-                target_field_names=ctx.settable_field_names,
-                target_pa_schema=ctx.update_pa_schema,
-                update_cols=update_cols_union,
-                catalog_options=ctx.catalog_options,
-                num_partitions=requested_num_partitions,
-                estimated_size_bytes=estimated_size_bytes,
-                resolve_target_projection=_resolve_target_projection,
-                snapshot_id=base_snapshot_id,
-                ray_remote_args=ray_remote_args,
-                native_enabled=native_enabled,
+        if updates is not None:
+            update_ds = build_self_merge_update_plan(
+                table=table, clauses=matched_specs, projection=updates,
+                snapshot_id=base_snapshot_id, scan_predicate=ctx.self_merge_scan_predicate,
+                read_columns=ctx.read_columns,
             )
-        if any(c.delete for c in matched_specs):
-            delete_ds = build_matched_delete_ds(
-                target_identifier=target,
-                source_ds=source_ds,
-                target_on=ctx.target_on_cols,
-                source_on=ctx.source_on_cols,
-                clauses=matched_specs,
-                target_field_names=ctx.settable_field_names,
-                catalog_options=ctx.catalog_options,
-                num_partitions=requested_num_partitions,
-                estimated_size_bytes=estimated_size_bytes,
-                resolve_target_projection=_resolve_target_projection,
-                snapshot_id=base_snapshot_id,
-                ray_remote_args=ray_remote_args,
-                native_enabled=native_enabled,
+        if deletes is not None:
+            delete_ds = build_self_merge_delete_ds(
+                target_identifier=target, clauses=matched_specs, projection=deletes,
+                catalog_options=ctx.catalog_options, snapshot_id=base_snapshot_id,
+                scan_predicate=ctx.self_merge_scan_predicate,
+                ray_remote_args=ray_remote_args, transforms=transforms,
             )
+        return update_ds, delete_ds, insert_ds
 
-    if not_matched_specs:
-        insert_ds = build_not_matched_insert_ds(
-            target_identifier=target,
-            source_ds=source_ds,
-            target_on=ctx.target_on_cols,
-            source_on=ctx.source_on_cols,
-            clauses=not_matched_specs,
-            target_field_names=ctx.full_target_field_names,
-            target_pa_schema=ctx.full_pa_schema,
-            catalog_options=ctx.catalog_options,
-            num_partitions=source_num_partitions,
-            snapshot_id=base_snapshot_id,
-            target_empty=target_empty,
-            ray_remote_args=ray_remote_args,
-            native_enabled=native_enabled,
+    # Each action can read a different projection. Keep the ordered WHEN
+    # clauses on both matched paths so the first match consumes the row.
+    def matched_ds(projection, transform):
+        return build_matched_ds(
+            target_identifier=target, source_ds=source_ds,
+            target_on=ctx.target_on_cols, source_on=ctx.source_on_cols,
+            projection=projection, transform=transform, catalog_options=ctx.catalog_options,
+            num_partitions=requested_num_partitions, estimated_size_bytes=estimated_size_bytes,
+            snapshot_id=base_snapshot_id, ray_remote_args=ray_remote_args,
         )
 
-    return update_ds, delete_ds, insert_ds, update_cols_union
+    on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
+    if updates is not None:
+        update_ds = matched_ds(updates, transforms.for_updates(matched_specs, on_pairs, updates.output_schema))
+    if deletes is not None:
+        delete_ds = matched_ds(deletes, transforms.for_deletes(matched_specs, on_pairs, deletes.output_schema))
+    if plan.inserts is not None:
+        insert_ds = build_not_matched_insert_ds(
+            target_identifier=target, source_ds=source_ds, source_on=ctx.source_on_cols,
+            clauses=not_matched_specs, projection=plan.inserts, catalog_options=ctx.catalog_options,
+            num_partitions=source_num_partitions, snapshot_id=base_snapshot_id,
+            target_empty=target_empty, ray_remote_args=ray_remote_args, transforms=transforms,
+        )
+    return update_ds, delete_ds, insert_ds
 
 
 def _execute_and_commit(
-    table, update_ds, delete_ds, insert_ds, update_cols_union,
+    table, update_ds, delete_ds, insert_ds, updates,
     base_snapshot, num_partitions,
     ray_remote_args, concurrency,
     update_num_partitions=None,
@@ -531,7 +353,7 @@ def _execute_and_commit(
             else:
                 update_msgs, num_updated, update_row_ids = (
                     distributed_update_apply(
-                        update_ds, table, update_cols_union,
+                        update_ds, table, updates.output_schema,
                         num_partitions=update_num_partitions,
                         ray_remote_args=ray_remote_args,
                         base_snapshot_id=(
@@ -574,7 +396,7 @@ def _execute_and_commit(
             num_inserted = sum(
                 f.row_count
                 for m in insert_msgs
-                for f in m.new_files
+                for f in m.written_files()
                 if not DataFileMeta.is_blob_file(f.file_name)
                 and not DataFileMeta.is_vector_file(f.file_name)
             )
@@ -616,18 +438,6 @@ def _execute_and_commit(
         "num_inserted": num_inserted,
         "num_unchanged": 0,
     }
-
-
-def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
-    if isinstance(on, Mapping):
-        target_cols = list(on.keys())
-        source_cols = list(on.values())
-    else:
-        target_cols = list(on)
-        source_cols = list(on)
-    if not target_cols:
-        raise ValueError("'on' must be non-empty.")
-    return target_cols, source_cols
 
 
 def _estimate_merge_input_size_bytes(
@@ -675,141 +485,17 @@ def _reraise_inner(err: BaseException) -> None:
 
 
 def _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids) -> None:
-    seen = set()
-    for row_id in list(update_row_ids) + list(delete_row_ids):
-        if row_id in seen:
-            raise ValueError(
-                "MERGE matched multiple source rows to the same target "
-                "_ROW_ID. Deduplicate the source before merging."
-            )
-        seen.add(row_id)
+    import pyarrow.compute as pc
 
-
-def _union_update_cols(clauses: List[_NormalizedClause]) -> List[str]:
-    seen: List[str] = []
-    seen_set: set = set()
-    for clause in clauses:
-        for col in clause.spec.keys():
-            if col not in seen_set:
-                seen.append(col)
-                seen_set.add(col)
-    return seen
-
-
-def _needed_target_cols(
-    clauses: List[_NormalizedClause],
-    on: Sequence[str],
-    update_cols: Sequence[str],
-    all_target_cols: Sequence[str],
-) -> list:
-    # Target needs only: join keys, t.col refs, and cols that may fall back
-    # (not set by every clause). Cols all clauses set from source aren't read.
-    needed = set(on)
-    set_by_all = set(update_cols)
-    for clause in clauses:
-        for value in clause.spec.values():
-            if isinstance(value, TargetColumnRef):
-                needed.add(value.column)
-        set_by_all &= set(clause.spec.keys())
-    needed |= set(update_cols) - set_by_all
-    return [c for c in all_target_cols if c in needed]
-
-
-def _resolve_target_projection(
-    clauses: List[_NormalizedClause],
-    target_on: Sequence[str],
-    update_cols: Sequence[str],
-    target_field_names: Sequence[str],
-    callable_columns: Optional[Sequence[str]] = None,
-) -> list:
-    needed = set(_needed_target_cols(
-        clauses, target_on, update_cols, target_field_names,
-    ))
-    if any(callable(value) and not isinstance(value, type)
-           for clause in clauses for value in clause.spec.values()):
-        needed.update(target_field_names if callable_columns is None else callable_columns)
-    if any(c.condition is not None for c in clauses):
-        from pypaimon.write.merge_condition import extract_target_columns
-        target_set = set(target_field_names)
-        for clause in clauses:
-            if clause.condition is not None:
-                needed |= extract_target_columns(clause.condition) & target_set
-    return [c for c in target_field_names if c in needed]
-
-
-def _normalize_set_spec(
-    spec: SetSpec,
-    target_field_names: Sequence[str],
-    on_map: Optional[Mapping[str, str]] = None,
-    allow_target_refs: bool = True,
-    allow_callables: bool = False,
-) -> Dict[str, Any]:
-    on_map = on_map or {}
-    if spec == "*":
-        return {
-            col: SourceColumnRef(on_map.get(col, col))
-            for col in target_field_names
-        }
-    if not isinstance(spec, Mapping):
-        raise TypeError(
-            f"SET spec must be '*' or a mapping, got {type(spec).__name__}"
+    chunks = []
+    for ids in (update_row_ids, delete_row_ids):
+        chunks.extend(ids.chunks if isinstance(ids, pa.ChunkedArray) else [pa.array(ids, type=pa.int64())])
+    actions = pa.chunked_array(chunks, type=pa.int64())
+    if pc.count_distinct(actions).as_py() != len(actions):
+        raise ValueError(
+            "MERGE matched multiple source rows to the same target "
+            "_ROW_ID. Deduplicate the source before merging."
         )
-    if not spec:
-        raise ValueError("SET spec must not be empty")
-    target_set = set(target_field_names)
-    for key in spec:
-        if key not in target_set:
-            raise ValueError(
-                f"SET spec references unknown target column '{key}'"
-            )
-    result: Dict[str, Any] = {}
-    for key, val in spec.items():
-        if callable(val) and not isinstance(val, type):
-            if allow_callables:
-                result[key] = val
-                continue
-            raise TypeError(
-                "SET values must be source_col(), target_col(), "
-                "lit(), or literals; callables are only supported "
-                "for self-merge"
-            )
-        if isinstance(val, SourceColumnRef):
-            result[key] = val
-        elif isinstance(val, TargetColumnRef):
-            if not allow_target_refs:
-                raise ValueError(
-                    "INSERT spec must not reference target columns "
-                    f"(t.*), but found: 't.{val.column}'"
-                )
-            if val.column not in target_set:
-                raise ValueError(
-                    f"SET spec references unknown target column "
-                    f"'{val.column}'"
-                )
-            if val.column == key:
-                continue
-            result[key] = val
-        elif isinstance(val, LiteralValue):
-            result[key] = val
-        elif isinstance(val, str) and val.startswith("s."):
-            result[key] = SourceColumnRef(val[2:])
-        elif isinstance(val, str) and val.startswith("t."):
-            if not allow_target_refs:
-                raise ValueError(
-                    "INSERT spec must not reference target columns "
-                    f"(t.*), but found: '{val}'"
-                )
-            ref = val[2:]
-            if ref not in target_set:
-                raise ValueError(
-                    f"SET spec references unknown target column '{ref}'"
-                )
-            if ref == key:
-                continue
-            result[key] = TargetColumnRef(ref)
-        else:
-            result[key] = LiteralValue(val)
-    return result
 
 
 def _normalize_source(
@@ -829,7 +515,7 @@ def _normalize_source(
             read_kwargs["snapshot_id"] = source_snapshot_id
         if projection is not None:
             read_kwargs["projection"] = projection
-        return read_paimon(source, catalog_options, **read_kwargs)
+        return read_paimon(source, catalog_options, _for_merge=True, **read_kwargs)
     if isinstance(source, pa.Table):
         return ray.data.from_arrow(source)
     try:
@@ -883,28 +569,3 @@ def _source_schema_or_raise(source_ds):
             ".materialize()) or constructed from pyarrow/pandas."
         )
     return schema
-
-
-def _validate_source_on_cols(source_ds, on: Sequence[str]) -> None:
-    names = set(_source_schema_or_raise(source_ds).names)
-    missing = [c for c in on if c not in names]
-    if missing:
-        raise ValueError(
-            f"'on' columns {missing} missing from source schema {list(names)}."
-        )
-
-
-def _validate_source_has_target_cols(
-    source_col_names: set,
-    specs: List[_NormalizedClause],
-) -> None:
-    needed = set()
-    for clause in specs:
-        for val in clause.spec.values():
-            if isinstance(val, SourceColumnRef):
-                needed.add(val.column)
-    missing = sorted(needed - source_col_names)
-    if missing:
-        raise ValueError(
-            f"source is missing columns {missing} referenced by SET spec"
-        )

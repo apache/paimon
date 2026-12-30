@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.tests.commit_utils import python_commit
 import datetime
 import glob
 import os
@@ -37,7 +38,7 @@ from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.write.table_write import TableWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
@@ -47,7 +48,7 @@ from pypaimon.execution.python.write.writer.append_only_data_writer import Appen
 class TableWriteTest(unittest.TestCase):
     def test_large_string_compatibility_rejects_other_type_changes(self):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
+        writer._execution = PythonTableWrite()
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.table_pyarrow_schema = pa.schema([
             ('id', pa.int32()),
@@ -236,7 +237,7 @@ class TableWriteTest(unittest.TestCase):
     @staticmethod
     def _mock_table_write(partitions, buckets, schema):
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(schema).fields)
@@ -314,7 +315,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -342,7 +343,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -493,7 +494,7 @@ class TableWriteTest(unittest.TestCase):
         with patch.object(pa.TableGroupBy, 'aggregate', raise_missing_kernel):
             self.assertFalse(rk._probe_arrow_group_by())
 
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_snapshot(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
         self.catalog.create_table('default.test_write_snapshot', schema, False)
@@ -640,7 +641,7 @@ class TableWriteTest(unittest.TestCase):
         ('table', [], False, 2, 4), ('partition', ['dt'], False, 2, 4),
         ('overwrite', ['dt'], True, 2, 4), ('fewer_buckets', ['dt'], False, 4, 2),
     ])
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_bucket_count(self, name, partition_keys, overwrite, previous, new):
         identifier = 'default.bucket_count_' + name
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(
@@ -694,7 +695,7 @@ class TableWriteTest(unittest.TestCase):
         sort_keys = [('dt', 'ascending'), ('id', 'ascending')]
         self.assertEqual(expected.to_pylist(), self._read_sorted(table, sort_keys).to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_bucket_count_with_blob_writer(self):
         from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
@@ -715,7 +716,7 @@ class TableWriteTest(unittest.TestCase):
         finally:
             writer.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_multi_prepare_commit_ao(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
         self.catalog.create_table('default.test_append_only_parquet', schema, False)
@@ -840,7 +841,7 @@ class TableWriteTest(unittest.TestCase):
         actual = table_read.to_arrow(splits).sort_by('user_id')
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_multi_prepare_commit_pk(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], primary_keys=['user_id', 'dt'],
                                             options={'bucket': '2'})
@@ -917,7 +918,7 @@ class TableWriteTest(unittest.TestCase):
             PostponeFixedBucketBatchTableWrite,
             PostponeFixedBucketWriteBuilder,
         )
-        from pypaimon.write.write_dispatch import NativePostponeFixedBucketTableWrite
+        from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
         self.assertIsInstance(
             write_builder, PostponeFixedBucketWriteBuilder)
         self.assertIsInstance(
@@ -971,7 +972,7 @@ class TableWriteTest(unittest.TestCase):
         finally:
             write.abort()
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_write_fixed_bucket_after_postpone(self):
         table = self._create_postpone_table(
             'default.fixed_bucket_after_postpone', self.postpone_pa_schema,
@@ -990,7 +991,7 @@ class TableWriteTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'new bucket num 4, but the previous bucket num is 2'):
             self._commit_arrow(self.catalog.get_table('default.fixed_bucket_after_postpone'), data)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_checks_restored_bucket_count(self):
         from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
 
@@ -1128,8 +1129,10 @@ class TableWriteTest(unittest.TestCase):
             {('new',)}, set(planner.input_partition_stats(data)))
 
     def test_postpone_size_inference_supports_java_type_surface(self):
+        from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.write.postpone_bucket import PostponeBucketPlanner
 
+        variant = GenericVariant.from_python(None)
         variant_type = pa.struct([
             pa.field('value', pa.binary(), nullable=False),
             pa.field('metadata', pa.binary(), nullable=False),
@@ -1154,7 +1157,7 @@ class TableWriteTest(unittest.TestCase):
             'attributes': [[('a', 1)]],
             'nested': [{'label': 'x'}],
             'embedding': [[1.0, 2.0]],
-            'payload': [{'value': b'\x00', 'metadata': b'\x01'}],
+            'payload': [{'value': variant.value(), 'metadata': variant.metadata()}],
             'event_time': [datetime.datetime(
                 2026, 1, 1, tzinfo=datetime.timezone.utc
             )],
@@ -1270,7 +1273,7 @@ class TableWriteTest(unittest.TestCase):
         result = read_builder.new_read().to_arrow(splits)
         self.assertEqual(1, result.num_rows)
 
-    def test_postpone_variant_key_reopens_and_scans(self):
+    def test_postpone_rejects_variant_primary_key(self):
         from pypaimon.data.generic_variant import GenericVariant
 
         identifier = 'default.test_postpone_variant_key'
@@ -1280,20 +1283,12 @@ class TableWriteTest(unittest.TestCase):
             pa.field('key', variant_array.type, nullable=False),
             pa.field('value', pa.string()),
         ])
-        table = self._create_postpone_table(
-            identifier, pa_schema, primary_keys=['key'])
-        data = pa.Table.from_arrays(
-            [variant_array, pa.array(['v'])], schema=pa_schema)
-        self._commit_arrow(table, data, fixed_bucket=True)
-
-        reopened = self.catalog.get_table(identifier)
-        read_builder = reopened.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
-        result = read_builder.new_read().to_arrow(splits)
-        self.assertEqual(1, result.num_rows)
+        with self.assertRaisesRegex(ValueError, "VARIANT type of primary key field 'key' is unsupported"):
+            self._create_postpone_table(identifier, pa_schema, primary_keys=['key'])
+        self.assertNotIn('test_postpone_variant_key', self.catalog.list_tables('default'))
 
     @parameterized.expand([('mod',), ('hive',)])
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_rejects_unsupported_bucket_function(
             self, bucket_function):
         pa_schema = pa.schema([
@@ -1554,7 +1549,7 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(
             [2], self._read_sorted(table, 'id').column('id').to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_batch_fixed_bucket_reuses_existing_bucket_num(self):
         table = self._create_postpone_table(
             'default.test_postpone_reuse',
@@ -1691,6 +1686,7 @@ class TableWriteTest(unittest.TestCase):
         actual = self._read_sorted(fixed, 'user_id')
         self.assertEqual([2], actual.column('user_id').to_pylist())
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_overwrite_updates_catalog_bucket_count(self):
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_bucket_statistics',
@@ -1732,6 +1728,7 @@ class TableWriteTest(unittest.TestCase):
             [2], self._read_sorted(fixed, 'user_id').column('user_id').to_pylist()
         )
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_postpone_concurrent_new_partition_bucket_num_conflict(self):
         table_two_buckets = self._create_postpone_table(
             'default.test_postpone_concurrent_bucket_num',
@@ -1806,6 +1803,7 @@ class TableWriteTest(unittest.TestCase):
             commit_two.close()
             commit_three.close()
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_uncertain_commit_with_unavailable_snapshot_fails_closed(self):
         table = self._create_postpone_table(
             'default.test_uncertain_commit_with_unavailable_snapshot',
@@ -2146,7 +2144,7 @@ class TableWriteTest(unittest.TestCase):
         actual = self._read_sorted(table, 'id')
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_validate_schema_allows_binary_family_for_write_cols(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -2203,7 +2201,8 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        table = self.catalog.get_table('default.test_rolling_recursion')
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100
         sample = pa.Table.from_batches([
@@ -2212,8 +2211,8 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions.copy(table.options)
-        options.set(CoreOptions.TARGET_FILE_SIZE, str(target))
+        options = CoreOptions(table.options.options.copy())
+        options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,
             max_seq_number=0, options=options,

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.PagedList;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.Experimental;
@@ -853,6 +854,7 @@ public class RESTApi {
      *     creating table
      */
     public void createTable(Identifier identifier, Schema schema) {
+        schema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         CreateTableRequest request = new CreateTableRequest(identifier, schema);
         client.post(resourcePaths.tables(identifier.getDatabaseName()), request, restAuthFunction);
     }
@@ -882,6 +884,11 @@ public class RESTApi {
      *     this table
      */
     public void alterTable(Identifier identifier, List<SchemaChange> changes) {
+        for (SchemaChange change : changes) {
+            if (change instanceof SchemaChange.SetOption) {
+                CoreOptions.validateSchemaOption(((SchemaChange.SetOption) change).key());
+            }
+        }
         AlterTableRequest request = new AlterTableRequest(changes);
         client.post(
                 resourcePaths.table(identifier.getDatabaseName(), identifier.getObjectName()),
@@ -899,6 +906,7 @@ public class RESTApi {
      *     this table
      */
     public void replaceTable(Identifier identifier, Schema schema) {
+        schema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         ReplaceTableRequest request = new ReplaceTableRequest(schema);
         client.post(
                 resourcePaths.replaceTable(

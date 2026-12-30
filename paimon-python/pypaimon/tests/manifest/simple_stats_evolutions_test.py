@@ -19,7 +19,8 @@ import unittest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.simple_stats_evolutions import SimpleStatsEvolutions
+from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
+from pypaimon.execution.python.read.predicate import matches_stats
 from pypaimon.schema.data_types import DataField, AtomicType
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
@@ -106,7 +107,7 @@ class SimpleStatsEvolutionsTest(unittest.TestCase):
             evolved = evolution.evolution(stats, 10, ['a', 'b'])
 
             with self.subTest(min_values=min_values, max_values=max_values):
-                self.assertTrue(predicate.test_by_simple_stats(evolved, 10))
+                self.assertTrue(matches_stats(predicate, evolved, 10))
 
     def test_added_column(self):
         """New column: mapping is -1, null_count = row_count."""
@@ -138,7 +139,7 @@ class SimpleStatsEvolutionsTest(unittest.TestCase):
                 stats, row_count=100, stats_fields=stats_fields)
             with self.subTest(stats_fields=stats_fields):
                 self.assertEqual(evolved.null_counts, [None, None])
-                self.assertTrue(predicate.test_by_simple_stats(evolved, 100))
+                self.assertTrue(matches_stats(predicate, evolved, 100))
 
     def test_schema_evolution_preserves_unknown_null_counts(self):
         data_fields = self._make_fields([(0, 'a', 'INT')])
@@ -154,8 +155,7 @@ class SimpleStatsEvolutionsTest(unittest.TestCase):
 
         self.assertEqual(evolved.null_counts, [None, 100])
         self.assertTrue(
-            Predicate(method='isNull', index=0, field='a')
-            .test_by_simple_stats(evolved, 100)
+            matches_stats(Predicate(method='isNull', index=0, field='a'), evolved, 100)
         )
 
     def test_dropped_column(self):

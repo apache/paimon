@@ -17,9 +17,40 @@
 
 """Construct Python search executors from the public builder configuration."""
 
+from copy import copy
 from typing import NamedTuple
 
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
+    PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily,
+)
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
+
+
+def _is_primary_key_vector_search(request):
+    if request._vector_column is None or not request._table.primary_keys:
+        return False
+    return request._vector_column.name in VectorIndexOptions.columns(request._table.options.options)
+
+
+def _primary_key_full_text_definition(request):
+    text_column = request._text_columns()[0]
+    core = request._table.options
+    indexes = IndexOptions(core.options)
+    if not request._table.primary_keys or core.data_evolution_enabled() or not indexes.full_text_index_columns():
+        return None
+    definitions = PrimaryKeyIndexDefinitions.from_fields(request._table.fields, indexes)
+    for definition in definitions.definitions:
+        if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
+                and definition.field_id == text_column.id):
+            # Check the original fields before folding NULL comparisons
+            # can turn a mixed predicate into a partition-only predicate.
+            if request._filter is not None:
+                raise NotImplementedError(
+                    "Primary-key full-text search does not support non-partition filters yet.")
+            return definition
+    return None
 
 
 class _VectorSearchTypes(NamedTuple):
@@ -32,8 +63,8 @@ def _vector_search_types(request):
     if (getattr(request, '_multi_vector', None) is not None
             or is_multi_vector_type(getattr(request._vector_column, 'type', None))):
         raise NotImplementedError(
-            'MultiVector search requires read.native.enabled and a supported pypaimon-rust runtime and table.')
-    if request._is_primary_key_vector_search():
+            'MultiVector search requires native.enabled and a supported pypaimon-rust runtime and table.')
+    if _is_primary_key_vector_search(request):
         from pypaimon.execution.python.read.search.primary_key_vector_scan import PrimaryKeyVectorScan
         from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
         from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
@@ -46,6 +77,8 @@ def _vector_search_types(request):
 
 
 def new_vector_scan(request):
+    request = copy(request)
+    request._options = dict(request._options)
     return _vector_search_types(request).scan(
         request._table,
         request._vector_column,
@@ -56,10 +89,16 @@ def new_vector_scan(request):
 
 
 def new_vector_read(request):
+    request = copy(request)
+    request._options = dict(request._options)
+    request._query_vector = copy(request._query_vector)
     return _new_vector_reader(request, _vector_search_types(request).read, request._query_vector)
 
 
 def new_batch_vector_read(request):
+    request = copy(request)
+    request._options = dict(request._options)
+    request._query_vectors = [copy(vector) for vector in request._query_vectors]
     return _new_vector_reader(request, _vector_search_types(request).batch_read, request._query_vectors)
 
 
@@ -76,7 +115,8 @@ def _new_vector_reader(request, read_class, queries):
 
 
 def new_full_text_scan(request):
-    definition = request._primary_key_full_text_definition()
+    request = copy(request)
+    definition = _primary_key_full_text_definition(request)
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScan
         return PrimaryKeyFullTextScan(
@@ -91,12 +131,15 @@ def new_full_text_scan(request):
 
 
 def new_full_text_read(request):
-    definition = request._primary_key_full_text_definition()
+    request = copy(request)
+    definition = _primary_key_full_text_definition(request)
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
             definition=definition, partition_filter=request._partition_filter)
+    if request._filter is not None and not request._table.options.data_evolution_enabled():
+        raise NotImplementedError("Full-text row filters require a data-evolution table")
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
     return DataEvolutionFullTextRead(
         request._table,
@@ -106,3 +149,32 @@ def new_full_text_read(request):
         partition_filter=request._partition_filter,
         filter_=request._filter,
     )
+
+
+def execute_vector(request):
+    reader = request.new_vector_search_read()
+    return reader.read_plan(request.new_vector_search_scan().scan())
+
+
+def execute_batch_vector(request):
+    reader = request.new_batch_vector_search_read()
+    return reader.read_batch_plan(request.new_vector_search_scan().scan())
+
+
+def execute_full_text(request):
+    return request.new_full_text_read().read_plan(request.new_full_text_scan().scan())
+
+
+def execute_hybrid(builder, executor):
+    from pypaimon.execution.python.read.search.hybrid_search import execute
+    return execute(builder, executor)
+
+
+def route_builders(builder):
+    from pypaimon.execution.python.read.search.hybrid_search import route_builders
+    return route_builders(builder)
+
+
+def rank(builder, results):
+    from pypaimon.execution.python.read.search.hybrid_search import rank
+    return rank(builder, results)

@@ -18,9 +18,10 @@
 from dataclasses import dataclass
 from typing import List, Optional
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
@@ -126,7 +127,7 @@ class OverwriteChangesProvider:
             for entry in manifest_file_manager.read(
                     manifest_file.file_name, file_size=manifest_file.file_size):
                 if (self.partition_filter is not None
-                        and not self.partition_filter.test(entry.partition)):
+                        and not evaluate(self.partition_filter, entry.partition)):
                     continue
                 entries.append(entry)
         return entries
@@ -151,7 +152,7 @@ class OverwriteChangesProvider:
         # reusable; deleting only the first attempt's HASH files would miss it.
         if latest_snapshot is not None and latest_snapshot.index_manifest:
             for entry in IndexManifestFile(self.table).read(latest_snapshot.index_manifest):
-                if self.partition_filter is None or self.partition_filter.test(entry.partition):
+                if self.partition_filter is None or evaluate(self.partition_filter, entry.partition):
                     index_deletes.append(IndexManifestEntry(
                         kind=1, partition=entry.partition, bucket=entry.bucket,
                         index_file=entry.index_file))

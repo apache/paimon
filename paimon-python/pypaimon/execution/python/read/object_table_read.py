@@ -21,9 +21,10 @@ from urllib.parse import urlparse
 import pyarrow
 import pyarrow.fs as pafs
 
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.table.object.object_split import ObjectSplit
 
-from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 
 
 def _normalize_path(path_str: str) -> str:
@@ -79,6 +80,7 @@ def _compute_relative_path(prefix: str, file_path: str) -> str:
 
 
 def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
+    limit = self.limit if self.predicate is None else None
     paths = []
     names = []
     lengths = []
@@ -89,7 +91,7 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
     for split in splits:
         file_entries = _list_files_recursive(split.file_io, split.location)
         for file_path, file_info in file_entries:
-            if self.limit is not None and len(paths) >= self.limit:
+            if limit is not None and len(paths) >= limit:
                 break
 
             relative_path = _compute_relative_path(split.location, file_path)
@@ -108,7 +110,7 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
             atimes.append(access_time)
             owners.append(owner)
 
-        if self.limit is not None and len(paths) >= self.limit:
+        if limit is not None and len(paths) >= limit:
             break
 
     result = pyarrow.table(
@@ -122,6 +124,12 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
         },
         schema=OBJECT_TABLE_ARROW_SCHEMA,
     )
+
+    if self.predicate is not None:
+        import pyarrow.dataset as ds
+        result = ds.dataset(result).to_table(filter=predicate_to_arrow(self.predicate, result.schema))
+        if self.limit is not None:
+            result = result.slice(0, self.limit)
 
     if self.projection:
         existing = [c for c in self.projection if c in result.column_names]

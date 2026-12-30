@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.ray.data_evolution_merge_into import (
     _normalize_source,
     _reraise_inner,
@@ -39,12 +40,13 @@ from pypaimon.ray.partitioning import (
     _estimate_dataset_size_bytes,
 )
 from pypaimon.schema.data_types import is_blob_file_field
+from pypaimon.table.table import Table
 
 __all__ = ["update_by_row_id"]
 
 
-def _blob_col_names(table: "FileStoreTable") -> set:
-    return {f.name for f in table.table_schema.fields
+def _blob_col_names(table: Table) -> set:
+    return {f.name for f in table.fields
             if is_blob_file_field(f)}
 
 
@@ -125,15 +127,15 @@ def update_by_row_id(
 
     # Cast to the on-disk schema (int64 _ROW_ID + target column types) so the writer
     # gets exactly the target types regardless of the source's arrow types.
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:
-        return batch.select([rid] + update_cols).cast(update_schema)
+        return cast_arrow(batch.select([rid] + update_cols), update_schema)
 
     update_ds = source_ds.map_batches(_project_cast, batch_format="pyarrow")
 
-    base = table.snapshot_manager().get_latest_snapshot()
+    base = table.latest_snapshot()
     if base is None or (base.total_record_count == 0
                         and not table.options.deletion_vectors_enabled()):
         # Every source row id is foreign; don't silently no-op non-empty input.
@@ -143,7 +145,7 @@ def update_by_row_id(
         return {"num_updated": 0}
     try:
         msgs, num_updated, _ = distributed_update_apply(
-            update_ds, table, update_cols,
+            update_ds, table, update_schema,
             num_partitions=num_partitions,
             ray_remote_args=ray_remote_args,
             base_snapshot_id=base.id,

@@ -149,7 +149,7 @@ class CliBranchTest(unittest.TestCase):
     def test_rename_from_missing(self):
         _, err, code = self._run('branch', 'rename', 'db.t', 'absent', 'b2')
         self.assertEqual(1, code)
-        self.assertIn("does not exist", err)
+        self.assertRegex(err, r"does(n't| not) exist")
 
     def test_rename_to_existing(self):
         self._run('branch', 'create', 'db.t', 'b1')

@@ -193,7 +193,7 @@ public class GlobalIndexBuilderUtils {
                 continue;
             }
             if (!sameExtraFieldIds(meta.extraFieldIds(), extraFieldIds)
-                    && !(extraFieldIds == null && CentroidIndexMeta.hasBitmapFields(meta))) {
+                    && !(extraFieldIds == null && CentroidIndexMeta.hasScalarFields(meta))) {
                 continue;
             }
             entries.add(entry);
@@ -320,17 +320,33 @@ public class GlobalIndexBuilderUtils {
     /** Splits each partition's build ranges into row-ID shards. */
     public static Map<BinaryRow, Map<Range, List<Split>>> shardPartitionSplitsByRowRange(
             Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits, long rowsPerShard) {
+        return shardPartitionSplitsByRowRange(partitionRangeSplits, rowsPerShard, true);
+    }
+
+    /**
+     * Range-sorted indexes compact from the first selected row, without global shard boundaries.
+     */
+    public static Map<BinaryRow, Map<Range, List<Split>>> shardPartitionSplitsByRowRange(
+            Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits,
+            long rowsPerShard,
+            boolean alignShards) {
         Map<BinaryRow, Map<Range, List<Split>>> partitionShards = new LinkedHashMap<>();
         partitionRangeSplits.forEach(
                 (partition, ranges) ->
                         partitionShards.put(
-                                partition, shardSplitsByRowRange(ranges, rowsPerShard)));
+                                partition,
+                                shardSplitsByRowRange(ranges, rowsPerShard, alignShards)));
         return partitionShards;
     }
 
     /** Splits contiguous build ranges into globally aligned, source-row bounded shards. */
     public static Map<Range, List<Split>> shardSplitsByRowRange(
             Map<Range, List<Split>> rangeSplits, long rowsPerShard) {
+        return shardSplitsByRowRange(rangeSplits, rowsPerShard, true);
+    }
+
+    private static Map<Range, List<Split>> shardSplitsByRowRange(
+            Map<Range, List<Split>> rangeSplits, long rowsPerShard, boolean alignShards) {
         checkArgument(rowsPerShard > 0, "Rows per sorted-index shard must be positive.");
         Map<Range, List<Split>> result = new LinkedHashMap<>();
         for (Map.Entry<Range, List<Split>> entry : rangeSplits.entrySet()) {
@@ -339,7 +355,8 @@ public class GlobalIndexBuilderUtils {
                     buildRange.from >= 0,
                     "Sorted-index row IDs must be non-negative, but range starts at %s.",
                     buildRange.from);
-            long shardStart = (buildRange.from / rowsPerShard) * rowsPerShard;
+            long shardStart =
+                    alignShards ? (buildRange.from / rowsPerShard) * rowsPerShard : buildRange.from;
             while (shardStart <= buildRange.to) {
                 long unboundedShardEnd = shardStart + rowsPerShard - 1;
                 long shardEnd = unboundedShardEnd < shardStart ? Long.MAX_VALUE : unboundedShardEnd;

@@ -27,10 +27,11 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
+from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 
@@ -361,6 +362,16 @@ def test_row_filter_timestamp_boundaries(unit, raw, literal):
     reader.close()
 
 
+def test_row_filter_with_decimal256_projection():
+    batch = pa.RecordBatch.from_arrays([
+        pa.array(['keep', 'skip']),
+        pa.array([Decimal('1e-38'), Decimal('2')], type=pa.decimal256(76, 38))
+    ], names=['name', 'amount'])
+    reader = FilterRecordBatchReader(_Batches([batch]), Predicate('like', 0, 'name', ['keep']))
+    assert reader.read_arrow_batch().column('amount').to_pylist() == [Decimal('1e-38')]
+    reader.close()
+
+
 @pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
 @pytest.mark.parametrize('tz', [None, 'UTC'])
 def test_row_filter_timestamp_units_and_timezones(unit, tz):
@@ -537,7 +548,7 @@ def test_row_filter_skips_subunit_membership_literals(monkeypatch, method, has_n
     predicate = Predicate('and', None, None, [
         Predicate('like', 0, 'name', ['k%p']), Predicate(method, 1, 'ts', values),
     ])
-    tester = Predicate.testers[method]
+    tester = TESTERS[method]
     compare = tester.test_by_value
 
     def check_candidates(value, literals):

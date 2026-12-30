@@ -175,7 +175,7 @@ public class HiveMigrator implements Migrator {
                                 fileIO, sourceHiveTable, paimonTable, rollBack));
             } else {
                 List<Partition> partitions =
-                        client.listPartitions(sourceDatabase, sourceTable, Short.MAX_VALUE);
+                        client.listPartitions(sourceDatabase, sourceTable, (short) -1);
                 if (!partitions.isEmpty()) {
                     tasks.addAll(
                             importPartitionedTableTask(

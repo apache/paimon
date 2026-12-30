@@ -34,7 +34,7 @@ from daft.expressions.visitor import PredicateVisitor
 if TYPE_CHECKING:
     from pypaimon.common.predicate import Predicate
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
     from daft.daft import PyExpr
 
@@ -293,7 +293,7 @@ class PaimonPredicateVisitor(PredicateVisitor[Any]):
 
 
 def convert_filters_to_paimon(
-    table: FileStoreTable,
+    table: Table,
     py_filters: list[PyExpr] | PyExpr,
 ) -> tuple[list[PyExpr], list[PyExpr], Predicate | None]:
     """Convert Daft filters to Paimon predicate.

@@ -70,7 +70,7 @@ class GeneratedColumnMapFunction implements MapFunction<RowData, RowData> {
                 blobFields.add(i);
             }
         }
-        generatedRow = new FlinkRowDataWithBlob(null, blobFields, true);
+        generatedRow = new FlinkRowDataWithBlob(null, rowType, blobFields, true);
     }
 
     @Override

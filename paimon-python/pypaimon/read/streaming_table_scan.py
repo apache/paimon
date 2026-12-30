@@ -20,7 +20,7 @@
 import asyncio
 from typing import AsyncGenerator, Callable, Iterator, Optional
 
-from pypaimon.common.options.core_options import StartupMode
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 
@@ -33,7 +33,7 @@ class _StreamingScan:
                     diff_threshold=10):
         options = getattr(table, 'options', None)
         if (options is not None
-                and options.startup_mode() == StartupMode.LATEST_DELTA):
+                and options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA):
             raise ValueError(
                 "scan.mode 'latest-delta' is only supported for batch reads.")
         self.table = table
@@ -46,7 +46,6 @@ class _StreamingScan:
         self._pending_consumer_owner = None
         self._closed = False
         self._generation = 0
-        from pypaimon.read.read_dispatch import create_streaming_scan
         self._execution = create_streaming_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
 
@@ -183,3 +182,7 @@ class StreamTableScan(_StreamingScan):
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
+
+
+def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True, diff_threshold=10):
+    return scan.table._read_builder_type.stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold)

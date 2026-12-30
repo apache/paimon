@@ -26,6 +26,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
@@ -43,6 +44,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
@@ -73,6 +75,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.SnapshotTest.newSnapshotManager;
@@ -138,6 +141,28 @@ public class FilesTableTest extends TableTestBase {
                 .containsExactlyInAnyOrder("{1, 10}-1-0");
         assertThat(readPartBucketLevel(builder.equal(5, 5)))
                 .containsExactlyInAnyOrder("{2, 20}-0-5");
+    }
+
+    @Test
+    public void testBucketFilterOrder() throws Exception {
+        write(table, GenericRow.of(3, 1, 10, 1));
+
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(1, 0);
+        Predicate upper = builder.lessThan(1, 2);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper)))
+                .containsExactly("{1, 10}-1-0");
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower)))
+                .containsExactly("{1, 10}-1-0");
+    }
+
+    @Test
+    public void testLevelFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(5, 0);
+        Predicate upper = builder.lessThan(5, 3);
+        assertThat(readPartBucketLevel(PredicateBuilder.and(lower, upper))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(upper, lower))).isEmpty();
     }
 
     private List<String> readPartBucketLevel(Predicate predicate) throws IOException {
@@ -609,6 +634,46 @@ public class FilesTableTest extends TableTestBase {
         assertThat(normalFile.getString(12).toString()).isEqualTo("{blob=null, f0=1, f1=a}");
     }
 
+    @Test
+    public void testReadStatsOpensSchemaFileOncePerSplit() throws Exception {
+        SchemaReadCountingFileIO fileIO = new SchemaReadCountingFileIO();
+        FilesTable countingFilesTable =
+                new FilesTable(
+                        FileStoreTableFactory.create(fileIO, table.location(), table.schema()));
+
+        // One read for each of the two partition splits.
+        assertThat(countSchemaReads(countingFilesTable, fileIO, 4)).isEqualTo(2);
+        for (int i = 0; i < 3; i++) {
+            write(table, GenericRow.of(3, 1, 10, 1), GenericRow.of(3, 2, 20, 1));
+        }
+        assertThat(countSchemaReads(countingFilesTable, fileIO, 10)).isEqualTo(2);
+    }
+
+    private int countSchemaReads(
+            FilesTable filesTable, SchemaReadCountingFileIO fileIO, int expectedFiles)
+            throws Exception {
+        fileIO.schemaReads.set(0);
+        List<InternalRow> rows = read(filesTable);
+        assertThat(rows).hasSize(expectedFiles);
+        assertThat(rows).allSatisfy(row -> assertThat(row.getString(11).toString()).contains("pk"));
+        return fileIO.schemaReads.get();
+    }
+
+    private static class SchemaReadCountingFileIO extends LocalFileIO {
+
+        private static final long serialVersionUID = 1L;
+
+        private final AtomicInteger schemaReads = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.getName().startsWith("schema-")) {
+                schemaReads.incrementAndGet();
+            }
+            return super.newInputStream(path);
+        }
+    }
+
     private void setFirstRowId(List<CommitMessage> commitables, long firstRowId) {
         commitables.forEach(
                 c -> {
@@ -685,5 +750,87 @@ public class FilesTableTest extends TableTestBase {
                             null));
         }
         return expectedRow;
+    }
+
+    @Test
+    public void testFallbackBranchFilesTable() throws Exception {
+        table.createBranch("backup");
+        FileStoreTable backup = table.switchToBranch("backup");
+        // Write a partition that exists only on backup, and also write a conflicting row on backup
+        // for {2, 20} (main already has {1, 10} and {2, 20}).
+        write(backup, GenericRow.of(10, 3, 30, 99), GenericRow.of(20, 2, 20, 88));
+        compact(backup, row(2, 20), 0);
+
+        FilesTable fallbackFilesTable =
+                new FilesTable(new FallbackReadFileStoreTable(table, backup, true));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+
+        // Unfiltered query lists partitions from both main and backup, while {2, 20} stays on main.
+        List<InternalRow> allRows = read(fallbackFilesTable);
+        List<String> partitions =
+                allRows.stream().map(r -> r.getString(0).toString()).collect(Collectors.toList());
+        assertThat(partitions).contains("{1, 10}", "{2, 20}", "{3, 30}");
+        // {2, 20} must come from main (level 0, min_key [1]/[2]), not backup (compacted level 5).
+        assertThat(
+                        allRows.stream()
+                                .filter(r -> "{2, 20}".equals(r.getString(0).toString()))
+                                .map(r -> r.getInt(5)))
+                .containsOnly(0);
+
+        // Filtered query on fallback-only partition {3, 30} returns the backup file.
+        List<InternalRow> fallbackOnlyRows =
+                readWithPredicate(fallbackFilesTable, builder.equal(0, "{3, 30}"));
+        assertThat(fallbackOnlyRows).hasSize(1);
+        assertThat(fallbackOnlyRows.get(0).getString(0).toString()).isEqualTo("{3, 30}");
+
+        // Filtering by level=5 must not fall back to backup for {2, 20} which exists on main.
+        assertThat(
+                        readWithPredicate(
+                                fallbackFilesTable,
+                                PredicateBuilder.and(
+                                        builder.equal(0, "{2, 20}"), builder.equal(5, 5))))
+                .isEmpty();
+
+        // Filtering by bucket=1 on {2, 20} must preserve main priority even if main has only
+        // bucket 0 or different bucket files.
+        assertThat(
+                        readWithPredicate(
+                                fallbackFilesTable,
+                                PredicateBuilder.and(
+                                        builder.equal(0, "{2, 20}"), builder.equal(1, 1))))
+                .isEmpty();
+    }
+
+    @Test
+    public void testFallbackBranchUsesBranchLocalSchemaForStats() throws Exception {
+        table.createBranch("backup");
+        table.schemaManager()
+                .copyWithBranch("backup")
+                .commitChanges(SchemaChange.setOption("snapshot.num-retained.min", "5"));
+        FileStoreTable backup = table.switchToBranch("backup");
+        write(backup, GenericRow.of(10, 3, 30, 99));
+
+        FilesTable fallbackFilesTable =
+                new FilesTable(new FallbackReadFileStoreTable(table, backup, true));
+        PredicateBuilder builder = new PredicateBuilder(FilesTable.TABLE_TYPE);
+
+        List<InternalRow> rows = readWithPredicate(fallbackFilesTable, builder.equal(0, "{3, 30}"));
+        assertThat(rows).hasSize(1);
+        InternalRow row = rows.get(0);
+        // Schema ID 1 exists only on backup; stats must use backup's SchemaManager.
+        assertThat(row.getLong(4)).isEqualTo(1L);
+        assertThat(row.getString(11).toString()).contains("col1=99");
+        assertThat(row.getString(12).toString()).contains("col1=99");
+    }
+
+    private List<InternalRow> readWithPredicate(FilesTable targetTable, Predicate predicate)
+            throws IOException {
+        ReadBuilder readBuilder = targetTable.newReadBuilder().withFilter(predicate);
+        List<InternalRow> rows = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .createReader(readBuilder.newScan().plan())
+                .forEachRemaining(rows::add);
+        return rows;
     }
 }

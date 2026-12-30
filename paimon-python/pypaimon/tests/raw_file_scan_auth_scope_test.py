@@ -31,7 +31,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     arrow_schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
     catalog.create_table('default.files', Schema.from_pyarrow_schema(
@@ -58,9 +58,8 @@ def _partition_filter():
     })
 
 
-@pytest.mark.parametrize('native_fallback', [False, True])
 @pytest.mark.parametrize('restriction', ['row-filter', 'mask'])
-def test_raw_scope_clears_cached_query_rules(table, restriction, native_fallback):
+def test_raw_scope_clears_cached_query_rules(table, restriction):
     builder = table.new_read_builder()
     if restriction == 'mask':
         predicate = builder.new_predicate_builder().equal('pt', 'a')
@@ -80,8 +79,7 @@ def test_raw_scope_clears_cached_query_rules(table, restriction, native_fallback
     scan.plan()
     source = scan._execution._file_scanner()
     state['rules'] = None
-    with patch('pypaimon.read.read_dispatch.native_plan_requested', return_value=native_fallback), \
-            patch.object(NativeTableScan, 'plan_files', return_value=None) as native:
+    with patch.object(NativeTableScan, 'plan_files', return_value=None) as native:
         entries = scan.file_scanner.plan_files()
     assert {tuple(entry.partition.values) for entry in entries} == (
         {('a',)} if restriction == 'mask' else {('a',), ('b',)})

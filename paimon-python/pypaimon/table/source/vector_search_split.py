@@ -35,21 +35,9 @@ class VectorSearchSplit:
 
     _native_vector_layout = False
 
-    def __new__(
-        cls,
-        row_range_start=None,
-        row_range_end=None,
-        vector_index_files=None,
-        scalar_index_files=None,
-    ):
-        if cls is VectorSearchSplit:
-            return IndexVectorSearchSplit(
-                row_range_start,
-                row_range_end,
-                vector_index_files,
-                scalar_index_files,
-            )
-        return object.__new__(cls)
+    def __new__(cls, *args, **kwargs):
+        # Let each dataclass accept its own fields, including dataclasses.replace.
+        return object.__new__(IndexVectorSearchSplit if cls is VectorSearchSplit else cls)
 
 
 @dataclass

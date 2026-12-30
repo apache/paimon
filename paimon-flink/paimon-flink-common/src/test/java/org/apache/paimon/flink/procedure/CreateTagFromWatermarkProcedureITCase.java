@@ -22,9 +22,12 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.flink.CatalogITCaseBase;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.SnapshotNotExistException;
+import org.apache.paimon.utils.TagManager;
 
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatException;
@@ -206,5 +209,20 @@ public class CreateTagFromWatermarkProcedureITCase extends CatalogITCaseBase {
                 .containsExactly(1L);
         assertThat(sql("SELECT id FROM T /*+ OPTIONS('scan.tag-name'='after_expiry') */"))
                 .containsExactly(Row.of(1));
+    }
+
+    @Test
+    public void testCreateTagUsesDefaultRetention() throws Exception {
+        sql("CREATE TABLE T (id INT) WITH ('tag.default-time-retained' = '1d')");
+        sql("INSERT INTO T /*+ OPTIONS('end-input.watermark'='1000') */ VALUES (1)");
+
+        sql("CALL sys.create_tag_from_watermark('default.T', 'inherited', 1000)");
+        sql("CALL sys.create_tag_from_watermark('default.T', 'override', 1000, '1h')");
+
+        TagManager tagManager = paimonTable("T").tagManager();
+        assertThat(tagManager.getOrThrow("inherited").getTagTimeRetained())
+                .isEqualTo(Duration.ofDays(1));
+        assertThat(tagManager.getOrThrow("override").getTagTimeRetained())
+                .isEqualTo(Duration.ofHours(1));
     }
 }

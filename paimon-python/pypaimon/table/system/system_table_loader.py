@@ -21,7 +21,7 @@ Implementation classes are referenced by dotted path and imported
 lazily, so adding a new table is a single registry entry plus the
 new module.
 
-The following short names are intentionally not registered here yet:
+These names have no standalone Python implementation:
 
   audit_log, binlog, read_optimized, statistics,
   aggregation_fields, row_tracking, all_tables, all_partitions, all_table_options,
@@ -32,30 +32,13 @@ import importlib
 from typing import Callable, Dict, Optional, TYPE_CHECKING, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
     from pypaimon.table.system.system_table import SystemTable
-
-
-SYSTEM_TABLES: Tuple[str, ...] = (
-    "snapshots",
-    "schemas",
-    "options",
-    "manifests",
-    "files",
-    "partitions",
-    "buckets",
-    "tags",
-    "branches",
-    "file_key_ranges",
-    "file_indexes",
-    "table_indexes",
-    "consumers",
-)
 
 
 def _lazy(module_name: str, class_name: str) -> Callable[..., "SystemTable"]:
     """Build a factory that imports the implementation on first call."""
-    def factory(base_table: "FileStoreTable") -> "SystemTable":
+    def factory(base_table: "Table") -> "SystemTable":
         module = importlib.import_module(module_name)
         cls = getattr(module, class_name)
         return cls(base_table)
@@ -75,6 +58,7 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
     "branches": _lazy("pypaimon.table.system.branches_table", "BranchesTable"),
     "file_key_ranges": _lazy(
         "pypaimon.table.system.file_key_ranges_table", "FileKeyRangesTable"),
+    "row_ranges": _lazy("pypaimon.table.system.row_ranges_table", "RowRangesTable"),
     "file_indexes": _lazy(
         "pypaimon.table.system.file_indexes_table", "FileIndexesTable"),
     "table_indexes": _lazy(
@@ -84,10 +68,12 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
 }
 
 
-_PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "file_indexes", "binlog", "statistics")
+SYSTEM_TABLES: Tuple[str, ...] = tuple(SYSTEM_TABLE_LOADERS)
+
+_PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "row_ranges", "file_indexes", "binlog", "statistics")
 
 
-def load(name: str, base_table: "FileStoreTable") -> Optional["SystemTable"]:
+def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
     """Return the SystemTable implementation for ``name`` or ``None``.
 
     Callers (typically a Catalog) treat ``None`` as "no such system
@@ -99,6 +85,8 @@ def load(name: str, base_table: "FileStoreTable") -> Optional["SystemTable"]:
             "System table '{}' is not supported on a query-auth table: it reports "
             "raw file statistics, which column masking cannot be applied to.".format(name))
     factory = SYSTEM_TABLE_LOADERS.get(name)
-    if factory is None:
-        return None
-    return factory(base_table)
+    if factory is not None:
+        return factory(base_table)
+    if base_table is not None and name in ('audit_log', 'binlog', 'physical_files_size'):
+        return base_table.metadata_reader().load_system_table(name)
+    return None

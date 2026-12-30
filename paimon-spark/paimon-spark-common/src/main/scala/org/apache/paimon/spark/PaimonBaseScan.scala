@@ -19,17 +19,17 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.{CoreOptions, Snapshot}
-import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, ScoredGlobalIndexResult}
+import org.apache.paimon.globalindex.{DataEvolutionBatchScan, GlobalIndexResult, GlobalIndexResultSerializer, IndexedSplit, ScoredGlobalIndexResult}
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder, VectorSearch}
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
 import org.apache.paimon.spark.metric.SparkMetricRegistry
-import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl, VectorSearchResultUtils}
+import org.apache.paimon.spark.read.{BaseScan, BatchReadTagCleanupListener, BinPackingSplits, PaimonStatistics, PaimonSupportsRuntimeFiltering, SparkHybridSearchBuilderImpl, SparkVectorSearchBuilderImpl, VectorSearchResultUtils}
 import org.apache.paimon.spark.sources.PaimonMicroBatchStream
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.{DataTable, FallbackReadFileStoreTable, FileStoreTable, InnerTable}
-import org.apache.paimon.table.source.{AbstractBatchTableScan, DataTableScan, FullTextSearchBuilder, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchRanker, Split, VectorRangeRead, VectorSearchBuilder}
-import org.apache.paimon.utils.InstantiationUtil
+import org.apache.paimon.table.source.{AbstractBatchTableScan, DataSplit, DataTableScan, FullTextSearchBuilder, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchRanker, Split, VectorRangeRead, VectorSearchBuilder}
+import org.apache.paimon.utils.{InstantiationUtil, Range}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
@@ -65,8 +65,50 @@ abstract class PaimonBaseScan(table: InnerTable)
       .withMetricRegistry(paimonMetricsRegistry)
 
     val plan = scan.plan()
-    registerReadProtectionTagCleanup(scan.readProtectionTagName)
+    scan.readProtectionTagNames().asScala.foreach(registerReadProtectionTagCleanup)
     plan.splits().asScala.toArray
+  }
+
+  override protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
+    if (table.isInstanceOf[FileStoreTable]) {
+      val target = coreOptions.toConfiguration.get(SparkConnectorOptions.SCAN_PARALLELISM)
+      if (target != null) {
+        return BinPackingSplits(coreOptions, readRowSizeRatio).packForParallelism(splits, target)
+      }
+    }
+
+    val packed = super.getInputPartitions(splits)
+    val option = SparkConnectorOptions.READ_TARGET_ROWS_PER_TASK
+    val target = OptionUtils.getOptionString(option).toLong
+    require(target >= 0, s"spark.paimon.${option.key()} must be non-negative")
+
+    // Runtime pruning can leave one file in a previously packed partition. Spark may have
+    // already removed a shuffle for a single-partition aggregate. Do not split it now.
+    if (
+      target == 0 || packed.isEmpty || pushedRuntimePartitionFilters.nonEmpty ||
+      !PaimonAppendScan.isSimple(this) || readTableRowType.getFieldCount == 0 ||
+      // Independent readers cannot stop the rest of a file after one range fails.
+      coreOptions.scanIgnoreCorruptFile() || coreOptions.scanIgnoreLostFile()
+    ) return packed
+
+    val fanOut = math.min(16, SparkSession.active.sparkContext.defaultParallelism / packed.size)
+    if (fanOut < 2) return packed
+
+    packed.flatMap {
+      case SimplePaimonInputPartition(Seq(ds: DataSplit))
+          if ds.getClass == classOf[DataSplit] && ds.rawConvertible() && !ds.isStreaming &&
+            !ds.deletionFiles().isPresent && ds.dataFiles().size() == 1 &&
+            ds.dataFiles().get(0).fileFormat() == CoreOptions.FILE_FORMAT_PARQUET &&
+            ds.rowCount() > target && ds.rowCount() <= Int.MaxValue =>
+        val rows = ds.rowCount()
+        val count = math.min(fanOut.toLong, 1L + (rows - 1) / target).toInt
+        (0 until count).map {
+          i =>
+            val range = new Range(rows * i / count, rows * (i + 1) / count - 1)
+            PaimonInputPartition(new IndexedSplit(ds, Collections.singletonList(range), null))
+        }
+      case part => Seq(part)
+    }
   }
 
   final private[spark] def registerReadProtectionTagCleanup(tagName: String): Unit = {
@@ -95,6 +137,15 @@ abstract class PaimonBaseScan(table: InnerTable)
           evalVectorSearchWithSnapshot(table, search, pushedPartitionFilters, pushedDataFilters))
       .orElse(pushedHybridSearch.map(_ => evalHybridSearch()))
       .orElse(pushedFullTextSearch.map(_ => evalFullTextSearch()))
+  }
+
+  override protected def parquetPrefetchDepth: Int = {
+    val option = SparkConnectorOptions.READ_PARQUET_PREFETCH
+    val depth = OptionUtils.getOptionString(option).toInt
+    require(depth >= 0, s"spark.paimon.${option.key()} must be non-negative")
+    if (depth > 0 && PaimonAppendScan.isSimple(this) && readTableRowType.getFieldCount > 0)
+      math.min(depth, 3)
+    else 0
   }
 
   override def filterAttributes(): Array[NamedReference] = {

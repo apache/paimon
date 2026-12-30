@@ -25,7 +25,6 @@ import torch
 
 import pypaimon.multimodal as pm
 from pypaimon import CatalogFactory, Schema
-from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, VectorQuery
 from pypaimon.multimodal import window_dataset
 from pypaimon.table.row.blob import BlobDescriptor
@@ -70,6 +69,13 @@ def search(frames, kind="vector", **options):
     else:
         query = frames.search([2., 0.], **options)
     return query.pre_filter("eligible = true").select(["state", "action"]).limit(2)
+
+
+def test_search_dataset_uses_compact_row_ranges(frames):
+    dataset = search(frames).to_torch(streaming=False)
+    assert dataset.table_read.predicate is None
+    assert len(dataset) == 2
+    assert sorted(row["state"] for row in dataset) == [2, 5]
 
 
 def datasets(result, kind):
@@ -163,7 +169,7 @@ def test_search_windows_resume_from_retained_tag(frames):
 
 def test_empty_search_does_not_expand_to_all_training_rows(frames):
     query = search(frames).where("frame_index < 0")
-    with patch("pypaimon.multimodal.window_dataset.fetch_blob_bodies") as fetch:
+    with patch.object(window_dataset.ContiguousWindowDataset, "_read_rows") as fetch:
         dataset = query.to_contiguous_window_dataset(
             columns=["payload"], frame_offsets={"payload": [-10, 10]}, boundary="error")
         assert len(dataset) == 0
@@ -239,7 +245,7 @@ def test_batch_windows_read_and_retain_context_once(frames, predicate, expected)
         for name in ("_row_ids", "_group_starts", "_group_lengths", "_group_first_orders"):
             assert np.shares_memory(getattr(dataset, name), getattr(windows[0], name))
             assert not getattr(dataset, name).flags.writeable
-        assert dataset._plans is not windows[0]._plans
+        assert dataset._reads is not windows[0]._reads
         assert dataset.column_transforms is not windows[0].column_transforms
 
 
@@ -253,12 +259,12 @@ def test_batch_window_views_keep_stride_checkpoints_and_worker_reads(frames):
     standalone.load_state_dict(state)
     with pytest.raises(ValueError, match="different CWD"):
         windows[1].load_state_dict(state)
-    windows[0][0]  # Warm one view's local read plan before serialization.
-    assert windows[0]._plans
-    assert not windows[1]._plans
+    windows[0][0]  # Warm one view's local readers before serialization.
+    assert windows[0]._reads
+    assert not windows[1]._reads
     restored = pickle.loads(pickle.dumps(windows))
     assert restored[0]._row_ids is restored[1]._row_ids
-    assert not restored[0]._plans and not restored[1]._plans
+    assert not restored[0]._reads and not restored[1]._reads
     restored[0].load_state_dict(state)
     loader = torch.utils.data.DataLoader(
         restored[1], batch_size=None, num_workers=1, multiprocessing_context="spawn")
@@ -299,11 +305,11 @@ def test_search_payloads_stay_lazy_and_torch_keeps_blob_descriptors(frames, stre
     descriptor = BlobDescriptor.deserialize(list(dataset)[0]["payload"])
     assert descriptor.length == 1
     assert descriptor.uri.endswith(".blob")
-    with patch("pypaimon.multimodal.window_dataset.fetch_blob_bodies", wraps=fetch_blob_bodies) as fetch:
-        windows = query.to_contiguous_window_dataset(frame_offsets={"payload": [-1, 0, 1]})
-        fetch.assert_not_called()
+    windows = query.to_contiguous_window_dataset(frame_offsets={"payload": [-1, 0, 1]})
+    assert not windows._reads
+    with patch.object(windows, "_read_rows", wraps=windows._read_rows) as fetch:
         assert windows[0]["payload"] == [b"4", b"5", b"6"]
-        assert fetch.call_count == 1
+        fetch.assert_called_once()
 
 
 @pytest.mark.parametrize("target", ["to_torch", "to_contiguous_window_dataset"])
@@ -336,6 +342,7 @@ def test_training_validates_search_execution_options(frames, target):
 
 
 @pytest.mark.parametrize("target", ["to_torch", "to_contiguous_window_dataset"])
+@pytest.mark.python_only
 def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 
@@ -347,10 +354,10 @@ def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     query = table.search([0., 0.]).select(["state"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_search(execution):
+    def append_before_search(execution, **kwargs):
         table.add(pa.Table.from_pylist([
             {"episode_index": 0, "frame_index": 0, "state": 10, "embedding": [0., 0.]}], schema=schema))
-        return scan(execution)
+        return scan(execution, **kwargs)
 
     options = {"streaming": False} if target == "to_torch" else {}
     with patch.object(DataEvolutionVectorScan, "scan", append_before_search):

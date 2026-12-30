@@ -18,9 +18,9 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional, Union
 
-from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema import Schema
@@ -36,6 +36,11 @@ class Catalog(ABC):
     """
     This interface is responsible for reading and writing
     metadata such as database/table from a paimon catalog.
+
+    The native backend propagates SDK errors directly. For a
+    ``pypaimon_rust.CatalogError``, inspect ``code`` and ``resource_type``
+    to distinguish failures such as a missing table and a missing tag.
+    The Python backend raises the corresponding Python catalog exceptions.
     """
     DB_SUFFIX = ".db"
     DEFAULT_DATABASE = "default"
@@ -148,7 +153,7 @@ class Catalog(ABC):
             ignore_if_not_exists: If True, do not raise error if table does not exist
 
         Raises:
-            TableNotExistException: If table does not exist and ignore_if_not_exists is False
+            TableNotExistException or CatalogError: If the table is missing and ignore_if_not_exists is False.
         """
 
     def rename_table(self, source_identifier: Union[str, Identifier],
@@ -196,7 +201,7 @@ class Catalog(ABC):
 
         Raises:
             NotImplementedError: If the catalog does not support version management
-            TableNotExistException: If the table does not exist
+            TableNotExistException or CatalogError: If the table does not exist
         """
 
     @abstractmethod
@@ -238,7 +243,7 @@ class Catalog(ABC):
                 discard a supplied UUID or reload it by name before rollback.
 
         Raises:
-            TableNotExistException: If the table does not exist.
+            TableNotExistException or CatalogError: If the table does not exist.
             UnsupportedOperationError: If the catalog does not support version management.
         """
         raise NotImplementedError(
@@ -271,8 +276,12 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ) -> PagedList[Partition]:
+    ) -> 'PagedList[Partition]':
         """List partitions of a table with pagination.
+
+        Filesystem catalogs return all partitions in one page, ignore the page
+        size and token, and reject partition name patterns. REST catalogs pass
+        these options to the server.
 
         Args:
             identifier: Path of the table.
@@ -425,7 +434,7 @@ class Catalog(ABC):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ) -> GetTagResponse:
+    ) -> 'GetTagResponse':
         """Get a tag of a table.
 
         Args:
@@ -448,7 +457,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ) -> PagedList[str]:
+    ) -> 'PagedList[str]':
         """List tags of a table with pagination.
 
         Args:

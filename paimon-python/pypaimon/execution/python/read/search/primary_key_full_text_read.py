@@ -17,7 +17,8 @@
 
 from concurrent.futures import wait
 
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.read.search.full_text_read import (
     DataEvolutionFullTextRead, _search_raw_full_text)
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScanPlan
@@ -38,9 +39,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
 
     def __init__(self, table, limit, text_column, query, definition,
                  partition_filter=None):
-        mode = CoreOptions(
-            Options(dict(table.table_schema.options))
-        ).full_text_index_search_mode()
+        mode = py_options.full_text_index_search_mode(CoreOptions(Options(dict(table.table_schema.options))))
         if mode != GlobalIndexSearchMode.FAST:
             raise NotImplementedError(
                 "Primary-key full-text search only supports the FAST "
@@ -99,8 +98,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
     def _raw_candidates(self, plan):
         result = []
         column = self._text_columns[0]
-        read_table = self._table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        read_table = self._table
         reader = read_table.new_read_builder().with_projection(
             [column.name]).new_read()
         for split in plan.splits():

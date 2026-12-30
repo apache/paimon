@@ -25,13 +25,12 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.row_kind import RowKind
 
 
-pytestmark = pytest.mark.python_read
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture(params=['append', 'pk'])
@@ -47,8 +46,7 @@ def projected_table(tmp_path, request):
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if request.param == 'pk' else None,
         options={'bucket': '1' if request.param == 'pk' else '-1',
-                 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                 'write.native.enabled': 'false', 'read.batch-size': '2'}), False)
+                 'read.batch-size': '2'}), False)
     table = catalog.get_table('db.t')
     rows = [
         {'id': 1, 'v': 10, 'profile': {'city': 'Hangzhou'},
@@ -180,22 +178,23 @@ def test_named_iterator_is_lazy_and_closes_reader(projected_table, consume):
 
 
 @pytest.mark.parametrize('stop', ['exhaust', 'close', 'limit', 'zero_limit'])
+@pytest.mark.execution_defaults
 def test_named_iterator_adapts_native_batches(projected_table, stop):
     table, _ = projected_table
-    builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection({
+    builder = table.new_read_builder().with_projection({
         'city': 'profile.city', 'key': 'id', 'source': "attributes['source']",
         'copy': 'profile.city', 'rowkind': 'id',
     })
     if stop in ('limit', 'zero_limit'):
         builder.with_limit(1 if stop == 'limit' else 0)
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
-    schema = pa.schema([pa.field('rowkind', pa.string())] + list(read_arrow_schema(read.read_type)))
-    batch = pa.RecordBatch.from_pylist([
-        {'rowkind': '+I', 'id': 1, 'profile': {'city': 'Hangzhou'}, 'attributes': {'source': 'web'}},
-        {'rowkind': '-U', 'id': 2, 'profile': None, 'attributes': {'source': None}},
-        {'rowkind': '+U', 'id': 3, 'profile': {'city': None}, 'attributes': None},
-        {'rowkind': '-D', 'id': 4, 'profile': {'city': 'Beijing'}, 'attributes': {'source': 'api'}},
-    ], schema=schema)
+    # The SDK has already resolved aliases and repeated columns. The user
+    # column named rowkind shares a name with the transport column.
+    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    cities = ['Hangzhou', None, None, 'Beijing']
+    ids = [1, 2, 3, 4]
+    batch = pa.record_batch([['+I', '-U', '+U', '-D'], cities, ids, ['web', None, None, 'api'],
+                             cities, ids], schema=schema)
     closed = []
 
     def batches():
@@ -205,10 +204,10 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
         finally:
             closed.append(True)
 
-    def converted(native_read, splits, output_schema, **kwargs):
+    def converted(native_read, splits, **kwargs):
         assert native_read._read.include_row_kind
         assert kwargs == {'parallelism': 1, 'ordered': True}
-        return native_read.convert_batches(batches(), output_schema)
+        return batches()
 
     with patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=converted) as native, \
             patch.object(PythonTableRead, '_create_split_read', side_effect=AssertionError('Python fallback')):
@@ -270,7 +269,7 @@ def test_variant_iterator_and_torch_rows_require_native(tmp_path, function, nest
     fields = [DataField(0, 'id', AtomicType('BIGINT')),
               DataField(1, 'profile', RowType(True, [payload])) if nested else payload]
     catalog.create_table('db.t', Schema(fields, options={
-        'bucket': '-1', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+        'bucket': '-1'}), False)
     source = 'profile.payload' if nested else 'payload'
     projection = {'x': "%s(%s, '$.x', 'float')" % (function, source)}
     if mixed:

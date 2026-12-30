@@ -25,10 +25,15 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.CatalogTableType;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.source.ReadBuilder;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,6 +76,21 @@ public class CatalogOptionsTableTest extends TableTestBase {
         assertThat(result).containsExactlyElementsOf(expectRow);
     }
 
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(CatalogOptionsTable.TABLE_TYPE);
+        int key = builder.indexOf("key");
+        int value = builder.indexOf("value");
+        BinaryString enabledKey =
+                BinaryString.fromString(CatalogOptions.CATALOG_OPTIONS_TABLE_ENABLED.key());
+        Predicate filter = builder.equal(key, enabledKey);
+        Predicate missing = builder.contains(key, BinaryString.fromString("ZZZ_MISSING"));
+
+        assertThat(readWithFilter(filter, value))
+                .containsExactly(GenericRow.of(BinaryString.fromString("true")));
+        assertThat(readWithFilter(missing, value)).isEmpty();
+    }
+
     private List<InternalRow> getExpectedResult() {
         List<InternalRow> expectedRow = new ArrayList<>();
         for (Map.Entry<String, String> option : catalogOptions.toMap().entrySet()) {
@@ -80,5 +100,16 @@ public class CatalogOptionsTableTest extends TableTestBase {
                             BinaryString.fromString(option.getValue())));
         }
         return expectedRow;
+    }
+
+    private List<InternalRow> readWithFilter(Predicate filter, int... projection) throws Exception {
+        ReadBuilder readBuilder =
+                catalogOptionsTable.newReadBuilder().withFilter(filter).withProjection(projection);
+        RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 }

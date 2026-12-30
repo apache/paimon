@@ -165,8 +165,18 @@ video = table.blobs(column="video", key_column="id").get_object("video-001")
 video_url = video.to_presigned_url(timedelta(minutes=30))
 ```
 
-The URL preserves the configured OSS endpoint and any byte range selected by
-`get_object`. The descriptor must belong to the table.
+The URL uses `fs.oss.endpoint` by default and preserves any byte range
+selected by `get_object`. The descriptor must belong to the table.
+
+To serve a consumer on another network, pass a same-region OSS hostname or
+HTTPS endpoint to `to_presigned_url`. This changes only the download URL.
+FileIO reuses the same stored byte range across endpoints.
+
+```python
+video_url = video.to_presigned_url(
+    timedelta(minutes=30), endpoint="https://oss-cn-hangzhou.aliyuncs.com"
+)
+```
 
 ### Delete Objects
 

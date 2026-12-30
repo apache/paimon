@@ -22,9 +22,13 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
@@ -32,6 +36,7 @@ import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.BranchManager;
 
@@ -126,6 +131,19 @@ public class AggregationFieldsTableTest extends TableTestBase {
         assertThat(result).containsExactlyElementsOf(expectRow);
     }
 
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(AggregationFieldsTable.TABLE_TYPE);
+        int fieldName = builder.indexOf("field_name");
+        int function = builder.indexOf("function");
+        Predicate filter = builder.equal(fieldName, BinaryString.fromString("price"));
+        Predicate missing = builder.contains(fieldName, BinaryString.fromString("ZZZ_MISSING"));
+
+        assertThat(readWithFilter(filter, function))
+                .containsExactly(GenericRow.of(BinaryString.fromString("[max]")));
+        assertThat(readWithFilter(missing, function)).isEmpty();
+    }
+
     private List<InternalRow> getExpectedResult() {
         return getExpectedResult(schemaManager);
     }
@@ -151,5 +169,19 @@ public class AggregationFieldsTableTest extends TableTestBase {
             expectedRow.add(genericRow);
         }
         return expectedRow;
+    }
+
+    private List<InternalRow> readWithFilter(Predicate filter, int... projection) throws Exception {
+        ReadBuilder readBuilder =
+                aggregationFieldsTable
+                        .newReadBuilder()
+                        .withFilter(filter)
+                        .withProjection(projection);
+        RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 }

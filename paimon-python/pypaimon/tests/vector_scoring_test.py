@@ -17,7 +17,7 @@
 
 import unittest
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import List, Optional
 from unittest import mock
 
 import numpy as np
@@ -192,13 +192,12 @@ class VectorScoringTest(unittest.TestCase):
         for row_id in (1, 2, 3):
             candidates.add(row_id)
 
-        def new_reader(_splits: List[Split]) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
-            batches = iter(table.to_batches(max_chunksize=2))
-            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+        def new_reader(_splits: List[Split]) -> pa.RecordBatchReader:
+            return table.to_reader(max_chunksize=2)
 
         table_read = mock.Mock()
         table_read._resolve_parallelism.return_value = 1
-        table_read._new_arrow_batch_reader.side_effect = new_reader
+        table_read._to_managed_arrow_batch_reader.side_effect = new_reader
         with mock.patch.object(reader, "_plan_raw_read", return_value=(table_read, [])):
             result = reader._read_raw_search([Range(0, 9)], None, [1, 0], score_candidates=candidates)
             self.assertEqual([1, 3], result.results().to_list())
@@ -224,6 +223,7 @@ class VectorScoringTest(unittest.TestCase):
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.python_only
 def test_query_conversion_is_shared_across_scoring_blocks(tmp_path: Path, batch: bool) -> None:
     conversions = []
 
@@ -242,7 +242,7 @@ def test_query_conversion_is_shared_across_scoring_blocks(tmp_path: Path, batch:
         .create_table(
             "vectors",
             data=data,
-            options={"vector.file.format": "parquet", "read.native.enabled": "false"},
+            options={"vector.file.format": "parquet"},
         )
         .raw_table
     )

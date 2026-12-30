@@ -24,13 +24,11 @@ from pypaimon.index.index_file_handler import IndexFileHandler
 class IndexFileHandlerTest(unittest.TestCase):
 
     def test_scan_resolves_unspecified_snapshot(self):
-        snapshot_manager = Mock(spec=['get_latest_snapshot'])
-        snapshot_manager.get_latest_snapshot.return_value = None
-        table = Mock()
-        table.snapshot_manager.return_value = snapshot_manager
+        table = Mock(spec=['latest_snapshot'])
+        table.latest_snapshot.return_value = None
 
         self.assertEqual([], IndexFileHandler(table).scan(None))
-        snapshot_manager.get_latest_snapshot.assert_called_once_with()
+        table.latest_snapshot.assert_called_once_with()
 
 
 if __name__ == '__main__':

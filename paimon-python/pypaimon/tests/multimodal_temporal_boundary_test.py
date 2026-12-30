@@ -17,7 +17,6 @@
 
 """Temporal schema and cache preparation keep reader execution independent."""
 
-import pickle
 import subprocess
 import sys
 
@@ -41,23 +40,21 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import pyarrow as pa
-from pypaimon.read.read_dispatch import to_arrow
-from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
+from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.native.read.temporal import payload_reader
+from pypaimon.read.read_builder import ReadBuilder
 schema = pa.schema([('value', pa.int32())])
 batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
-request = _ParquetRowGroupCacheRequest(1024)
+assert payload_reader() is ReadBuilder.new_read
 read = SimpleNamespace(
     include_row_kind=False,
     _read_parallelism=None,
-    _parquet_row_group_cache=request,
-    _output_arrow_schema=lambda splits: schema,
     _resolve_parallelism=lambda value, count: 1,
-    _resolve_blob_parallelism=lambda value: 1,
-    _batches_to_arrow=lambda batches, output_schema: pa.Table.from_batches(batches, schema=output_schema))
-with patch('pypaimon.read.read_dispatch._native_read_execution',
-           return_value=SimpleNamespace(read_batches=lambda *args, **kwargs: [batch])):
-    assert to_arrow(read, [object()]).to_pydict() == {'value': [7]}
-assert request._cache is None
+    _resolve_blob_parallelism=lambda value: 1)
+source = pa.RecordBatchReader.from_batches(schema, [batch])
+with patch.object(NativeTableRead, 'read_batches', return_value=source):
+    assert NativeTableRead(read)._materialize([object()]).to_pydict() == {'value': [7]}
+assert not hasattr(read, "_parquet_row_group_cache")
 loaded = [name for name in sys.modules if name.startswith('pypaimon.execution.python.')]
 assert not loaded, loaded
 '''], capture_output=True, text=True)
@@ -84,8 +81,8 @@ assert not loaded, loaded
     (pa.date32(), {'name': 'YEAR', 'fieldRef': {'name': 'value', 'type': 'DATE'}}),
 ])
 def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
-    from pypaimon.common.arrow_predicate import _apply_predicate_transform
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.read.arrow_predicate import _apply_predicate_transform
 
     schema = pa.schema([pa.field('value', data_type, nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
@@ -108,36 +105,37 @@ def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
     {'name': 'LENGTH', 'inputs': [{'name': 'value', 'type': 'INT'}]},
 ])
 def test_temporal_mask_schema_rejects_invalid_rules(transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
 
     with pytest.raises((ValueError, KeyError, TypeError)):
         effective_masked_schema(pa.schema([('value', pa.string())]), {'value': transform})
 
 
-def test_temporal_cache_is_created_only_for_python_and_recreated_after_transport():
-    from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
-    from pypaimon.execution.python.read.table_read import PythonTableRead
+def test_temporal_cache_is_shared_only_within_one_python_join():
+    from types import SimpleNamespace
+    from pypaimon.execution.python.read.temporal import payload_reader
 
-    request = _ParquetRowGroupCacheRequest(1024)
-    assert request._cache is None
-    cached = PythonTableRead._resolve_row_group_cache(request)
-    assert PythonTableRead._resolve_row_group_cache(request) is cached
-    restored = pickle.loads(pickle.dumps(request))
-    assert restored._cache is None
-    assert PythonTableRead._resolve_row_group_cache(restored) is not cached
+    builder = SimpleNamespace(_output_name_paths=lambda: None, new_read=SimpleNamespace)
+    new_read = payload_reader()
+    first = new_read(builder)
+    second = new_read(builder)
+    assert first._parquet_row_group_cache is second._parquet_row_group_cache
+    assert payload_reader()(builder)._parquet_row_group_cache is not first._parquet_row_group_cache
 
 
-def test_python_split_readers_share_decoded_cache_without_public_dispatch():
+def test_python_split_readers_share_read_state_without_public_dispatch():
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
-    from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
+    from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    request = _ParquetRowGroupCacheRequest(1024)
-    execution = PythonTableRead(SimpleNamespace(_parquet_row_group_cache=request))
+    cache = _DecodedRowGroupCache(1024)
+    validate = Mock()
+    execution = PythonTableRead(SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate))
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
-    with patch.dict(sys.modules, {'pypaimon.read.read_dispatch': None}):
+    with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
         first = execution._create_split_read(object())
         second = execution._create_split_read(object())
     assert first._parquet_row_group_cache is second._parquet_row_group_cache
-    assert first._parquet_row_group_cache is request._cache
+    assert first._parquet_row_group_cache is cache
+    assert first._validate_blob_descriptors is second._validate_blob_descriptors is validate

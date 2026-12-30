@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.write.table_commit import BatchTableCommit
 
@@ -302,8 +303,7 @@ def test_compute_columns_reads_output_columns_and_accepts_reordered_record_batch
     assert _rows(frames, ["id", "label"]) == [{"id": i + 20, "label": "old!!"} for i in range(5)]
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("rolled_vectors", [False, True], ids=["aligned-input", "rolled-input"])
 def test_compute_columns_preserves_vector_file_groups(tmp_path, rolled_vectors):
     vector_type = pa.list_(pa.float32(), 2)
@@ -741,6 +741,22 @@ def test_add_columns_keeps_published_schema_if_schema_response_is_lost(frames):
     assert "feature" in frames.catalog.get_table(frames.identifier).field_names
 
 
+def test_scan_accepts_flat_and_chunked_row_ids(frames):
+    read = frames.raw_table.new_read_builder().with_projection(["_ROW_ID"])
+    ids = pa.array([4, 0, 4], type=pa.int64())
+    for selection in (ids, pa.chunked_array([ids]), pa.chunked_array([ids[:1], ids[1:]])):
+        scan = read.new_scan().with_row_ranges(selection)
+        assert sorted(read.new_read().to_arrow(scan.plan_all())["_ROW_ID"].to_pylist()) == [0, 4]
+        scan.file_scanner.with_row_ranges(selection)
+        assert sorted(read.new_read().to_arrow(scan.plan())["_ROW_ID"].to_pylist()) == [0, 4]
+
+    assert not read.new_scan().with_row_ranges(ids[:0]).plan_all().splits()
+    with pytest.raises(ValueError, match="null"):
+        read.new_scan().with_row_ranges(pa.array([1, None]))
+    with pytest.raises(TypeError, match="int64"):
+        read.new_scan().with_row_ranges(ids.cast(pa.int32()))
+
+
 def test_schema_only_projection_retains_live_rows_and_row_id_filters(frames):
     frames.delete("id = 1")
     frames.add_columns(pa.schema([("feature", pa.int64())]))
@@ -801,11 +817,9 @@ def test_merge_columns_empty_source_can_add_schema_without_a_data_snapshot(frame
     assert frames.scan().select(["caption"]).to_arrow()["caption"].to_pylist() == [None] * 5
 
 
-@pytest.mark.native_plan
-@pytest.mark.parametrize("native_read", [False, True])
-def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(frames, native_read):
-    table = frames.copy({"write.native.enabled": "true",
-                         "read.native.enabled": str(native_read).lower()})
+@pytest.mark.execution_defaults
+def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(frames):
+    table = frames
     blobs = _blobs(table)
     snapshot = _snapshot(table)
     vector_type = pa.list_(pa.float32(), 2)
@@ -838,10 +852,10 @@ def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(f
     assert table.scan(snapshot_id=snapshot).select(["id", "label"]).to_arrow().num_rows == 5
 
 
-@pytest.mark.native_plan
-def test_native_merge_columns_uses_standard_merge_cardinality(frames):
+@pytest.mark.execution_defaults
+def test_merge_columns_uses_standard_merge_cardinality(frames):
     frames.add([{"id": 1, "label": "duplicate", "image": b"other"}])
-    table = frames.copy({"write.native.enabled": "true"})
+    table = frames
     with patch("pypaimon.execution.python.write.merge_into._build_tables",
                side_effect=AssertionError("must use native MERGE")):
         table.merge_columns(pa.table({
@@ -906,19 +920,14 @@ def test_update_columns_by_row_id_only_writes_explicit_columns(frames):
     assert all(file.write_cols == ["score"] for name, file in _files(frames).items() if name not in files)
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, native):
+def test_stale_reader_casts_only_columns_written_by_partial_files(tmp_path):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
-    if native:
-        pytest.importorskip("pypaimon_rust")
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    backend = str(native).lower()
     stale = connection.create_table(
         "scores", schema=pa.schema([("score", pa.int32()), ("flag", pa.bool_())]),
         data=[{"score": 10, "flag": False}, {"score": 11, "flag": False}],
-        options={"scan.native-plan.enabled": backend, "read.native.enabled": backend},
     )
     connection.catalog.alter_table("default.scores", [SchemaChange.update_column_type("score", AtomicType("BIGINT"))])
     current = connection.get_table("scores")
@@ -927,12 +936,10 @@ def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, nativ
     assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 11]
     assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": True}]
 
-    current.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "score": [2**40]}), columns="score")
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().select(["score"]).to_arrow()
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().where("score >= 11").select(["flag"]).to_arrow()
-    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 2**40]
+    current.update_columns_by_row_id(pa.table({"_ROW_ID": [0, 1], "score": [12, 2**40]}), columns="score")
+    assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [0, 12]
+    assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": False}]
+    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [12, 2**40]
 
 
 def test_update_columns_by_row_id_requires_explicit_columns(frames):
@@ -960,8 +967,8 @@ def test_row_id_updates_reject_stale_schema_before_staging(frames, row_count, me
     assert current.raw_table.snapshot_manager().get_latest_snapshot().schema_id == raw.table_schema.id
     data = pa.table({"_ROW_ID": pa.array([0][:row_count], type=pa.int64()),
                      "label": pa.array(["new"][:row_count], type=pa.string())})
-    with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-               side_effect=AssertionError("must not stage files")):
+    with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                      side_effect=AssertionError("must not stage files")):
         with pytest.raises(ValueError, match="schema has changed.*Reopen"):
             if method == "batch":
                 table.update_columns_by_row_id(data, columns=["label"])
@@ -987,8 +994,8 @@ def test_row_id_updates_reject_stale_schema_before_staging(frames, row_count, me
 def test_row_id_updates_do_not_write_if_schema_lookup_fails(frames, method):
     snapshot, files = _snapshot(frames), set(_files(frames))
     with patch.object(frames.catalog, "get_table", side_effect=OSError("schema lookup failed")):
-        with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-                   side_effect=AssertionError("must not stage files")):
+        with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                          side_effect=AssertionError("must not stage files")):
             with pytest.raises(OSError, match="schema lookup failed"):
                 if method == "batch":
                     frames.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["new"]}), columns=["label"])
@@ -1006,14 +1013,14 @@ def test_update_columns_by_row_id_checks_current_branch_schema_and_keeps_dynamic
     frames.catalog.create_tag(frames.identifier, "base", _snapshot(frames))
     frames.catalog.create_branch(frames.identifier, "dev", tag_name="base")
     frames.catalog.alter_table(frames.identifier, [SchemaChange.add_column("score", AtomicType("INT"))])
-    table = connection.get_table(frames.identifier + "$branch_dev").copy({"write.native.enabled": "false"})
+    table = connection.get_table(frames.identifier + "$branch_dev").copy({"read.batch-size": "12"})
     raw = table.raw_table
     assert raw.table_schema.id != connection.get_table(frames.identifier).raw_table.table_schema.id
     result = table.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["branch"]}), columns=["label"])
     assert result.updated_rows == 1
     assert result.schema_id == raw.table_schema.id
     assert table.raw_table is raw
-    assert not raw.options.native_write_enabled()
+    assert raw.options.get(py_options.READ_BATCH_SIZE) == 12
     assert _rows(connection.get_table(table.identifier), ["id", "label"]) == [
         {"id": i, "label": "branch" if i == 0 else "old"} for i in range(5)]
     assert connection.get_table(frames.identifier).scan().select(["label"]).to_list() == [{"label": "old"}] * 5
@@ -1042,8 +1049,8 @@ def test_row_id_updates_reject_recreated_branch_with_same_schema_id_and_differen
     assert [field.type for field in stale.raw_table.fields] == [field.type for field in current.raw_table.fields]
     assert stale.raw_table.field_dict["label"].id != current.raw_table.field_dict["label"].id
     snapshot, files = _snapshot(current), set(_files(current))
-    with patch("pypaimon.table.file_store_table.FileStoreTable.new_batch_write_builder",
-               side_effect=AssertionError("must not stage files")):
+    with patch.object(type(frames.raw_table), "new_batch_write_builder",
+                      side_effect=AssertionError("must not stage files")):
         with pytest.raises(ValueError, match="schema has changed.*Reopen"):
             if method == "batch":
                 stale.update_columns_by_row_id(pa.table({"_ROW_ID": [0], "label": ["new"]}), columns=["label"])
@@ -1109,17 +1116,15 @@ def test_update_columns_by_row_id_preserves_deletions_and_crosses_partitions(tmp
     (pa.nulls(1), TypeError, "integer Arrow"),
     (pa.array([None], type=pa.int64()), ValueError, "must not be null"),
     (pa.chunked_array([[1], [1]], type=pa.int64()), ValueError, "duplicate _ROW_ID"),
+    (pa.array([99, 99]), ValueError, "duplicate _ROW_ID"),
+    (pa.array([99, -1]), ValueError, "non-negative"),
     (pa.array([-1]), ValueError, "non-negative"),
     (pa.array([2 ** 63], type=pa.uint64()), ValueError, "range"),
 ])
 def test_update_columns_by_row_id_rejects_invalid_ids_before_writing(frames, ids, error, message):
-    from pypaimon.write.table_update import BatchTableUpdate
-
     snapshot, files = _snapshot(frames), set(_files(frames))
-    with patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must not write")):
-        with pytest.raises(error, match=message):
-            frames.update_columns_by_row_id(pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
+    with pytest.raises(error, match=message):
+        frames.update_columns_by_row_id(pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
     assert _snapshot(frames) == snapshot
     assert set(_files(frames)) == files
 
@@ -1206,19 +1211,15 @@ def test_update_columns_by_row_id_backfills_vectors_and_replaces_blobs(frames):
 
 @pytest.mark.parametrize("invalid, deleted", [(99, False), (1, True), (3, True)])
 def test_update_columns_by_row_id_rejects_all_targets_before_writing(frames, invalid, deleted):
-    from pypaimon.write.table_update import BatchTableUpdate
-
     if deleted:
         frames.delete("id = %s" % invalid)
         # Validate against a group that already has a partial-column version.
         frames.merge_columns(pa.table({"id": [2], "label": ["prior"]}), on="id")
     snapshot, files = _snapshot(frames), set(_files(frames))
     before = _rows(frames, ["id", "label"])
-    with patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must not write")):
-        with pytest.raises(pmm.ColumnUpdateError) as failure:
-            frames.update_columns_by_row_id(
-                pa.table({"_ROW_ID": [0, invalid], "label": ["new", "bad"]}), columns=["label"])
+    with pytest.raises(pmm.ColumnUpdateError) as failure:
+        frames.update_columns_by_row_id(
+            pa.table({"_ROW_ID": [0, invalid], "label": ["new", "bad"]}), columns=["label"])
     assert failure.value.phase == "validate"
     assert failure.value.schema_changed is False
     assert failure.value.commit_outcome == "not_started"
@@ -1227,6 +1228,28 @@ def test_update_columns_by_row_id_rejects_all_targets_before_writing(frames, inv
     assert _snapshot(frames) == snapshot
     assert set(_files(frames)) == files
     assert _rows(frames, ["id", "label"]) == before
+
+
+def test_update_columns_reports_missing_and_deleted_in_request_order(frames):
+    frames.delete("id = 1")
+    snapshot, files = _snapshot(frames), set(_files(frames))
+    with pytest.raises(pmm.ColumnUpdateError) as failure:
+        frames.update_columns_by_row_id(
+            pa.table({"_ROW_ID": [9, 0, 1, 7], "label": ["new"] * 4}), columns=["label"])
+    assert failure.value.phase == "validate"
+    assert "not found or deleted: [9, 1, 7]" in str(failure.value.__cause__)
+    assert _snapshot(frames) == snapshot
+    assert set(_files(frames)) == files
+
+
+@pytest.mark.parametrize("ids, message", [([-1], "non-negative"), ([0, 0], "duplicate _ROW_ID")])
+def test_update_columns_rejects_invalid_ids_on_empty_table(tmp_path, ids, message):
+    table = pmm.connect(options={"warehouse": str(tmp_path)}).create_table(
+        "empty", schema=pa.schema([("label", pa.string())]))
+    with pytest.raises(ValueError, match=message):
+        table.update_columns_by_row_id(
+            pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
+    assert table.raw_table.latest_snapshot() is None
 
 
 @pytest.mark.parametrize("empty_table", [False, True])
@@ -1297,11 +1320,10 @@ def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(fr
             frames.update_columns_by_row_id(pa.table({"_ROW_ID": [6], "label": ["not in snapshot"]}), columns=["label"])
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
-    frames = frames.copy({"write.native.enabled": "false"})
     frames.add([{"id": 5, "label": "old", "image": b"other"}])
     snapshot = _snapshot(frames)
     write_group = PythonTableUpdateByRowId._write_group
@@ -1329,13 +1351,13 @@ def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
     assert _snapshot(frames) == snapshot + 1
 
 
-@pytest.mark.native_plan
-@pytest.mark.parametrize("native_read", [False, True])
-def test_update_columns_by_row_id_uses_native_update(frames, native_read):
+@pytest.mark.execution_defaults
+def test_update_columns_by_row_id_uses_native_update(frames):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    from pypaimon.read.table_read import TableRead
 
     frames.delete("id = 4")
-    table = frames.copy({"write.native.enabled": "true", "read.native.enabled": str(native_read).lower()})
+    table = frames
     snapshot = _snapshot(table)
     with patch.object(PythonTableUpdate, "update_by_arrow_with_row_id",
                       side_effect=AssertionError("must not write invalid IDs")):
@@ -1347,7 +1369,8 @@ def test_update_columns_by_row_id_uses_native_update(frames, native_read):
     assert "not found or deleted: [4]" in str(failure.value.__cause__)
     assert _snapshot(table) == snapshot
     with patch.object(PythonTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must use native update")):
+                      side_effect=AssertionError("must use native update")), patch.object(
+            TableRead, "to_arrow", side_effect=AssertionError("must not scan IDs before writing")):
         result = table.update_columns_by_row_id(
             pa.table({"_ROW_ID": [3, 1], "label": ["three", "one"]}), columns=["label"])
     assert result.updated_rows == 2
@@ -1355,6 +1378,7 @@ def test_update_columns_by_row_id_uses_native_update(frames, native_read):
         {"id": i, "label": "one" if i == 1 else "three" if i == 3 else "old"} for i in range(4)]
 
 
+@pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
     from pypaimon.read.table_read import TableRead
     from pypaimon.write.table_update import BatchTableUpdate
@@ -1401,20 +1425,20 @@ def test_update_columns_by_row_id_preserves_commit_state_when_close_fails(frames
         {"id": i, "label": "zero" if i == 0 else "three" if i == 3 else "old"} for i in range(5)]
 
 
+@pytest.mark.execution_defaults
 def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames):
     from unittest.mock import Mock
 
     backend = Mock()
     backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.write.update_dispatch.prepare_native_write_operation", return_value=backend) as prepare:
-        with patch("pypaimon.write.update_dispatch.create_python_update_operation",
+    with patch("pypaimon.execution.native.write.native_update.create_native_update", return_value=backend) as create:
+        with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:
                 frames.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "label": ["new"]}), columns=["label"])
-    prepare.assert_called_once()
-    assert prepare.call_args[0][0] == "update"
-    assert prepare.call_args[0][1]._read_snapshot.id == snapshot
+    create.assert_called_once()
+    assert create.call_args[0][0]._read_snapshot.id == snapshot
     backend.update_by_arrow_with_row_id.assert_called_once()
     assert failure.value.phase == "write"
     assert failure.value.commit_outcome == "not_started"

@@ -19,7 +19,7 @@ import unittest
 
 import pyarrow as pa
 
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.shard_batch_reader import (ShardBatchReader)
 
 

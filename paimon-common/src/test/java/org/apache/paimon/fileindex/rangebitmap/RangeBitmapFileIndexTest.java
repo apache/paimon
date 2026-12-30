@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -477,6 +478,15 @@ public class RangeBitmapFileIndexTest {
 
         TopN topN = new TopN(fieldRef, ASCENDING, NULLS_FIRST, 1);
         assertThat(((BitmapIndexResult) reader.visitTopN(topN, null)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0));
+        FieldRef fieldRef2 = new FieldRef(1, "col2", intType);
+        TopN multiKeyTopN =
+                new TopN(
+                        Arrays.asList(
+                                new SortValue(fieldRef, ASCENDING, NULLS_FIRST),
+                                new SortValue(fieldRef2, ASCENDING, NULLS_LAST)),
+                        1);
+        assertThat(((BitmapIndexResult) reader.visitTopN(multiKeyTopN, null)).get())
                 .isEqualTo(RoaringBitmap32.bitmapOfRange(0, 5));
     }
 
@@ -653,5 +663,196 @@ public class RangeBitmapFileIndexTest {
                 ((BitmapIndexResult) reader.visitTopN(topN, new BitmapIndexResult(() -> foundSet)))
                         .get();
         assertThat(actual).isEqualTo(RoaringBitmap32.bitmapOf(0, 1, 2, 3));
+    }
+
+    @Test
+    public void testAllNullTopNRespectsFoundSetLimitAndStrict() {
+        IntType intType = new IntType();
+        FieldRef fieldRef1 = new FieldRef(0, "col1", intType);
+        FieldRef fieldRef2 = new FieldRef(1, "col2", intType);
+
+        RangeBitmapFileIndex bitmapFileIndex = new RangeBitmapFileIndex(intType, new Options());
+        FileIndexWriter writer = bitmapFileIndex.createWriter();
+        for (int i = 0; i < 10; i++) {
+            writer.writeRecord(null);
+        }
+
+        byte[] bytes = writer.serializedBytes();
+        ByteArraySeekableStream stream = new ByteArraySeekableStream(bytes);
+        FileIndexReader reader = bitmapFileIndex.createReader(stream, 0, bytes.length);
+
+        RoaringBitmap32 foundSet = RoaringBitmap32.bitmapOf(2, 5, 8);
+        RoaringBitmap32 emptyFoundSet = new RoaringBitmap32();
+
+        for (SortValue.SortDirection direction :
+                new SortValue.SortDirection[] {ASCENDING, DESCENDING}) {
+            for (SortValue.NullOrdering nullOrdering :
+                    new SortValue.NullOrdering[] {NULLS_FIRST, NULLS_LAST}) {
+                TopN strictTop2 = new TopN(fieldRef1, direction, nullOrdering, 2);
+                TopN nonStrictTop2 =
+                        new TopN(
+                                Arrays.asList(
+                                        new SortValue(fieldRef1, direction, nullOrdering),
+                                        new SortValue(fieldRef2, ASCENDING, NULLS_LAST)),
+                                2);
+                TopN top0 = new TopN(fieldRef1, direction, nullOrdering, 0);
+                TopN top10 = new TopN(fieldRef1, direction, nullOrdering, 10);
+
+                assertThat(((BitmapIndexResult) reader.visitTopN(strictTop2, null)).get())
+                        .isEqualTo(RoaringBitmap32.bitmapOf(0, 1));
+                assertThat(
+                                ((BitmapIndexResult)
+                                                reader.visitTopN(
+                                                        strictTop2,
+                                                        new BitmapIndexResult(() -> foundSet)))
+                                        .get())
+                        .isEqualTo(RoaringBitmap32.bitmapOf(2, 5));
+                assertThat(
+                                ((BitmapIndexResult)
+                                                reader.visitTopN(
+                                                        nonStrictTop2,
+                                                        new BitmapIndexResult(() -> foundSet)))
+                                        .get())
+                        .isEqualTo(RoaringBitmap32.bitmapOf(2, 5, 8));
+                assertThat(
+                                ((BitmapIndexResult)
+                                                reader.visitTopN(
+                                                        strictTop2,
+                                                        new BitmapIndexResult(() -> emptyFoundSet)))
+                                        .get())
+                        .isEqualTo(new RoaringBitmap32());
+                assertThat(((BitmapIndexResult) reader.visitTopN(top0, null)).get())
+                        .isEqualTo(new RoaringBitmap32());
+                assertThat(
+                                ((BitmapIndexResult)
+                                                reader.visitTopN(
+                                                        top10,
+                                                        new BitmapIndexResult(() -> foundSet)))
+                                        .get())
+                        .isEqualTo(RoaringBitmap32.bitmapOf(2, 5, 8));
+
+                assertThat(foundSet).isEqualTo(RoaringBitmap32.bitmapOf(2, 5, 8));
+                assertThat(emptyFoundSet).isEqualTo(new RoaringBitmap32());
+
+                TopN negative = new TopN(fieldRef1, direction, nullOrdering, -1);
+                assertThatThrownBy(
+                                () -> ((BitmapIndexResult) reader.visitTopN(negative, null)).get())
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
+    @Test
+    public void testTopNZeroAndEmptyFoundSetSafetyWithNonNullValues() {
+        IntType intType = new IntType();
+        FieldRef fieldRef1 = new FieldRef(0, "col1", intType);
+        FieldRef fieldRef2 = new FieldRef(1, "col2", intType);
+
+        RangeBitmapFileIndex bitmapFileIndex = new RangeBitmapFileIndex(intType, new Options());
+        FileIndexWriter writer = bitmapFileIndex.createWriter();
+        writer.writeRecord(null);
+        writer.writeRecord(1);
+        writer.writeRecord(2);
+        writer.writeRecord(null);
+
+        byte[] bytes = writer.serializedBytes();
+        ByteArraySeekableStream stream = new ByteArraySeekableStream(bytes);
+        FileIndexReader reader = bitmapFileIndex.createReader(stream, 0, bytes.length);
+
+        TopN nonStrictZeroNullsFirst =
+                new TopN(
+                        Arrays.asList(
+                                new SortValue(fieldRef1, ASCENDING, NULLS_FIRST),
+                                new SortValue(fieldRef2, ASCENDING, NULLS_LAST)),
+                        0);
+        assertThat(((BitmapIndexResult) reader.visitTopN(nonStrictZeroNullsFirst, null)).get())
+                .isEqualTo(new RoaringBitmap32());
+
+        TopN nonStrictNullsFirst =
+                new TopN(
+                        Arrays.asList(
+                                new SortValue(fieldRef1, ASCENDING, NULLS_FIRST),
+                                new SortValue(fieldRef2, ASCENDING, NULLS_LAST)),
+                        2);
+        RoaringBitmap32 emptyFoundSet = new RoaringBitmap32();
+        RoaringBitmap32 actual =
+                ((BitmapIndexResult)
+                                reader.visitTopN(
+                                        nonStrictNullsFirst,
+                                        new BitmapIndexResult(() -> emptyFoundSet)))
+                        .get();
+        assertThat(actual).isEqualTo(new RoaringBitmap32());
+        assertThat(actual).isNotSameAs(emptyFoundSet);
+        actual.add(1);
+        assertThat(emptyFoundSet).isEqualTo(new RoaringBitmap32());
+
+        TopN negative = new TopN(fieldRef1, DESCENDING, NULLS_FIRST, -1);
+        assertThatThrownBy(() -> ((BitmapIndexResult) reader.visitTopN(negative, null)).get())
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testNullLiteralPredicates() {
+        VarCharType strType = new VarCharType();
+        FieldRef strField = new FieldRef(0, "s", strType);
+        RangeBitmapFileIndex strIndex = new RangeBitmapFileIndex(strType, new Options());
+        FileIndexWriter strWriter = strIndex.createWriter();
+        BinaryString a = BinaryString.fromString("a");
+        BinaryString b = BinaryString.fromString("b");
+        strWriter.writeRecord(a);
+        strWriter.writeRecord(null);
+        strWriter.writeRecord(b);
+        byte[] strBytes = strWriter.serializedBytes();
+        FileIndexReader strReader =
+                strIndex.createReader(new ByteArraySeekableStream(strBytes), 0, strBytes.length);
+        assertNullLiteralsReturnEmpty(strReader, strField, a, b, RoaringBitmap32.bitmapOf(0));
+
+        IntType intType = new IntType();
+        FieldRef intField = new FieldRef(0, "i", intType);
+        RangeBitmapFileIndex intIndex = new RangeBitmapFileIndex(intType, new Options());
+        FileIndexWriter intWriter = intIndex.createWriter();
+        intWriter.writeRecord(1);
+        intWriter.writeRecord(null);
+        intWriter.writeRecord(2);
+        byte[] intBytes = intWriter.serializedBytes();
+        FileIndexReader intReader =
+                intIndex.createReader(new ByteArraySeekableStream(intBytes), 0, intBytes.length);
+        assertNullLiteralsReturnEmpty(intReader, intField, 1, 2, RoaringBitmap32.bitmapOf(0));
+    }
+
+    private void assertNullLiteralsReturnEmpty(
+            FileIndexReader reader,
+            FieldRef fieldRef,
+            Object first,
+            Object second,
+            RoaringBitmap32 expectedFirst) {
+        RoaringBitmap32 empty = new RoaringBitmap32();
+        assertThat(((BitmapIndexResult) reader.visitEqual(fieldRef, null)).get()).isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitNotEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitLessThan(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitLessOrEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitGreaterThan(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitGreaterOrEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitBetween(fieldRef, null, second)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitBetween(fieldRef, first, null)).get())
+                .isEqualTo(empty);
+        assertThat(
+                        ((BitmapIndexResult)
+                                        reader.visitIn(fieldRef, Collections.singletonList(null)))
+                                .get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitIn(fieldRef, Arrays.asList(first, null))).get())
+                .isEqualTo(expectedFirst);
+        assertThat(
+                        ((BitmapIndexResult)
+                                        reader.visitNotIn(fieldRef, Arrays.asList(first, null)))
+                                .get())
+                .isEqualTo(empty);
     }
 }

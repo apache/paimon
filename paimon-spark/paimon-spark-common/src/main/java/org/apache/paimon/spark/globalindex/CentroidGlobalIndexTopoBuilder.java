@@ -33,6 +33,7 @@ import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
@@ -40,7 +41,8 @@ import org.apache.paimon.globalindex.VectorIndexUtils;
 import org.apache.paimon.globalindex.VectorTrainingModel;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexWriter;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexer;
-import org.apache.paimon.globalindex.bitmap.CentroidBitmapIndex;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -51,6 +53,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.sort.BinaryExternalSortBuffer;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -58,6 +61,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -146,18 +150,40 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             List<DataField> extraFields,
             Options options)
             throws IOException {
+        return buildIndex(
+                spark,
+                partitionPredicate,
+                table,
+                indexType,
+                readType,
+                indexField,
+                CentroidIndexFields.bitmapFields(extraFields),
+                options);
+    }
+
+    public List<CommitMessage> buildIndex(
+            SparkSession spark,
+            PartitionPredicate partitionPredicate,
+            FileStoreTable table,
+            String indexType,
+            RowType readType,
+            DataField indexField,
+            Map<DataField, String> scalarFields,
+            Options options)
+            throws IOException {
         CentroidVectorGlobalIndexer indexer = createIndexer(indexType, indexField, options);
         checkArgument(
                 table.coreOptions().dataEvolutionEnabled(),
                 "Centroid sharding requires a Data Evolution table.");
         checkArgument(
-                extraFields.isEmpty()
+                scalarFields.isEmpty()
                         || table.coreOptions().globalIndexColumnUpdateAction()
                                 != GlobalIndexColumnUpdateAction.IGNORE,
-                "Centroid bitmap fields require THROW_ERROR or DROP_PARTITION_INDEX.");
-        for (DataField extraField : extraFields) {
-            KeySerializer.create(extraField.type());
-        }
+                "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
+        validateScalarFields(scalarFields);
+        Map<Integer, String> extraFieldIndexTypes =
+                CentroidIndexFields.extraFieldIndexTypes(scalarFields);
+        List<DataField> extraFields = new ArrayList<>(scalarFields.keySet());
         Snapshot snapshot = table.snapshotManager().latestSnapshot();
         if (snapshot == null) {
             return Collections.emptyList();
@@ -173,6 +199,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                 readType,
                                 indexField,
                                 extraFields,
+                                extraFieldIndexTypes,
                                 options,
                                 partition.getKey(),
                                 snapshot.id(),
@@ -189,7 +216,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                 scanIndexes(table, snapshot, indexType, indexField, partitionPredicate)
                         .entrySet()) {
             messages.add(
-                    CentroidBitmapFields.commitMessage(
+                    CentroidIndexFields.commitMessage(
                             entry.getKey(),
                             0,
                             Collections.emptyList(),
@@ -277,11 +304,15 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                                         "Missing centroid router."));
                 GlobalIndexMeta meta = router.globalIndexMeta();
                 List<DataField> extras = meta.getExtraFields(rowType);
+                Map<Integer, String> extraFieldIndexTypes =
+                        CentroidIndexMeta.extraFieldIndexTypes(template);
+                validateScalarFields(
+                        CentroidIndexFields.scalarFields(extras, extraFieldIndexTypes));
                 checkArgument(
                         extras.isEmpty()
                                 || table.coreOptions().globalIndexColumnUpdateAction()
                                         != GlobalIndexColumnUpdateAction.IGNORE,
-                        "Centroid bitmap fields require THROW_ERROR or DROP_PARTITION_INDEX.");
+                        "Centroid scalar fields require THROW_ERROR or DROP_PARTITION_INDEX.");
                 List<IndexFileMeta> replaced =
                         meta.rowRangeEnd() == source.from - 1 ? template : Collections.emptyList();
                 Range indexRange =
@@ -294,6 +325,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                 readType,
                                 indexField,
                                 extras,
+                                extraFieldIndexTypes,
                                 centroidOptions,
                                 partition.getKey(),
                                 snapshot.id(),
@@ -482,7 +514,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                 }
             }
             messages.add(
-                    CentroidBitmapFields.commitMessage(
+                    CentroidIndexFields.commitMessage(
                             context.partition, 0, retained, build.replaced, context.snapshotId));
         }
         // Replacing an empty router must also carry the scan that established the old null range.
@@ -493,7 +525,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         if (payload == null) {
             // Record coverage so an all-null interval also satisfies index visibility checks.
             if (!reuseRouter) {
-                messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta));
+                messages.add(writeRouter(context, indexer, new byte[0], 0, routerSourceMeta, true));
             }
             return messages;
         }
@@ -509,7 +541,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         try {
             int parallelism = (int) Math.min((long) nlist + context.extraFields().size(), slots);
             JavaRDD<InternalRow> routedRows =
-                    context.hasBitmaps()
+                    context.hasScalarFields()
                             ? inputSplits.mapPartitions(
                                     input -> {
                                         BuildContext restored = BuildContext.restore(contextBytes);
@@ -536,7 +568,14 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                             .collect();
             messages.addAll(CommitMessageSerializer.deserializeAll(results));
             if (!reuseRouter) {
-                messages.add(writeRouter(context, indexer, payload, nlist, routerSourceMeta));
+                messages.add(
+                        writeRouter(
+                                context,
+                                indexer,
+                                payload,
+                                nlist,
+                                routerSourceMeta,
+                                results.isEmpty()));
             }
             return messages;
         } finally {
@@ -549,8 +588,12 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             CentroidVectorGlobalIndexer indexer,
             byte[] payload,
             int nlist,
-            @Nullable byte[] sourceMeta)
+            @Nullable byte[] sourceMeta,
+            boolean emptyRange)
             throws IOException {
+        if (context.hasScalarFields()) {
+            CentroidIndexFields.checkHasVectors(!emptyRange, context.indexRange);
+        }
         GlobalIndexFileReadWrite io = context.io();
         String modelFileName =
                 "vector-"
@@ -686,10 +729,9 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                             if (extraGetters.isEmpty()) {
                                 return Iterators.singletonIterator(vectorRow);
                             }
-                            // Each negative key owns one complete Bitmap, independent of vector
-                            // shards.
-                            long bitmapRowId =
-                                    CentroidBitmapIndex.encodeRowId(centroid, rowRangeSize, rowId);
+                            // Each negative key owns a scalar index file for the whole batch.
+                            long indexedRowId =
+                                    CentroidScalarIndex.encodeRowId(centroid, rowRangeSize, rowId);
                             List<Tuple2<Integer, Tuple2<Long, Tuple2<float[], byte[]>>>> entries =
                                     new ArrayList<>(1 + extraGetters.size());
                             for (int i = 0; i < extraGetters.size(); i++) {
@@ -700,7 +742,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                                         new Tuple2<>(
                                                 -1 - i,
                                                 new Tuple2<>(
-                                                        bitmapRowId, new Tuple2<>(null, key))));
+                                                        indexedRowId, new Tuple2<>(null, key))));
                             }
                             entries.add(vectorRow);
                             return entries.iterator();
@@ -740,12 +782,14 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             DataField field = context.extraFields().get(-1 - key);
             commits.add(
                     context.finish(
-                            writeBitmap(
-                                    new CoreOptions(context.options),
+                            writeScalarIndex(
+                                    context.options,
                                     io,
                                     input,
                                     key,
                                     field,
+                                    TextMatch.INDEX_TYPE.equals(
+                                            context.extraFieldIndexTypes.get(field.id())),
                                     context.rowIdOffset(),
                                     context.rowRange.count(),
                                     Tuple2::_2)));
@@ -775,7 +819,75 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         return commits.iterator();
     }
 
-    static <T> List<ResultEntry> writeBitmap(
+    static void validateScalarFields(Map<DataField, String> scalarFields) {
+        for (Map.Entry<DataField, String> entry : scalarFields.entrySet()) {
+            DataField field = entry.getKey();
+            if (TextMatch.INDEX_TYPE.equals(entry.getValue())) {
+                checkArgument(
+                        field.type().is(DataTypeFamily.CHARACTER_STRING),
+                        "Centroid full-text field '%s' must be a character string.",
+                        field.name());
+                GlobalIndexerFactoryUtils.load(TextMatch.INDEX_TYPE);
+            } else {
+                checkArgument(
+                        BitmapGlobalIndexerFactory.IDENTIFIER.equals(entry.getValue()),
+                        "Unsupported centroid scalar index type '%s'.",
+                        entry.getValue());
+                KeySerializer.create(field.type());
+            }
+        }
+    }
+
+    static <T> List<ResultEntry> writeScalarIndex(
+            Options options,
+            GlobalIndexFileReadWrite files,
+            PeekingIterator<Tuple2<Integer, Tuple2<Long, T>>> input,
+            int key,
+            DataField field,
+            boolean fullText,
+            long rowIdOffset,
+            long rowRangeSize,
+            Function<T, byte[]> encodedValue)
+            throws Exception {
+        if (!fullText) {
+            return writeBitmap(
+                    new CoreOptions(options),
+                    files,
+                    input,
+                    key,
+                    field,
+                    rowIdOffset,
+                    rowRangeSize,
+                    encodedValue);
+        }
+        GlobalIndexer indexer =
+                GlobalIndexer.create(
+                        TextMatch.INDEX_TYPE, Collections.singletonList(field), options);
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter) indexer.createWriter(files);
+        KeySerializer serializer = KeySerializer.create(field.type());
+        try {
+            while (input.hasNext() && input.peek()._1() == key) {
+                Tuple2<Long, T> row = input.next()._2();
+                byte[] bytes = encodedValue.apply(row._2());
+                Object value =
+                        bytes == null ? null : serializer.deserialize(MemorySlice.wrap(bytes));
+                writer.write(value, row._1());
+            }
+            List<ResultEntry> entries = writer.finish();
+            checkState(
+                    entries.size() == 1,
+                    "Expected one centroid full-text file for field '%s'.",
+                    field.name());
+            return Collections.singletonList(
+                    CentroidIndexMeta.fullTextIndex(
+                            entries.get(0), field.id(), rowIdOffset, rowRangeSize));
+        } finally {
+            close(writer);
+        }
+    }
+
+    private static <T> List<ResultEntry> writeBitmap(
             CoreOptions options,
             GlobalIndexFileReadWrite files,
             PeekingIterator<Tuple2<Integer, Tuple2<Long, T>>> input,
@@ -878,6 +990,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         private final RowType readType;
         private final DataField field;
         private final List<DataField> indexFields;
+        private final Map<Integer, String> extraFieldIndexTypes;
         private final Options options;
         private final BinaryRow partition;
         private final long snapshotId;
@@ -891,6 +1004,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
                 RowType readType,
                 DataField field,
                 List<DataField> extraFields,
+                Map<Integer, String> extraFieldIndexTypes,
                 Options options,
                 BinaryRow partition,
                 long snapshotId,
@@ -904,6 +1018,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             this.indexFields = new ArrayList<>(1 + extraFields.size());
             this.indexFields.add(field);
             this.indexFields.addAll(extraFields);
+            this.extraFieldIndexTypes = extraFieldIndexTypes;
             this.options = options;
             this.partition = partition;
             this.snapshotId = snapshotId;
@@ -921,7 +1036,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
             return indexFields.subList(1, indexFields.size());
         }
 
-        boolean hasBitmaps() {
+        boolean hasScalarFields() {
             return indexFields.size() > 1;
         }
 
@@ -940,7 +1055,7 @@ public class CentroidGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilde
         }
 
         RowType trainingReadType() {
-            return hasBitmaps() ? RowType.of(field, SpecialFields.ROW_ID) : readType;
+            return hasScalarFields() ? RowType.of(field, SpecialFields.ROW_ID) : readType;
         }
 
         InternalRow.FieldGetter getter(RowType projection) {

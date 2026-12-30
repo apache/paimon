@@ -44,6 +44,7 @@ def _entry_points(table):
             table).new_batch_vector_search_read,
         "full-text scan": FullTextSearchBuilderImpl(table).new_full_text_scan,
         "full-text read": FullTextSearchBuilderImpl(table).new_full_text_read,
+        "full-text local": FullTextSearchBuilderImpl(table).execute_local,
         "hybrid routes": HybridSearchBuilderImpl(table).route_builders,
     }
 
@@ -54,7 +55,7 @@ class TestSearchRejectedUnderQueryAuth(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.catalog = CatalogFactory.create(
-            {'warehouse': os.path.join(cls.tempdir, 'warehouse')})
+            {'native.enabled': False, 'warehouse': os.path.join(cls.tempdir, 'warehouse')})
         cls.catalog.create_database('db', False)
         pa_schema = pa.schema([
             ('id', pa.int32()),

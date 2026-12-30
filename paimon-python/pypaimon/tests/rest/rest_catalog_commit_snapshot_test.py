@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import json
 import time
 import unittest
@@ -28,12 +28,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import CommitTableResponse
+from pypaimon.execution.python.rest.api_response import CommitTableResponse
 from pypaimon.common.options import Options
-from pypaimon.api.rest_exception import NoSuchResourceException
+from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
@@ -80,7 +80,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_supports_version_management(self):
         """Test that RESTCatalog supports version management."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -94,7 +94,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_success(self):
         """Test successful snapshot commit."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -127,7 +127,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_table_not_exist(self):
         """Test snapshot commit when table doesn't exist."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock to raise NoSuchResourceException
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -149,7 +149,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_api_error(self):
         """Test snapshot commit with API error."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock to raise generic exception
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -174,7 +174,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_commit_table_request_creation(self):
         """Test CommitTableRequest creation."""
-        from pypaimon.api.api_request import CommitTableRequest
+        from pypaimon.execution.python.rest.api_request import CommitTableRequest
 
         request = CommitTableRequest(
             table_id="test-uuid",
@@ -213,7 +213,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_commit_table_response_creation(self):
         """Test CommitTableResponse creation."""
-        from pypaimon.api.api_response import CommitTableResponse
+        from pypaimon.execution.python.rest.api_response import CommitTableResponse
 
         # Test successful response
         success_response = CommitTableResponse(success=True)
@@ -225,9 +225,9 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_api_commit_snapshot(self):
         """Test RESTApi commit_snapshot method."""
-        from pypaimon.api.rest_api import RESTApi
+        from pypaimon.execution.python.rest.rest_api import RESTApi
 
-        with patch('pypaimon.api.client.HttpClient') as mock_client_class:
+        with patch('pypaimon.execution.python.rest.client.HttpClient') as mock_client_class:
             # Configure mock
             mock_client = Mock()
             mock_response = CommitTableResponse(success=True)
@@ -235,7 +235,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
             mock_client_class.return_value = mock_client
 
             # Create RESTApi with mocked client
-            with patch('pypaimon.api.auth.AuthProviderFactory.create_auth_provider'):
+            with patch('pypaimon.execution.python.rest.auth.AuthProviderFactory.create_auth_provider'):
                 api = RESTApi(self.test_options, config_required=False)
                 api.client = mock_client
 
@@ -268,7 +268,7 @@ class TestRESTCommit(RESTBaseTest):
             id=latest.id + 1,
             uuid=str(uuid.uuid4()),
         )
-        table_uuid = self.table.catalog_environment.uuid
+        table_uuid = self.table.uuid()
 
         self.assertFalse(
             self.rest_catalog.commit_snapshot(
@@ -326,7 +326,7 @@ class TestRESTCommit(RESTBaseTest):
         self.assertEqual(
             sorted(actual.column('id').to_pylist()), [1, 2, 3, 4, 5, 6])
 
-    @pytest.mark.python_commit
+    @pytest.mark.python_only
     def test_commit_succeeded_on_server_but_client_fails(self):
         pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         opts = {

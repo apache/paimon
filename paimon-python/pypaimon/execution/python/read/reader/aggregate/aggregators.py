@@ -35,11 +35,12 @@ format, which has no portable counterpart in ``pyroaring``, so the
 bytes are not interchangeable. The registry reports it as unsupported
 so users see a clear error rather than a silent fallback.
 """
+from enum import Enum
 from typing import Any, List, Dict, Optional, Tuple, Union, Set
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.common.options.core_options import NestedKeyNullStrategy
 from pypaimon.data.decimal import Decimal
+from pypaimon.execution.python.common.options import field_option
 from pypaimon.execution.python.read.reader.aggregate import register_aggregator
 from pypaimon.execution.python.read.reader.aggregate.field_aggregator import FieldAggregator
 from pypaimon.schema.data_types import AtomicType, DataType, ArrayType, RowType, MapType
@@ -365,12 +366,18 @@ class FieldPrimaryKeyAgg(FieldAggregator):
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return input_field
 
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return retract_field
+
 
 class FieldLastValueAgg(FieldAggregator):
     """Latest value wins, including ``None``."""
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return input_field
+
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return None
 
 
 class FieldLastNonNullValueAgg(FieldAggregator):
@@ -382,6 +389,9 @@ class FieldLastNonNullValueAgg(FieldAggregator):
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return accumulator if input_field is None else input_field
+
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return None if retract_field is not None else accumulator
 
 
 class FieldFirstValueAgg(FieldAggregator):
@@ -775,8 +785,8 @@ class FieldListaggAgg(FieldAggregator):
                 .format(name, field_type)
             )
 
-        self.delimiter = options.field_listagg_delimiter(field_name)
-        self.distinct = options.field_collect_distinct(field_name)
+        self.delimiter = field_option(options, field_name, 'list-agg-delimiter', str, ',')
+        self.distinct = field_option(options, field_name, 'distinct', bool, False)
         self._separator = " " if self.delimiter in (None, "") else self.delimiter
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
@@ -826,8 +836,8 @@ class FieldCollectAgg(FieldAggregator):
                 "Data type for collect column must be 'Array' but was '{}'.".format(field_type)
             )
 
-        self.distinct = options.field_collect_distinct(field_name)
-        self.count_limit = options.field_collect_agg_count_limit(field_name)
+        self.distinct = field_option(options, field_name, 'distinct', bool, False)
+        self.count_limit = field_option(options, field_name, 'count-limit', int, 2147483647)
         element_base = _atomic_base_name(field_type.element)
         self._set_dedupe = (
             self.distinct and element_base in _COLLECT_SET_DEDUPE_TYPES
@@ -907,6 +917,22 @@ class FieldCollectAgg(FieldAggregator):
                 seen.add(element)
 
 
+class NestedKeyNullStrategy(str, Enum):
+    """Strategy for handling rows whose nested-key contains null values."""
+    MERGE = "merge"
+    IGNORE = "ignore"
+    ERROR = "error"
+
+
+def _nested_fields(options, field, suffix):
+    names = field_option(options, field, suffix, str)
+    return [name.strip() for name in names.split(',')] if names else []
+
+
+def _nested_key_null_strategy(options, field):
+    return field_option(options, field, 'nested-key-null-strategy', NestedKeyNullStrategy, NestedKeyNullStrategy.MERGE)
+
+
 class FieldNestedUpdateAgg(FieldAggregator):
     """
     Used to update a field which representing a nested table.
@@ -921,16 +947,24 @@ class FieldNestedUpdateAgg(FieldAggregator):
             options: CoreOptions,
     ):
         field_type = _check_array_row(field_name, field_type)
-        self._check_option_dependencies(options, field_name)
 
         super().__init__(name, field_type)
 
         nested_type: RowType = field_type.element
 
-        self.nested_key = options.field_nested_update_agg_nested_key(field_name)
-        self.nested_key_null_strategy = options.field_nested_update_agg_nested_key_null_strategy(field_name)
-        self.nested_sequence_field = options.field_nested_update_agg_nested_sequence_field(field_name)
-        self.count_limit = options.field_nested_update_agg_count_limit(field_name)
+        self.nested_key = _nested_fields(options, field_name, 'nested-key')
+        self.nested_sequence_field = _nested_fields(options, field_name, 'nested-sequence-field')
+        if not self.nested_key:
+            if options.options.contains_key(f"fields.{field_name}.nested-key-null-strategy"):
+                raise ValueError(
+                    "Option 'fields.<field-name>.nested-key-null-strategy' "
+                    "requires 'fields.<field-name>.nested-key' to be configured.")
+            if self.nested_sequence_field:
+                raise ValueError(
+                    "Option 'fields.<field-name>.nested-sequence-field' "
+                    "requires 'fields.<field-name>.nested-key' to be configured.")
+        self.nested_key_null_strategy = _nested_key_null_strategy(options, field_name)
+        self.count_limit = field_option(options, field_name, 'count-limit', int, 2147483647)
 
         if self.nested_key:
             self.key_projection = FieldProjection.from_fields(
@@ -985,7 +1019,11 @@ class FieldNestedUpdateAgg(FieldAggregator):
             for retract_row in retract_field:
                 if retract_row is None:
                     continue
-                rows = [row for row in rows if not _row_equals(row, retract_row)]
+                # Rows are appended without a nested key, so one retracted row removes one copy.
+                for i, row in enumerate(rows):
+                    if _row_equals(row, retract_row):
+                        del rows[i]
+                        break
             return rows
         else:
             row_map: Dict[Tuple[Any, ...], Record] = {}
@@ -1005,30 +1043,6 @@ class FieldNestedUpdateAgg(FieldAggregator):
                     continue
                 row_map.pop(key, None)
             return list(row_map.values())
-
-    @staticmethod
-    def _check_option_dependencies(
-            options: CoreOptions,
-            field: str,
-    ) -> None:
-        nested_key = options.field_nested_update_agg_nested_key(field)
-        strategy_configured = options.options.contains_key(
-            f"{CoreOptions.FIELDS_PREFIX}.{field}.{CoreOptions.NESTED_KEY_NULL_STRATEGY}")
-
-        if strategy_configured and not nested_key:
-            raise ValueError(
-                "Option 'fields.<field-name>.nested-key-null-strategy' "
-                "requires 'fields.<field-name>.nested-key' to be configured."
-            )
-
-        if (
-                options.field_nested_update_agg_nested_sequence_field(field)
-                and not nested_key
-        ):
-            raise ValueError(
-                "Option 'fields.<field-name>.nested-sequence-field' "
-                "requires 'fields.<field-name>.nested-key' to be configured."
-            )
 
     def _compare_sequence(self, new_row: Record, old_row: Record) -> int:
         if not self.has_sequence_field:
@@ -1134,7 +1148,7 @@ class FieldNestedPartialUpdateAgg(FieldAggregator):
         nested_type: RowType = field_type.element
         self.nested_fields = len(nested_type.fields)
 
-        self.nested_key = options.field_nested_update_agg_nested_key(field_name)
+        self.nested_key = _nested_fields(options, field_name, 'nested-key')
         if not self.nested_key:
             raise ValueError("nested_update_partial requires 'nested-key' to be configured.")
 
@@ -1143,9 +1157,7 @@ class FieldNestedPartialUpdateAgg(FieldAggregator):
             self.nested_key
         )
 
-        self.nested_key_null_strategy = (
-            options.field_nested_update_agg_nested_key_null_strategy(field_name)
-        )
+        self.nested_key_null_strategy = _nested_key_null_strategy(options, field_name)
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         if input_field is None:
@@ -1272,7 +1284,7 @@ class FieldMergeMapWithKeyTimeAgg(FieldAggregator):
             )
 
         self._resolve_ts_field_index(field_type.value, options, field_name)
-        self.overwrite_on_equal_ts = options.field_merge_map_overwrite_on_equal_ts(field_name)
+        self.overwrite_on_equal_ts = field_option(options, field_name, 'overwrite-on-equal-ts', bool, False)
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         if accumulator is None or input_field is None:
@@ -1285,7 +1297,7 @@ class FieldMergeMapWithKeyTimeAgg(FieldAggregator):
         return result_map
 
     def _resolve_ts_field_index(self, row_type: RowType, options: CoreOptions, field_name: str) -> None:
-        ts_field_name = options.field_merge_map_ts_field(field_name)
+        ts_field_name = field_option(options, field_name, 'ts-field', str)
         if ts_field_name is None:
             # default to the last field
             ts_field_index = len(row_type.fields) - 1
@@ -1588,13 +1600,8 @@ def _build_no_type_check(cls, identifier: str):
 def _build_numeric(cls, identifier: str):
     def _factory(field_type, field_name, options):
         _check_numeric(identifier, field_type)
-        # Callers may omit options. Both Java flags default to false.
-        if options is None:
-            fail_on_overflow = False
-        elif identifier == NAME_SUM:
-            fail_on_overflow = options.field_sum_fail_on_overflow(field_name)
-        else:
-            fail_on_overflow = options.field_product_fail_on_overflow(field_name)
+        fail_on_overflow = options is not None and field_option(
+            options, field_name, f'{identifier}.fail-on-overflow', bool, False)
         return cls(identifier, field_type, fail_on_overflow)
     return _factory
 

@@ -22,7 +22,8 @@ import org.apache.paimon.flink.action.cdc.JdbcToPaimonTypeVisitor;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.types.DecimalType;
+
+import org.apache.flink.table.types.logical.DecimalType;
 
 import javax.annotation.Nullable;
 
@@ -129,7 +130,7 @@ public class PostgresTypeUtils {
             case PG_NUMERIC:
                 // see SPARK-26538: handle numeric without explicit precision and scale.
                 // Postgres numeric allows precision up to 1000 and (since PG 15) a scale
-                // outside [0, precision], but Paimon DECIMAL requires precision <= 38 and
+                // outside [0, precision], but Flink DECIMAL requires precision <= 38 and
                 // 0 <= scale <= precision. Fall back to STRING when out of range, mirroring
                 // MySqlTypeUtils.
                 if (precision <= 0) {
@@ -141,7 +142,7 @@ public class PostgresTypeUtils {
             case PG_NUMERIC_ARRAY:
                 // see SPARK-26538: handle numeric without explicit precision and scale.
                 // Postgres numeric allows precision up to 1000 and (since PG 15) a scale
-                // outside [0, precision], but Paimon DECIMAL requires precision <= 38 and
+                // outside [0, precision], but Flink DECIMAL requires precision <= 38 and
                 // 0 <= scale <= precision. Fall back to STRING when out of range, mirroring
                 // MySqlTypeUtils.
                 if (precision <= 0) {
@@ -191,7 +192,7 @@ public class PostgresTypeUtils {
     }
 
     private static boolean isDecimalOutOfRange(int precision, int scale) {
-        // Paimon DECIMAL requires precision <= 38 and 0 <= scale <= precision; Postgres
+        // Flink DECIMAL requires precision <= 38 and 0 <= scale <= precision; Postgres
         // numeric can exceed both (precision up to 1000, and negative or over-precision
         // scale since PG 15), which would otherwise throw from the DecimalType constructor.
         return precision > DecimalType.MAX_PRECISION

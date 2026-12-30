@@ -43,7 +43,6 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Weig
 import javax.annotation.Nullable;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -223,13 +222,20 @@ public class CachingCatalog extends DelegateCatalog {
         super.dropDatabase(name, ignoreIfNotExists, cascade);
         databaseCache.invalidate(name);
         if (cascade) {
-            List<Identifier> tables = new ArrayList<>();
-            for (Identifier identifier : tableCache.asMap().keySet()) {
-                if (identifier.getDatabaseName().equals(name)) {
-                    tables.add(identifier);
+            tableCache.asMap().keySet().stream()
+                    .filter(identifier -> identifier.getDatabaseName().equals(name))
+                    .forEach(this::invalidateCache);
+            if (partitionCache != null) {
+                synchronized (partitionCacheLock) {
+                    partitionCache.asMap().keySet().stream()
+                            .filter(identifier -> identifier.getDatabaseName().equals(name))
+                            .forEach(this::invalidateCache);
+                    // Stop in-flight loads from repopulating the cache after the drop.
+                    partitionLoadTokens.asMap().keySet().stream()
+                            .filter(identifier -> identifier.getDatabaseName().equals(name))
+                            .forEach(this::invalidateCache);
                 }
             }
-            tables.forEach(tableCache::invalidate);
         }
     }
 

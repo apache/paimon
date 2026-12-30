@@ -106,7 +106,7 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
                 except ImportError as e:
                     raise ImportError(
                         "paimon-ftindex is required to read full-text indexes. "
-                        "Install paimon-ftindex==0.1.0 or "
+                        "Install paimon-ftindex==0.3.0 or "
                         "pypaimon[full-text]."
                     ) from e
 

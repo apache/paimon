@@ -58,6 +58,11 @@ class RoaringBitmap64:
         """Return the largest value in a non-empty bitmap."""
         return self._data.max()
 
+    def range_cardinality(self, from_: int, to: int) -> int:
+        """Return the number of elements in the inclusive range."""
+        before = self._data.rank(from_ - 1) if from_ > 0 else 0
+        return self._data.rank(to) - before
+
     def __iter__(self) -> Iterator[int]:
         """Iterate over all values in the bitmap in sorted order."""
         return iter(self._data)
@@ -106,6 +111,10 @@ class RoaringBitmap64:
         ranges.append(Range(start, end))
 
         return ranges
+
+    def intersection_cardinality(self, other: 'RoaringBitmap64') -> int:
+        """Count common rows without materializing a new bitmap."""
+        return self._data.intersection_cardinality(other._data)
 
     @staticmethod
     def and_(a: 'RoaringBitmap64', b: 'RoaringBitmap64') -> 'RoaringBitmap64':

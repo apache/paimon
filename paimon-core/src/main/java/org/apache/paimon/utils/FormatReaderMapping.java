@@ -27,6 +27,7 @@ import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.predicate.SortValue;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.schema.IndexCastMapping;
@@ -248,6 +249,8 @@ public class FormatReaderMapping {
             // build read filters
             List<Predicate> readFilters =
                     enabledFilterPushDown ? readFilters(filters, tableSchema, dataSchema) : null;
+            // a data filter may not be pushed down to this file, TopN and limit must wait for it
+            boolean pushTopNAndLimit = onlyPartitionFilters(tableSchema);
 
             return new FormatReaderMapping(
                     indexCastMapping.getIndexMapping(),
@@ -263,8 +266,22 @@ public class FormatReaderMapping {
                     dataSchema,
                     readFilters,
                     systemFields,
-                    evolutionTopN(tableSchema, dataSchema),
-                    limit);
+                    pushTopNAndLimit ? evolutionTopN(tableSchema, dataSchema) : null,
+                    pushTopNAndLimit ? limit : null);
+        }
+
+        /** All rows of a file have the same partition, so partition filters keep all or none. */
+        private boolean onlyPartitionFilters(TableSchema tableSchema) {
+            if (filters == null) {
+                return true;
+            }
+            List<String> partitionKeys = tableSchema.partitionKeys();
+            for (Predicate filter : filters) {
+                if (!partitionKeys.containsAll(PredicateVisitor.collectFieldNames(filter))) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Nullable

@@ -46,6 +46,7 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -1330,6 +1331,15 @@ public class BlobFileFormatTest {
             closeCount++;
             delegate.close();
         }
+    }
+
+    @Test
+    public void testValidateDataFieldsWithNonZeroFieldId() {
+        RowType nonZeroFieldIdRow =
+                new RowType(
+                        java.util.Collections.singletonList(
+                                new DataField(1, "b", DataTypes.BLOB())));
+        new BlobFileFormat(false, 1024).validateDataFields(nonZeroFieldIdRow);
     }
 
     private interface ArrayPayloadCorruptor {

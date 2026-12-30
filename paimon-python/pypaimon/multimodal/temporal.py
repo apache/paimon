@@ -16,38 +16,26 @@
 
 """Temporal alignment for multimodal table scans."""
 
-from bisect import bisect_left, bisect_right
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import timedelta
 from fractions import Fraction
-from functools import lru_cache, partial
-import json
+from functools import partial
 import math
 from numbers import Integral, Real
 from threading import Event
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
-from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.multimodal.query import ScanQuery
-from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
-from pypaimon.read.read_support import _ClosableArrowBatchReader, _ParquetRowGroupCacheRequest
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
+from pypaimon.utils.arrow_utils import reader_from_generator
 
 
 _ROW_ID = SpecialFields.ROW_ID.name
 _MAX_INT64 = (1 << 63) - 1
-_TIME_KEY = object()
-_TEMPORAL_ROW_GROUP_CACHE_MAX_SIZE = 64 * 1024 * 1024
 
 
 def join_asof(left, right, *, on, by, direction="backward", tolerance=None,
@@ -184,6 +172,8 @@ class TemporalAlignment:
         return self._append(source)
 
     def _append(self, source):
+        if source.query._table._temporal is not self._anchor._table._temporal:
+            raise ValueError("Temporal alignment requires the same backend for all inputs")
         result = object.__new__(TemporalAlignment)
         result._anchor = self._anchor
         result._on = self._on
@@ -208,14 +198,13 @@ class TemporalAlignment:
 
         anchor_metadata = _metadata_batches(
             self._anchor, self._on, self._by, batch_size)
-        row_group_cache = _ParquetRowGroupCacheRequest(
-            _TEMPORAL_ROW_GROUP_CACHE_MAX_SIZE)
+        new_read = self._anchor._table._temporal.payload_reader()
 
         def prepare_source(source):
             source.plan()
-            return _RowIdFetcher(source.query, row_group_cache, source._fetch_names)
+            return _RowIdFetcher(source.query, new_read, source.payload_schema.names)
 
-        tasks = [partial(_RowIdFetcher, self._anchor, row_group_cache)]
+        tasks = [partial(_RowIdFetcher, self._anchor, new_read)]
         tasks.extend(partial(prepare_source, source) for source in self._sources)
         anchor_fetcher, *source_fetchers = _run_source_tasks(tasks, parallelism)
         schema = self._output_schema(anchor_fetcher.schema, source_fetchers)
@@ -229,9 +218,7 @@ class TemporalAlignment:
             finally:
                 anchor_metadata.close()
 
-        batch_iterator = batches()
-        reader = pa.ipc.RecordBatchReader.from_batches(schema, batch_iterator)
-        return _ClosableArrowBatchReader(reader, batch_iterator)
+        return reader_from_generator(schema, batches())
 
     def to_arrow(self):
         reader = self.to_arrow_batch_reader()
@@ -316,18 +303,15 @@ class TemporalAlignment:
 
     def _build_batch(
             self, anchor_rows, anchor_fetcher, source_fetchers, schema, parallelism=1):
-        native_keys = None
-        if isinstance(anchor_rows, pa.Table):
-            time_type = self._anchor_table_schema.field(self._on).type
-            native_keys = _native_anchor_keys(anchor_rows, self._on, self._by, time_type)
-            anchor_ids = anchor_rows[_ROW_ID].to_pylist()
-            if native_keys is None:
-                anchor_rows = _metadata_rows(anchor_rows, self._on, time_type)
-        else:
-            anchor_ids = [row[_ROW_ID] for row in anchor_rows]
+        anchor_ids = anchor_rows[_ROW_ID]
         tasks = [partial(anchor_fetcher.fetch, anchor_ids)]
-        tasks.extend(partial(source.build_arrays, anchor_rows, fetcher, native_keys)
-                     for source, fetcher in zip(self._sources, source_fetchers))
+        if self._sources:
+            backend = self._anchor._table._temporal
+            time_type = self._anchor_table_schema.field(self._on).type
+            keys = backend.anchor_keys(anchor_rows, self._on, self._by, time_type)
+            tasks.extend(partial(source.build_arrays, backend, keys, fetcher)
+                         for source, fetcher in zip(self._sources, source_fetchers)
+                         if len(source.payload_schema))
         anchor, *source_arrays = _run_source_tasks(tasks, parallelism)
         anchor.validate()
         arrays = [anchor[name] for name in self._anchor_schema.names]
@@ -422,67 +406,14 @@ class _AsOfJoinRight:
             field for field, path in zip(schema, paths)
             if tuple(path) not in excluded
         ])
-        self._fetch_names = None
         self._index = None
 
     def plan(self):
         metadata = _metadata_table(self.query, self.on, self.by)
-        self._times = metadata[self.on].combine_chunks()
-        self._time_keys = _time_search_keys(self._times, self.time_type)
+        backend = self.query._table._temporal
+        self._time_keys = backend.time_keys(metadata[self.on].combine_chunks(), self.time_type)
         self._row_ids = metadata[_ROW_ID].combine_chunks()
-        self._index = {}
-        group_columns = [metadata[name].combine_chunks() for name in self.by]
-        encode = getattr(pc, "run_end_encode", None)
-        if len(group_columns) == 1 and encode is not None:
-            column = group_columns[0]
-            data_type = column.type
-            # Only use types whose Arrow runs have Python key equality.
-            # In particular, run-end encoding distinguishes -0.0 from +0.0.
-            if (pa.types.is_integer(data_type)
-                    or pa.types.is_boolean(data_type)
-                    or pa.types.is_string(data_type)
-                    or pa.types.is_large_string(data_type)
-                    or pa.types.is_binary(data_type)
-                    or pa.types.is_large_binary(data_type)):
-                try:
-                    groups = encode(column, run_end_type=pa.int64())
-                except pa.ArrowNotImplementedError:
-                    pass
-                else:
-                    start = 0
-                    # Avoid Arrow scalar conversion per run for dense groups.
-                    ends = groups.run_ends.to_numpy().tolist()
-                    for key, end in zip(groups.values.to_pylist(), ends):
-                        self._index[(key,)] = (start, end)
-                        start = end
-                    return
-        previous = None
-        start = 0
-        for position in range(len(metadata)):
-            key = tuple(column[position].as_py() for column in group_columns)
-            if position and key != previous:
-                self._index[previous] = (start, position)
-                start = position
-            previous = key
-        if len(metadata):
-            self._index[previous] = (start, len(metadata))
-
-    def match(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return None
-        target_key = anchor_row[_TIME_KEY]
-        index = _match_index(
-            self._time_keys, target_key, self.direction, *bounds,
-            allow_exact_matches=self.allow_exact_matches)
-        if index is None:
-            return None
-        matched_key = _python_scalar(self._time_keys[index])
-        if (self._tolerance_key is not None
-                and abs(matched_key - target_key) > self._tolerance_key):
-            return None
-        return self._row_ids[index].as_py()
+        self._index = backend.build_index(self, metadata)
 
     @staticmethod
     def output_field(field, effective=True):
@@ -494,38 +425,8 @@ class _AsOfJoinRight:
             for name in self.payload_schema.names
         ]
 
-    def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, self.direction)
-        if native is not None:
-            first, _ = native
-            missing = first < 0
-            ids = self._row_ids.to_numpy(zero_copy_only=False)
-            requested = (ids[np.maximum(first, 0)] if len(ids)
-                         else np.zeros(len(first), dtype=np.int64))
-            unique = np.unique(requested[~missing])
-            values = fetcher.fetch(unique.tolist())
-            take = pa.array(np.searchsorted(unique, requested),
-                            mask=missing, type=pa.int64())
-            return [pc.take(values[field.name], take)
-                    for field in self.payload_schema]
-        anchor_rows = _reference_rows(anchor_rows, self)
-        matches = [self.match(row) for row in anchor_rows]
-        matched_ids = [match for match in matches if match is not None]
-        unique_ids = list(dict.fromkeys(matched_ids))
-        values = fetcher.fetch(unique_ids)
-        positions = {
-            row_id: index for index, row_id in enumerate(unique_ids)
-        }
-        take = pa.array([
-            None if match is None else positions[match]
-            for match in matches
-        ], type=pa.int64())
-        arrays = []
-        for field in self.payload_schema:
-            array = pc.take(values[field.name], take)
-            array.validate()
-            arrays.append(array)
-        return arrays
+    def build_arrays(self, backend, keys, fetcher):
+        return backend.asof(self, keys, fetcher)
 
 
 class _LinearInterpolationRight(_AsOfJoinRight):
@@ -535,12 +436,6 @@ class _LinearInterpolationRight(_AsOfJoinRight):
         super().__init__(
             label, query, anchor_on, by, "nearest", tolerance,
             right_on, suffix)
-
-    def plan(self):
-        super().plan()
-        times = self._time_keys
-        self._time_min = times.min() if len(times) else None
-        self._time_max = times.max() if len(times) else None
 
     @staticmethod
     def output_field(field, effective=True):
@@ -554,123 +449,8 @@ class _LinearInterpolationRight(_AsOfJoinRight):
             field.name, output_type, nullable=True,
             metadata=field.metadata)
 
-    def match(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return None
-        start, end = bounds
-        target = anchor_row[_TIME_KEY]
-        position = bisect_left(self._time_keys, target, start, end)
-        if position < end and self._time_keys[position] == target:
-            exact = bisect_right(
-                self._time_keys, target, position, end) - 1
-            row_id = self._row_ids[exact].as_py()
-            return row_id, row_id, 0.0, 0, 1
-        if position == start or position == end:
-            return None
-
-        before = position - 1
-        after = position
-        before_time = _python_scalar(self._time_keys[before])
-        after_time = _python_scalar(self._time_keys[after])
-        if (self._tolerance_key is not None
-                and max(target - before_time, after_time - target)
-                > self._tolerance_key):
-            return None
-        return (
-            self._row_ids[before].as_py(),
-            self._row_ids[after].as_py(),
-            *_linear_weight(target, before_time, after_time, self.time_type),
-        )
-
-    def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, "interpolate")
-        if native is None:
-            anchor_rows = _reference_rows(anchor_rows, self)
-            matches = [self.match(row) for row in anchor_rows]
-        else:
-            arrays = self._native_float_arrays(native_keys[0], fetcher, native)
-            if arrays is not None:
-                return arrays
-            first, second = native
-            matches = []
-            for index, (before, after) in enumerate(zip(first, second)):
-                if before < 0:
-                    matches.append(None)
-                    continue
-                before_id = self._row_ids[int(before)].as_py()
-                after_id = self._row_ids[int(after)].as_py()
-                ratio = ((0.0, 0, 1) if before == after else _linear_weight(
-                    _python_scalar(native_keys[0][index]),
-                    _python_scalar(self._time_keys[before]),
-                    _python_scalar(self._time_keys[after]), self.time_type))
-                matches.append((before_id, after_id, *ratio))
-        matched_ids = []
-        for match in matches:
-            if match is not None:
-                matched_ids.extend(match[:2])
-        unique_ids = list(dict.fromkeys(matched_ids))
-        values = fetcher.fetch(unique_ids)
-        positions = {
-            row_id: index for index, row_id in enumerate(unique_ids)
-        }
-        before = pa.array([
-            None if match is None else positions[match[0]]
-            for match in matches
-        ], type=pa.int64())
-        after = pa.array([
-            None if match is None else positions[match[1]]
-            for match in matches
-        ], type=pa.int64())
-        weights = pa.array([
-            None if match is None else match[2]
-            for match in matches
-        ], type=pa.float64())
-        ratios = [
-            None if match is None else match[3:5]
-            for match in matches
-        ]
-
-        arrays = []
-        for field in self.payload_schema:
-            array = _interpolate_array(
-                pc.take(values[field.name], before),
-                pc.take(values[field.name], after),
-                weights,
-                ratios,
-            )
-            array.validate()
-            arrays.append(array)
-        return arrays
-
-    def _native_float_arrays(self, targets, fetcher, indices):
-        if (not len(targets) or not len(self._row_ids)
-                or not all(pa.types.is_floating(fetcher.schema.field(field.name).type)
-                           for field in self.payload_schema)):
-            return None
-        times = self._time_keys
-        # Keep exact-ratio interpolation for wide spans and integer payloads.
-        if (max(int(self._time_max), int(targets.max()))
-                - min(int(self._time_min), int(targets.min())) > 2 ** 53):
-            return None
-        first, second = indices
-        missing = first < 0
-        first, second = np.maximum(first, 0), np.maximum(second, 0)
-        ids = self._row_ids.to_numpy(zero_copy_only=False)
-        before_ids, after_ids = ids[first], ids[second]
-        unique = np.unique(np.concatenate((before_ids[~missing], after_ids[~missing])))
-        values = fetcher.fetch(unique.tolist())
-        before = pa.array(np.searchsorted(unique, before_ids), mask=missing, type=pa.int64())
-        after = pa.array(np.searchsorted(unique, after_ids), mask=missing, type=pa.int64())
-        numerator = targets - times[first]
-        denominator = times[second] - times[first]
-        weights = np.zeros(len(targets), dtype=np.float64)
-        np.divide(numerator, denominator, out=weights, where=denominator != 0)
-        weights = pa.array(weights, mask=missing)
-        return [_interpolate_array(pc.take(values[field.name], before),
-                                   pc.take(values[field.name], after), weights, None)
-                for field in self.payload_schema]
+    def build_arrays(self, backend, keys, fetcher):
+        return backend.interpolate(self, keys, fetcher)
 
 
 class _WindowJoinRight(_AsOfJoinRight):
@@ -698,12 +478,7 @@ class _WindowJoinRight(_AsOfJoinRight):
         self.aggregations = _normalize_aggregations(
             aggregations, self.payload_schema, self.label,
             self._SUPPORTED_AGGREGATIONS)
-        source_names = {
-            specification[1] for specification in self.aggregations
-        }
-        self._fetch_names = tuple(
-            field.name for field in self.payload_schema
-            if field.name in source_names)
+        source_names = {name for name, _ in self.aggregations.values()}
         self.payload_schema = pa.schema([
             field for field in self.payload_schema
             if field.name in source_names
@@ -711,7 +486,7 @@ class _WindowJoinRight(_AsOfJoinRight):
 
     def output_fields(self, payload_schema, effective=True):
         fields = []
-        for output_name, source_name, aggregation in self.aggregations:
+        for output_name, (source_name, aggregation) in self.aggregations.items():
             source = payload_schema.field(source_name)
             try:
                 output_type = _aggregate_output_type(
@@ -725,104 +500,14 @@ class _WindowJoinRight(_AsOfJoinRight):
                 metadata=source.metadata))
         return fields
 
-    def _match_range(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return 0, 0
-        target = anchor_row[_TIME_KEY]
-        start, end = bounds
-        left = target - self._preceding_key
-        right = target + self._following_key
-        if (pa.types.is_integer(self.time_type)
-                or pa.types.is_timestamp(self.time_type)):
-            first_key = (
-                math.ceil(left)
-                if self.closed in ("both", "left")
-                else math.floor(left) + 1
-            )
-            last_key = (
-                math.floor(right)
-                if self.closed in ("both", "right")
-                else math.ceil(right) - 1
-            )
-            # Avoid comparing NumPy keys with out-of-range Python integers.
-            first_key = max(first_key, _python_scalar(self._time_keys[start]))
-            last_key = min(last_key, _python_scalar(self._time_keys[end - 1]))
-            if first_key > last_key:
-                return 0, 0
-            first = bisect_left(
-                self._time_keys, first_key, start, end)
-            last = bisect_right(
-                self._time_keys, last_key, first, end)
-        else:
-            first = (
-                bisect_left(self._time_keys, left, start, end)
-                if self.closed in ("both", "left")
-                else bisect_right(self._time_keys, left, start, end)
-            )
-            last = (
-                bisect_right(self._time_keys, right, first, end)
-                if self.closed in ("both", "right")
-                else bisect_left(self._time_keys, right, first, end)
-            )
-        return first, last
-
-    def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, "window")
-        ranges = ([self._match_range(row) for row in
-                   _reference_rows(anchor_rows, self)]
-                  if native is None else [
-                      (0, 0) if start < 0 else (int(start), int(end))
-                      for start, end in zip(*native)])
-        slices = [(0, 0)] * len(ranges)
-        unique_ids = []
-        covered_end = 0
-        offset = 0
-        # Ranges refer to sorted metadata positions, not contiguous row IDs.
-        # Fetch their union in that order so each window becomes an Arrow slice.
-        for index, (start, end) in sorted(
-                enumerate(ranges), key=lambda item: item[1]):
-            if start == end:
-                continue
-            if start >= covered_end:
-                offset = len(unique_ids) - start
-            unread_start = max(start, covered_end)
-            if end > unread_start:
-                unique_ids.extend(
-                    self._row_ids.slice(unread_start, end - unread_start).to_pylist())
-                covered_end = end
-            slices[index] = (start + offset, end - start)
-        values = fetcher.fetch(unique_ids)
-        aggregations_by_source = {}
-        for index, (_, source_name, aggregation) in enumerate(self.aggregations):
-            aggregations_by_source.setdefault(source_name, []).append(
-                (index, aggregation))
-
-        arrays = [None] * len(self.aggregations)
-        for source_name, aggregations in aggregations_by_source.items():
-            effective = fetcher.schema.field(source_name)
-            output_types = [
-                _aggregate_output_type(effective.type, aggregation)
-                for _, aggregation in aggregations
-            ]
-            source_values = values[source_name]
-            results = [[] for _ in aggregations]
-            for start, length in slices:
-                selected = source_values.slice(start, length)
-                for (_, aggregation), result in zip(aggregations, results):
-                    result.append(_aggregate_values(selected, aggregation))
-                del selected
-            for (index, _), result, output_type in zip(
-                    aggregations, results, output_types):
-                arrays[index] = pa.array(result, type=output_type)
-        return arrays
+    def build_arrays(self, backend, keys, fetcher):
+        return backend.window(self, keys, fetcher)
 
 
 def _normalize_aggregations(aggregations, schema, label, supported):
     if not isinstance(aggregations, dict) or not aggregations:
         raise ValueError("aggregations must be a non-empty dict.")
-    normalized = []
+    normalized = {}
     missing = []
     for output_name, specification in aggregations.items():
         if not isinstance(output_name, str) or not output_name:
@@ -846,11 +531,11 @@ def _normalize_aggregations(aggregations, schema, label, supported):
             raise ValueError(
                 "Unsupported aggregation %r for output %r; expected one of "
                 "%r." % (aggregation, output_name, sorted(supported)))
-        normalized.append((output_name, source_name, aggregation))
+        normalized[output_name] = source_name, aggregation
     if missing:
         raise ValueError(
             "%s is missing aggregation columns %r." % (label, missing))
-    return tuple(normalized)
+    return normalized
 
 
 def _aggregate_output_type(data_type, aggregation):
@@ -866,51 +551,6 @@ def _aggregate_output_type(data_type, aggregation):
     if aggregation == "mean":
         return pa.float64()
     return data_type
-
-
-def _aggregate_values(selected, aggregation):
-    if len(selected) == 0:
-        return 0 if aggregation == "count" else None
-    if aggregation == "count":
-        return pc.count(selected).as_py()
-    if aggregation == "mean":
-        items = [item for item in selected.to_pylist()
-                 if item is not None]
-        if not items:
-            return None
-        if pa.types.is_integer(selected.type):
-            return sum(items) / len(items)
-        if not all(math.isfinite(item) for item in items):
-            return pc.mean(selected).as_py()
-        try:
-            return math.fsum(items) / len(items)
-        except OverflowError:
-            pass
-        scale = max(abs(item) for item in items)
-        if scale == 0:
-            return 0.0
-        return (math.fsum(item / scale for item in items) / len(items)) * scale
-    if aggregation == "min":
-        return pc.min(selected).as_py()
-    if aggregation == "max":
-        return pc.max(selected).as_py()
-    chunks = selected.chunks if isinstance(selected, pa.ChunkedArray) else (selected,)
-    if aggregation == "last":
-        chunks = reversed(chunks)
-    for chunk in chunks:
-        if chunk.null_count == len(chunk):
-            continue
-        indices = range(len(chunk))
-        if aggregation == "last":
-            indices = reversed(indices)
-        for index in indices:
-            scalar = chunk[index]
-            if scalar.is_valid:
-                value = scalar.as_py()
-                # A valid dictionary index can still reference a null value.
-                if value is not None:
-                    return value
-    return None
 
 
 def _window_bound_key(name, value, data_type):
@@ -974,80 +614,6 @@ def _linear_output_type(data_type):
         "or fixed-size lists; got %s." % data_type)
 
 
-def _linear_weight(target, before, after, data_type):
-    if pa.types.is_integer(data_type) or pa.types.is_timestamp(data_type):
-        numerator = target - before
-        denominator = after - before
-        return numerator / denominator, numerator, denominator
-    if pa.types.is_floating(data_type):
-        ratios = [float(value).as_integer_ratio()
-                  for value in (target, before, after)]
-        common_denominator = max(
-            denominator for unused, denominator in ratios)
-        target, before, after = [
-            numerator * (common_denominator // denominator)
-            for numerator, denominator in ratios
-        ]
-        numerator = target - before
-        denominator = after - before
-        weight = numerator / denominator
-        return weight, numerator, denominator
-    weight = float(target - before) / (after - before)
-    numerator, denominator = weight.as_integer_ratio()
-    return weight, numerator, denominator
-
-
-def _interpolate_array(before, after, weights, ratios):
-    if isinstance(before, pa.ChunkedArray):
-        before = before.combine_chunks()
-    if isinstance(after, pa.ChunkedArray):
-        after = after.combine_chunks()
-    data_type = before.type
-    output_type = _linear_output_type(data_type)
-    if pa.types.is_fixed_size_list(data_type):
-        size = data_type.list_size
-        repeated = pa.array([
-            weight for weight in weights.to_pylist() for unused in range(size)
-        ], type=pa.float64())
-        repeated_ratios = [
-            ratio for ratio in ratios for unused in range(size)
-        ]
-        values = _interpolate_array(
-            before.values.slice(before.offset * size, len(before) * size),
-            after.values.slice(after.offset * size, len(after) * size),
-            repeated,
-            repeated_ratios,
-        )
-        mask = pc.or_(before.is_null(), after.is_null())
-        result = pa.FixedSizeListArray.from_arrays(values, size)
-        return pc.if_else(mask, pa.scalar(None, type=result.type), result)
-
-    if pa.types.is_integer(data_type):
-        result = []
-        for start, end, ratio in zip(
-                before.to_pylist(), after.to_pylist(), ratios):
-            if start is None or end is None or ratio is None:
-                result.append(None)
-                continue
-            numerator, denominator = ratio
-            result.append((
-                start * (denominator - numerator) + end * numerator
-            ) / denominator)
-        return pa.array(result, type=pa.float64())
-
-    start = pc.cast(before, pa.float64())
-    end = pc.cast(after, pa.float64())
-    result = pc.add(
-        pc.multiply(start, pc.subtract(1.0, weights)),
-        pc.multiply(end, weights),
-    )
-    result = pc.if_else(pc.equal(start, end), start, result)
-    result = pc.if_else(pc.equal(weights, 0.0), start, result)
-    if result.type != output_type:
-        result = pc.cast(result, output_type)
-    return result
-
-
 def _require_scan(query, label):
     if (type(query) is not ScanQuery
             or getattr(query, "_result_factory", None) is not None):
@@ -1061,7 +627,7 @@ def _pin_scan_to_snapshot(query):
     if not options.row_tracking_enabled(False):
         raise ValueError(
             "Temporal alignment requires 'row-tracking.enabled' = 'true'.")
-    if (options.scan_mode() == StartupMode.INCREMENTAL
+    if (options.get(CoreOptions.SCAN_MODE) == StartupMode.INCREMENTAL
             or any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS)):
         raise ValueError(
             "Temporal alignment does not support incremental scans; "
@@ -1071,18 +637,15 @@ def _pin_scan_to_snapshot(query):
     # pinned snapshot. Otherwise an invalid or unsupported scan mode can be
     # silently converted into a latest-full scan.
     table.new_read_builder().new_scan()
-    snapshot = TimeTravelUtil.try_travel_to_snapshot(
-        options.options, table.tag_manager(), table.snapshot_manager())
-    if snapshot is None:
-        snapshot = table.snapshot_manager().get_latest_snapshot()
+    snapshot = table.resolve_snapshot()
     empty = snapshot is None
     tag_name = (
-        options.scan_tag_name()
+        options.get(CoreOptions.SCAN_TAG_NAME)
         if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )
-    if snapshot is not None and tag_name is None:
-        table = table._copy_with_snapshot(snapshot)
+    if snapshot is not None:
+        table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
     pinned._projection = query._projection
@@ -1167,7 +730,6 @@ def _metadata_batches(query, on, by, batch_size):
 
 
 def _metadata_builders(query, on, by):
-    _validate_pinned_tag(query)
     key_columns = list(dict.fromkeys(by + (on,)))
     output_columns = key_columns + [_ROW_ID]
     table = query._table.copy_without_time_travel({
@@ -1179,38 +741,8 @@ def _metadata_builders(query, on, by):
     plan_builder = plan_builder.with_projection(key_columns)
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
-    splits, masking = _plan_with_internal_row_id(
-        plan_builder,
-        query._temporal_snapshot_id,
-        getattr(query, "_temporal_empty", False),
-    )
-    key_masking = {
-        name: masking[name] for name in key_columns if name in masking
-    }
-    dependencies = _mask_dependencies(
-        key_masking, key_columns, _table_schema(query))
-    splits = _with_active_masking(splits, key_columns)
-    read_projection = list(dict.fromkeys(
-        output_columns + dependencies))
-    read_builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        read_builder = read_builder.with_filter(query._predicate)
-    if query._limit is not None:
-        read_builder = read_builder.with_limit(query._limit)
-
-    physical_schema = PyarrowFieldParser.from_paimon_schema(
-        read_builder.read_type())
-    effective_schema = _effective_masked_schema(
-        physical_schema, key_masking)
-    for name in key_columns:
-        physical_type = physical_schema.field(name).type
-        effective_type = effective_schema.field(name).type
-        if effective_type != physical_type:
-            raise TypeError(
-                "Temporal key %r must preserve its type after column "
-                "masking; got %s instead of %s."
-                % (name, effective_type, physical_type)
-            )
+    read_builder, splits = table._temporal.metadata_read(
+        query, plan_builder, key_columns, output_columns)
     return read_builder, splits, key_columns, output_columns
 
 
@@ -1235,8 +767,7 @@ def _validate_metadata(query, metadata, key_columns):
 
 class _RowIdFetcher:
 
-    def __init__(self, query, row_group_cache, output_names=None):
-        _validate_pinned_tag(query)
+    def __init__(self, query, new_read, output_names=None):
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -1270,104 +801,14 @@ class _RowIdFetcher:
             plan_builder = plan_builder.with_projection(plan_projection)
         if query._predicate is not None:
             plan_builder = plan_builder.with_filter(query._predicate)
-        self._splits, masking = _plan_with_internal_row_id(
-            plan_builder,
-            query._temporal_snapshot_id,
-            getattr(query, "_temporal_empty", False),
-        )
-
-        read_projection = (
-            [field.name for field in table.fields]
-            if not visible_projection else list(visible_projection)
-        )
-        projected_builder = table.new_read_builder().with_projection(
-            list(dict.fromkeys(read_projection + [_ROW_ID])))
-        projected_schema = PyarrowFieldParser.from_paimon_schema(
-            projected_builder._output_fields())
-        projected_paths = projected_builder._output_name_paths()
-        if projected_paths is not None:
-            table_names = set(_table_schema(query).names)
-            for field, path in zip(projected_schema, projected_paths):
-                if (field.name in masking and field.name != path[0]
-                        and field.name not in table_names):
-                    raise ValueError(
-                        "Temporal alignment cannot safely apply column "
-                        "masking to nested projection %r."
-                        % ".".join(path)
-                    )
-        if projected_paths is None:
-            active_targets = projected_schema.names
-        else:
-            active_targets = list(dict.fromkeys(
-                path[0] for path in projected_paths))
-        dependencies = _mask_dependencies(
-            masking, active_targets, _table_schema(query))
-        read_projection = list(dict.fromkeys(
-            read_projection + dependencies + [_ROW_ID]))
-        visible_builder = table.new_read_builder().with_projection(
-            read_projection)
-        self._fetch_schema = PyarrowFieldParser.from_paimon_schema(
-            visible_builder._output_fields())
-        self._name_paths = visible_builder._output_name_paths()
-        self._row_id_name = _ROW_ID
-        if self._name_paths is not None:
-            self._row_id_name = next(
-                field.name
-                for field, path in zip(
-                    self._fetch_schema, self._name_paths)
-                if path == [_ROW_ID]
-            )
-        if self._name_paths is None:
-            builder = visible_builder
-        else:
-            top_level = list(dict.fromkeys(
-                path[0] for path in self._name_paths))
-            builder = table.new_read_builder().with_projection(top_level)
-        if query._predicate is not None:
-            builder = builder.with_filter(query._predicate)
-        self._read = builder.new_read()
-        self._read._parquet_row_group_cache = row_group_cache
-        physical_schema = PyarrowFieldParser.from_paimon_schema(
-            builder.read_type())
-        effective_schema = _effective_masked_schema(
-            physical_schema, masking)
-        self._schema = _project_effective_schema(
-            self._schema, visible_paths, effective_schema, masking)
-        self._fetch_schema = _project_effective_schema(
-            self._fetch_schema, self._name_paths,
-            effective_schema, masking)
-        self._split_ranges = [
-            self._row_ranges(split) for split in self._splits]
-        self._range_intervals = sorted(
-            (row_range.from_, row_range.to, split_index)
-            for split_index, ranges in enumerate(self._split_ranges)
-            for row_range in ranges
-        )
-        self._range_starts = [
-            interval[0] for interval in self._range_intervals]
-        self._range_max_ends = []
-        max_end = -1
-        for _, end, _ in self._range_intervals:
-            max_end = max(max_end, end)
-            self._range_max_ends.append(max_end)
+        projection = visible_projection or [field.name for field in table.fields]
+        self._read, splits, self._schema = table._temporal.payload_read(
+            query, plan_builder, projection, new_read, self._schema, visible_paths)
+        self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     @property
     def schema(self):
         return self._schema
-
-    @staticmethod
-    def _row_ranges(split):
-        if isinstance(split, QueryAuthSplit):
-            split = split.split
-        if isinstance(split, IndexedSplit):
-            ranges = split.row_ranges()
-        else:
-            ranges = [
-                data_file.row_id_range()
-                for data_file in split.files
-                if data_file.row_id_range() is not None
-            ]
-        return Range.sort_and_merge_overlap(ranges, True)
 
     def fetch(self, row_ids):
         if len(row_ids) == 0:
@@ -1376,86 +817,11 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        requested = np.asarray(row_ids, dtype=np.int64)
-        unique = np.unique(requested)
-        boundaries = np.flatnonzero(unique[1:] - unique[:-1] != 1) + 1
-        starts = np.concatenate(([0], boundaries))
-        ends = np.concatenate((boundaries - 1, [len(unique) - 1]))
-        wanted = [
-            Range(int(unique[start]), int(unique[end]))
-            for start, end in zip(starts, ends)
-        ]
-        selected_splits = []
-        for split_index in self._find_splits(wanted):
-            original = self._splits[split_index]
-            auth_result = None
-            split = original
-            if isinstance(split, QueryAuthSplit):
-                auth_result = split.auth_result
-                split = split.split
-            if isinstance(split, IndexedSplit):
-                split = split.data_split()
-            allowed = Range.and_(wanted, self._split_ranges[split_index])
-            if not allowed:
-                continue
-            indexed = IndexedSplit(split, allowed)
-            if auth_result is not None:
-                indexed = QueryAuthSplit(indexed, auth_result)
-            selected_splits.append(indexed)
-
-        arrow = self._project_fetch(self._read.to_arrow(selected_splits))
-        found = arrow[self._row_id_name]
-        if found.null_count:
-            raise RuntimeError("Null row id in aligned scan.")
-        found = found.to_numpy()
-        order = None
-        if len(found) > 1 and not np.all(found[1:] > found[:-1]):
-            order = np.argsort(found)
-            found = found[order]
-            if np.any(found[1:] == found[:-1]):
-                raise RuntimeError("Duplicate row id in aligned scan.")
-        positions = np.searchsorted(found, requested)
-        present = positions < len(found)
-        if len(found):
-            present &= found[np.minimum(positions, len(found) - 1)] == requested
-        if not np.all(present):
-            raise RuntimeError(
-                "Aligned row ids disappeared from pinned snapshot: %r."
-                % requested[~present].tolist()
-            )
-        take = pa.array(
-            positions if order is None else order[positions], type=pa.int64())
-        visible = pa.Table.from_arrays(
+        arrow = self._row_id_index.read(self._read, row_ids)
+        return pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,
         )
-        return visible.take(take)
-
-    def _find_splits(self, ranges):
-        split_indices = set()
-        for row_range in ranges:
-            right = bisect_right(self._range_starts, row_range.to)
-            left = bisect_left(
-                self._range_max_ends, row_range.from_, 0, right)
-            for position in range(left, right):
-                _, end, split_index = self._range_intervals[position]
-                if end >= row_range.from_:
-                    split_indices.add(split_index)
-        return sorted(split_indices)
-
-    def _project_fetch(self, arrow):
-        if self._name_paths is None:
-            return arrow
-        arrays = []
-        for path in self._name_paths:
-            array = arrow[path[0]]
-            for name in path[1:]:
-                index = array.type.get_field_index(name)
-                if index < 0:
-                    raise KeyError("Nested field %r does not exist." % name)
-                array = array.flatten()[index]
-            arrays.append(array)
-        return pa.Table.from_arrays(arrays, schema=self._fetch_schema)
 
 
 def _arrow_rows(table):
@@ -1468,279 +834,20 @@ def _arrow_rows(table):
     ]
 
 
-def _reference_rows(metadata, source):
-    return (_metadata_rows(metadata, source.anchor_on, source.time_type)
-            if isinstance(metadata, pa.Table) else metadata)
-
-
-def _native_anchor_keys(metadata, on, by, time_type):
-    targets = _time_search_keys(metadata[on].combine_chunks(), time_type)
-    if targets.dtype != np.dtype("int64") or _temporal_match_kernel() is None:
-        return None
-    if len(by) == 1:
-        column = metadata[by[0]].combine_chunks()
-        data_type = column.type
-        if (pa.types.is_integer(data_type)
-                or pa.types.is_string(data_type)
-                or pa.types.is_large_string(data_type)
-                or pa.types.is_binary(data_type)
-                or pa.types.is_large_binary(data_type)
-                or pa.types.is_boolean(data_type)):
-            encoded = pc.dictionary_encode(column)
-            return (targets,
-                    [(key,) for key in encoded.dictionary.to_pylist()],
-                    encoded.indices.to_numpy(zero_copy_only=False))
-    keys, positions, codes = [], {}, []
-    for row in metadata.select(list(by)).to_pylist():
-        key = tuple(row[name] for name in by)
-        if key not in positions:
-            positions[key] = len(keys)
-            keys.append(key)
-        codes.append(positions[key])
-    return targets, keys, np.asarray(codes, dtype=np.int64)
-
-
-@lru_cache(maxsize=1)
-def _temporal_match_kernel():
-    try:
-        import pypaimon_rust
-    except ImportError:
-        return None
-    return getattr(pypaimon_rust, "temporal_match", None)
-
-
-def _native_matches(source, native_keys, mode):
-    if native_keys is None or source._time_keys.dtype != np.dtype("int64"):
-        return None
-    tolerance = source._tolerance_key
-    preceding = getattr(source, "_preceding_key", 0)
-    following = getattr(source, "_following_key", 0)
-    if any(value is not None and (
-            not isinstance(value, Integral) or not 0 <= value <= _MAX_INT64)
-            for value in (tolerance, preceding, following)):
-        return None
-    kernel = _temporal_match_kernel()
-    if kernel is None:
-        return None
-    targets, keys, codes = native_keys
-    bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
-                        dtype=np.int64).reshape((-1, 2))
-    closed = getattr(source, "closed", "both")
-    result = kernel(
-        pa.array(source._time_keys), pa.array(targets),
-        pa.array(bounds[:, 0][codes]), pa.array(bounds[:, 1][codes]),
-        mode, exact=source.allow_exact_matches, tolerance=tolerance,
-        preceding=preceding, following=following,
-        left_closed=closed in ("both", "left"),
-        right_closed=closed in ("both", "right"))
-    return tuple(column.to_numpy(zero_copy_only=False)
-                 for column in result.columns)
-
-
-def _metadata_rows(table, on, time_type):
-    rows = _arrow_rows(table)
-    if pa.types.is_timestamp(time_type):
-        times = table[on].combine_chunks()
-        for index, row in enumerate(rows):
-            row[_TIME_KEY] = times[index].value
-    else:
-        for row in rows:
-            row[_TIME_KEY] = row[on]
-    return rows
-
-
-def _validate_pinned_tag(query):
-    tag_name = getattr(query, "_temporal_tag_name", None)
-    if tag_name is None:
-        return
-    tag = query._table.tag_manager().get(tag_name)
-    if tag is None or tag.id != query._temporal_snapshot_id:
-        raise RuntimeError(
-            "Tag %r changed after temporal alignment was created." % tag_name)
-
-
-def _plan_with_internal_row_id(
-        builder, expected_snapshot_id, empty=False):
-    scan = builder.new_scan()
-    if empty:
-        auth_result = resolve_auth_result(
-            getattr(scan, "_query_auth_fn", None), scan._read_type)
-        masking = _masking_rules([auth_result])
-        if _ROW_ID in masking:
-            raise ValueError(
-                "Temporal alignment cannot use a query that masks _ROW_ID.")
-        return [], masking
-
-    auth_results = []
-    query_auth = getattr(scan, "_query_auth_fn", None)
-    if query_auth is not None:
-        def capture_auth(select):
-            result = query_auth(select)
-            auth_results.append(result)
-            return result
-
-        scan._query_auth_fn = capture_auth
+def _checked_plan(scan, expected_snapshot_id):
     plan = scan.plan()
     if plan.snapshot_id != expected_snapshot_id:
         raise RuntimeError(
             "Temporal input changed from snapshot %r to %r during planning."
             % (expected_snapshot_id, plan.snapshot_id)
         )
-    splits = plan.splits()
-    auth_results.extend(
-        split.auth_result for split in splits
-        if isinstance(split, QueryAuthSplit)
-    )
-    masking = _masking_rules(auth_results)
-    if _ROW_ID in masking:
-        raise ValueError(
-            "Temporal alignment cannot use a query that masks _ROW_ID.")
-    return splits, masking
-
-
-def _masking_rules(auth_results):
-    masking = None
-    for auth_result in auth_results:
-        if auth_result is None:
-            continue
-        current = dict(
-            getattr(auth_result, "column_masking", None) or {})
-        if masking is None:
-            masking = current
-        elif current != masking:
-            raise RuntimeError(
-                "Column masking rules changed during query planning.")
-    parsed = {}
-    for name, rule in (masking or {}).items():
-        if not rule:
-            continue
-        transform = json.loads(rule)
-        if transform is not None:
-            parsed[name] = transform
-    return parsed
-
-
-def _with_active_masking(splits, targets):
-    active = set(targets)
-    result = []
-    for split in splits:
-        if not isinstance(split, QueryAuthSplit):
-            result.append(split)
-            continue
-        auth = split.auth_result
-        masking = getattr(auth, "column_masking", None) or {}
-        restricted = {
-            name: rule for name, rule in masking.items() if name in active
-        }
-        if restricted == masking:
-            result.append(split)
-            continue
-        auth = TableQueryAuthResult(
-            filter=getattr(auth, "filter", None),
-            column_masking=restricted or None,
-        )
-        result.append(
-            QueryAuthSplit(split.split, auth)
-            if auth.has_restrictions else split.split
-        )
-    return result
-
-
-def _mask_dependencies(masking, targets, table_schema):
-    dependencies = set()
-    ordered_targets = list(dict.fromkeys(targets))
-    readable = set(ordered_targets)
-    pending = list(ordered_targets)
-    while pending:
-        target = pending.pop(0)
-        transform = masking.get(target)
-        if transform is None:
-            continue
-        for name in _collect_all_field_refs_from_transform(transform):
-            if name not in table_schema.names:
-                raise ValueError(
-                    "Column masking for %r refers to unknown field %r."
-                    % (target, name)
-                )
-            if name not in readable:
-                readable.add(name)
-                dependencies.add(name)
-                pending.append(name)
-    return [
-        name for name in table_schema.names if name in dependencies
-    ]
-
-
-def _project_effective_schema(
-        schema, name_paths, effective_schema, masking):
-    if not masking:
-        return schema
-    paths = name_paths or [(field.name,) for field in schema]
-    fields = []
-    for field, path in zip(schema, paths):
-        target = path[0]
-        if not masking.get(target):
-            fields.append(field)
-            continue
-        masked_field = effective_schema.field(target)
-        masked_type = masked_field.type
-        for name in path[1:]:
-            if not pa.types.is_struct(masked_type):
-                raise TypeError(
-                    "Column masking for %r no longer produces the struct "
-                    "required by nested projection %r."
-                    % (target, ".".join(path))
-                )
-            index = masked_type.get_field_index(name)
-            if index < 0:
-                raise TypeError(
-                    "Column masking for %r does not produce nested field %r."
-                    % (target, name)
-                )
-            masked_type = masked_type[index].type
-        fields.append(pa.field(
-            field.name, masked_type, nullable=True,
-            metadata=field.metadata))
-    return pa.schema(fields, metadata=schema.metadata)
-
-
-def _match_index(times, target, method, start=0, end=None, *,
-                 allow_exact_matches=True):
-    end = len(times) if end is None else end
-    if start >= end:
-        return None
-    position = bisect_left(times, target, start, end)
-    if method == "backward":
-        if allow_exact_matches:
-            position = bisect_right(times, target, start, end)
-        return position - 1 if position > start else None
-    if method == "forward":
-        if not allow_exact_matches:
-            position = bisect_right(times, target, position, end)
-        return position if position < end else None
-    if method == "nearest":
-        if (allow_exact_matches
-                and position < end and times[position] == target):
-            return bisect_right(times, target, position, end) - 1
-        before = position - 1
-        if not allow_exact_matches:
-            position = bisect_right(times, target, position, end)
-        if before < start:
-            return position if position < end else None
-        if position == end:
-            return before
-        before_value = _python_scalar(times[before])
-        after_value = _python_scalar(times[position])
-        if target - before_value <= after_value - target:
-            return before
-        return position
-    raise ValueError("Unknown temporal match method %r." % method)
+    return plan
 
 
 def _time_search_keys(values, data_type):
-    if pa.types.is_timestamp(data_type):
+    if pa.types.is_timestamp(data_type) or pa.types.is_signed_integer(data_type):
         values = pc.cast(values, pa.int64())
-    return values.to_numpy(zero_copy_only=False)
+    return values
 
 
 def _time_tolerance_key(tolerance, data_type):

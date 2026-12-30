@@ -21,8 +21,8 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.multimodal.query import (
@@ -139,8 +139,10 @@ class MultimodalTable:
         ``first_frame``. Omit it to generate ``frame_index`` (int64) and
         ``timestamp`` (float64 seconds relative to the first frame).
         ``metadata`` supplies constant fields. Auto import requires PyAV
-        and one video stream. For raw HEVC, ``source_fps`` sets fixed-rate
-        timing and remuxes to MP4 without re-encoding.
+        and one video stream. For raw H.264/AVC or H.265/HEVC, ``source_fps``
+        sets fixed-rate timing and remuxes to MP4 without re-encoding; when
+        ``frames`` is supplied, raw H.264/H.265 streams are also remuxed to
+        MP4 to build ``moov``.
         """
         if frames is None:
             import os
@@ -149,9 +151,10 @@ class MultimodalTable:
             from contextlib import ExitStack
             from urllib.parse import urlparse
 
-            from pypaimon.table.row.blob import Blob, BlobDescriptor
+            from pypaimon.multimodal.blob_read import open_blob
+            from pypaimon.table.row.blob import BlobDescriptor
             from pypaimon.common.file_io import _is_local_path
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.common.uri_utils import local_path
             from pypaimon.multimodal.video import (
                 _inspect_video_frames, _require_video_av, _raw_video_time_base, _remux_raw_hevc,
             )
@@ -188,31 +191,29 @@ class MultimodalTable:
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
             _require_video_av()
-            local_path = LocalFileIO._to_file(video.uri) if _is_local_path(video.uri) else None
+            source_path = local_path(video.uri) if _is_local_path(video.uri) else None
 
             def source_state():
-                if local_path is None:
+                if source_path is None:
                     return None
-                info = os.stat(local_path)
+                info = os.stat(source_path)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Automatic video import requires a regular local file.")
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
             with ExitStack() as stack:
+                timestamps = None
                 original = source_state()
                 # Reuse the writer's source credentials.
-                reader = self.raw_table.file_io.uri_reader_factory.create(video.uri)
-                with Blob.from_descriptor(reader, video).new_input_stream() as stream:
+                with open_blob(self.raw_table, video) as stream:
                     if time_base is not None:
                         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="paimon_hevc_"))
                         path = os.path.join(directory, "video.mp4")
                         count = _remux_raw_hevc(stream, path, time_base)
                         video = BlobDescriptor(path, 0, os.path.getsize(path))
-                        timestamps = _inspect_video_frames(path)
-                        if len(timestamps) != count:
-                            raise ValueError("HEVC frame count changed during remux.")
                     else:
                         timestamps = _inspect_video_frames(stream)
+                        count = len(timestamps)
 
                 def check_source():
                     if source_state() != original:
@@ -221,11 +222,13 @@ class MultimodalTable:
                 check_source()
 
                 def batches():
-                    for start in range(0, len(timestamps), 1024):
-                        end = min(start + 1024, len(timestamps))
+                    for start in range(0, count, 1024):
+                        end = min(start + 1024, count)
+                        times = (timestamps[start:end] if time_base is None else
+                                 [float(i * time_base) for i in range(start, end)])
                         values = {
                             "frame_index": pa.array(range(start, end), type=pa.int64()),
-                            "timestamp": pa.array(timestamps[start:end], type=pa.float64()),
+                            "timestamp": pa.array(times, type=pa.float64()),
                         }
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))
@@ -296,37 +299,51 @@ class MultimodalTable:
         Keeping one writer open lets a single ``.video`` object pack multiple
         complete encoded videos up to the configured rolling target.
         """
+        from pypaimon.multimodal.video import _RawVideoRemuxSession
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
+        non_video_schema = pa.schema([
+            field for field in target_schema if field.name != column
+        ])
 
-        def frame_batches():
-            for item in videos:
-                try:
-                    item = tuple(item)
-                except TypeError as error:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
-                    ) from error
-                if len(item) == 2:
-                    video, frames = item
-                    first_frame = 0
-                elif len(item) == 3:
-                    video, frames, first_frame = item
-                else:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
+            def frame_batches():
+                for item in videos:
+                    try:
+                        item = tuple(item)
+                    except TypeError as error:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        ) from error
+                    if len(item) == 2:
+                        video, frames = item
+                        first_frame = 0
+                    elif len(item) == 3:
+                        video, frames, first_frame = item
+                    else:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        )
+                    payload, first_frame = _video_payload(video, first_frame)
+                    frame_table = _to_arrow_table(frames, non_video_schema)
+                    if frame_table.num_rows > 0:
+                        payload = remux_session.prepare(
+                            payload,
+                            first_frame=first_frame,
+                            row_count=frame_table.num_rows,
+                        )
+                    yield _video_frame_table_from_prepared(
+                        payload,
+                        frame_table,
+                        column,
+                        first_frame,
+                        target_schema,
                     )
-                yield _video_frame_table(
-                    video,
-                    frames,
-                    column,
-                    first_frame,
-                    target_schema,
-                )
 
-        return self.add_batches(frame_batches())
+            return self.add_batches(frame_batches())
 
     def _resolve_video_frame_column(self, requested):
         configured = self.raw_table.options.video_frame_fields()
@@ -465,6 +482,8 @@ class MultimodalTable:
         column is updated; ordinary columns and the normal data files remain
         untouched.
         """
+        from pypaimon.multimodal.video import _RawVideoRemuxSession
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
         payload, first_frame = _video_payload(
@@ -482,24 +501,28 @@ class MultimodalTable:
         if not row_ids:
             return self
 
-        descriptors = _video_frame_descriptors(
-            payload, len(row_ids), first_frame)
-        update_data = pa.Table.from_arrays(
-            [
-                pa.array(row_ids, type=pa.int64()),
-                pa.array(descriptors, type=target_schema.field(column).type),
-            ],
-            names=[SpecialFields.ROW_ID.name, column],
-        )
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
+            payload = remux_session.prepare(
+                payload, first_frame=first_frame, row_count=len(row_ids)
+            )
+            descriptors = _video_frame_descriptors(
+                payload, len(row_ids), first_frame)
+            update_data = pa.Table.from_arrays(
+                [
+                    pa.array(row_ids, type=pa.int64()),
+                    pa.array(descriptors, type=target_schema.field(column).type),
+                ],
+                names=[SpecialFields.ROW_ID.name, column],
+            )
 
-        write_builder = self.raw_table.new_batch_write_builder()
-        table_update = write_builder.new_update().with_update_type([column])
-        table_commit = write_builder.new_commit()
-        try:
-            messages = table_update.update_by_arrow_with_row_id(update_data)
-            table_commit.commit(messages)
-        finally:
-            table_commit.close()
+            write_builder = self.raw_table.new_batch_write_builder()
+            table_update = write_builder.new_update().with_update_type([column])
+            table_commit = write_builder.new_commit()
+            try:
+                messages = table_update.update_by_arrow_with_row_id(update_data)
+                table_commit.commit(messages)
+            finally:
+                table_commit.close()
         return self
 
     def delete(self, where):
@@ -624,6 +647,7 @@ class MultimodalTable:
             fn,
             file_io=self.raw_table.file_io,
             all_blob_columns=_blob_columns(self.raw_table),
+            descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
             map_blob_columns=[field.name for field in self.raw_table.fields
                               if is_map_blob_type(field.type)],
             array_blob_columns=[field.name for field in self.raw_table.fields
@@ -639,6 +663,13 @@ class MultimodalTable:
         return ScanQuery(_time_travel_table(
             self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name))
 
+    def _row_id_table(self, snapshot_id, tag_name):
+        read_table = _time_travel_table(
+            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
+        if not read_table.options.row_tracking_enabled():
+            raise ValueError("Row ID reads require row-tracking.enabled=true.")
+        return read_table
+
     def take_row_ids(
             self,
             row_ids,
@@ -652,10 +683,7 @@ class MultimodalTable:
         sampling with replacement.
         """
         row_ids = _coerce_row_ids(row_ids)
-        read_table = _time_travel_table(
-            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
-        if not read_table.options.row_tracking_enabled():
-            raise ValueError("Row ID reads require row-tracking.enabled=true.")
+        read_table = self._row_id_table(snapshot_id, tag_name)
         read_builder = read_table.new_read_builder().with_projection(
             [field.name for field in read_table.fields]
             + [SpecialFields.ROW_ID.name]
@@ -686,19 +714,30 @@ class MultimodalTable:
         indices. Pass the source snapshot or tag when sampling a saved manifest.
         BLOB columns follow the table's read options, as in ``scan()``.
         """
-        row_ids = _coerce_row_ids(row_ids)
-        query = self.take_row_ids(
-            row_ids, snapshot_id=snapshot_id, tag_name=tag_name)
+        if (isinstance(row_ids, (pa.Array, pa.ChunkedArray))
+                and pa.types.is_integer(row_ids.type) and not row_ids.null_count):
+            requested = row_ids.cast(pa.int64())
+        else:
+            requested = pa.array(_coerce_row_ids(row_ids), type=pa.int64())
+        table = self._row_id_table(snapshot_id, tag_name)
         if columns is None:
-            columns = [field.name for field in query._table.fields]
+            columns = [field.name for field in table.fields]
         elif isinstance(columns, str):
             columns = [columns]
         else:
             columns = list(columns)
 
         row_id_name = SpecialFields.ROW_ID.name
-        read_columns = list(dict.fromkeys(columns + [row_id_name]))
-        batch = query.select(read_columns).to_arrow()
+        # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
+        read_columns = list(dict.fromkeys([row_id_name, *columns]))
+        builder = table.new_read_builder().with_projection(read_columns)
+        if table.options.data_evolution_enabled():
+            plan = builder.new_scan().with_row_ranges(requested).plan()
+        else:
+            # A row-tracked append table supports _ROW_ID predicates but not range scans.
+            predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
+            plan = builder.with_filter(predicate).new_scan().plan()
+        batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
         # names by position before looking up _ROW_ID or repeating columns.
@@ -706,12 +745,7 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-
-        requested = pa.array(row_ids, type=pa.int64())
-        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
-        if positions.null_count:
-            missing = requested.filter(pc.is_null(positions)).to_pylist()
-            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
+        positions = builder.row_id_index.take_indices(batch.column(0), requested)
         return batch.take(positions).select(columns)
 
     def video_clip(self, frames):
@@ -723,6 +757,12 @@ class MultimodalTable:
         """Look up MP4 BLOBs by key and select a presentation frame range."""
         from pypaimon.multimodal.video_clip import VideoStore
         return VideoStore(self, column=column, key_column=key_column)
+
+    def audio_reader(self, *, header_cache_size=1024, stream_buffer_bytes=16384, range_parallelism=4):
+        """Read audio windows from BLOB descriptors."""
+        from pypaimon.multimodal.audio import AudioBlobReader
+        return AudioBlobReader(self, header_cache_size=header_cache_size, stream_buffer_bytes=stream_buffer_bytes,
+                               range_parallelism=range_parallelism)
 
     def blobs(self, *, column: Optional[str] = None, key_column: Optional[str] = None):
         from pypaimon.multimodal.blob_store import BlobStore
@@ -1071,12 +1111,12 @@ def _time_travel_table(table, snapshot_id=None, tag_name=None):
 def _validate_row_id_update_schema(owner):
     raw = owner.raw_table
     current = owner.catalog.get_table(raw.identifier)
-    if current.table_schema.id != raw.table_schema.id or current.fields != raw.fields:
+    if current.schema().id != raw.schema().id or current.fields != raw.fields:
         raise ValueError("Table schema has changed. Reopen the table before updating columns by row ID.")
 
 
 def _target_schema(table):
-    return PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    return PyarrowFieldParser.from_paimon_schema(table.fields)
 
 
 def _video_payload(video, first_frame):
@@ -1128,13 +1168,8 @@ def _video_frame_descriptors(payload, count, first_frame):
     ]
 
 
-def _video_frame_table(video, frames, video_column, first_frame, target_schema):
-    payload, first_frame = _video_payload(video, first_frame)
-
-    non_video_schema = pa.schema([
-        field for field in target_schema if field.name != video_column
-    ])
-    frame_table = _to_arrow_table(frames, non_video_schema)
+def _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema):
     descriptor_values = _video_frame_descriptors(
         payload, frame_table.num_rows, first_frame)
     arrays = []
@@ -1144,6 +1179,17 @@ def _video_frame_table(video, frames, video_column, first_frame, target_schema):
         else:
             arrays.append(frame_table[field.name])
     return pa.Table.from_arrays(arrays, schema=target_schema)
+
+
+def _video_frame_table(video, frames, video_column, first_frame, target_schema):
+    payload, first_frame = _video_payload(video, first_frame)
+
+    non_video_schema = pa.schema([
+        field for field in target_schema if field.name != video_column
+    ])
+    frame_table = _to_arrow_table(frames, non_video_schema)
+    return _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema)
 
 
 def _align_to_schema(
@@ -1157,7 +1203,7 @@ def _align_to_schema(
         if source_name in table.column_names:
             array = table[source_name]
             if array.type != field.type:
-                array = array.cast(field.type)
+                array = cast_arrow(array, field.type)
         else:
             array = pa.nulls(table.num_rows, type=field.type)
         arrays.append(array)
@@ -1221,7 +1267,7 @@ def _cast_merge_on_columns(source_table, target_schema, target_cols, source_cols
                 nullable=source_field.nullable,
                 metadata=source_field.metadata,
             ),
-            array.cast(target_type),
+            cast_arrow(array, target_type),
         )
     return result
 

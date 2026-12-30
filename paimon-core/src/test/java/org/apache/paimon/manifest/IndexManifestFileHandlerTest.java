@@ -25,6 +25,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.globalindex.CentroidIndexMeta;
+import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -39,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -400,6 +403,66 @@ public class IndexManifestFileHandlerTest {
 
         List<IndexManifestEntry> entries = indexManifestFile.read(newManifestFileName);
         assertThat(entries).containsExactlyInAnyOrder(previous, added);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testCentroidFieldChangesConflictWithConcurrentShards(boolean changeType) {
+        IndexManifestFileHandler.GlobalIndexCombiner combiner =
+                new IndexManifestFileHandler.GlobalIndexCombiner();
+        int bitmap = changeType ? 2 : 3;
+        int[] fields = changeType ? new int[] {2} : new int[] {3, 2};
+        List<IndexManifestEntry> before = centroidFiles("old", 0, false, bitmap);
+        List<IndexManifestEntry> append = centroidFiles("appended", 2, false, bitmap);
+        List<IndexManifestEntry> rebuilt = centroidFiles("rebuilt", 0, true, fields);
+        List<IndexManifestEntry> rebuild = new ArrayList<>(rebuilt);
+        before.forEach(entry -> rebuild.add(entry.toDeleteEntry()));
+
+        // A disconnected append can commit on either side of a field addition or type change.
+        List<IndexManifestEntry> extended = combiner.combine(before, append);
+        assertThatThrownBy(() -> combiner.combine(extended, rebuild))
+                .hasMessageContaining("Conflicting centroid scalar fields");
+        List<IndexManifestEntry> replaced = combiner.combine(before, rebuild);
+        assertThatThrownBy(() -> combiner.combine(replaced, append))
+                .hasMessageContaining("Conflicting centroid scalar fields");
+        List<IndexManifestEntry> tail = centroidFiles("tail", 2, true, fields);
+        List<IndexManifestEntry> expected = new ArrayList<>(rebuilt);
+        expected.addAll(tail);
+        assertThat(combiner.combine(replaced, tail)).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private static List<IndexManifestEntry> centroidFiles(
+            String name, long rowId, boolean fullText, int... fields) {
+        List<ResultEntry> files = new ArrayList<>();
+        files.add(
+                CentroidIndexMeta.router(
+                        new ResultEntry(name, 0, "l2".getBytes(StandardCharsets.UTF_8)), 1));
+        files.add(CentroidIndexMeta.shard(new ResultEntry(name + "-shard", 1, null), 0, 0, 1));
+        for (int field : fields) {
+            ResultEntry scalar = new ResultEntry(name + "-" + field, 1, null);
+            files.add(
+                    fullText && field == 2
+                            ? CentroidIndexMeta.fullTextIndex(scalar, field, 0, 1)
+                            : CentroidIndexMeta.scalarIndex(scalar, field, 0, 1));
+        }
+        byte[] source = new DataEvolutionIndexSourceMeta(1, 0).serialize();
+        List<IndexManifestEntry> entries = new ArrayList<>();
+        for (ResultEntry file : files) {
+            entries.add(
+                    new IndexManifestEntry(
+                            FileKind.ADD,
+                            BinaryRow.EMPTY_ROW,
+                            0,
+                            new IndexFileMeta(
+                                    "ivf-flat",
+                                    file.filePath(),
+                                    100,
+                                    file.rowCount(),
+                                    new GlobalIndexMeta(
+                                            rowId, rowId, 1, fields, file.meta(), source),
+                                    null)));
+        }
+        return entries;
     }
 
     @Test

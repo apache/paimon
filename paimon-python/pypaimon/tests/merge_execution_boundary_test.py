@@ -50,13 +50,11 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into, WhenMatched, WhenNotMatched
 from pypaimon.write.merge_types import source_col
 
-catalog = CatalogFactory.create({'warehouse': warehouse})
+catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': engine == 'native'})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int64()), ('value', pa.int32())])
 catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
     'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-    'write.native.enabled': str(engine == 'native').lower(), 'commit.native.enabled': 'false',
-    'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
 }), False)
 table = catalog.get_table('default.data')
 data = pa.table({'id': [1, 2], 'value': [9, 7]}, schema=schema)
@@ -88,14 +86,14 @@ else:
         assert batch.column_names == ['s.id', 's.value', 't.id', 't.value']
         return batch.column('s.value')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
-    with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=core), \
+    with patch('pypaimon.execution.native.write.native_merge_into._native_table', return_value=core), \
             patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',
                   side_effect=lambda table, messages: messages):
         assert merge_into(table, data, on=['id'], when_matched=matched, commit_user='test') == []
     writer.merge_into.assert_called_once()
     callback = writer.merge_into.call_args[1]['when_matched'][0].assignments['value'].value
     assert callback(pa.table({'t.id': [1], 't.value': [3], 's.value': [9]})).to_pylist() == [9]
-    assert writer.merge_into.call_args[1]['when_matched'][0].condition == '\"s.value\" > \"t.value\"'
+    assert writer.merge_into.call_args[1]['when_matched'][0].condition == 's.value > t.value'
 assert not any(name.startswith('pypaimon.ray') or name == blocked
                or name.startswith(blocked + '.') for name in sys.modules)
 """
