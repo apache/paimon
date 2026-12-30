@@ -45,6 +45,7 @@ class JdbcCatalogTest(unittest.TestCase):
         self.jdbc_path = os.path.join(self.temp_dir, "catalog.db")
         self.options = {
             "metastore": "jdbc",
+            "native.enabled": False,
             "warehouse": self.warehouse,
             "uri": "jdbc:sqlite:" + self.jdbc_path,
             "catalog-key": "test-jdbc-catalog",

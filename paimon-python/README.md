@@ -25,9 +25,11 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch. The existing
-manager imports and direct constructors remain available for compatibility.
-Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+and `table.branch_manager()` to share the table's backend and branch.
+`ChangelogManager` is the shared interface. To open changelogs directly with a
+Python `FileIO`, import `PythonChangelogManager` from
+`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
+and optional branch.
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
 The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
@@ -587,7 +589,8 @@ Native planning, reading, writing, updating and committing use the matching
 older extensions. Install the companion release when upgrading PyPaimon.
 Filesystem tables and tables opened with `Table.from_path()` keep their resolved
 schema, FileIO and read options across copies. Use `copy()` for table read options.
-Opening a JDBC catalog or calling `FileStoreTable.from_path()` selects Python.
+Set `native.enabled=false` to open a JDBC catalog. Calling
+`FileStoreTable.from_path()` selects Python directly.
 REST tables use `Table.copy_with_resolved_schema()` to preserve the same schema
 and option semantics, including branches whose schemas are catalog-managed.
 Matching REST tables retain the native environment across scans and read-option
