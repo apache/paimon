@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.execution.native.runtime import native_runtime_available
 
 _NATIVE = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -97,8 +98,8 @@ def test_unselected_nulls_and_nested_payloads_do_not_validate_as_written_values(
         writer.with_write_type(['value', 'other'])
         writer.write_arrow(_batch(input_schema, columns, [row]))
         messages = writer.prepare_commit()
-        assert [message.partition for message in messages] == [(None,)]
-        assert all(file.write_cols == ['value', 'other'] for message in messages for file in message.new_files)
+        assert [message.partition for message in python_messages(messages)] == [(None,)]
+        assert all(file.write_cols == ['value', 'other'] for message in messages for file in message_files(message))
         commit.commit(messages)
     finally:
         writer.close()
@@ -185,7 +186,7 @@ def test_fixed_transport_requires_hash_keys_only_for_automatic_assignment(tmp_pa
         messages = writer.prepare_commit()
         assert len(messages) == 1
         if explicit:
-            assert messages[0].bucket == 3
+            assert python_message(messages[0]).bucket == 3
         commit.commit(messages)
     finally:
         writer.close()

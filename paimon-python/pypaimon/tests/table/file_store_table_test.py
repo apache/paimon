@@ -71,7 +71,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_raises_error_when_changing_bucket(self):
         """Test copy method raises ValueError when trying to change bucket number."""
         # Get current bucket value
-        current_bucket = self.table.options.bucket()
+        current_bucket = self.table.options.get(CoreOptions.BUCKET)
 
         # Try to change bucket number to a different value
         new_bucket_value = current_bucket + 1

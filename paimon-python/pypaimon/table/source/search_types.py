@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.read.split import DataSplit
+from pypaimon.read.split import PlannedSplit
 from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 
@@ -140,7 +140,7 @@ class FullTextRead(ABC):
 
 @dataclass(frozen=True)
 class PrimaryKeyVectorSearchSplit:
-    data_split: DataSplit
+    data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
     row_ranges_by_file: dict
@@ -156,7 +156,7 @@ class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
 
 @dataclass(frozen=True)
 class PrimaryKeyFullTextSearchSplit:
-    data_split: DataSplit
+    data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
     row_ranges_by_file: dict

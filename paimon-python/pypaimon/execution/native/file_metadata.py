@@ -21,28 +21,42 @@ from pypaimon.common.data_file_meta_serializer import decode_key
 from pypaimon.utils.path import to_file_io_path
 
 
-def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats=False):
+def partition_row(data, fields):
+    from pypaimon.schema.data_types import DataField
+    from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+    return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
+
+
+def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
     from pypaimon.table.row.binary_row import BinaryRow
 
-    def stats(raw, fields):
-        return SimpleStats(BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields), raw.null_counts)
+    def stats(raw):
+        from pypaimon.schema.data_types import DataField
+        fields = [DataField.from_dict(field) for field in raw.fields or ()]
+        low, high = BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields)
+        nulls = raw.null_counts
+        return SimpleStats(low, high, None if fields and len(low) and not nulls else nulls)
 
-    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats, [])
+    key_stats = stats(value.key_stats)
+    key_fields = key_stats.min_values.fields
+    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats)
     created = value.creation_time
     file = DataFileMeta(
         value.file_name, value.file_size, value.row_count,
         decode_key(value.min_key, key_fields),
         decode_key(value.max_key, key_fields),
-        stats(value.key_stats, key_fields), value_stats, value.min_sequence_number,
+        key_stats, value_stats, value.min_sequence_number,
         value.max_sequence_number, value.schema_id, value.level, value.extra_files,
         creation_time=None if created is None else Timestamp(round(created.timestamp() * 1000)),
         delete_row_count=value.delete_row_count, embedded_index=value.embedded_index,
         file_source=value.file_source, value_stats_cols=value.value_stats_cols,
         external_path=value.external_path, first_row_id=value.first_row_id,
-        write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers)
+        write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers,
+        physical_columns=value.physical_columns)
     if file_path is not None:
         file.logical_path = file_path
         file.file_path = to_file_io_path(file_path)

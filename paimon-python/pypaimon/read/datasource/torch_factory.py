@@ -17,7 +17,7 @@
 
 """Select the PyTorch dataset after validating the requested read mode."""
 
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import resolve_read_input, row_id_input
 
 
 def create_torch_dataset(
@@ -25,8 +25,7 @@ def create_torch_dataset(
         cache_blob_descriptors, descriptor_cache_max_bytes, batch_format,
         batch_size, to_tensor_fn, shuffle, seed, buffer_size, max_buffer_input_splits,
         auto_detect_rank, sharding_rank, sharding_world_size):
-    if isinstance(splits, Plan):
-        splits = splits._read_input() if streaming else splits._row_id_input(read.table)
+    splits = resolve_read_input(splits) if streaming else row_id_input(splits, read.table)
 
     if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
         raise ValueError("BLOB descriptor caching requires streaming=False")

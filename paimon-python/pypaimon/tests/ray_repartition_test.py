@@ -50,6 +50,7 @@ import unittest
 import pyarrow as pa
 import ray
 
+from pypaimon.read.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -601,7 +602,7 @@ class RayShuffleTest(unittest.TestCase):
         data_files = [
             data_file
             for split in table.new_read_builder().new_scan().plan().splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ]
         self.assertEqual(len(data_files), 1)
         self.assertEqual(data_files[0].row_count, 1)

@@ -19,6 +19,7 @@
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -34,8 +35,8 @@ def prepare_lookup(table, key):
     )
     from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
 
-    if (table.is_primary_key_table or not table.options.data_evolution_enabled()
-            or not table.options.row_tracking_enabled()):
+    if (table.is_primary_key_table or not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            or not table.options.get(CoreOptions.ROW_TRACKING_ENABLED)):
         raise ValueError("indexed_lookup_join requires a data-evolution table with row tracking")
     if table.options.query_auth_enabled:
         raise ValueError("indexed_lookup_join does not support query authorization; use an ordinary Ray join")

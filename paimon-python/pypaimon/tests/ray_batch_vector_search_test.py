@@ -343,6 +343,6 @@ def test_ray_remains_optional_for_local_execution(table):
 
 def test_rejects_non_data_evolution_table(table):
     query = table.search_vectors(QUERIES)
-    with patch.object(query._table.options.__class__, "data_evolution_enabled", return_value=False), \
+    with patch.dict(query._table.options.to_map(), {"data-evolution.enabled": "false"}), \
             pytest.raises(ValueError, match="only data-evolution tables"):
         query.to_arrow(execution="ray")

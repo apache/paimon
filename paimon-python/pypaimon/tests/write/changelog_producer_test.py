@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_message, python_messages
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import DataField, AtomicType
 from pypaimon.write.commit_message import CommitMessage
@@ -75,7 +76,7 @@ class ChangelogProducerTest(unittest.TestCase):
 
         msg2 = CommitMessage(partition=('p1',), bucket=0, new_files=['fake'])
         self.assertFalse(msg2.is_empty())
-        self.assertEqual(msg2.changelog_files, [])
+        self.assertEqual(python_message(msg2).changelog_files, [])
 
     def test_full_compaction_and_lookup_no_changelog_from_writer(self):
         """FULL_COMPACTION and LOOKUP rely on dedicated compaction for changelog,
@@ -201,7 +202,7 @@ class ChangelogProducerTest(unittest.TestCase):
             writer.write_arrow(self._sample_data())
             messages = writer.prepare_commit()
             self.assertTrue(messages)
-            self.assertTrue(all(not message.changelog_files for message in messages))
+            self.assertTrue(all(not message.changelog_files for message in python_messages(messages)))
             commit.commit(messages)
         finally:
             writer.close()
@@ -235,7 +236,7 @@ class ChangelogProducerTest(unittest.TestCase):
         try:
             writer.write_arrow(self._sample_data())
             messages = writer.prepare_commit()
-            self.assertTrue(any(message.changelog_files for message in messages))
+            self.assertTrue(any(message.changelog_files for message in python_messages(messages)))
             overwrite_commit.commit(messages)
         finally:
             writer.close()

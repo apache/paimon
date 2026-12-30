@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -141,7 +142,7 @@ def test_publication_failure_never_constructs_python_or_aborts(native_bridge, op
 
 def test_ignored_empty_commit_and_close_do_not_allocate_either_backend():
     table = _table()
-    table.options.set(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+    table.options.set(commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
     table.new_snapshot_commit.side_effect = AssertionError('unused Python snapshot')
     callback = Mock()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
@@ -287,10 +288,10 @@ def test_writer_does_not_construct_python_writer_or_file_index(
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_write.return_value.prepare_commit.return_value = expected
     with patch('pypaimon.execution.native.write.native_write._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python data writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -311,9 +312,9 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_update.return_value.new_update_by_row_id.return_value.update_columns.return_value = expected
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table), \
-            patch('pypaimon.execution.native.write.native_update.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                   side_effect=AssertionError('Python row-id updater was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -333,14 +334,13 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_update.return_value.merge_into.return_value = expected
     encoded_clause = object()
     with patch('pypaimon.execution.native.write.native_merge_into._native_table',
                return_value=native_table), \
             patch('pypaimon.execution.native.write.native_merge_into.encode_merge_clause',
                   return_value=encoded_clause), \
-            patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',
-                  return_value=expected), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -505,12 +505,11 @@ def test_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, fa
     else:
         core.prepare_commit.return_value = []
     writer = NativeBatchTableWrite(_data_evolution_table(tmp_path), 'user', None, core)
-    with patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
-        if failed:
-            with pytest.raises(OSError, match='batch preparation failed'):
-                writer.prepare_commit()
-        else:
-            assert writer.prepare_commit() == []
+    if failed:
+        with pytest.raises(OSError, match='batch preparation failed'):
+            writer.prepare_commit()
+    else:
+        assert writer.prepare_commit() == []
     assert writer._batch_committed is True
     assert writer._native_writer is not None
 

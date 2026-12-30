@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.native.read.native_search_plan import NativeSearchRead
 from pypaimon.execution.native.read.search_execution import native_task_executor
 from pypaimon.table.source.search_execution import SearchTaskExecutor
@@ -73,8 +74,7 @@ def test_hybrid_execute_without_scheduler_retains_a_local_instance_override():
 
 @pytest.mark.parametrize('family', ['single', 'batch', 'full-text'])
 def test_search_schedules_opaque_tasks_without_constructing_python_reader(family):
-    table = SimpleNamespace(options=SimpleNamespace(
-        options=SimpleNamespace(to_map=lambda: {}), data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     plan = object()
     executor = InlineExecutor()
     result = SimpleNamespace(row_ids=lambda: {7: 0.75})
@@ -131,7 +131,7 @@ def test_scheduler_cancellation_is_not_replaced_by_cleanup_failure_or_python_rep
 
 def test_distributed_native_failure_does_not_start_python_search():
     failure = CancelledError('remote task failed')
-    table = SimpleNamespace(options=SimpleNamespace(data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     native = SimpleNamespace(_read_plan_with_executor=Mock(side_effect=failure))
     reader = NativeSearchRead(table, native, False)
     with pytest.raises(CancelledError) as caught:
@@ -141,8 +141,7 @@ def test_distributed_native_failure_does_not_start_python_search():
 
 
 def test_core_failure_prevents_additional_work_from_its_scheduler_callback():
-    table = SimpleNamespace(options=SimpleNamespace(
-        options=SimpleNamespace(to_map=lambda: {}), data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     failure = ValueError('inconsistent index metrics')
     callbacks = []
 
@@ -192,8 +191,7 @@ def test_sibling_cancellation_during_slow_cleanup_preserves_the_original_worker_
                     failed.result(timeout=10)
                 assert original.value is failure
 
-    table = SimpleNamespace(options=SimpleNamespace(
-        options=SimpleNamespace(to_map=lambda: {}), data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     reader = NativeSearchRead(table, SimpleNamespace(_read_plan_with_executor=read), False)
     with pytest.raises(ValueError) as caught:
         reader.read_plan(object(), executor=MapExecutor(lambda tasks, ordered: FailedResults()))
@@ -278,7 +276,7 @@ def test_python_scheduled_read_preserves_primary_and_surfaces_cleanup_errors(fam
     from pypaimon.table.source.search_types import FullTextScanPlan, VectorSearchScanPlan
     from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
 
-    table = SimpleNamespace(options=SimpleNamespace(data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     table.copy = lambda options: table
     column = SimpleNamespace(name='value')
     index = SimpleNamespace(index_type='full-text' if family == 'full-text' else 'ivf-flat')

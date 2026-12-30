@@ -84,7 +84,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
                               return_value=core_builder))
     scan = table.new_read_builder().with_filter(predicate).new_scan()
     plan = scan.plan()
-    assert plan.snapshot_id == 7 and plan.splits() == []
+    assert plan is native_plan and plan.snapshot_id() == 7 and plan.splits() == []
     assert scan._file_scanner is None
     core_builder.with_filter.assert_called_once_with(
         {'method': 'greaterThan', 'field': 'id', 'literals': [0]})

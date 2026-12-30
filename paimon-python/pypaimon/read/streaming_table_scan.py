@@ -22,7 +22,7 @@ from typing import AsyncGenerator, Callable, Iterator, Optional
 
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import ScanPlan
 
 
 class _StreamPolling:
@@ -71,7 +71,7 @@ class _StreamPolling:
             self.notify_checkpoint_complete(self._pending_consumer_snapshot)
             self._clear_pending_consumer()
 
-    async def stream(self) -> AsyncGenerator[Plan, None]:
+    async def stream(self) -> AsyncGenerator[ScanPlan, None]:
         """Poll public controls and acknowledge a yielded frame on resume."""
         owner = object()
         try:
@@ -96,7 +96,7 @@ class _StreamPolling:
                 self.cancel_prefetch()
             raise
 
-    def stream_sync(self) -> Iterator[Plan]:
+    def stream_sync(self) -> Iterator[ScanPlan]:
         """Synchronously poll this scan and close its asynchronous iterator."""
         loop = asyncio.new_event_loop()
         iterator = self.stream()

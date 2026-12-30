@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
 
 import pytest
 
-from pypaimon.common.json_util import JSON, json_field, json_field_with_codec, json_ignore_field
+from pypaimon.common.json_util import JSON, json_field, json_field_with_codec
 from pypaimon.common.memory_size import MemorySize
+from pypaimon.write import commit_options
 from pypaimon.common.options import ConfigOption, ConfigOptions, CoreOptions, Description, Options
 from pypaimon.common.time_utils import parse_duration, parse_duration_nanos
 
@@ -35,7 +36,19 @@ def test_direct_and_fluent_options_share_conversion_and_defaults():
         assert Options({"count": "5"}).get(option) == 5
         assert Options({"count": None}).get(option, 0) == 0
         assert Options({}).get(option) == 4
-    assert CoreOptions.from_dict({"commit.timeout": "1500micro"}).commit_timeout() == 2
+    assert commit_options.commit_timeout(CoreOptions.from_dict({"commit.timeout": "1500micro"})) == 2
+
+
+def test_table_options_use_one_map_and_keep_overrides_local():
+    from pypaimon.table.table import TableOptions
+
+    options = TableOptions({"bucket": "3", "scan.tag-name": "v1"})
+    assert options.get(CoreOptions.BUCKET) == 3
+    assert options.contains(CoreOptions.SCAN_TAG_NAME)
+    assert options.with_overrides({"scan.tag-name": None}) == {"bucket": "3"}
+    local = options.copy()
+    local.set(CoreOptions.BUCKET, 5)
+    assert options() == {"bucket": "3", "scan.tag-name": "v1"}
 
 
 def test_python_file_size_defaults_and_overrides():
@@ -87,7 +100,7 @@ def test_json_distinguishes_missing_null_and_nested_values():
         children: Optional[List[Child]]
         value: Optional[int] = json_field("value", metadata={"json_missing_default": 7})
         encoded: Optional[int] = json_field_with_codec("token", str, int)
-        ignored: str = json_ignore_field(default="hidden")
+        ignored: str = field(default="hidden", metadata={"json_ignore": True})
 
     payload = {"children": [{"itemCount": 3}], "token": "8", "ignored": "input", "extra": True}
     parsed = JSON.from_dict(payload, Parent)

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -52,6 +53,11 @@ from pypaimon.ray.partitioning import (
 __all__ = ["merge_into", "WhenMatched", "WhenNotMatched"]
 
 logger = logging.getLogger(__name__)
+
+
+DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = ConfigOption(
+    "data-evolution.merge-into.file-pruning", bool, default_value=True,
+    description="Whether MERGE INTO can prune files using matched conditions.")
 
 
 @dataclass(frozen=True)
@@ -161,16 +167,16 @@ def _prepare(
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
     check_update_access(table)
-    if not table.options.data_evolution_enabled():
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
         )
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             f"merge_into requires 'row-tracking.enabled' = 'true' on '{target}'."
         )
     if any(c.delete for c in when_matched) and not (
-        table.options.deletion_vectors_enabled(False)
+        table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
     ):
         raise ValueError(
             f"merge_into DELETE requires 'deletion-vectors.enabled' = "
@@ -231,7 +237,7 @@ def _prepare(
         is_self_merge=is_self_merge,
         self_merge_scan_predicate=(
             transforms.scan_predicate(plan, table.fields)
-            if is_self_merge and table.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
+            if is_self_merge and table.options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
         ),
         read_columns=read_columns,
     )

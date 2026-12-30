@@ -33,7 +33,7 @@ def needs_blob_inline_convert(table) -> bool:
         return True
     if not view_fields:
         return False
-    if CoreOptions.blob_as_descriptor(table.options):
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         return True
     return table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
 

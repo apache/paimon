@@ -21,12 +21,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable, List, Optional
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.common.predicate import Predicate
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.streaming_table_scan import _StreamPolling
 from pypaimon.execution.python.read.auth_support import authorize, prune_scanner_by_auth, wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -287,7 +288,7 @@ class AsyncStreamingTableScan(_StreamPolling):
 
     def _create_follow_up_scanner(self) -> FollowUpScanner:
         """Create the appropriate follow-up scanner based on changelog-producer option."""
-        changelog_producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
+        changelog_producer = self.table.options.get(py_options.CHANGELOG_PRODUCER)
         if changelog_producer == ChangelogProducer.NONE:
             return DeltaFollowUpScanner()
         else:
@@ -303,8 +304,8 @@ class AsyncStreamingTableScan(_StreamPolling):
     def _only_read_real_buckets(self) -> bool:
         # Java DataTableStreamScan leaves postpone pending data visible only
         # when there is no changelog producer to emit it after assignment.
-        return (self.table.options.bucket() == BucketMode.POSTPONE_BUCKET.value
-                and self.table.options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE)
+        return (self.table.options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
+                and self.table.options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE)
 
     def __create_initial_plan_raw(self, snapshot, auth_result=None):
         def all_manifests():
@@ -317,13 +318,13 @@ class AsyncStreamingTableScan(_StreamPolling):
             limit=None
         )
         starting_scanner.only_read_real_buckets = self._only_read_real_buckets()
-        producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
+        producer = self.table.options.get(py_options.CHANGELOG_PRODUCER)
         if producer == ChangelogProducer.LOOKUP:
             # L0 will produce its changelog after lookup compaction, so the
             # initial state must contain only the already compacted levels.
             starting_scanner.level_filter = lambda level: level > 0
         elif producer == ChangelogProducer.FULL_COMPACTION:
-            options = self.table.options.options.to_map()
+            options = self.table.options.to_map()
             levels = options.get('num-levels')
             if levels is None:
                 # Java CoreOptions.numLevels uses incrementSafely(trigger).

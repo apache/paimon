@@ -955,7 +955,7 @@ class FieldNestedUpdateAgg(FieldAggregator):
         self.nested_key = _nested_fields(options, field_name, 'nested-key')
         self.nested_sequence_field = _nested_fields(options, field_name, 'nested-sequence-field')
         if not self.nested_key:
-            if options.options.contains_key(f"fields.{field_name}.nested-key-null-strategy"):
+            if options.contains_key(f"fields.{field_name}.nested-key-null-strategy"):
                 raise ValueError(
                     "Option 'fields.<field-name>.nested-key-null-strategy' "
                     "requires 'fields.<field-name>.nested-key' to be configured.")

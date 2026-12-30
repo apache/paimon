@@ -38,6 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.read.split import split_files
 from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
@@ -3510,7 +3511,7 @@ class LeRobotValidationTest(unittest.TestCase):
             files = {
                 file.file_name: file
                 for split in raw_table.new_read_builder().new_scan().plan().splits()
-                for file in split.files
+                for file in split_files(split)
             }.values()
             self.assertEqual(
                 [2, 3],
@@ -4510,7 +4511,7 @@ class LeRobotImportTest(unittest.TestCase):
         files = {
             file.file_name
             for split in table.new_read_builder().new_scan().plan().splits()
-            for file in split.files
+            for file in split_files(split)
         }
         self.assertEqual(1, len(files))
 

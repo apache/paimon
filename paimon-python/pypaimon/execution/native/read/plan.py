@@ -17,12 +17,8 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from dataclasses import replace
-from functools import partial
-
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
 
@@ -47,7 +43,7 @@ def _new_scan(builder, request, *, batch_files=False):
     return scan
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None) -> Plan:
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -76,9 +72,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
     if bucket_count is not None:
-        return _from_native_plan(table, scan._plan_for_bucket_join(bucket_count))
-    rust_plan = scan.plan_all() if all_files else scan.plan()
-    return _from_native_plan(table, rust_plan)
+        return scan._plan_for_bucket_join(bucket_count)
+    return scan.plan_all() if all_files else scan.plan()
 
 
 def plan_for_merge(builder):
@@ -87,7 +82,7 @@ def plan_for_merge(builder):
     native = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
         read_type=builder.read_type())
-    return _from_native_plan(builder.table, native.new_scan()._plan_for_merge())
+    return native.new_scan()._plan_for_merge()
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -100,71 +95,6 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
     if consumer_id is not None:
         scan.with_consumer_id(consumer_id)
     return scan
-
-
-class _NativeSplits:
-    """Keep the captured SDK plan until the public, mutable splits are requested."""
-
-    def __init__(self, table, native):
-        self.table = table
-        self.native = native
-
-    def captured_plan(self, snapshot_id):
-        return self.native if self.native.snapshot_id() == snapshot_id else None
-
-    def explain_splits(self):
-        # All native splits have file metadata, including format and object
-        # splits whose public reader types expose only a path or location.
-        from pypaimon.execution.native.read.split_adapter import from_native_split
-        return (from_native_split(self.table, split) for split in self.native.splits())
-
-    def __call__(self):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.read.split_adapter import from_native_split
-        table = self.table
-        splits = self.native.splits()
-        if table.table_type is TableType.FORMAT_TABLE:
-            from pypaimon.execution.native.file_table import format_split
-            return [format_split(table, split) for split in splits]
-        if table.table_type is TableType.OBJECT_TABLE:
-            from pypaimon.table.object.object_split import ObjectSplit
-            return [ObjectSplit(table.file_io, table.location(), split) for split in splits]
-        return [from_native_split(table, split) for split in splits]
-
-
-class NativeScanStats(ScanStats):
-    def _for_splits(self, plan):
-        # Preserve the original pruning work, replacing only the output counters.
-        splits = plan._captured_plan()
-        if splits is not None:
-            selected = splits.stats()
-            files, data_bytes = selected.final_files, selected.planned_data_file_bytes
-        else:
-            splits = plan.splits()
-            files = data_bytes = 0
-            for split in splits:
-                for file in split.files:
-                    files += 1
-                    data_bytes += max(0, file.file_size)
-        counters = dict(self.planning_counters, final_splits=len(splits), splits_after_limit=len(splits),
-                        final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
-        return replace(self, planning_counters=counters)
-
-
-def _scan_stats(stats) -> NativeScanStats:
-    counters = stats.to_dict()
-    return NativeScanStats(
-        manifest_files_total=counters['manifest_files_before_partition_pruning'],
-        manifest_files_after_partition=counters['manifest_files_after_partition_pruning'],
-        entries_total=counters['manifest_entries_read'],
-        entries_potential_total=None, entries_after_partition=None,
-        entries_after_bucket=None, entries_after_stats=None,
-        planning_counters=counters, native_planned=True)
-
-
-def _from_native_plan(table, rust_plan) -> Plan:
-    return Plan(_NativeSplits(table, rust_plan), snapshot_id=rust_plan.snapshot_id(),
-                _scan_stats=partial(_scan_stats, rust_plan.stats()))
 
 
 class NativeTableScan:
@@ -230,15 +160,15 @@ class NativeTableScan:
     def scan_with_stats(self):
         # Core records counters in the same planning pass.
         plan = self.plan()
-        return plan, plan.stats()
+        return plan, ScanStats.from_native(plan.stats())
 
     def explain(self):
-        plan, stats = self.scan_with_stats()
-        summary = plan._captured_plan().summary().to_dict()
-        summary.update(native_planned=True, planning_counters=stats.planning_counters)
+        plan = self.plan()
+        summary = plan.summary().to_dict()
+        summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
         return plan, summary
 
-    def _plan(self, all_files=False) -> Plan:
+    def _plan(self, all_files=False):
         try:
             return native_plan(self._scan.table, self._scan_request(), all_files=all_files)
         except Exception as e:

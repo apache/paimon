@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType
@@ -90,7 +91,7 @@ def test_lossy_row_key_encoding_cannot_update_an_existing_key(
         messages = update.upsert_by_key([row], ['key'], 17) if stream else update.upsert_by_key([row], ['key'])
         fallback.assert_called_once()
     assert messages
-    assert all(message.check_from_snapshot is None for message in messages)
+    assert all(message_snapshot(message) is None for message in messages)
     publisher = latest.new_stream_write_builder() if stream else latest.new_batch_write_builder()
     commit = publisher.new_commit()
     try:
@@ -120,7 +121,7 @@ def test_exact_row_key_encodings_still_use_native_upsert(
                                              side_effect=AssertionError('Python exact-key fallback')))
         update = target.new_batch_write_builder().new_update().with_update_type(['value'])
         messages = update.upsert_by_key([row], ['key'])
-    assert all(message.check_from_snapshot == 1 for message in messages)
+    assert all(message_snapshot(message) == 1 for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(latest) == [{'key': pa.array([initial], type=key_type)[0].as_py(), 'value': 99, '_ROW_ID': 0}]
 
@@ -200,7 +201,7 @@ def test_text_binary_row_key_constructors_cannot_change_match_identity(
             return
         messages = update.upsert_by_key([GenericRow([key, 99], fields)], ['key'])
         fallback.assert_called_once()
-    assert messages and all(message.check_from_snapshot is None for message in messages)
+    assert messages and all(message_snapshot(message) is None for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(latest) == [
         {'key': initial, 'value': 10, '_ROW_ID': 0},

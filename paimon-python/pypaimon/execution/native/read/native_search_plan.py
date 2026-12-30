@@ -22,7 +22,7 @@ from functools import cached_property, partial
 
 from pypaimon.execution.native.metadata import _native_snapshot, _snapshot
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
-from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
+from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -49,19 +49,18 @@ class _NativeSplit:
     """Carry the SDK split to workers until a public field is inspected or changed."""
 
     @classmethod
-    def wrap(cls, source, layout=None):
+    def wrap(cls, source):
         # Leave the dataclass constructor available for dataclasses.replace().
         split = object.__new__(cls)
         split._source = source
-        split._layout = layout
         return split
 
     def _untouched(self):
-        return vars(self).keys() <= {'_source', '_layout'}
+        return vars(self).keys() <= {'_source'}
 
 
 class _PrimaryKeySplit(_NativeSplit):
-    data_split = cached_property(lambda self: from_native_split(self._layout, self._source.data_split()))
+    data_split = cached_property(lambda self: self._source.data_split())
     payloads = cached_property(lambda self: tuple(_files(self._source.payloads())))
     uncovered_data_files = cached_property(lambda self: tuple(self._source.uncovered_data_files()))
 
@@ -105,11 +104,11 @@ class _RawVector(_NativeSplit, RawVectorSearchSplit):
     scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
 
 
-def _split_from_native(table, split, full_text):
+def _split_from_native(split, full_text):
     from pypaimon_rust import datafusion as sdk
 
     if isinstance(split, sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit):
-        return (_PrimaryKeyText if full_text else _PrimaryKeyVector).wrap(split, table)
+        return (_PrimaryKeyText if full_text else _PrimaryKeyVector).wrap(split)
     if isinstance(split, sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit):
         return (_IndexText if full_text else _IndexVector).wrap(split)
     if isinstance(split, sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit):
@@ -118,7 +117,7 @@ def _split_from_native(table, split, full_text):
         'full-text' if full_text else 'vector', type(split).__name__))
 
 
-def _plan_from_native(table, native, full_text, primary_key):
+def _plan_from_native(native, full_text, primary_key):
     captured = native.snapshot()
     snapshot = _snapshot(captured)
     if primary_key:
@@ -127,19 +126,12 @@ def _plan_from_native(table, native, full_text, primary_key):
     else:
         plan = (FullTextScanPlan if full_text else VectorSearchScanPlan)([], snapshot)
     plan._native_plan = native
-    layout = _key_layout(table) if primary_key else None
-    plan._splits = partial(_public_splits, layout, native, full_text)
+    plan._splits = partial(_public_splits, native, full_text)
     return plan
 
 
-def _key_layout(table):
-    from types import SimpleNamespace
-    return SimpleNamespace(partition_keys_fields=table.partition_keys_fields,
-                           trimmed_primary_keys_fields=table.trimmed_primary_keys_fields)
-
-
-def _public_splits(table, native, full_text):
-    return [_split_from_native(table, split, full_text) for split in native.splits()]
+def _public_splits(native, full_text):
+    return [_split_from_native(split, full_text) for split in native.splits()]
 
 
 def _split_to_native(split, full_text, snapshot=None):
@@ -163,7 +155,7 @@ def _split_to_native(split, full_text, snapshot=None):
     if isinstance(split, (PrimaryKeyVectorSearchSplit, PrimaryKeyFullTextSearchSplit)):
         cls = sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit
         data_split = split.data_split
-        if data_split.snapshot_id is None and snapshot is not None:
+        if not isinstance(data_split, sdk.Split) and snapshot is not None and data_split.snapshot_id is None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
         return cls(plan_split(data_split), files(split.payloads),
@@ -297,7 +289,7 @@ def to_native_index_result(table, result):
     if isinstance(result, GlobalIndexSplitResult):
         if table.options.query_auth_enabled:
             return GlobalIndexResult.from_splits(None, [])
-        if isinstance(result, _NativePrimaryKeyScoredResult) and result._native_result is not None:
+        if isinstance(result, _NativePrimaryKeyScoredResult):
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
@@ -314,10 +306,9 @@ def to_native_index_result(table, result):
 
 
 class _NativePrimaryKeyScoredResult(PrimaryKeyScoredResult):
-    def __init__(self, table, value):
+    def __init__(self, value):
         self._snapshot_id = value.snapshot_id() or 0
         self._native_result = value
-        self._layout = _key_layout(table)
 
     @cached_property
     def positions(self):
@@ -325,28 +316,17 @@ class _NativePrimaryKeyScoredResult(PrimaryKeyScoredResult):
 
     @cached_property
     def splits(self):
-        # Public splits are mutable. Once exposed they own the selection.
-        splits = tuple(from_native_split(self._layout, split) for split in self._native_result.data_splits())
-        self.positions
-        self._native_result = None
-        return splits
-
-    def __copy__(self):
-        self.splits
-        result = type(self).__new__(type(self))
-        result.__dict__.update(vars(self))
-        return result
+        return tuple(self._native_result.data_splits())
 
 
-def _result(table, value, primary_key):
-    return _NativePrimaryKeyScoredResult(table, value) if primary_key else NativeScoredResult(value)
+def _result(value, primary_key):
+    return _NativePrimaryKeyScoredResult(value) if primary_key else NativeScoredResult(value)
 
 
 class NativeSearchScan:
     """Convert Rust scan metadata without selecting another executor."""
 
-    def __init__(self, table, scan, full_text, primary_key, builder=None, batch=False):
-        self._table = table
+    def __init__(self, scan, full_text, primary_key, builder=None, batch=False):
         self._scan = scan
         self._full_text = full_text
         self._primary_key = primary_key
@@ -362,7 +342,7 @@ class NativeSearchScan:
         if self._scan is None:
             native = _builder_to_native(self._builder, self._full_text, self._batch, scan=True)
             self._scan = native.new_full_text_scan() if self._full_text else native.new_vector_search_scan()
-        return _plan_from_native(self._table, self._scan.scan(), self._full_text, self._primary_key)
+        return _plan_from_native(self._scan.scan(), self._full_text, self._primary_key)
 
 
 class NativeSearchRead:
@@ -413,7 +393,7 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return _result(self._table, result, self._primary_key)
+        return _result(result, self._primary_key)
 
     def read_batch_plan(self, plan, executor=None):
         native = self._get_native_reader()
@@ -429,10 +409,10 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return [_result(self._table, result, self._primary_key) for result in results]
+        return [_result(result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
-        if self._primary_key or not self._table.options.data_evolution_enabled():
+        if self._primary_key:
             raise ValueError('Distributed search supports only data-evolution tables')
 
     def _split_plan(self, splits):
@@ -460,17 +440,16 @@ def _builder_to_native(builder, full_text, batch=False, scan=False):
     else:
         from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
         native = _native_vector_builder(builder, batch)
-        if not scan:
+        if not scan or getattr(builder, "_multi_vector", None) is not None:
             queries = builder._query_vectors if batch else builder._query_vector
             _set_native_query(native, builder, queries, batch)
     return native
 
 
 def native_vector_scan(builder, batch=False):
-    from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
-    native = _native_vector_builder(builder, batch)
+    native = _builder_to_native(builder, False, batch, scan=True)
     return NativeSearchScan(
-        builder._table, native.new_vector_search_scan(), False,
+        native.new_vector_search_scan(), False,
         native.is_primary_key_search(), _capture_builder(builder), batch)
 
 
@@ -490,7 +469,7 @@ def native_full_text_scan(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
     native = _native_full_text_builder(builder)
     return NativeSearchScan(
-        builder._table, native.new_full_text_scan(), True,
+        native.new_full_text_scan(), True,
         native.is_primary_key_search(), _capture_builder(builder))
 
 

@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.ray.update_by_row_id import _commit_update_messages
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -62,7 +63,7 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, logic
         table = rest_client.get_table(target)
         messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0], 'age': [99]}))
-        assert any(file.first_row_id is not None for message in messages for file in message.new_files)
+        assert any(file.first_row_id is not None for message in messages for file in message_files(message))
         baseline = table.snapshot_manager().get_latest_snapshot()
         table = table.copy({'scan.snapshot-id': str(baseline.id)})
         changes = [SchemaChange.add_column('extra', AtomicType('INT'))]
@@ -121,7 +122,7 @@ def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(rest_client
         tables = helpers.RayUpdateByRowIdCompactionTest()
         tables.catalog = rest_client
         target, table, messages, child_path, _ = tables._nested_update_fixture('row')
-        assert any(file.first_row_id is not None for message in messages for file in message.new_files)
+        assert any(file.first_row_id is not None for message in messages for file in message_files(message))
         path = ['profile'] + child_path
         changes = [SchemaChange.drop_column(path)] if change == 'recreate' else [
             SchemaChange.rename_column(path, 'renamed'),

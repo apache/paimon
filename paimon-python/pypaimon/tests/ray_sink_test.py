@@ -30,6 +30,7 @@ from ray.data.datasource import datasink as ray_datasink
 from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.write.ray_datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
 from pypaimon.ray.write_schema import _cast_to_table_schema
@@ -385,7 +386,7 @@ class RaySinkTest(unittest.TestCase):
         result = datasink.write([single_block], ctx)
         self.assertIsInstance(result, list)
         if result:
-            self.assertTrue(all(isinstance(msg, CommitMessage) for msg in result))
+            self.assertEqual(sum(f.row_count for msg in result for f in msg.written_files()), 3)
 
         block1 = pa.table({
             'id': [4, 5],
@@ -400,7 +401,7 @@ class RaySinkTest(unittest.TestCase):
         result = datasink.write([block1, block2], ctx)
         self.assertIsInstance(result, list)
         if result:
-            self.assertTrue(all(isinstance(msg, CommitMessage) for msg in result))
+            self.assertEqual(sum(f.row_count for msg in result for f in msg.written_files()), 4)
 
         # Workers share the driver's commit user and create their own writers.
         builder = datasink._writer_builder
@@ -487,8 +488,8 @@ class RaySinkTest(unittest.TestCase):
             messages = datasink.write([data], Mock(spec=TaskContext))
 
         load.assert_not_called()
-        self.assertEqual({0, 1}, {message.bucket for message in messages})
-        self.assertEqual({2}, {message.total_buckets for message in messages})
+        self.assertEqual({0, 1}, {message.bucket for message in python_messages(messages)})
+        self.assertEqual({2}, {message.total_buckets for message in python_messages(messages)})
 
     @pytest.mark.python_only
     def test_write_failure_preserves_prepared_dedicated_files(self):
@@ -766,7 +767,7 @@ class RaySinkTest(unittest.TestCase):
         paths = [
             file.external_path or file.file_path
             for message in messages
-            for file in message.new_files
+            for file in message_files(message)
         ]
 
         message_col = '__messages__'

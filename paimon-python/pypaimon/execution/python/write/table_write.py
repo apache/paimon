@@ -20,7 +20,9 @@ from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
 from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings, project_arrow_batch
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -144,7 +146,8 @@ class PythonTableWrite:
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
         from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
-        upper_bound = MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC else self.table.options.bucket()
+        upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
+                       else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:
             raise ValueError('Bucket id must be between 0 and {}'.format(upper_bound - 1))
         data = self._prepare_arrow_data(data)
@@ -247,7 +250,8 @@ class PythonTableWrite:
         return self
 
     def _sparse_update(self):
-        return self.table.is_primary_key_table and self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE
+        return (self.table.is_primary_key_table
+                and self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE)
 
     def with_blob_consumer(self, blob_consumer: BlobConsumer):
         if blob_consumer is not None and not callable(blob_consumer):
@@ -362,9 +366,9 @@ class PythonTableWrite:
     def _write_routing_columns(self, *, single_bucket=True):
         table = self.table
         routing = set(table.partition_keys)
-        if table.options.bucket() > (0 if single_bucket else 1):
+        if table.options.get(CoreOptions.BUCKET) > (0 if single_bucket else 1):
             routing.update(table.table_schema.bucket_keys)
-        row_kind = table.options.options.to_map().get('rowkind.field')
+        row_kind = table.options.to_map().get('rowkind.field')
         if row_kind is not None:
             routing.add(row_kind)
         return routing

@@ -26,7 +26,8 @@ import requests
 from cachetools import LRUCache
 
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+
+_DEFAULT_CACHE_SIZE = 2 ** 31 - 1
 
 
 class UriReader(ABC):
@@ -86,7 +87,7 @@ class UriReaderFactory:
         # FileIOs created by this factory. Do not close them on LRU eviction:
         # live BlobRefs may still hold the corresponding UriReader.
         self._owned_file_ios = []
-        self._readers = LRUCache(CatalogOptions.BLOB_FILE_IO_DEFAULT_CACHE_SIZE)
+        self._readers = LRUCache(_DEFAULT_CACHE_SIZE)
 
     @staticmethod
     def from_file_io(file_io: Any) -> 'UriReaderFactory':

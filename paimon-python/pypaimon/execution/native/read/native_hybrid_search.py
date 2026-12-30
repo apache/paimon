@@ -22,11 +22,9 @@ from pypaimon.execution.native.table import _native_table, _options_to_native
 from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
 
 
-def _native_builder(builder, executor=None):
+def _native_builder(builder):
     table = builder._table
     builder._validate_search()
-    if executor is not None and not table.options.data_evolution_enabled():
-        raise ValueError('Distributed search supports only data-evolution tables')
     native = _with_snapshot(table, _native_table(table).new_hybrid_search_builder())
     native.with_limit(builder._limit).with_ranker(builder._ranker)
     for route in builder._routes:
@@ -40,7 +38,7 @@ def _native_builder(builder, executor=None):
 
 def native_hybrid_search(builder, executor=None):
     """Core owns one snapshot, routes and fusion for the complete query."""
-    table, native = _native_builder(builder, executor)
+    table, native = _native_builder(builder)
     if executor is None:
         result = native.execute()
     else:

@@ -22,7 +22,7 @@ from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retentio
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.utils import path_options
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.schema.table_schema import TableSchema
@@ -67,9 +67,9 @@ class RustTablePaths(TablePaths):
     def __init__(self, table):
         options = table.options
         super().__init__(str(table.table_path), table.partition_keys,
-                         options.get(CoreOptions.PARTITION_DEFAULT_NAME),
-                         options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY),
-                         options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR))
+                         options.get(path_options.PARTITION_DEFAULT_NAME),
+                         options.get(path_options.DATA_FILE_PATH_DIRECTORY),
+                         options.get(path_options.INDEX_FILE_IN_DATA_FILE_DIR))
         self._table = table
 
     def _partition_bytes(self, partition):
@@ -110,9 +110,7 @@ class RustTableMetadata(TableMetadataReader):
         return _SnapshotCommit(self._table._native_table())
 
     def bind_split_stats(self, splits, snapshot_id):
-        """Bind retained stats by field ID without reading another manifest."""
-        from pypaimon.execution.native.manifest import bind_file_stats
-        bind_file_stats(self._table, (file for split in splits for file in split.files))
+        # Split metadata already carries the file's typed bounds.
         return ()
 
     def snapshot_manager(self):

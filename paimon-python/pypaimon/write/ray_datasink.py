@@ -29,6 +29,7 @@ from ray.util.annotations import DeveloperAPI
 from ray.data.block import Block
 from ray.data._internal.execution.interfaces import TaskContext
 
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.ray.write import write_paimon_dataset
 from pypaimon.ray.write_task import DatasinkTasks, commit_results, write_blocks
 from pypaimon.ray.write_task import _TaskCommitMessages  # noqa: F401 - unpickle existing worker results
@@ -40,6 +41,11 @@ if TYPE_CHECKING:
 __all__ = ['PaimonDatasink', 'PaimonWriteResult', 'write_paimon_dataset']
 
 logger = logging.getLogger(__name__)
+
+
+POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
+    "postpone.batch-write-fixed-bucket", bool, default_value=True,
+    description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
 
 @dataclass(frozen=True)

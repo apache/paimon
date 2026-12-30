@@ -20,6 +20,7 @@
 from datetime import datetime
 from typing import Optional, Tuple
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
@@ -83,16 +84,16 @@ def _parse_timestamp_to_millis(timestamp_str: str) -> int:
 
 def resolve_time_travel_options(options: Options, tag_manager: TagManager) -> Tuple[Optional[str], Options]:
     """Expand scan.version before checking exclusivity, as in Java's adaptScanVersion."""
-    if options.contains(CoreOptions.SCAN_VERSION):
+    if options.contains(py_options.SCAN_VERSION):
         # The version replaces an existing selector of the same kind. Keep
         # the caller's options intact, including the overridden value.
         values = dict(options.to_map())
-        version = options.get(CoreOptions.SCAN_VERSION)
-        values.pop(CoreOptions.SCAN_VERSION.key())
+        version = options.get(py_options.SCAN_VERSION)
+        values.pop(py_options.SCAN_VERSION.key())
         if tag_manager.get(version) is not None:
             values[CoreOptions.SCAN_TAG_NAME.key()] = version
         elif version.startswith('watermark-'):
-            values[CoreOptions.SCAN_WATERMARK.key()] = int(version[len('watermark-'):])
+            values[py_options.SCAN_WATERMARK.key()] = int(version[len('watermark-'):])
         elif version and all('0' <= char <= '9' for char in version):
             values[CoreOptions.SCAN_SNAPSHOT_ID.key()] = version
         else:
@@ -115,7 +116,7 @@ class TimeTravelUtil:
             return table._read_snapshot
         manager = table.snapshot_manager()
         snapshot = TimeTravelUtil.try_travel_to_snapshot(
-            table.options.options, table.tag_manager(), manager)
+            table.options, table.tag_manager(), manager)
         return snapshot if snapshot is not None else manager.get_latest_snapshot()
 
     @staticmethod
@@ -175,24 +176,24 @@ class TimeTravelUtil:
             if snapshot is None:
                 raise ValueError(f"Snapshot id '{snapshot_id}' doesn't exist.")
             return snapshot
-        elif key == CoreOptions.SCAN_TIMESTAMP_MILLIS.key():
+        elif key == py_options.SCAN_TIMESTAMP_MILLIS.key():
             if snapshot_manager is None:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.timestamp-millis"
                 )
-            timestamp_millis = int(core_options.get(CoreOptions.SCAN_TIMESTAMP_MILLIS))
+            timestamp_millis = int(core_options.get(py_options.SCAN_TIMESTAMP_MILLIS))
             snapshot = snapshot_manager.earlier_or_equal_time_mills(timestamp_millis)
             if snapshot is None:
                 raise ValueError(
                     f"No snapshot found with timestamp earlier than or equal to {timestamp_millis}ms."
                 )
             return snapshot
-        elif key == CoreOptions.SCAN_TIMESTAMP.key():
+        elif key == py_options.SCAN_TIMESTAMP.key():
             if snapshot_manager is None:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.timestamp"
                 )
-            timestamp_str = core_options.get(CoreOptions.SCAN_TIMESTAMP)
+            timestamp_str = core_options.get(py_options.SCAN_TIMESTAMP)
             timestamp_millis = _parse_timestamp_to_millis(timestamp_str)
             snapshot = snapshot_manager.earlier_or_equal_time_mills(timestamp_millis)
             if snapshot is None:
@@ -200,31 +201,31 @@ class TimeTravelUtil:
                     f"No snapshot found with timestamp earlier than or equal to '{timestamp_str}'."
                 )
             return snapshot
-        elif key == CoreOptions.SCAN_WATERMARK.key():
+        elif key == py_options.SCAN_WATERMARK.key():
             if snapshot_manager is None:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.watermark"
                 )
-            watermark = int(core_options.get(CoreOptions.SCAN_WATERMARK))
+            watermark = int(core_options.get(py_options.SCAN_WATERMARK))
             snapshot = snapshot_manager.later_or_equal_watermark(watermark)
             if snapshot is None:
                 raise ValueError(
                     f"No snapshot found with watermark greater than or equal to {watermark}."
                 )
             return snapshot
-        elif key == CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key():
+        elif key == py_options.SCAN_FILE_CREATION_TIME_MILLIS.key():
             if snapshot_manager is None:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.file-creation-time-millis"
                 )
             # The scanner itself filters manifest entries by file creation time.
             return snapshot_manager.get_latest_snapshot()
-        elif key == CoreOptions.SCAN_CREATION_TIME_MILLIS.key():
+        elif key == py_options.SCAN_CREATION_TIME_MILLIS.key():
             if snapshot_manager is None:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.creation-time-millis"
                 )
-            creation_time_millis = int(core_options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS))
+            creation_time_millis = int(core_options.get(py_options.SCAN_CREATION_TIME_MILLIS))
             snapshot = resolve_creation_timestamp_snapshot(
                 snapshot_manager, creation_time_millis)
             return snapshot if snapshot is not None \

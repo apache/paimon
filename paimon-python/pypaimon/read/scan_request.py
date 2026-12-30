@@ -55,7 +55,6 @@ class ScanRequest:
     """
 
     is_primary_key_table: bool = False
-    data_evolution: bool = False
     idx_of_this_subtask: Optional[int] = None
     number_of_para_subtasks: Optional[int] = None
     start_pos_of_this_subtask: Optional[int] = None
@@ -85,8 +84,8 @@ class ScanRequest:
         validate_global_index_selection(self.row_ranges)
         return replace(self, global_index_result=result)
 
-    def with_row_ranges(self, row_ranges):
-        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self.global_index_result)
+    def with_row_ranges(self, row_ranges, data_evolution):
+        ranges = normalize_row_ranges(row_ranges, data_evolution, self.global_index_result)
         return replace(self, row_ranges=capture_row_ranges(ranges))
 
     def with_chunk_shuffle(self, seed, chunk_size):

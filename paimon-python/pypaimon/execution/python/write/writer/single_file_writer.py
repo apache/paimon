@@ -19,7 +19,7 @@ from contextlib import suppress
 
 import pyarrow.parquet as pq
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import parquet_write_data, parquet_write_schema
 from pypaimon.execution.python.utils.numeric_utils import java_floating_sort_key
 
@@ -29,7 +29,7 @@ class SingleFileWriter:
 
     def __init__(self, file_io, path, schema, file_format, compression, zstd_level,
                  stats_fields, stats_collector, parquet_options=None):
-        if file_format != CoreOptions.FILE_FORMAT_PARQUET:
+        if file_format != py_options.FILE_FORMAT_PARQUET:
             raise NotImplementedError(
                 'SingleFileWriter only supports Parquet, got {}'.format(file_format))
         self._file_io = file_io

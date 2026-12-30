@@ -19,6 +19,7 @@ from typing import Any, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.utils.path import format_identifier
 
 
@@ -129,7 +130,7 @@ def _render_null_counts(null_counts: Optional[List[int]], columns: List[str]) ->
 def _file_stats(table, meta, file_schema):
     from pypaimon.execution.python.casting.schema_evolution import cast_array_for_schema_evolution
     from pypaimon.schema.data_types import PyarrowFieldParser
-    physical = {field.id: field for field in file_schema.data_file_fields(meta.write_cols)}
+    physical = {field.id: field for field in data_file_fields(file_schema, meta.write_cols)}
     stats = meta.value_stats
     names = _stats_fields(stats.min_values)
     nulls, lower, upper = [], [], []

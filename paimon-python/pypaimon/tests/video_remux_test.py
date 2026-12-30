@@ -198,7 +198,7 @@ def test_remux_requires_supported_av_before_open(monkeypatch, version):
     with pytest.raises(ImportError, match="PyAV 14.2"):
         remux_video_interval("unused.mp4", 0, 1)
     table = Mock()
-    table.options.options.get.return_value = True
+    table.options.get.return_value = True
     with pytest.raises(ImportError, match="PyAV 14.2"):
         _prepare_dataset(table, Mock(), {}, None, None, 1, {}, video_fields=("camera",))
     table.new_batch_write_builder.assert_not_called()

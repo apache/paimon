@@ -19,8 +19,9 @@ from copy import copy
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import ScanPlan
 from pypaimon.read.file_scanner import FileScanner
 from pypaimon.read.scan_request import ScanRequest, capture_row_ranges, scan_option
 from pypaimon.read.scan_stats import ScanStats
@@ -50,8 +51,7 @@ class TableScan(source.TableScan):
         self._file_scanner = None
         self._scan_configuration = ScanRequest(
             read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate,
-            is_primary_key_table=table.is_primary_key_table,
-            data_evolution=table.options.data_evolution_enabled())
+            is_primary_key_table=table.is_primary_key_table)
         self._execution = table._read_builder_type.create_scan(self)
 
     def __copy__(self):
@@ -83,7 +83,7 @@ class TableScan(source.TableScan):
             request = replace(scanner._scan_configuration, row_ranges=capture_row_ranges(scanner._row_ranges))
         return replace(request, read_type=tuple(self._read_type)) if self._read_type is not None else request
 
-    def plan(self) -> Plan:
+    def plan(self) -> ScanPlan:
         return self._execution.plan()
 
     def list_partition_entries(self):
@@ -93,7 +93,7 @@ class TableScan(source.TableScan):
         """List overlapping row-ID ranges before projection, row selection and LIMIT."""
         return self._execution.file_group_ranges()
 
-    def plan_all(self) -> Plan:
+    def plan_all(self) -> ScanPlan:
         """Plan splits including L0 and all matching data-evolution column files.
 
         Existing filters and limits still apply. Query authorization must be
@@ -101,12 +101,11 @@ class TableScan(source.TableScan):
         """
         return self._execution.plan_all()
 
-    def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
+    def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
-        Only used by :meth:`ReadBuilder.explain`; the regular read path
-        keeps going through :meth:`plan`. Native scans always collect lightweight
-        counters in the same core planning pass, without opening data files.
+        Native scans collect counters during planning. This method also
+        returns the shared ScanStats representation for both backends.
         """
         return self._execution.scan_with_stats()
 
@@ -125,7 +124,8 @@ class TableScan(source.TableScan):
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
         """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        request = self._scan_configuration.with_row_ranges(row_ranges)
+        request = self._scan_configuration.with_row_ranges(
+            row_ranges, self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
         if self._file_scanner is not None:
             self._file_scanner._set_row_ranges(request.row_ranges)
         return self._configure(request)

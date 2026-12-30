@@ -18,7 +18,7 @@
 from typing import List, Optional
 
 from pypaimon.table.table import Table
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 
@@ -31,10 +31,11 @@ class TableUpsertByKey:
         self.commit_user = commit_user
         self.commit_identifier = commit_identifier
 
-    def upsert(self, data, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
+    def upsert(self, data, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Update all matching rows and append unmatched keys."""
         return self.table._write.upsert(self, data, upsert_keys, update_cols).upsert()
 
-    def upsert_rows(self, rows, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
+    def upsert_rows(self, rows, upsert_keys: List[str],
+                    update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Backward-compatible row entry point for upsert."""
         return self.table._write.upsert(self, rows, upsert_keys, update_cols).upsert()

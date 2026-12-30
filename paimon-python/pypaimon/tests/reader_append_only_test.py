@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.read.split import split_partition
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
@@ -32,7 +35,6 @@ import pytest
 from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -283,13 +285,13 @@ class AoReaderTest(unittest.TestCase):
         table = self.catalog.get_table('default.test_plan_snapshot_id')
 
         empty_plan = table.new_read_builder().new_scan().plan()
-        self.assertIsNone(empty_plan.snapshot_id)
+        self.assertIsNone(plan_snapshot_id(empty_plan))
         self.assertEqual(len(empty_plan.splits()), 0)
 
         self._write_test_table(table)
 
         plan = table.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, 2)
+        self.assertEqual(plan_snapshot_id(plan), 2)
         self.assertGreater(len(plan.splits()), 0)
 
     def test_incremental_timestamp_empty_range_keeps_end_snapshot_id(self):
@@ -314,12 +316,12 @@ class AoReaderTest(unittest.TestCase):
         snapshot_manager = table.snapshot_manager()
         snapshot = snapshot_manager.get_latest_snapshot()
         table_inc = table.copy({
-            CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key():
+            py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key():
                 "{},{}".format(snapshot.time_millis, snapshot.time_millis + 1)
         })
 
         plan = table_inc.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, snapshot.id)
+        self.assertEqual(plan_snapshot_id(plan), snapshot.id)
         self.assertEqual(len(plan.splits()), 0)
 
     @unittest.skipIf(sys.version_info < (3, 11), "vortex-data requires Python >= 3.11")
@@ -706,17 +708,17 @@ class AoReaderTest(unittest.TestCase):
         t1 = snapshot_manager.get_snapshot_by_id(1).time_millis
         t2 = snapshot_manager.get_snapshot_by_id(2).time_millis
         # test 1
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder)
         self.assertEqual(len(actual), 0)
         # test 2
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(self.expected, actual)
         # test 3
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         expected = self.expected.slice(4, 4)
@@ -747,7 +749,7 @@ class AoReaderTest(unittest.TestCase):
         t10 = snapshot_manager.get_snapshot_by_id(10).time_millis
         t20 = snapshot_manager.get_snapshot_by_id(20).time_millis
 
-        table_inc = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
+        table_inc = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
         read_builder = table_inc.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
 
@@ -1016,13 +1018,13 @@ class AoReaderTest(unittest.TestCase):
                 pb.is_null('pt')).new_scan().plan().splits()
         finally:
             DataFileMeta.__init__ = orig_init
-        self.assertEqual([s.partition.values for s in null_splits], [[None]])
+        self.assertEqual([split_partition(s).values for s in null_splits], [[None]])
         self.assertEqual(constructed['n'], 2)
 
         # complement: equal keeps only the matching non-null partition
         p3_splits = table.new_read_builder().with_filter(
             pb.equal('pt', 'p3')).new_scan().plan().splits()
-        self.assertEqual([s.partition.values for s in p3_splits], [['p3']])
+        self.assertEqual([split_partition(s).values for s in p3_splits], [['p3']])
 
     def _write_test_table(self, table):
         write_builder = table.new_batch_write_builder()

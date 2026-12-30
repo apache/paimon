@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 
 
 class ShardUpdateValidationTest(unittest.TestCase):
@@ -193,7 +194,7 @@ class ShardTableUpdatorTest(unittest.TestCase):
                 messages.extend(writer.prepare_commit())
             finally:
                 writer.close()
-        self.assertEqual(1000, sum(len(message.new_files) for message in messages))
+        self.assertEqual(1000, sum(len(message.written_files()) for message in messages))
         commit = builder.new_commit()
         try:
             commit.commit(messages)
@@ -569,7 +570,7 @@ class ShardTableUpdatorTest(unittest.TestCase):
             schema=pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())])
         )
         table_write.write_arrow(init_data)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         for cmt in cmts:
             for nf in cmt.new_files:
                 nf.first_row_id = 0
@@ -702,7 +703,7 @@ class ShardTableUpdatorTest(unittest.TestCase):
 
         # Without the fix this raises "Should have one file."
         commit_messages = shard.prepare_commit()
-        new_file_count = sum(len(m.new_files) for m in commit_messages)
+        new_file_count = sum(len(m.written_files()) for m in commit_messages)
         self.assertEqual(
             1, new_file_count, "shard update must write exactly one file")
 

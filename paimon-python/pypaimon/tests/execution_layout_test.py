@@ -67,10 +67,10 @@ modules = [
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
-    'pypaimon.common.predicate_json_parser',
+    'pypaimon.read.predicate_json_parser',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
-    'pypaimon.table.object', 'pypaimon.common.file_io',
+    'pypaimon.common.file_io',
 ]
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TABLES)

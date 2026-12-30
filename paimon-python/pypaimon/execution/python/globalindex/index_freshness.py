@@ -19,6 +19,7 @@
 
 import logging
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 from pypaimon.execution.python.read.predicate import evaluate
@@ -109,7 +110,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                         or len(file.write_cols) != len(set(file.write_cols))):
                     return False
                 # Column names and sequence positions belong to the writer's schema.
-                fields = file_schema.data_file_fields(file.write_cols)
+                fields = data_file_fields(file_schema, file.write_cols)
                 sequences = file.write_cols_sequences
                 for position, field in enumerate(fields):
                     if field.id not in indexed_keys:

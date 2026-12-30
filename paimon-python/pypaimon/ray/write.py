@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -71,13 +70,13 @@ def write_paimon_dataset(
         maybe_apply_repartition,
     )
     from pypaimon.table.bucket_mode import BucketMode
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.write.ray_datasink import PaimonDatasink, POSTPONE_BATCH_WRITE_FIXED_BUCKET
 
     validate_precluster_mode(hash_fixed_precluster)
     mode = BucketMode.from_table(table)
     postpone = mode == BucketMode.POSTPONE_MODE and (
         postpone_bucket_planner is not None or (
-            table.options.get(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET)
+            table.options.get(POSTPONE_BATCH_WRITE_FIXED_BUCKET)
             and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF))
     group_keys = (mode == BucketMode.HASH_FIXED and getattr(table, "is_primary_key_table", False)
                   and hash_fixed_precluster == HASH_FIXED_PRECLUSTER_MAP_GROUPS)

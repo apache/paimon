@@ -23,7 +23,6 @@ from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.commit_message import CommitMessage
 
 if TYPE_CHECKING:
     from ray.data import Dataset
@@ -135,7 +134,7 @@ class TableWrite:
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):
     _batch_committed = False
 
-    def prepare_commit(self) -> List[CommitMessage]:
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
         if self._batch_committed:
             raise RuntimeError('BatchTableWrite only supports one-time committing.')
         self._batch_committed = True
@@ -147,5 +146,5 @@ class StreamTableWrite(TableWrite):
     def __init__(self, table, commit_user, *, restore_snapshot_id=None):
         self._initialize(table, commit_user, stream=True, restore_snapshot_id=restore_snapshot_id)
 
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
         return self._prepare_commit(validate_commit_identifier(commit_identifier))

@@ -39,7 +39,7 @@ from pypaimon.execution.native.catalog.records import native_identifier
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.config import CatalogOptions, FuseOptions
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.schema import Schema
@@ -382,7 +382,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
 
 _BOOLEAN_OPTIONS = {
-    FuseOptions.FUSE_ENABLED.key(), CatalogOptions.DATA_TOKEN_ENABLED.key(), CoreOptions.AUTO_CREATE.key(),
+    CatalogOptions.FUSE_ENABLED_KEY, CatalogOptions.DATA_TOKEN_ENABLED_KEY, CoreOptions.AUTO_CREATE_KEY,
 }
 
 
@@ -392,7 +392,7 @@ def _option_value_to_string(value, key='') -> str:
     Python bools stringify to ``'True'``/``'False'``; Rust parses booleans
     case-sensitively, so emit lowercase ``'true'``/``'false'`` instead.
     """
-    if isinstance(value, (bool, float)) and key == CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM.key():
+    if isinstance(value, (bool, float)) and key == CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM_KEY:
         # Encode typed integers before table copies lose their Python type.
         try:
             return str(int(value))

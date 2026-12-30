@@ -17,6 +17,7 @@
 
 """Read-only logical conflict checks for the selected Python backend."""
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
@@ -42,7 +43,7 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
     from pypaimon.execution.python.read.auth_support import _authorize_update
     _authorize_update(table)
-    if not table.options.data_evolution_enabled():
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise NotImplementedError('Row-ID conflict checks require a data-evolution table')
     if any(message.compact_before or message.compact_after or message.compact_changelog_files
            or message.compact_index_adds or message.compact_index_deletes for message in messages):
@@ -62,7 +63,7 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         for kind, files in ((0, message.new_files), (1, message.deleted_files)):
             entries.extend(ManifestEntry(
                 kind, partition, message.bucket,
-                table.options.bucket() if message.total_buckets is None else message.total_buckets, file)
+                table.options.get(CoreOptions.BUCKET) if message.total_buckets is None else message.total_buckets, file)
                 for file in files)
     manifests = ManifestListManager(table)
     detection = ConflictDetection(True, manager, manifests, table, CommitScanner(table, manifests))

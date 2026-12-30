@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
+from pypaimon.tests.commit_utils import message_files, python_message
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -139,7 +140,7 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
         self.mock_snapshot_commit = Mock()
 
     def _create_file_store_commit(self):
@@ -360,7 +361,7 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
 
         # Mock snapshot commit
         self.mock_snapshot_commit = Mock()
@@ -440,7 +441,6 @@ class TestFileStoreCommit(unittest.TestCase):
         file_store_commit = self._create_file_store_commit()
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit
@@ -960,7 +960,6 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema = Mock()
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit
@@ -1088,12 +1087,12 @@ class TestFileStoreCommit(unittest.TestCase):
     def _to_entries(self, commit_messages):
         commit_entries = []
         for msg in commit_messages:
-            partition = GenericRow(list(msg.partition), self.mock_table.partition_keys_fields)
-            for file in msg.new_files:
+            partition = GenericRow(list(python_message(msg).partition), self.mock_table.partition_keys_fields)
+            for file in message_files(msg):
                 commit_entries.append(ManifestEntry(
                     kind=0,
                     partition=partition,
-                    bucket=msg.bucket,
+                    bucket=python_message(msg).bucket,
                     total_buckets=None,
                     file=file
                 ))

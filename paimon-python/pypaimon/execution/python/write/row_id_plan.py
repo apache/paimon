@@ -127,26 +127,37 @@ class PythonRowIdPlan:
         import numpy as np
         from pypaimon.table.row.generic_row import GenericRowSerializer
 
-        self.plan = plan
-        self.groups = row_id_groups(plan) if groups is None else groups
-        self._starts = np.asarray([first for first, _, _ in self.groups], dtype=np.int64)
-        self._ends = np.asarray([last for _, last, _ in self.groups], dtype=np.int64)
-        if any(left[1] >= right[0] for left, right in zip(self.groups, self.groups[1:])):
+        self._plan = plan
+        self._groups = row_id_groups(plan) if groups is None else groups
+        self._starts = np.asarray([first for first, _, _ in self._groups], dtype=np.int64)
+        self._ends = np.asarray([last for _, last, _ in self._groups], dtype=np.int64)
+        if any(left[1] >= right[0] for left, right in zip(self._groups, self._groups[1:])):
             raise ValueError('A row-ID plan contains overlapping file groups')
         owners = {}
         bucket_owners = []
-        for first, _, split in self.groups:
+        for first, _, split in self._groups:
             identity = (GenericRowSerializer.to_bytes(split.partition), split.bucket)
             bucket_owners.append(owners.setdefault(identity, first))
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
-        self.bucket_count = len(owners)
+        self._bucket_count = len(owners)
 
-    @property
+    def plan(self):
+        return self._plan
+
+    def groups(self):
+        return self._groups
+
+    def bucket_count(self):
+        return self._bucket_count
+
+    def group_plan(self, start, end):
+        return self._plan._with_splits(group[2] for group in self._groups[start:end])
+
     def snapshot_id(self):
-        return self.plan.snapshot_id
+        return self._plan.snapshot_id
 
     def __len__(self):
-        return len(self.groups)
+        return len(self._groups)
 
     def _positions(self, row_ids):
         import numpy as np
@@ -162,13 +173,13 @@ class PythonRowIdPlan:
         positions = np.searchsorted(self._starts, values, side='right') - 1
         if len(values) == 0:
             return positions
-        if not self.groups:
+        if not self._groups:
             valid = np.zeros(len(values), dtype=bool)
         else:
             valid = (values >= 0) & (positions >= 0) & (values <= self._ends[np.maximum(positions, 0)])
         if not valid.all():
             bad = values[~valid][0]
-            ranges = ['[{}, {}]'.format(first, last) for first, last, _ in self.groups]
+            ranges = ['[{}, {}]'.format(first, last) for first, last, _ in self._groups]
             raise ValueError('_ROW_ID {} does not belong to any valid range {}; planner snapshot is stale '
                              'or matched rows come from a different table.'.format(bad, ranges))
         return positions
@@ -188,31 +199,18 @@ class PythonRowIdPlan:
             requested.setdefault(int(position), set()).add(row_id)
         splits = []
         for position in sorted(requested):
-            split = self.groups[position][2]
+            split = self._groups[position][2]
             ranges = Range.to_ranges(list(requested[position]))
             if isinstance(split, QueryAuthSplit):
                 splits.append(QueryAuthSplit(IndexedSplit(split.split, ranges), split.auth_result))
             else:
                 splits.append(IndexedSplit(split, ranges))
-        return self.plan._with_splits(splits)
+        return self._plan._with_splits(splits)
 
-    @property
     def first_row_ids(self):
         return self._starts.tolist()
 
-    def group_plan(self, start, end):
-        return self.plan._with_splits(split for _, _, split in self.groups[start:end])
-
-    worker_plan = group_plan
-
-    def for_split(self, split):
-        names = {file.file_name for file in split.files}
-        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
-                  if candidate.bucket == split.bucket and candidate.partition == split.partition
-                  and {file.file_name for file in candidate.files} == names]
-        if len(groups) != 1:
-            raise ValueError('Split is not a complete captured row-ID group')
-        return self.for_group(groups[0])
+    for_groups = group_plan
 
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))
@@ -221,5 +219,15 @@ class PythonRowIdPlan:
         return self.for_group(index)
 
     def for_group(self, index):
-        group = self.groups[index]
-        return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])
+        group = self._groups[index]
+        return PythonRowIdPlan(self._plan._with_splits([group[2]]), [group])
+
+    def for_split(self, split):
+        """Keep one complete logical group and its captured snapshot metadata."""
+        names = {file.file_name for file in split.files}
+        groups = [index for index, (_, _, candidate) in enumerate(self._groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
+        if len(groups) != 1:
+            raise ValueError('Split is not a complete captured row-ID group')
+        return self.for_group(groups[0])

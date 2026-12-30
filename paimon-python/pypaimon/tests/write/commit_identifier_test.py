@@ -18,7 +18,7 @@
 """Stream identifiers obey Java long and Rust i64 before execution starts."""
 
 from decimal import Decimal
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -107,8 +107,8 @@ def test_stream_prepare_transports_the_normalized_index_value():
     writer._native_writer = Mock()
     writer.table = object()
     identifier = IndexIdentifier(42)
-    with patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
-        assert writer.prepare_commit(identifier) == []
+    expected = writer._native_writer.prepare_commit.return_value
+    assert writer.prepare_commit(identifier) is expected
     writer._native_writer.prepare_commit.assert_called_once_with(True, 42)
     assert identifier.calls == 1
 
