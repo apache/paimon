@@ -61,6 +61,8 @@ import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
@@ -635,6 +637,19 @@ public class FilesTable implements ReadonlyTable {
                 DataType type = field.type();
                 lazyNullValueCounts.put(
                         name, nullCounts.isNullAt(i) ? null : nullCounts.getLong(i));
+                // String bounds need not preserve time order. A truncated upper bound can
+                // even end in a non-digit when all actual time strings are valid.
+                if (type.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
+                        && evolution.dataRowType().containsField(field.id())
+                        && evolution
+                                .dataRowType()
+                                .getField(field.id())
+                                .type()
+                                .is(DataTypeFamily.CHARACTER_STRING)) {
+                    lazyLowerValueBounds.put(name, null);
+                    lazyUpperValueBounds.put(name, null);
+                    continue;
+                }
                 lazyLowerValueBounds.put(name, InternalRowUtils.get(min, i, type));
                 lazyUpperValueBounds.put(name, InternalRowUtils.get(max, i, type));
             }

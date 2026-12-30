@@ -529,6 +529,31 @@ public class FilesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testTruncatedStringStatsAfterTimeEvolution() throws Exception {
+        Identifier id = identifier("StringToTimeStats");
+        catalog.createTable(
+                id,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("t", DataTypes.STRING())
+                        .build(),
+                false);
+        write(
+                getTable(id),
+                GenericRow.of(1, BinaryString.fromString("12:34:56.123456999")),
+                GenericRow.of(2, BinaryString.fromString("12:34:56.111111111")),
+                GenericRow.of(3, null));
+        // The truncated upper bound ends with ':' even though the input times are valid.
+        catalog.alterTable(id, SchemaChange.updateColumnType("t", DataTypes.TIME(3)), false);
+        List<InternalRow> rows = read(new FilesTable(getTable(id)));
+        assertThat(rows).hasSize(1);
+        InternalRow file = rows.get(0);
+        assertThat(file.getString(10).toString()).isEqualTo("{id=0, t=1}");
+        assertThat(file.getString(11).toString()).isEqualTo("{id=1, t=null}");
+        assertThat(file.getString(12).toString()).isEqualTo("{id=3, t=null}");
+    }
+
+    @Test
     public void testReadStatsWithDataEvolutionWriteCols() throws Exception {
         String tableName = "DataEvolutionFilesTable";
         Identifier identifier = identifier(tableName);
