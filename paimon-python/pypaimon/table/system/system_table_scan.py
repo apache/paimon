@@ -21,7 +21,6 @@ from typing import List, Optional
 
 from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.plan import Plan
 from pypaimon.read.split import Split
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -53,7 +52,8 @@ class SystemTableScan(TableScan):
     def __init__(self, base_table=None):
         self._base = base_table
 
-    def plan(self) -> Plan:
+    def plan(self):
+        from pypaimon.execution.python.read.plan import Plan
         if self._base is None:
             return Plan(_splits=[SystemSplit()])
         snapshot = self._base.resolve_snapshot()

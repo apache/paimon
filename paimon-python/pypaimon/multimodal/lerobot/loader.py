@@ -114,7 +114,7 @@ def _prepare_dataset(
         table, dataset, info, source, source_schema, batch_size, metadata,
         video_fields=(), episode_indices=None, transform=None, on_prepared=None):
     remux_file_keys = metadata.get("_remux_file_keys")
-    remux_videos = table.options.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
+    remux_videos = table.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
     if video_fields and remux_videos:
         from pypaimon.multimodal.video_remux import _require_remux_av
         _require_remux_av()

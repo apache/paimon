@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
@@ -35,7 +36,7 @@ from pypaimon.execution.python.read.scanner.data_evolution_split_generator impor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -89,36 +90,26 @@ class PythonTableDeleteByRowId:
     def _validate_delete(self):
         # Java DataEvolutionDeleteSink.validateTable reports unsupported table
         # capabilities; Native maps the same failure to NotImplementedError.
-        if not self.table.options.data_evolution_enabled():
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError(
                 "delete requires 'data-evolution.enabled' = 'true'."
             )
-        if not self.table.options.row_tracking_enabled():
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise NotImplementedError(
                 "delete requires 'row-tracking.enabled' = 'true'."
             )
-        if not self.table.options.deletion_vectors_enabled(False):
+        if not self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
             raise NotImplementedError(
                 "delete requires 'deletion-vectors.enabled' = 'true'."
             )
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
+        from pypaimon.execution.common.row_input import normalize_row_ids
+        row_ids = normalize_row_ids(row_ids)
         if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            from pypaimon.write.row_input import normalize_row_ids
-            # Python's bitmap writer needs Python integers. Native retains
-            # the Arrow buffers through the SDK and never enters this path.
-            row_ids = normalize_row_ids(row_ids).to_pylist()
-        result = []
-        seen = set()
-        for row_id in row_ids:
-            if row_id is None:
-                raise ValueError("_ROW_ID value must not be null.")
-            row_id = int(row_id)
-            if row_id not in seen:
-                result.append(row_id)
-                seen.add(row_id)
-        return result
+            row_ids = row_ids.to_pylist()
+        return list(dict.fromkeys(row_ids))
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         if self._plan is None:

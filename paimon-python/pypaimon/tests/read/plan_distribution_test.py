@@ -17,6 +17,10 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.read.split import is_native_split, split_files
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
@@ -62,7 +66,7 @@ class _DistributionFixture:
         try:
             writer.write_arrow(pa.Table.from_pylist(
                 rows, schema=self.schema if schema is None else schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if level is not None:
                 # Unique-key L1 files model materialized Java compaction output.
                 for message in messages:
@@ -124,7 +128,7 @@ class _DistributionFixture:
             plan = scan.plan()
         if isinstance(table, RustTable):
             self.assertTrue(all(
-                getattr(split, '_native_split', None) is not None
+                is_native_split(split)
                 for split in plan.splits()))
             read_guard = patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -141,7 +145,7 @@ class _DistributionFixture:
         plans = []
         for view in (python_table(table), table):
             plan, rows = self._read(view, **options)
-            self.assertEqual(plan.snapshot_id, snapshot_id)
+            self.assertEqual(plan_snapshot_id(plan), snapshot_id)
             if ordered:
                 self.assertEqual(rows, expected)
             else:
@@ -158,7 +162,7 @@ class _DistributionFixture:
         self._write(table, rows[:6])
         self._write(table, rows[6:])
         plan, _ = self._read(python_table(table))
-        first_file = plan.splits()[0].files[0]
+        first_file = split_files(plan.splits()[0])[0]
         vector = BitmapDeletionVector()
         for position in deleted_positions:
             vector.delete(position)
@@ -219,13 +223,8 @@ class PlanDistributionTest(_DistributionFixture, unittest.TestCase):
             self._write(table, rows[start:start + 3])
 
         native = self._assert_parity(table, rows[2:7], 3, slice_=(2, 7))
-        selected_ranges = [
-            (range_.from_, range_.to)
-            for split in native.splits()
-            for range_ in getattr(split, 'row_ranges', lambda: [])()
-        ]
-        # The middle file is selected in full and stays a plain DataSplit;
-        # only partial boundary files need explicit global ranges.
+        selected_ranges = [bounds for split in native.splits() for bounds in split.row_ranges() or ()]
+        # Only the two partially selected boundary files need explicit ranges.
         self.assertEqual(selected_ranges, [(2, 2), (6, 6)])
         for index, expected in enumerate((rows[:3], rows[3:5], rows[5:7], rows[7:])):
             self._assert_parity(table, expected, 3, shard=(index, 4))
@@ -281,7 +280,7 @@ class PlanDistributionTest(_DistributionFixture, unittest.TestCase):
             native = self._assert_parity(
                 table, expected, 2, ordered=False, shard=(shard, 6))
             for plan in (normal, native):
-                self.assertTrue(all(split.bucket % 6 == shard for split in plan.splits()))
+                self.assertTrue(all(split_bucket(split) % 6 == shard for split in plan.splits()))
             covered.extend(expected)
             if expected:
                 # A nonzero shard must still see its rows with a small limit;
@@ -330,11 +329,11 @@ class PlanDistributionTest(_DistributionFixture, unittest.TestCase):
                     plan = self._assert_parity(
                         table, expected, snapshot_id, ordered=False, shard=(shard, 5))
                     for candidate in (normal, plan):
-                        self.assertTrue(all(split.bucket == 0 for split in candidate.splits()))
+                        self.assertTrue(all(split_bucket(split) == 0 for split in candidate.splits()))
                         self.assertTrue(all(
                             java_file_name_shard(file.file_name, 5) == shard
-                            for split in candidate.splits() for file in split.files))
-                    files = {file.file_name for split in plan.splits() for file in split.files}
+                            for split in candidate.splits() for file in split_files(split)))
+                    files = {file.file_name for split in plan.splits() for file in split_files(split)}
                     self.assertFalse(owned_files & files)
                     owned_files.update(files)
                     covered.extend(expected)

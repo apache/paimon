@@ -27,7 +27,7 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, _partition_bytes, _ranges,
 )
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 def _take(rows, indices):

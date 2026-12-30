@@ -24,8 +24,9 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate, matches_stats
 from pypaimon.globalindex import ScoredGlobalIndexResult
@@ -37,13 +38,10 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
 from pypaimon.read.push_down_utils import (
-    predicate_field_names,
-    predicate_for_physical_fields,
-    predicate_matches_physical_names,
-    trim_and_transform_predicate)
+    bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
     normalize_row_ranges, validate_chunk_shuffle,
@@ -68,6 +66,12 @@ from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
+
+
+def new_scan_stats() -> ScanStats:
+    """Only Python tracks partition and bucket identities during manifest filtering."""
+    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
+                     buckets_seen=set(), buckets_after_pruning=set())
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -262,9 +266,9 @@ class FileScanner:
         self.end_pos_of_this_subtask = None
         self.chunk_shuffle: Optional[Tuple[int, int]] = None
 
-        self.only_read_real_buckets = options.bucket() == BucketMode.POSTPONE_BUCKET.value
-        self.data_evolution = options.data_evolution_enabled()
-        self.deletion_vectors_enabled = options.deletion_vectors_enabled()
+        self.only_read_real_buckets = options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
+        self.data_evolution = options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+        self.deletion_vectors_enabled = options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         self.skip_level0 = skip_level0
         self.level_filter: Optional[Callable[[int], bool]] = None
         self.is_streaming = is_streaming
@@ -294,9 +298,9 @@ class FileScanner:
             remove_row_id_filter(physical) if row_ranges is not None else physical)
         self.predicate_for_stats = exclude_predicate_with_fields(
             self.predicate_for_stats, SpecialFields.SYSTEM_FIELD_NAMES | set(self.table.partition_keys))
-        self.primary_key_predicate = trim_and_transform_predicate(
+        self.primary_key_predicate = bind_key_predicate(
             physical, self.table.trimmed_primary_keys)
-        self.partition_key_predicate = trim_and_transform_predicate(
+        self.partition_key_predicate = bind_key_predicate(
             self._partition_predicate if self._explicit_partition_filter else physical, self.table.partition_keys)
         self._bucket_selector = self._init_bucket_selector()
 
@@ -498,7 +502,7 @@ class FileScanner:
             if i == len(ranges) or not anchor.overlaps(ranges[i]):
                 continue
             vector = DeletionVector.read(self.table.file_io, deletion)
-            for r in Range.to_ranges(vector.bit_map()):
+            for r in vector.bit_map().to_range_list():
                 if r.to >= anchor.count():
                     raise ValueError("Deletion vector exceeds its data evolution anchor")
                 deleted.append(Range(anchor.from_ + r.from_, anchor.from_ + r.to))
@@ -755,16 +759,17 @@ class FileScanner:
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
         """Run one scan pass while recording :class:`ScanStats` counters.
 
-        Side-effects: forces single-thread manifest reads and disables the
-        early bucket filter so every entry reaches
-        ``_filter_manifest_entry`` exactly once. The scanner is one-shot
-        in this mode — call ``scan()`` on a fresh instance afterwards if
-        you need the regular hot path.
+        Collecting statistics temporarily disables early pruning and parallel
+        manifest reads. Restore ordinary planning even when a hook fails.
         """
-        self.scan_stats = ScanStats()
-        plan = self.scan()
-        plan._scan_stats = self.scan_stats
-        return plan, self.scan_stats
+        previous = self.scan_stats
+        self.scan_stats = stats = new_scan_stats()
+        try:
+            plan = self.scan()
+            plan._scan_stats = stats
+            return plan, stats
+        finally:
+            self.scan_stats = previous
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'FileScanner':
         validate_chunk_shuffle(seed, chunk_size)
@@ -843,7 +848,7 @@ class FileScanner:
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
         if predicate is None:
             return None
-        # ``bucket_mode()`` returns HASH_FIXED only when ``options.bucket()
+        # ``bucket_mode()`` returns HASH_FIXED only when ``options.get(CoreOptions.BUCKET)
         # > 0``; other modes (DYNAMIC / POSTPONE / UNAWARE / CROSS_PARTITION)
         # have no fixed hash → bucket mapping at write time and must NOT
         # be pruned here.
@@ -951,7 +956,7 @@ class FileScanner:
             # Java enables value filtering only when batch scans exclude L0.
             # With L0 present, pruning an update can expose an older value.
             if (self.skip_level0 and stats_predicate
-                    and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE):
+                    and self.table.options.get(py_options.MERGE_ENGINE) != MergeEngine.SPARSE_UPDATE):
                 if entry.file.value_stats_cols is None and entry.file.write_cols is not None:
                     stats_fields = entry.file.write_cols
                 else:

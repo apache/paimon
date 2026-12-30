@@ -21,11 +21,11 @@ import threading
 
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
+from pypaimon.globalindex.global_index_reader import _BatchVectorReader
 from pypaimon.globalindex.global_index_meta import range_vector_index_file
 
 
-class VindexVectorGlobalIndexReader(GlobalIndexReader):
+class VindexVectorGlobalIndexReader(_BatchVectorReader):
     """Query a vindex file using the configured native.enabled setting."""
 
     def __init__(self, file_io, index_path, io_metas, options=None):
@@ -38,24 +38,6 @@ class VindexVectorGlobalIndexReader(GlobalIndexReader):
         self._backend = None
         self._load_lock = threading.RLock()
         self._generation = 0
-
-    def visit_vector_search(self, vector_search):
-        results = self._run_search(
-            [vector_search.vector],
-            vector_search.limit,
-            vector_search.include_row_ids,
-            vector_search.options,
-        )
-        return _completed_future(results[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        results = self._run_search(
-            batch_vector_search.vectors,
-            batch_vector_search.limit,
-            batch_vector_search.include_row_ids,
-            batch_vector_search.options,
-        )
-        return _completed_future(results)
 
     def _ensure_loaded(self):
         if self._backend is not None:
@@ -87,9 +69,6 @@ class VindexVectorGlobalIndexReader(GlobalIndexReader):
             self._backend = reader
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        if include_row_ids is not None and include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
         return self._backend._run_search(vectors, limit, include_row_ids, query_options)
 
     def vector_metric(self):

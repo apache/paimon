@@ -23,7 +23,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.reader.field_indices import blob_field_indices
+from pypaimon.read.read_type import blob_field_indices
 from pypaimon.schema.data_types import DataField
 
 
@@ -44,7 +44,7 @@ def deferred_blob_field_names(table, read_fields: List[DataField],
         return set()
     # An auth filter also selects rows; defer past it too, like a predicate/limit.
     if ((predicate is None and limit is None and not has_post_filter)
-            or CoreOptions.blob_as_descriptor(table.options)):
+            or table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)):
         return set()
 
     non_payload_fields = (

@@ -26,7 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.execution.python.read.auth_support import resolve_auth_result
 from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -63,7 +63,7 @@ def payload_reader():
             fields = builder.table.new_read_builder().with_projection(roots).read_type()
             read = TableRead(builder.table, builder._predicate, fields,
                              output_projection=OutputProjection(columns, named=True))
-        read._parquet_row_group_cache = cache
+        read._execution._parquet_row_group_cache = cache
         return read
 
     return new_read
@@ -157,7 +157,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            getattr(scan, "_query_auth_fn", None), scan._read_type)
+            scan._execution._query_auth_fn, scan._read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(
@@ -165,16 +165,16 @@ def _plan_with_internal_row_id(
         return [], masking
 
     auth_results = []
-    query_auth = getattr(scan, "_query_auth_fn", None)
+    query_auth = scan._execution._query_auth_fn
     if query_auth is not None:
         def capture_auth(select):
             result = query_auth(select)
             auth_results.append(result)
             return result
 
-        scan._query_auth_fn = capture_auth
+        scan._execution._query_auth_fn = capture_auth
     plan = _checked_plan(scan, expected_snapshot_id)
-    splits = plan._row_id_input(builder.table)
+    splits = plan.splits()
     auth_results.extend(
         split.auth_result for split in splits
         if isinstance(split, QueryAuthSplit)

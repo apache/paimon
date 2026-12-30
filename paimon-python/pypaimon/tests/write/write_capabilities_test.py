@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -120,7 +121,7 @@ def test_append_row_rolling_and_checkpoints(tmp_path, stream, data_evolution):
                 expected.extend(rows)
                 writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
             messages = writer.prepare_commit(checkpoint) if stream else writer.prepare_commit()
-            counts = sorted(file.row_count for message in messages for file in message.new_files)
+            counts = sorted(file.row_count for message in messages for file in message.written_files())
             # Java bundled writes may cross the limit by one input batch.
             assert sum(counts) == 5
             assert len(counts) >= 2
@@ -182,7 +183,7 @@ def test_primary_key_value_stats(tmp_path, mode):
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert len(files) == 1
         stats = files[0].value_stats
         assert stats.null_counts == [0, 1]

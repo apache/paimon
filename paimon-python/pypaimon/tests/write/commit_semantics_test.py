@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -133,7 +134,7 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
     catalog, server = rest_catalog
     table = _table(catalog, ignore_empty, primary_key=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    prepared = _prepare(builder, _ROWS[:1], 7 if stream else None)
+    prepared = python_messages(_prepare(builder, _ROWS[:1], 7 if stream else None))
     assert sum(len(message.changelog_files) for message in prepared) == 1
     changes = [CommitMessage(message.partition, message.bucket, [],
                              changelog_files=message.changelog_files) for message in prepared]
@@ -201,7 +202,7 @@ def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_
     paths = []
     changes = []
     if operation == 'changelog-only':
-        prepared = _prepare(builder, _ROWS[:1])
+        prepared = python_messages(_prepare(builder, _ROWS[:1]))
         changes = [CommitMessage(message.partition, message.bucket, [],
                                  changelog_files=message.changelog_files) for message in prepared]
         assert sum(len(message.changelog_files) for message in changes) == 1

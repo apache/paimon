@@ -30,7 +30,7 @@ from pypaimon.schema.data_types import (
     ArrayType, DataField, MapType, MultisetType, PyarrowFieldParser, RowType, VectorType, AtomicType
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 FOOTER_SIZE = 32
 MAGIC = 0x524F5753  # "ROWS"

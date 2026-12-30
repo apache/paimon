@@ -23,19 +23,18 @@ from pypaimon.execution.python.read.auth_support import _authorize_update
 def new_writer(table, commit_user, static_partition=None, stream=False,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+    execution = create_write_execution(table, commit_user, static_partition, stream,
+                                       restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket,
+                                       bucket_plan=bucket_plan)
     if fixed_bucket:
         from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        writer_type = PostponeFixedBucketBatchTableWrite
-    else:
-        writer_type = StreamTableWrite if stream else BatchTableWrite
-    writer = object.__new__(writer_type)
-    initialize_write(writer, table, commit_user, static_partition, stream,
-                     restore_snapshot_id, fixed_bucket, bucket_plan)
-    return writer
+        return PostponeFixedBucketBatchTableWrite._from_execution(execution)
+    writer = StreamTableWrite if stream else BatchTableWrite
+    return writer._from_execution(execution)
 
 
-def initialize_write(owner, table, commit_user, static_partition, stream,
-                     restore_snapshot_id, fixed_bucket, bucket_plan):
+def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
+                           restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     if fixed_bucket:
         from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
         execution = PythonPostponeFixedBucketWrite()
@@ -43,15 +42,8 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
     else:
         from pypaimon.execution.python.write.table_write import PythonTableWrite
         execution = PythonTableWrite()
-        execution.initialize(table, commit_user, static_partition,
-                             restore_snapshot_id=restore_snapshot_id)
-    owner.table = table
-    owner.commit_user = commit_user
-    owner.static_partition = static_partition
-    owner._execution = execution
-    from pypaimon.write.table_write import BatchTableWrite
-    if isinstance(owner, BatchTableWrite):
-        owner._batch_committed = False
+        execution.initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
+    return execution
 
 
 def prepare_commit(owner, messages):
@@ -61,16 +53,22 @@ def prepare_commit(owner, messages):
     return owner._execution, messages
 
 
-def row_id_updater(table, commit_user, commit_identifier, precomputed):
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-    return TableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
+def configure_update(owner, columns):
+    table = owner.table
+    names = list(dict.fromkeys(columns))
+    for name in names:
+        if name not in table.field_dict:
+            raise ValueError(f"Column {name} is not in table schema.")
+    return (None if len(names) == len(table.field_names) else names), None
 
 
-def new_shard_updator(update, shard, count, stream):
-    return shard_update(update.table, update.projection, update.update_cols, update.commit_user, shard, count, None)
+def validate_restore_snapshot(table, snapshot_id):
+    from pypaimon.table.bucket_mode import BucketMode
+    if BucketMode.from_table(table) != BucketMode.HASH_DYNAMIC:
+        raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
 
 
-def row_update(update, columns, commit_identifier):
+def row_update(update, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
     return PythonTableUpdate(update, commit_identifier)
 
@@ -96,7 +94,7 @@ def row_id_delete(request, commit_identifier):
     return PythonTableUpdate(request, commit_identifier)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, plan):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     _authorize_update(table)
     return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
@@ -133,27 +131,30 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
 def create_row_id_delete(table, precomputed):
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
     _authorize_update(table)
-    return PythonTableDeleteByRowId(table, precomputed)
+    return PythonTableDeleteByRowId(table, precomputed).delete
 
 
-def upsert(request, data, upsert_keys, update_cols):
+def upsert(request, data, upsert_keys, update_cols, *, configured=None):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
     import pyarrow as pa
-    if not isinstance(data, pa.Table) and isinstance(data[0], pa.RecordBatch):
+    from pypaimon.execution.common.row_input import row_to_named_values, upsert_input
+    first, data = upsert_input(data, update_cols)
+    if isinstance(first, pa.RecordBatch):
         data = pa.Table.from_batches(data)
     rows = not isinstance(data, pa.Table)
     if rows:
-        if isinstance(data[0], dict):
+        if isinstance(first, dict):
             from pypaimon.table.row.generic_row import GenericRow
-            for row in data:
+
+            def named_row(row):
                 unknown = row.keys() - request.table.field_dict.keys()
                 if unknown:
                     raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
-            data = [GenericRow(list(row.values()), [request.table.field_dict[name] for name in row])
-                    for row in data]
-        from pypaimon.write.row_utils import row_to_named_values
-        data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
+                return GenericRow(list(row.values()), [request.table.field_dict[name] for name in row]), row
+            data = [named_row(row) for row in data]
+        else:
+            data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
         for _, values in data:
             _validate_row_inputs(request, values, upsert_keys, update_cols)
     else:
@@ -186,7 +187,12 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
 
 
-def create_row_id_plan_execution(table, plan):
+def capture_row_id_plan(table):
+    from pypaimon.execution.python.write.row_id_plan import capture
+    return capture(table)
+
+
+def create_row_id_plan(plan):
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan, _mutation_plan
     return PythonRowIdPlan(_mutation_plan(plan))
 
@@ -197,7 +203,6 @@ def plan_row_id_rewrite(table, messages, snapshot):
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
-    _authorize_update(table)
     from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
     check(table, messages, latest_snapshot_id, check_from_snapshot)
 

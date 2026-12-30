@@ -210,7 +210,7 @@ class IncrementalDiffScannerTest(unittest.TestCase):
     @patch('pypaimon.execution.python.read.scanner.incremental_diff_scanner.ManifestFileManager')
     def test_diff_creates_correct_splits(self, MockManifestFileManager, MockManifestListManager):
         """scan() should return a Plan with correct DataSplits."""
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from pypaimon.execution.python.read.scanner.incremental_diff_scanner import (IncrementalDiffScanner)
 
         table = _create_mock_table()

@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.tests.write.blob_uri_reader_test import Factory
 from pypaimon.tests.write.write_factory_reconfiguration_test import _ENGINES, _read, _table, _write
@@ -279,7 +280,7 @@ def test_fixed_snapshot_search_stops_at_expired_gap(tmp_path, missing, lookup):
         assert (('old',), 0) in writer._execution.file_store_write.data_writers
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'old'}], 'precomputed')
         messages = writer.prepare_commit(3)
-        assert [file.write_cols for message in messages for file in message.new_files] == [['id', 'pt']]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [['id', 'pt']]
     finally:
         writer.close()
 
@@ -303,8 +304,8 @@ def test_snapshot_lookup_failure_preserves_all_pending_files_for_retry(tmp_path,
         assert caught.value is failure
         assert set(tmp_path.rglob('*.parquet')) == before
         messages = writer.prepare_commit(2)
-        assert [message.partition for message in messages] == [('new',)]
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [message.partition for message in python_messages(messages)] == [('new',)]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
     finally:
         writer.close()
 
@@ -320,7 +321,7 @@ def test_fixed_active_writers_do_not_lookup_retirement_snapshots(tmp_path, mode)
         with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    side_effect=AssertionError('active writers need no cleanup lookup')):
             messages = writer.prepare_commit(2)
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
     finally:
         writer.close()
 
@@ -350,7 +351,7 @@ def test_failed_prepare_does_not_retire_idle_writers_or_release_other_files(tmp_
             assert set(tmp_path.rglob('*.parquet')) == delivered_files
             return
         messages = writer.prepare_commit(2)
-        assert {message.partition for message in messages} == {('new',), ('last',)}
+        assert {message.partition for message in python_messages(messages)} == {('new',), ('last',)}
         files = list(tmp_path.rglob('*.parquet'))
         assert len(files) == 3
         writer.abort()
@@ -374,8 +375,8 @@ def test_retirement_close_failure_keeps_active_files_for_retry(tmp_path):
                 writer.prepare_commit(2)
         assert caught.value is failure
         messages = writer.prepare_commit(2)
-        assert [message.partition for message in messages] == [('new',)]
-        assert [file.row_count for message in messages for file in message.new_files] == [1]
+        assert [message.partition for message in python_messages(messages)] == [('new',)]
+        assert [file.row_count for message in messages for file in message.written_files()] == [1]
         assert set(store.data_writers) == {(('new',), 0)}
         files = list(tmp_path.rglob('*.parquet'))
         assert len(files) == 2

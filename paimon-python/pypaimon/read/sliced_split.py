@@ -21,11 +21,11 @@ SlicedSplit wraps a Split with file index ranges for shard/slice processing.
 
 from typing import Dict, List, Tuple
 
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.read.split import DataSplit, Split, _SelectedSplit
 from pypaimon.utils.range import Range
 
 
-class SlicedSplit(Split):
+class SlicedSplit(_SelectedSplit):
     """
     Wrapper for Split that adds file-level slicing information.
     
@@ -43,26 +43,11 @@ class SlicedSplit(Split):
         data_split: 'Split',
         shard_file_idx_map: Dict[str, Tuple[int, int]],
     ):
-        self._data_split = data_split
+        super().__init__(data_split)
         self._shard_file_idx_map = shard_file_idx_map
-
-    def data_split(self) -> 'Split':
-        return self._data_split
 
     def shard_file_idx_map(self) -> Dict[str, Tuple[int, int]]:
         return self._shard_file_idx_map
-
-    @property
-    def files(self) -> List['DataFileMeta']:
-        return self._data_split.files
-
-    @property
-    def partition(self) -> 'GenericRow':
-        return self._data_split.partition
-
-    @property
-    def bucket(self) -> int:
-        return self._data_split.bucket
 
     @property
     def row_count(self) -> int:
@@ -87,30 +72,6 @@ class SlicedSplit(Split):
                 ranges.append(Range(base + start, base + end - 1))
             offset += file.row_count
         return ranges
-
-    @property
-    def file_paths(self):
-        return self._data_split.file_paths
-
-    @property
-    def file_size(self):
-        return self._data_split.file_size
-
-    @property
-    def is_streaming(self):
-        return getattr(self._data_split, 'is_streaming', False)
-
-    @property
-    def snapshot_id(self):
-        return self._data_split.snapshot_id
-
-    @property
-    def raw_convertible(self):
-        return self._data_split.raw_convertible
-
-    @property
-    def data_deletion_files(self):
-        return self._data_split.data_deletion_files
 
     def merged_row_count(self):
         if not self._shard_file_idx_map:

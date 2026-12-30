@@ -17,9 +17,9 @@
 
 from typing import Dict, Optional
 
+from pypaimon.utils import path_options
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format.format import Format
 from pypaimon.table.simple_table import SimpleTable
@@ -51,7 +51,7 @@ class FormatTable(SimpleTable):
             raise ValueError(f"Format table write schema mismatch: expected {target}, got {names}")
 
     def partition_default_name(self) -> str:
-        name = self.options.options.get(CoreOptions.PARTITION_DEFAULT_NAME)
+        name = self.options.get(path_options.PARTITION_DEFAULT_NAME)
         if self.partition_path_only_value() and name.lower() in ("schema", "_schema"):
             raise ValueError("Invalid default partition directory: %r" % name)
         return name

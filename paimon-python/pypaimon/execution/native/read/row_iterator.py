@@ -17,8 +17,9 @@
 
 """Adapt already filtered native batches to the existing InternalRow view."""
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
-from pypaimon.read.reader.field_indices import (
+from pypaimon.read.read_type import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow
@@ -54,7 +55,7 @@ def native_rows(batches, table, fields):
     source = table.fields
     # Native Arrow reads have already resolved descriptor columns in payload
     # mode, just as the Python row reader's BlobInlineConvertReader does.
-    descriptors = table.options.blob_as_descriptor()
+    descriptors = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
     descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
                       if descriptors else set())
 

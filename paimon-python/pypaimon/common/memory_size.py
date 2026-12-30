@@ -65,15 +65,13 @@ class MemorySize:
     def __repr__(self) -> str:
         return f"MemorySize({self.bytes})"
 
-    def format_to_string(self) -> str:
+    def __str__(self) -> str:
         # Preserve the existing byte spelling for zero and whole TiB multiples.
         for index, (scale, _) in enumerate(_UNITS):
             if self.bytes % scale:
                 size, names = _UNITS[index - 1]
                 return f"{self.bytes // size} {names[1]}"
         return f"{self.bytes} bytes"
-
-    __str__ = format_to_string
 
     @staticmethod
     def parse(text: str) -> 'MemorySize':

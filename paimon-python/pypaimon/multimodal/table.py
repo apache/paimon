@@ -41,7 +41,7 @@ from pypaimon.table.data_evolution_merge_into import (
     source_col as _source_col,
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.common.predicate import predicate_fields
 
 
 _ALL_SOURCE_COLUMNS = object()
@@ -453,7 +453,7 @@ class MultimodalTable:
                     "replace_video() with a complete encoded video."
                     % sorted(assigned_video_columns)[0]
                 )
-        if isinstance(where, str) and self.raw_table.options.row_tracking_enabled():
+        if isinstance(where, str) and self.raw_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             predicate = parse_where_clause(where, SpecialFields.row_type_with_row_id(self.raw_table.fields))
         else:
             predicate = self.scan().where(where)._predicate
@@ -666,7 +666,7 @@ class MultimodalTable:
     def _row_id_table(self, snapshot_id, tag_name):
         read_table = _time_travel_table(
             self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
-        if not read_table.options.row_tracking_enabled():
+        if not read_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError("Row ID reads require row-tracking.enabled=true.")
         return read_table
 
@@ -731,7 +731,7 @@ class MultimodalTable:
         # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
         read_columns = list(dict.fromkeys([row_id_name, *columns]))
         builder = table.new_read_builder().with_projection(read_columns)
-        if table.options.data_evolution_enabled():
+        if table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             plan = builder.new_scan().with_row_ranges(requested).plan()
         else:
             # A row-tracked append table supports _ROW_ID predicates but not range scans.

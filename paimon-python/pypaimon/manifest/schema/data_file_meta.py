@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import List, Optional
 
@@ -58,6 +58,9 @@ class DataFileMeta:
     write_cols_sequences: Optional[List[int]] = None
     # The manifest URI for display can differ from the local FileIO path.
     logical_path: Optional[str] = field(default=None, repr=False, compare=False)
+
+    # Resolved during metadata reads. The serialized write_cols stays unchanged.
+    physical_columns: Optional[List[str]] = field(default=None, repr=False, compare=False)
 
     def row_id_range(self) -> Optional[Range]:
         if self.first_row_id is None:
@@ -183,30 +186,7 @@ class DataFileMeta:
 
     def copy_without_stats(self) -> 'DataFileMeta':
         """Create a new DataFileMeta without value statistics."""
-        return DataFileMeta(
-            file_name=self.file_name,
-            file_size=self.file_size,
-            row_count=self.row_count,
-            min_key=self.min_key,
-            max_key=self.max_key,
-            key_stats=self.key_stats,
-            value_stats=SimpleStats.empty_stats(),
-            min_sequence_number=self.min_sequence_number,
-            max_sequence_number=self.max_sequence_number,
-            schema_id=self.schema_id,
-            level=self.level,
-            extra_files=self.extra_files,
-            creation_time=self.creation_time,
-            delete_row_count=self.delete_row_count,
-            embedded_index=self.embedded_index,
-            file_source=self.file_source,
-            value_stats_cols=[],
-            external_path=self.external_path,
-            first_row_id=self.first_row_id,
-            write_cols=self.write_cols,
-            write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path, logical_path=self.logical_path
-        )
+        return replace(self, value_stats=SimpleStats.empty_stats(), value_stats_cols=[])
 
     @staticmethod
     def is_blob_file(file_name: str) -> bool:
@@ -218,57 +198,11 @@ class DataFileMeta:
 
     def assign_first_row_id(self, first_row_id: int) -> 'DataFileMeta':
         """Create a new DataFileMeta with the assigned first_row_id."""
-        return DataFileMeta(
-            file_name=self.file_name,
-            file_size=self.file_size,
-            row_count=self.row_count,
-            min_key=self.min_key,
-            max_key=self.max_key,
-            key_stats=self.key_stats,
-            value_stats=self.value_stats,
-            min_sequence_number=self.min_sequence_number,
-            max_sequence_number=self.max_sequence_number,
-            schema_id=self.schema_id,
-            level=self.level,
-            extra_files=self.extra_files,
-            creation_time=self.creation_time,
-            delete_row_count=self.delete_row_count,
-            embedded_index=self.embedded_index,
-            file_source=self.file_source,
-            value_stats_cols=self.value_stats_cols,
-            external_path=self.external_path,
-            first_row_id=first_row_id,
-            write_cols=self.write_cols,
-            write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path, logical_path=self.logical_path
-        )
+        return replace(self, first_row_id=first_row_id)
 
     def assign_sequence_number(self, min_sequence_number: int, max_sequence_number: int) -> 'DataFileMeta':
         """Create a new DataFileMeta with the assigned sequence numbers."""
-        return DataFileMeta(
-            file_name=self.file_name,
-            file_size=self.file_size,
-            row_count=self.row_count,
-            min_key=self.min_key,
-            max_key=self.max_key,
-            key_stats=self.key_stats,
-            value_stats=self.value_stats,
-            min_sequence_number=min_sequence_number,
-            max_sequence_number=max_sequence_number,
-            schema_id=self.schema_id,
-            level=self.level,
-            extra_files=self.extra_files,
-            creation_time=self.creation_time,
-            delete_row_count=self.delete_row_count,
-            embedded_index=self.embedded_index,
-            file_source=self.file_source,
-            value_stats_cols=self.value_stats_cols,
-            external_path=self.external_path,
-            first_row_id=self.first_row_id,
-            write_cols=self.write_cols,
-            write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path, logical_path=self.logical_path
-        )
+        return replace(self, min_sequence_number=min_sequence_number, max_sequence_number=max_sequence_number)
 
 
 DATA_FILE_META_SCHEMA = {

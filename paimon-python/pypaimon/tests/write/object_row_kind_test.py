@@ -23,6 +23,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.read.split import split_files
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
@@ -97,7 +100,7 @@ def physical_rows(table, messages):
     return [
         row
         for message in messages
-        for file in message.new_files
+        for file in message_files(message)
         for row in pq.ParquetFile(file.file_path).read().to_pylist()
     ]
 
@@ -105,8 +108,8 @@ def physical_rows(table, messages):
 def read_merged_rows(table):
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
-    assert splits and all(not split.raw_convertible for split in splits)
-    assert sum(len(split.files) for split in splits) == 2
+    assert splits and all(not split_raw(split) for split in splits)
+    assert sum(len(split_files(split)) for split in splits) == 2
     return builder.new_read().to_arrow(splits).to_pylist()
 
 
@@ -125,8 +128,8 @@ def test_object_delete_across_commits(tmp_path, native, bucket, options):
     )
     if 'rowkind.field' in options and not native:
         # Creation retains explicit nulls; table.copy() would remove this key.
-        assert 'rowkind.field' in table.options.options.to_map()
-        assert table.options.options.to_map()['rowkind.field'] is None
+        assert 'rowkind.field' in table.options.to_map()
+        assert table.options.to_map()['rowkind.field'] is None
     for kind in (RowKind.INSERT, RowKind.DELETE):
         builder = new_builder(table, fixed=bucket == '-2')
         writer, commit = builder.new_write(), builder.new_commit()
@@ -287,7 +290,7 @@ def test_arrow_filter_preserves_sliced_chunk_order_and_null_values(tmp_path, nat
         ]
         assert [row['_SEQUENCE_NUMBER'] for row in rows] == [0, 1, 2]
         assert all(
-            file.delete_row_count == 0 for msg in messages for file in msg.new_files
+            file.delete_row_count == 0 for msg in messages for file in message_files(msg)
         )
     finally:
         writer.close()

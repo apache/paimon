@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog import Catalog as InnerCatalog
 from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
@@ -210,7 +211,7 @@ class PaimonTable(Table):
 
     @property
     def bucket_count(self) -> int:
-        return self._inner.options.bucket()
+        return self._inner.options.get(CoreOptions.BUCKET)
 
     @property
     def table_options(self) -> dict[str, str]:

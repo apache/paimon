@@ -20,7 +20,8 @@
 import pyarrow as pa
 
 from pypaimon.utils.temporal_string import format_time, format_timestamp_parts
-from pypaimon.utils.temporal_utils import _epoch_day_to_date, _local_offset
+from pypaimon.utils.temporal_utils import _local_offset
+from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_date
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 

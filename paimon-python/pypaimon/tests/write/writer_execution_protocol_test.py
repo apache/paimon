@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
@@ -206,8 +207,8 @@ def test_named_row_writes_selected_columns_and_leaves_unused_blob_untouched(row_
             values.update(unused=blob, value=333)
         writer.write_row(_named_row(row_table, values))
         messages = writer.prepare_commit(1)
-        assert [tuple(message.partition) for message in messages] == [(1,)]
-        assert [file.write_cols for message in messages for file in message.new_files] == [columns]
+        assert [message.partition for message in python_messages(messages)] == [(1,)]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [columns]
         commit.commit(messages, 1)
         blob.new_input_stream.assert_not_called()
         blob.to_descriptor.assert_not_called()
@@ -226,7 +227,7 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
         with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value'])
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
-        files = [file for message in writer.prepare_commit(1) for file in message.new_files]
+        files = [file for message in writer.prepare_commit(1) for file in message_files(message)]
         assert [(file.write_cols, file.row_count) for file in files] == [(['id'], 2)]
     finally:
         writer.close()
@@ -262,13 +263,15 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
 
 def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
-    core = Mock(spec_set=['with_write_type', 'write_row', 'close'])
+    core = Mock(spec_set=['with_write_type', 'input_schema', 'write_row', 'close'])
+    core.input_schema.return_value = pa.schema([('id', pa.int32())])
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(table, {'id': 1}))
         writer.write_row(_named_row(table, {'id': 2}))
         core.with_write_type.assert_called_once_with(['id'])
+        core.input_schema.assert_called_once_with()
         assert core.write_row.call_args_list == [call({'id': 1}, 0), call({'id': 2}, 0)]
     finally:
         writer.close()

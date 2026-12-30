@@ -21,6 +21,7 @@ import re
 import struct
 from calendar import monthrange
 from datetime import date, datetime, timedelta
+from pypaimon.utils import path_options
 
 
 _UNREPRESENTABLE_PARTITION_VALUE = object()
@@ -39,8 +40,9 @@ def _partition_spec_value(value, data_type):
     import pyarrow as pa
 
     from pypaimon.execution.python.casting.decimal_cast import cast_decimal
-    from pypaimon.utils.numeric_utils import java_floating_string
-    from pypaimon.utils.temporal_utils import _local_to_utc_seconds, _signed
+    from pypaimon.execution.python.utils.numeric_utils import java_floating_string
+    from pypaimon.utils.temporal_utils import _local_to_utc_seconds
+    from pypaimon.execution.python.utils.temporal_utils import _signed
     from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.row.generic_row import _parse_type_precision_scale
     from unicodedata import decimal
@@ -228,15 +230,14 @@ def _partition_spec_value(value, data_type):
 
 def partition_spec_filter(table, partition_spec):
     """Convert textual spec values before matching manifest rows or stats."""
-    from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.common.predicate_builder import PredicateBuilder
 
     if not partition_spec:
         return None
     predicate_builder = PredicateBuilder(table.partition_keys_fields)
     fields = {field.name: field for field in table.partition_keys_fields}
-    default_part_value = table.options.options.get(
-        CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__")
+    default_part_value = table.options.get(
+        path_options.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__")
     equalities = []
     for key, value in partition_spec.items():
         if key not in fields:

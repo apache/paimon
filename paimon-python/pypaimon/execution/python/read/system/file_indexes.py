@@ -28,7 +28,7 @@ from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.system.files import _render_partition
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.utils.path import resolve_path, to_file_io_path
 from pypaimon.table.system.file_indexes_table import TABLE_TYPE
 

@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -141,7 +142,7 @@ def test_publication_failure_never_constructs_python_or_aborts(native_bridge, op
 
 def test_ignored_empty_commit_and_close_do_not_allocate_either_backend():
     table = _table()
-    table.options.set(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+    table.options.set(commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
     table.new_snapshot_commit.side_effect = AssertionError('unused Python snapshot')
     callback = Mock()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
@@ -197,6 +198,64 @@ def _data_evolution_table(tmp_path, native=True):
     return catalog.get_table('default.t')
 
 
+def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
+    import pyarrow as pa
+    from pypaimon.execution.common.commit import _SnapshotIdRecorder
+
+    table = _data_evolution_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    recorder = _SnapshotIdRecorder()
+    try:
+        writer.write_arrow(pa.table({'id': [1], 'value': [10]}))
+        commit.add_commit_callback(recorder)
+        retained = Mock()
+        commit.add_commit_callback(retained)
+        with patch('pypaimon.execution.native.read.file_scan.manifest_entries',
+                   side_effect=AssertionError('converted unused manifest entries')), \
+                patch('pypaimon.execution.native.write.native_commit.JSON.from_json',
+                      side_effect=AssertionError('decoded unused snapshot')):
+            commit.commit(writer.prepare_commit())
+        assert recorder.snapshot_id == 1
+        context = retained.call.call_args[0][0]
+        assert context.snapshot.id == context.snapshot_id == 1
+        assert context.commit_entries is context.commit_entries
+        assert len(context.commit_entries) == 1
+    finally:
+        writer.close()
+        commit.close()
+
+
+def test_native_pandas_follows_reconfigured_writer_schema(tmp_path):
+    import pyarrow as pa
+    table = _data_evolution_table(tmp_path)
+    writer = table.new_batch_write_builder().new_write()
+    frame = pa.table({'id': [1], 'value': [10]}).to_pandas()
+    batches = []
+    try:
+        for name in ('id', 'value'):
+            writer.with_write_type([name])
+            writer.write_pandas(frame, write_batch=batches.append)
+    finally:
+        writer.close()
+    assert [batch.to_pydict() for batch in batches] == [{'id': [1]}, {'value': [10]}]
+
+
+def test_native_arrow_projection_defers_python_schema(tmp_path):
+    import pyarrow as pa
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    table = _data_evolution_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    with patch.object(PyarrowFieldParser, 'from_paimon_schema', side_effect=AssertionError('eager schema')):
+        writer = builder.new_write()
+        try:
+            writer.with_write_type(['value'])
+            writer.write_arrow(pa.table({'value': [10]}))
+        finally:
+            writer.close()
+    assert writer._schema.names == ['value']
+
+
 def _core_builder():
     table = Mock()
     builder = table.new_batch_write_builder.return_value
@@ -229,10 +288,10 @@ def test_writer_does_not_construct_python_writer_or_file_index(
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_write.return_value.prepare_commit.return_value = expected
     with patch('pypaimon.execution.native.write.native_write._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python data writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -253,9 +312,9 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_update.return_value.new_update_by_row_id.return_value.update_columns.return_value = expected
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table), \
-            patch('pypaimon.execution.native.write.native_update.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                   side_effect=AssertionError('Python row-id updater was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -275,14 +334,13 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
-    expected = [_message()]
+    expected = [object()]
+    builder.new_update.return_value.merge_into.return_value = expected
     encoded_clause = object()
     with patch('pypaimon.execution.native.write.native_merge_into._native_table',
                return_value=native_table), \
             patch('pypaimon.execution.native.write.native_merge_into.encode_merge_clause',
                   return_value=encoded_clause), \
-            patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',
-                  return_value=expected), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -447,12 +505,11 @@ def test_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, fa
     else:
         core.prepare_commit.return_value = []
     writer = NativeBatchTableWrite(_data_evolution_table(tmp_path), 'user', None, core)
-    with patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
-        if failed:
-            with pytest.raises(OSError, match='batch preparation failed'):
-                writer.prepare_commit()
-        else:
-            assert writer.prepare_commit() == []
+    if failed:
+        with pytest.raises(OSError, match='batch preparation failed'):
+            writer.prepare_commit()
+    else:
+        assert writer.prepare_commit() == []
     assert writer._batch_committed is True
     assert writer._native_writer is not None
 

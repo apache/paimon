@@ -19,7 +19,6 @@
 
 from pypaimon.execution.native.read.builder import _predicate_to_native
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
 
 def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
@@ -41,12 +40,12 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
         # another engine or restart a build that may already have side effects.
         plan = native.plan()
         messages = build_native_index(table, plan, concurrency, ray_remote_args)
-        messages.extend(from_native_commit_messages(table, plan.replacement_messages()))
+        messages.extend(plan.replacement_messages())
         return messages
-    return from_native_commit_messages(table, native.build())
+    return native.build()
 
 
 def build_native_index_shard(table, shard):
     """Execute captured metadata in Core; workers never replan or publish."""
     native = _native_table(table).new_global_index_build_builder()
-    return from_native_commit_messages(table, native.build_shard(shard))
+    return native.build_shard(shard)

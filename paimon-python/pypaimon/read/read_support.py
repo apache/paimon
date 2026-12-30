@@ -17,7 +17,6 @@
 
 """Shared reader ownership, row selection and read options."""
 
-import os
 from typing import List, Optional
 
 import pyarrow
@@ -42,27 +41,6 @@ def close_read_source(source, primary_error=None):
         # failure: an explicit close must still surface its own cleanup error.
         if primary_error is None or isinstance(primary_error, GeneratorExit):
             raise
-
-
-def _resolve_parallelism(self, runtime: Optional[int], num_splits: Optional[int] = None) -> int:
-    """Pick the effective parallelism and reject illegal values.
-
-    Priority: explicit ``parallelism`` argument > ``read.parallelism``
-    table option > auto. When neither the argument nor the option is set
-    Native sizes the worker pool by file groups. Python caps it by split count. A value >= 1
-    caps the thread pool; ``1`` forces serial reads. The validation
-    message names whichever source produced the offending value.
-    """
-    if runtime is not None:
-        value, source = runtime, "parallelism"
-    elif self._read_parallelism is not None:
-        value, source = self._read_parallelism, "read.parallelism"
-    else:
-        cpus = os.cpu_count() or 1
-        return cpus if num_splits is None else max(1, min(num_splits, cpus))
-    if value < 1:
-        raise ValueError(f"{source} must be >= 1, got {value}")
-    return value
 
 
 def _resolve_blob_parallelism(runtime: Optional[int]) -> int:

@@ -22,11 +22,12 @@ from typing import List, Optional
 import pyarrow as pa
 
 from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.split import Split
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.read.split import PlannedSplit
+from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
 def read_builder(read):
@@ -55,7 +56,10 @@ def _table_reader(read, blob_parallelism=None):
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
     """Apply the public read configuration once and stream from Rust."""
-    batches = _table_reader(read, blob_parallelism).read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    from pypaimon.execution.native.read.split_adapter import read_splits
+
+    reader = _table_reader(read, blob_parallelism)
+    batches = reader.read_arrow(read_splits(read.table, splits), parallelism=parallelism, ordered=ordered)
     return project_reader(batches, read)
 
 
@@ -110,15 +114,17 @@ class NativeTableRead:
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
-        from pypaimon.read.plan import Plan
-        from pypaimon.read.split import DataSplit
+        from pypaimon_rust import Plan
+        from pypaimon.read.split import DataSplit, is_native_split
         from pypaimon.schema.data_types import is_blob_type
 
         read = dataset.table_read
         projection = read.output_projection
         if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
             raise ValueError("cache_blob_descriptors requires a flat projection")
-        if not isinstance(dataset.splits, Plan) and any(not isinstance(s, DataSplit) for s in dataset.splits):
+        if not isinstance(dataset.splits, Plan) and any(
+                (s.row_ranges() is not None or s.auth_result() is not None)
+                if is_native_split(s) else not isinstance(s, DataSplit) for s in dataset.splits):
             raise ValueError("cache_blob_descriptors requires unrestricted splits")
         data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
         name = next(field.name for field in read.read_type if is_blob_type(field.type))
@@ -154,19 +160,15 @@ class NativeTableRead:
 
     def read_batches(
             self,
-            splits: List[Split],
+            splits: List[PlannedSplit],
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        read._resolve_blob_parallelism(blob_parallelism)
-        parallelism = read._resolve_parallelism(parallelism)
-        from pypaimon_rust import Plan
-        if not isinstance(splits, Plan):
-            from pypaimon.execution.native.read.split_adapter import read_split
-            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
-            splits = [read_split(split, use_ids) for split in splits]
+        _resolve_blob_parallelism(blob_parallelism)
+        if parallelism is not None and parallelism < 1:
+            raise ValueError(f"parallelism must be >= 1, got: {parallelism}")
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:
@@ -206,3 +208,18 @@ class NativeTableRead:
                 close_read_source(batches, failure)
 
         return rows()
+
+
+class NativeReadState:
+    """Output layout for Core reads, independent of the current limit and row kind."""
+
+    reader_type = NativeTableRead
+
+    def __init__(self, read):
+        from pypaimon_rust import TableType
+        self.schema_for_read = (PyarrowFieldParser.from_paimon_schema
+                                if read.table.table_type is TableType.OBJECT_TABLE else read_arrow_schema)
+
+    def configure_lance_export(self, columns, validate):
+        # Core never expands legacy video descriptors in ordinary BLOB columns.
+        pass

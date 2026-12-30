@@ -21,13 +21,13 @@ from typing import Callable, Dict, List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.read.arrow_predicate import _apply_predicate_transform
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 class RecordReaderToBatchAdapter(RecordBatchReader):

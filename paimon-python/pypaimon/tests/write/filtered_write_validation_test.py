@@ -60,7 +60,7 @@ def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, mode, ignored_kind
     try:
         writer.write_arrow(data, bucket)
         messages = writer.prepare_commit()
-        assert sum(file.row_count for message in messages for file in message.new_files) == 1
+        assert sum(file.row_count for message in messages for file in message.written_files()) == 1
         commit.commit(messages)
     finally:
         writer.close()

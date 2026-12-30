@@ -17,7 +17,10 @@
 
 from typing import List, Optional, Set
 
+from pypaimon.utils import path_options
+from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -36,6 +39,12 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+
+    @staticmethod
+    def selected_row_count(table, split):
+        use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                   or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
+        return normalize_file_slices(split, use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -83,10 +92,9 @@ class PythonReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def reader_type(read):
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        PythonTableRead.configure(read)
-        return PythonTableRead
+    def prepare_read(read):
+        from pypaimon.execution.python.read.table_read import PythonReadState
+        return PythonReadState(read)
 
     @staticmethod
     def _partition_selector(table, selector):
@@ -96,20 +104,21 @@ class PythonReadBuilder(ReadBuilder):
         return ReadBuilder._partition_selector(table, selector)
 
     @staticmethod
-    def configure_scan(scan):
+    def create_scan(scan):
+        from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.execution.python.read.auth_support import table_query_auth
         validate_scan_options(scan.table)
-        scan._query_auth_fn = table_query_auth(scan.table)
         # A shared ReadBuilder or a direct TableScan can supply a raw spec.
         if isinstance(scan.partition_predicate, dict):
             scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
-        return PythonTableScan
+        return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        if scan.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         execution = AsyncStreamingTableScan(
             table=scan.table,
             predicate=scan.predicate,
@@ -404,6 +413,9 @@ class FileStoreTable(Table):
 
     _read_builder_type = PythonReadBuilder
 
+    def _row_id_index(self, splits):
+        return self._read_builder_type.row_id_index(splits)
+
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)
 
@@ -493,15 +505,15 @@ class FileStoreTable(Table):
         mode = py_options.startup_mode(self.options)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
-            cutoff = self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
+            cutoff = self.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
                 # The timestamp fell outside the retained snapshots. Freeze the
                 # fallback file filter even if a later commit changes that range.
                 return self.copy_without_time_travel({
                     CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
-                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): None,
-                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
+                    py_options.SCAN_CREATION_TIME_MILLIS.key(): None,
+                    py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
                 }).copy_with_snapshot(snapshot)
         if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
             table = self.copy_without_time_travel({})
@@ -528,11 +540,12 @@ class FileStoreTable(Table):
         video_key = CoreOptions.VIDEO_FRAME_FIELD.key()
         if video_key in options and options[video_key] != self.table_schema.options.get(video_key):
             raise ValueError("Cannot change immutable option " + video_key)
-        directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
+        directory_key = path_options.DATA_FILE_PATH_DIRECTORY.key()
         if (directory_key in options
-                and options[directory_key] != self.options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY)):
+                and options[directory_key] != self.options.get(path_options.DATA_FILE_PATH_DIRECTORY)):
             raise ValueError('Cannot change immutable option ' + directory_key)
-        if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
+        if (CoreOptions.BUCKET.key() in options
+                and int(options[CoreOptions.BUCKET.key()]) != self.options.get(CoreOptions.BUCKET)):
             raise ValueError("Cannot change bucket number")
         # Every reader and writer must agree on it, otherwise -D records written by one job make
         # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
@@ -541,7 +554,7 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = dict(self.options.options.to_map())
+        new_options = dict(self.options.to_map())
         for k, v in options.items():
             if v is None:
                 new_options.pop(k, None)
@@ -555,7 +568,7 @@ class FileStoreTable(Table):
 
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
+            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + [
                 CoreOptions.SCAN_MODE.key(), py_options.BRANCH.key()])
 
         # Re-encode the branch into the identifier when the option changes, so
@@ -637,9 +650,9 @@ class FileStoreTable(Table):
         historical_options = options.to_map()
         # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
-                (CoreOptions.SEQUENCE_FIELD.key(),),
-                (CoreOptions.VECTOR_FIELD.key(),),
-                (CoreOptions.BLOB_FIELD.key(),),
+                (py_options.SEQUENCE_FIELD.key(),),
+                (py_options.VECTOR_FIELD.key(),),
+                (py_options.BLOB_FIELD.key(),),
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
@@ -654,6 +667,24 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def _new_path_factory(self):
+        from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+        return FileStorePathFactory.from_table(self._table)
+
+    def partition_spec(self, partition) -> dict:
+        values = self.path_factory()._canonical_partition(tuple(partition.values))
+        return dict(zip(self._table.partition_keys, values))
+
+    def data_file_path(self, entry) -> str:
+        if entry.file.external_path is not None:
+            return entry.file.external_path
+        # Display the logical bucket path before filesystem URI conversions.
+        from pypaimon.utils.path import resolve_path
+        relative = self.path_factory().relative_bucket_path(
+            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+        bucket = resolve_path(self._table.location(), relative)
+        return bucket.rstrip('/') + '/' + entry.file.file_name
+
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 

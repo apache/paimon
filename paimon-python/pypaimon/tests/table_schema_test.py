@@ -21,6 +21,7 @@ import unittest
 import pyarrow as pa
 
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.schema.data_file import data_file_fields, partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema
@@ -178,18 +179,18 @@ class DataFileFieldsTest(unittest.TestCase):
         schema = self._schema(False)
         self.assertEqual(
             ['id', 'blob', 'name'],
-            [field.name for field in schema.data_file_fields(None)],
+            [field.name for field in data_file_fields(schema)],
         )
-        self.assertIsNone(schema.partial_file_write_cols(None))
+        self.assertIsNone(partial_file_write_cols(schema, None))
 
     def test_null_write_cols_resolves_non_dedicated_fields_with_option(self):
         schema = self._schema(True)
         self.assertEqual(
             ['id', 'name'],
-            [field.name for field in schema.data_file_fields(None)],
+            [field.name for field in data_file_fields(schema)],
         )
         self.assertEqual(
-            ['id', 'name'], schema.partial_file_write_cols(None)
+            ['id', 'name'], partial_file_write_cols(schema, None)
         )
 
 

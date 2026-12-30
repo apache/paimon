@@ -34,6 +34,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import python_split, split_rows
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
@@ -891,7 +892,8 @@ class TorchReadTest(unittest.TestCase):
                 read.to_torch(splits, cache_blob_descriptors=1)
             with self.assertRaises(ValueError):
                 read.to_torch(splits, cache_blob_descriptors=True, streaming=True)
-            for unsupported in ([QueryAuthSplit(splits[0], auth)], [IndexedSplit(splits[0], [Range(0, 1)])],
+            base = python_split(splits[0])
+            for unsupported in ([QueryAuthSplit(base, auth)], [IndexedSplit(base, [Range(0, 1)])],
                                 [splits[0], splits[0]]):
                 with self.assertRaises(ValueError):
                     read.to_torch(unsupported, cache_blob_descriptors=True)
@@ -1083,7 +1085,7 @@ class TorchReadTest(unittest.TestCase):
                 self.assertEqual([expected[1], expected[0], expected[1]], batch)
 
         auth = TableQueryAuthResult(filter=None, column_masking=None)
-        protected = [QueryAuthSplit(s, auth) for s in splits]
+        protected = [QueryAuthSplit(python_split(s), auth) for s in splits]
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
@@ -1102,7 +1104,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(descriptors.to_arrow(splits).to_pylist(),
                          descriptors.to_torch(splits, blob_parallelism=64)[:])
 
-        restricted = [IndexedSplit(splits[0], [Range(1, 2), Range(4, 4)])]
+        restricted = [IndexedSplit(python_split(splits[0]), [Range(1, 2), Range(4, 4)])]
         partial = read.to_torch(restricted)
         self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
         from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
@@ -1525,7 +1527,7 @@ class TorchReadTest(unittest.TestCase):
             'default.torch_drop_last', total_rows=10, partition_keys=['dt'])
         builder = table.new_read_builder().with_projection(['user_id'])
         # Give one worker two 3-row splits and the other two 2-row splits.
-        splits = sorted(builder.new_scan().plan().splits(), key=lambda s: s.row_count, reverse=True)
+        splits = sorted(builder.new_scan().plan().splits(), key=split_rows, reverse=True)
         read = builder.new_read()
         stream = read.to_torch(splits, streaming=True)
         map_style = read.to_torch(splits, streaming=False)

@@ -14,3 +14,13 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+
+from pypaimon.utils.roaring_bitmap import _RoaringBitmap
+
+
+class RoaringBitmap(_RoaringBitmap):
+    """32-bit positions for deletion vectors and bitmap aggregates."""
+
+    def __init__(self):
+        from pyroaring import BitMap
+        self._data = BitMap()

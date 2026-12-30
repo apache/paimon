@@ -83,11 +83,12 @@ def _track_operations():
     from pypaimon.execution.native.read.table_read import NativeTableRead
     from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
     from pypaimon.execution.native.write.native_update import (
-        NativeBatchTableUpdate, NativePredicateTableUpdate, NativeTableUpdateByRowId,
+        NativePredicateTableUpdate, NativeTableUpdateByRowId,
         NativeTableUpsert, NativeShardTableUpdator,
     )
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     from pypaimon.execution.native.write import builder
+    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
 
     def prepared(owner, result, *args, **kwargs):
         return result is not None
@@ -98,6 +99,9 @@ def _track_operations():
     def written(owner, result, data, *args, **kwargs):
         return owner._native_writer is not None and data.num_rows
 
+    def native_row_update(owner, messages, *args, **kwargs):
+        return messages and owner.table._write is builder
+
     def updated(owner, messages, *args, **kwargs):
         return messages
 
@@ -106,8 +110,8 @@ def _track_operations():
     _track(NativeTableRead, 'read_batches', 'read', read)
     _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
     _track(builder, 'prepare_commit', 'commit', prepared)
-    _track(NativeBatchTableUpdate, 'update_by_arrow_with_row_id', 'update.row_id', updated)
-    _track(NativeBatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', updated)
+    _track(TableUpdate, '_update_by_arrow_with_row_id', 'update.row_id', native_row_update)
+    _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
     _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
     _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
     _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)

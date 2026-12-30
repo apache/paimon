@@ -22,6 +22,7 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.reader import ManifestFileReader
@@ -52,7 +53,7 @@ from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.table.row.binary_row import BinaryRow
-from pypaimon.utils.numeric_utils import java_float_compare
+from pypaimon.execution.python.utils.numeric_utils import java_float_compare
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
@@ -264,6 +265,7 @@ class ManifestFileManager(ManifestFileReader):
             buffer, early_entry_filter, partition_filter,
             self.partition_keys_fields)
 
+        physical_columns = {}
         for record, partition, prefix_filtered in records:
             if not prefix_filtered and early_entry_filter is not None:
                 try:
@@ -294,6 +296,8 @@ class ManifestFileManager(ManifestFileReader):
                 file_schema = self.table.table_schema
             else:
                 file_schema = self.table.schema_manager.get_schema(schema_id)
+            if file_dict.get('_WRITE_COLS') is None and schema_id not in physical_columns:
+                physical_columns[schema_id] = [field.name for field in data_file_fields(file_schema)]
             fields = self._get_value_stats_fields(file_dict, file_schema)
             value_dict = dict(file_dict['_VALUE_STATS'])
             value_stats = SimpleStats(
@@ -338,7 +342,9 @@ class ManifestFileManager(ManifestFileReader):
                 value_stats_cols=file_dict.get('_VALUE_STATS_COLS'),
                 external_path=file_dict.get('_EXTERNAL_PATH'),
                 first_row_id=file_dict['_FIRST_ROW_ID'] if '_FIRST_ROW_ID' in file_dict else None,
-                write_cols=file_dict['_WRITE_COLS'] if '_WRITE_COLS' in file_dict else None,
+                write_cols=file_dict.get('_WRITE_COLS'),
+                physical_columns=(file_dict['_WRITE_COLS'] if file_dict.get('_WRITE_COLS') is not None
+                                  else physical_columns[schema_id]),
                 write_cols_sequences=file_dict.get(
                     '_WRITE_COLS_SEQUENCES'),
             )
@@ -372,8 +378,8 @@ class ManifestFileManager(ManifestFileReader):
             if '_WRITE_COLS' in file_dict:
                 if file_dict['_WRITE_COLS'] is None:
                     fields = (
-                        file_schema.data_file_fields(None)
-                        if hasattr(file_schema, 'data_file_fields')
+                        data_file_fields(file_schema)
+                        if hasattr(file_schema, 'options')
                         else schema_fields
                     )
                 else:
@@ -388,7 +394,7 @@ class ManifestFileManager(ManifestFileReader):
             fields = []
         else:
             if isinstance(file_schema, TableSchema) and file_schema.primary_keys:
-                schema_fields = file_schema.data_file_fields(None)
+                schema_fields = data_file_fields(file_schema)
             data_field_dict = {f.name: f for f in schema_fields}
             fields = [data_field_dict[col] for col in file_dict['_VALUE_STATS_COLS']]
         return fields

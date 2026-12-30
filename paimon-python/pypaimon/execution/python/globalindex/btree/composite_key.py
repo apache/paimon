@@ -25,7 +25,7 @@ from pypaimon.execution.python.globalindex.key_serializer import (
     KeySerializer, create_serializer, _read_var_len_int, _write_var_len_int,
     _parse_precision,
 )
-from pypaimon.utils.numeric_utils import java_float_compare
+from pypaimon.execution.python.utils.numeric_utils import java_float_compare
 
 
 class CompositeKeySerializer(KeySerializer):

@@ -19,15 +19,16 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import pyarrow as pa
 
-from pypaimon.write.row_utils import require_columns
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.common.row_input import require_columns
 
 
 def _validate_predicate_update(
         self, assignments: Mapping[str, Any], read_columns: Optional[Sequence[str]],
         has_callable: bool, has_array: bool):
-    if not self.table.options.data_evolution_enabled():
+    if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("update_by_predicate requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
+    if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("update_by_predicate requires 'row-tracking.enabled' = 'true'.")
     if not assignments:
         raise ValueError('assignments must not be empty.')
@@ -51,9 +52,9 @@ def _validate_predicate_update(
 
 def _validate_inputs(self, data: pa.Table, upsert_keys: List[str], update_cols: Optional[List[str]]):
     """Validate inputs before processing."""
-    if not self.table.options.data_evolution_enabled():
+    if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
+    if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("upsert_by_key requires 'row-tracking.enabled' = 'true'.")
     if not upsert_keys:
         raise ValueError('upsert_keys must not be empty.')
@@ -80,9 +81,9 @@ def _validate_inputs(self, data: pa.Table, upsert_keys: List[str], update_cols: 
 
 def _validate_row_inputs(self, values_by_name: Dict[str, Any],
                          upsert_keys: List[str], update_cols: Optional[List[str]]):
-    if not self.table.options.data_evolution_enabled():
+    if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
+    if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("upsert_by_key requires 'row-tracking.enabled' = 'true'.")
     if not upsert_keys:
         raise ValueError('upsert_keys must not be empty.')

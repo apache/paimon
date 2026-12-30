@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from pypaimon.read.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -92,7 +93,7 @@ def test_authorized_python_and_serialized_splits_use_native_reader(guarded_table
     if transport == 'wire':
         splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
                   for split in splits]
-    assert all(getattr(split, '_native_split', None) is None for split in splits)
+    assert all(not is_native_split(split) for split in splits)
     builder = table.new_read_builder().with_projection(['id', 'value'])
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',

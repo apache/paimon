@@ -31,7 +31,7 @@ from pathlib import Path
 
 class RejectExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust', 'pypaimon.common.predicate_json_parser')):
+        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust', 'pypaimon.read.predicate_json_parser')):
             raise AssertionError('Authorization metadata loaded ' + fullname)
 
 guard = RejectExecution()

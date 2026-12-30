@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
@@ -119,7 +120,7 @@ def test_parallel_partition_selection_preserves_global_row_ids(rest_catalog, kin
     table = _table(catalog, partitioned=True)
     predicates = table.new_read_builder().new_predicate_builder()
     messages = _build(table, kind, partition_filter=predicates.equal('pt', 1))
-    assert {message.partition for message in messages} == {(1,)}
+    assert {message.partition for message in python_messages(messages)} == {(1,)}
     files = indexes._message_files(messages)
     assert len(files) == 1
     assert (files[0].global_index_meta.row_range_start, files[0].global_index_meta.row_range_end) == (16, 19)

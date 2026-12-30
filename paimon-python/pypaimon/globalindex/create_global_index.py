@@ -24,7 +24,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
 from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 
 
 def create_global_index(
@@ -67,7 +67,7 @@ def create_global_index(
         commit.commit(messages)
     finally:
         commit.close()
-    return sum(message._added_index_count() for message in messages)
+    return sum(message.added_index_count() for message in messages)
 
 
 class GlobalIndexBuilder(IndexRequest):
@@ -94,7 +94,7 @@ class GlobalIndexBuilder(IndexRequest):
             self._user_options["extra_fields"] = (
                 dict(extra_fields) if isinstance(extra_fields, Mapping) else extra_fields)
 
-    def build(self, *, execution="local", concurrency=None, ray_remote_args=None) -> List[CommitMessage]:
+    def build(self, *, execution="local", concurrency=None, ray_remote_args=None) -> List[BatchCommitMessage]:
         if execution not in ("local", "ray"):
             raise ValueError("execution must be 'local' or 'ray'.")
         if execution == "local" and (concurrency is not None or ray_remote_args is not None):
@@ -111,7 +111,7 @@ class GlobalIndexBuilder(IndexRequest):
 def _vector_procedure_options(table, options):
     # A caller can echo the effective table options. Unchanged values keep
     # their precedence as schema options, as in the Rust vector builder.
-    table_values = table.options.options.to_map()
+    table_values = table.options.to_map()
     keys = {key for key, value in table_values.items()
             if value is not None and not key.startswith(('scan.', 'incremental-'))
             and (key not in options or options[key] is not None)}

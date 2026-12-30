@@ -15,16 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import predicate_fields
 
-
-def predicate_fields(predicate: Predicate) -> set:
-    if predicate.field is not None:
-        return {predicate.field}
-    fields = set()
-    for child in predicate.literals or []:
-        fields.update(predicate_fields(child))
-    return fields
+__all__ = ['check_update_access', 'predicate_fields']
 
 
 def check_update_access(table):
