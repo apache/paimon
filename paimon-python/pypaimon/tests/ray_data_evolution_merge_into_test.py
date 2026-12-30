@@ -2268,44 +2268,25 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_multi_clause_first_wins(self):
         target = self._create_table()
-        self._write(
-            target,
-            pa.Table.from_pydict(
-                {
-                    'id': pa.array([1], type=pa.int32()),
-                    'name': ['old'],
-                    'age': pa.array([10], type=pa.int32()),
-                },
-                schema=self.pa_schema,
-            ),
-        )
+        self._write(target, self._source(ids=(1, 2)))
+        source = pa.table({'id': [1, 2], 'name': ['first', 'second'], 'age': [99, 30]}, schema=self.pa_schema)
 
-        source = pa.Table.from_pydict(
-            {
-                'id': pa.array([1], type=pa.int32()),
-                'name': ['first'],
-                'age': pa.array([99], type=pa.int32()),
-            },
-            schema=self.pa_schema,
-        )
-
+        # The clauses assign age before name, reversing their order in the target schema.
         merge_into(
             target=target,
             source=source,
             catalog_options=self.catalog_options,
             on=['id'],
             when_matched=[
-                WhenMatched.update({'name': 's.name'},
-                                   condition='s.age > 50'),
-                WhenMatched.update({'age': 's.age'},
-                                   condition='s.age > 10'),
+                WhenMatched.update({'age': 's.age'}, condition='s.age > 50'),
+                WhenMatched.update({'name': 's.name'}, condition='s.age > 10'),
             ],
             num_partitions=_TEST_NUM_PARTITIONS,
         )
 
         out = self._read_sorted(target)
-        self.assertEqual(out['name'], ['first'])
-        self.assertEqual(out['age'], [10])
+        self.assertEqual(out['name'], ['x', 'second'])
+        self.assertEqual(out['age'], [99, 10])
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_multi_clause_duplicate_source_one_actionable(self):
