@@ -104,6 +104,14 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
     assert rebuilt.scalar_prefilter_ranges() == [(3, 4), (7, 7)]
     assert native.scalar_prefilter_ranges() == [(2, 7)]
 
+    # Removing the overlapping scoring split must restore the original filtering work.
+    import pickle
+    from dataclasses import replace
+    copied = _plan_from_native(table, pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
+    edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
+    copied.splits()[:] = [edited]
+    assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
+
 
 def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.execution.native.read import builder
@@ -323,7 +331,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
     assert reader.to_arrow(restored)["id"].to_pylist() == [20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
-    index = NativeRowIdReadIndex(splits)
+    index = NativeRowIdReadIndex(splits, table=table)
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):

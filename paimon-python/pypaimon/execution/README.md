@@ -219,11 +219,13 @@ Python builds primary-key index definitions and selects index sources in
 `execution/python/index`. Native search builders ask Rust whether a query
 uses primary-key file positions or global row IDs, even when the plan is empty.
 The public adapters wrap the resulting plans and scores in `table/source`.
-Rust assigns scalar prefilters to raw vector splits and recombines them after
-the caller edits or reorders the splits. Rows requested for scoring by any
-split still participate in the search.
+Each raw vector split carries its scalar-only ranges through edits, reordering
+and serialization. Rust recomputes the plan's filter from these ranges. Rows
+requested for scoring by any raw split still participate in the search.
 
-The standalone Vindex reader returns Rust selections for Native queries.
+The internal Vindex adapter returns Rust selections with shard-local row IDs.
+`OffsetGlobalIndexReader` applies the shard offset once for both single and
+batch queries.
 Checking emptiness and selecting the best scored global row IDs keep the
 selection in Rust, including its read snapshot. Once a caller obtains the
 mutable bitmap, future operations use its current contents. Python execution
@@ -331,10 +333,11 @@ the snapshot, scores and physical positions with their own table scan. Accessing
 mutable splits or row IDs transfers the selection to the caller, whose edits
 must be reflected by the next scan.
 For unscored selections the Native adapter passes a serialized 64-bit Roaring
-bitmap to Rust. Rust reads contiguous runs directly. For Python-planned file
-slices it converts half-open file offsets to split positions or tracked row IDs
-and intersects them with existing ranges. File order, deletion vectors and
-the captured authorization stay with the physical split. Multi-file primary-key
+bitmap to Rust. Rust reads contiguous runs directly. The configured Rust
+reader interprets half-open file slices as split positions or tracked row IDs
+using its table options. It intersects the requested ranges with existing
+selections and actual file extents before counting or reading rows. File
+order, deletion vectors and authorization stay with the physical split. Multi-file primary-key
 merges reject nonempty split-wide ranges because each run uses file-local positions.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.

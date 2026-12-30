@@ -109,18 +109,19 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
     reader = _native_type()(input_, 'index', len(data))
     try:
         assert reader.metric() == 'l2'
+        assert not hasattr(reader, 'search_results')
         queries = [[1., 1.], [0., 1.]] if batch else [[1., 1.]]
         # Row 2 is a live NULL vector. It counts toward the filter's cardinality,
         # but cannot yield a hit; deleted rows 0 and 3 must never be returned.
         results = reader.search(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
-        selections = reader.search_results(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        selections = reader._search_local_results(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
         assert [result.row_ids() for result in selections] == results
         reference = _reference_scores(kind, data, queries)
         assert [sorted(result) for result in results] == [[1, 4]] * len(queries)
         for result, scores in zip(results, reference):
             assert result == pytest.approx({row_id: scores[row_id] for row_id in [1, 4]})
         for selected in ([], [2]):
-            assert reader.search_results(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
+            assert reader._search_local_results(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
             assert reader.search(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
@@ -175,6 +176,16 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
                 assert len(best._native_result) == 1
             assert [sorted(result.results()) for result in results] == [[1, 4]] * len(results)
             assert results[0].score_getter()(1) == pytest.approx(reference[1])
+
+            from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
+            shard = OffsetGlobalIndexReader(reader, 100, 104)
+            filtered = query.with_include_row_ids(_bitmap([103]))
+            if batch:
+                matches = shard.visit_batch_vector_search(filtered).result()
+            else:
+                matches = [shard.visit_vector_search(filtered).result()]
+            assert [list(result.results()) for result in matches] == [[103]] * len(results)
+            assert matches[0].score_getter()(103) == pytest.approx(reference[3])
         finally:
             reader.close()
     assert file_io.stream.closed

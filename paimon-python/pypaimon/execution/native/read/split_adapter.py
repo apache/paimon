@@ -141,7 +141,7 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def native_split_from_python(split, *, ranges_use_row_ids=None):
+def native_split_from_python(split, reader):
     """Send the physical split and its authorization once. Rust narrows the selection."""
     from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.read.sliced_split import SlicedSplit
@@ -154,11 +154,16 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
         if isinstance(value, QueryAuthSplit):
             return QueryAuthSplit(physical(value.split), value.auth_result)
         if isinstance(value, SlicedSplit):
-            if ranges_use_row_ids is None:
-                raise ValueError('Native file-slice conversion requires the reader row-tracking mode')
-        elif not isinstance(value, IndexedSplit):
+            key, selection = 'file_slices', value.shard_file_idx_map()
+        elif isinstance(value, IndexedSplit):
+            key, selection = 'row_ranges', [(r.from_, r.to) for r in value.row_ranges()]
+        else:
             return value
-        selectors.append(value)
+        # Intersect a slice and an index in one Rust call. Nested selectors
+        # of the same kind need another intersection.
+        if not selectors or key in selectors[-1]:
+            selectors.append({})
+        selectors[-1][key] = selection
         return physical(value.data_split())
 
     base = physical(split)
@@ -167,14 +172,11 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     # Reuse untouched native files. Scores stay on the original Python selection.
     native = plan_split(base)
     for selector in reversed(selectors):
-        if isinstance(selector, SlicedSplit):
-            native = native.select_file_slices(selector.shard_file_idx_map(), row_tracking_enabled=ranges_use_row_ids)
-        else:
-            native = native.select_row_ranges([(r.from_, r.to) for r in selector.row_ranges()])
+        native = reader._select_split(native, **selector)
     return native
 
 
-def read_split(split, ranges_use_row_ids):
+def read_split(split, reader):
     # Inspecting files does not change a read selection. Re-encoding a native
     # diff as a Java DataSplit would discard the before-image of the bucket.
     native = _captured_split(split)
@@ -183,19 +185,21 @@ def read_split(split, ranges_use_row_ids):
     from pypaimon_rust import Split
     if isinstance(split, Split):
         return split
-    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+    return native_split_from_python(split, reader)
 
 
 class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
-    def __init__(self, splits):
+    def __init__(self, splits, *, table):
+        from pypaimon.execution.native.read.builder import _native_read_builder
         from pypaimon.read.plan import resolve_read_input
         from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
 
         plan = resolve_read_input(splits)
         if not isinstance(plan, NativePlan):
-            plan = [read_split(split, True) for split in plan]
+            reader = _native_read_builder(table).new_read()
+            plan = [read_split(split, reader) for split in plan]
         self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 

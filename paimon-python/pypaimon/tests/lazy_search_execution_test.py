@@ -614,9 +614,13 @@ def _typed_native_sdk():
             return self.values[2]
 
     class RawVectorSplit:
-        def __init__(self, ranges, scalar=(), index_type=None):
+        def __init__(self, ranges, scalar=(), index_type=None, *, scalar_only_ranges=()):
             assert all(isinstance(value, tuple) and len(value) == 2 for value in ranges)
             self.values = list(ranges), list(scalar), index_type
+            self.scalar = list(scalar_only_ranges)
+
+        def scalar_only_ranges(self):
+            return self.scalar
 
         def row_ranges(self):
             return self.values[0]
@@ -674,9 +678,6 @@ def _typed_native_sdk():
 
     class VectorPlan(Plan):
         split_types = IndexVectorSplit, RawVectorSplit, PrimaryKeyVectorSplit
-
-        def raw_split_prefilters(self):
-            return [[] for split in self.sources if isinstance(split, RawVectorSplit)]
 
     class TextPlan(Plan):
         split_types = IndexTextSplit, RawTextSplit, PrimaryKeyTextSplit

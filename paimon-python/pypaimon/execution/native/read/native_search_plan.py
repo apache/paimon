@@ -54,12 +54,10 @@ class _NativeSplit:
         split = object.__new__(cls)
         split._source = source
         split._layout = layout
-        if isinstance(split, RawVectorSearchSplit):
-            split._scalar_prefilter_ranges = []
         return split
 
     def _untouched(self):
-        return vars(self).keys() <= {'_source', '_layout', '_scalar_prefilter_ranges'}
+        return vars(self).keys() <= {'_source', '_layout'}
 
 
 class _PrimaryKeySplit(_NativeSplit):
@@ -101,6 +99,7 @@ class _RawText(_NativeSplit, RawFullTextSearchSplit):
 
 
 class _RawVector(_NativeSplit, RawVectorSearchSplit):
+    _scalar_prefilter_ranges = cached_property(lambda self: [_range(r) for r in self._source.scalar_only_ranges()])
     row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
     index_type = cached_property(lambda self: self._source.index_type())
     scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
@@ -140,12 +139,7 @@ def _key_layout(table):
 
 
 def _public_splits(table, native, full_text):
-    splits = [_split_from_native(table, split, full_text) for split in native.splits()]
-    raw = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
-    if raw:
-        for split, ranges in zip(raw, native.raw_split_prefilters()):
-            split._scalar_prefilter_ranges = [_range(pair) for pair in ranges]
-    return splits
+    return [_split_from_native(table, split, full_text) for split in native.splits()]
 
 
 def _split_to_native(split, full_text, snapshot=None):
@@ -182,7 +176,9 @@ def _split_to_native(split, full_text, snapshot=None):
         return sdk.IndexVectorSearchSplit(split.row_range_start, split.row_range_end,
                                           files(split.vector_index_files), files(split.scalar_index_files))
     if isinstance(split, RawVectorSearchSplit):
-        return sdk.RawVectorSearchSplit(ranges(split.row_ranges), files(split.scalar_index_files), split.index_type)
+        return sdk.RawVectorSearchSplit(
+            ranges(split.row_ranges), files(split.scalar_index_files), split.index_type,
+            scalar_only_ranges=ranges(split._scalar_prefilter_ranges))
     return sdk.RawFullTextSearchSplit(ranges(split.row_ranges))
 
 
@@ -193,14 +189,9 @@ def _plan_to_native(plan, full_text):
         return plan._native_plan
     captured = plan.snapshot()
     snapshot = _native_snapshot(captured)
-    sources = plan.splits()
-    splits = [_split_to_native(split, full_text, captured) for split in sources]
+    splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
     if full_text:
         return sdk.FullTextScanPlan(splits, snapshot)
-    prefilters = [[(r.from_, r.to) for r in split._scalar_prefilter_ranges]
-                  for split in sources if isinstance(split, RawVectorSearchSplit)]
-    if any(prefilters):
-        return sdk.VectorScanPlan(splits, snapshot, raw_split_prefilters=prefilters)
     return sdk.VectorScanPlan(splits, snapshot)
 
 

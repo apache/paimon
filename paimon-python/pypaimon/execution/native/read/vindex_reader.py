@@ -46,7 +46,7 @@ class NativeVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorRea
             _options_to_native(self._options))
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        results = self._reader.search_results(
+        results = self._reader._search_local_results(
             vectors, limit, filter_bytes=_filter_bytes(include_row_ids),
             options=_options_to_native(query_options or {}))
         return [NativeScoredResult(hit) if hit is not None else None for hit in results]
