@@ -84,6 +84,30 @@ def test_insert_actions_fill_typed_nulls_and_keep_chunk_order():
     ]
 
 
+@pytest.mark.parametrize('insert', [False, True])
+def test_python_assignments_share_one_qualified_view(insert):
+    from pypaimon.execution.python.write import merge_transform
+
+    views = []
+
+    def copy_key(rows):
+        views.append(rows)
+        return rows.column('s.key')
+
+    clauses = [_NormalizedClause({'a': copy_key, 'b': copy_key})]
+    schema = pa.schema([('a', pa.int64()), ('b', pa.int64())])
+    if insert:
+        transform = merge_transform.for_inserts(clauses, schema)
+        batch = pa.table({'s.key': [7]})
+    else:
+        schema = schema.insert(0, pa.field('_ROW_ID', pa.int64(), nullable=False))
+        transform = merge_transform.for_updates(clauses, [('key', 'id')], schema)
+        batch = pa.table({'t._ROW_ID': [0], 't.id': [7]})
+    result = transform(batch)
+    assert result.select(['a', 'b']).to_pylist() == [{'a': 7, 'b': 7}]
+    assert len(views) == 2 and views[0] is views[1]
+
+
 def test_worker_transform_is_serializable_after_compilation():
     import cloudpickle
 

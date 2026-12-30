@@ -27,6 +27,13 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
+def capture(table):
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    view = table.copy_with_snapshot(table.resolve_snapshot())
+    plan = view.new_read_builder().new_scan().plan_all()
+    return CapturedRowIdPlan(view, PythonRowIdPlan(_mutation_plan(plan)))
+
+
 def _file_groups(split):
     if isinstance(split, QueryAuthSplit):
         for group in _file_groups(split.split):
@@ -144,6 +151,13 @@ class PythonRowIdPlan:
     def _positions(self, row_ids):
         import numpy as np
 
+        from pypaimon.execution.common.row_input import normalize_row_ids
+
+        if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+            raise TypeError('_ROW_ID input must be an integer Arrow array')
+        row_ids = normalize_row_ids(row_ids)
+        if isinstance(row_ids, pa.ChunkedArray):
+            row_ids = row_ids.combine_chunks()
         values = row_ids.to_numpy(zero_copy_only=False)
         positions = np.searchsorted(self._starts, values, side='right') - 1
         if len(values) == 0:
@@ -181,6 +195,24 @@ class PythonRowIdPlan:
             else:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
+
+    @property
+    def first_row_ids(self):
+        return self._starts.tolist()
+
+    def group_plan(self, start, end):
+        return self.plan._with_splits(split for _, _, split in self.groups[start:end])
+
+    worker_plan = group_plan
+
+    def for_split(self, split):
+        names = {file.file_name for file in split.files}
+        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
+        if len(groups) != 1:
+            raise ValueError('Split is not a complete captured row-ID group')
+        return self.for_group(groups[0])
 
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))

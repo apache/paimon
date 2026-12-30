@@ -34,7 +34,7 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResu
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.file_metadata import index_file
-from pypaimon.write.commit_message_serializer import _index_row
+from pypaimon.execution.common.commit_rows import _index_row
 
 
 def _range(value):

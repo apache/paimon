@@ -60,11 +60,10 @@ pypaimon/
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
-  write/                        Public write/update/commit APIs and shared inputs
-    input_adapter.py            Pandas transport and distributed input conversion
-    merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
-    merge_transform.py          MERGE callback inputs and update schemas
-    ray_datasink.py              Ray worker writes and coordinator commits
+  write/                        Public write/update/commit APIs and compatibility imports
+    input_adapter.py            Distributed bucket routing factories
+    merge_transform.py          Update schema and MERGE callback entry points
+    ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata and input routing
@@ -72,10 +71,19 @@ pypaimon/
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
+    write.py                    Write planning, group tasks and partition statistics
+    write_schema.py             Conversion from Ray blocks to the target Arrow schema
+    write_task.py               Worker writes, coordinator commits and snapshot reporting
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
+      commit.py                 Commit identity, callbacks and file increment filtering
+      commit_rows.py            Java v14 commit message encoding and binary metadata rows
+      merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
+      merge_inputs.py           MERGE clauses and source column validation
+      pandas_input.py           DataFrame conversion using the writer's column layout
+      row_input.py              Named row values, upsert iterators and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -108,10 +116,12 @@ pypaimon/
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    Row-kind filtering, file writers, commits and updates
-        merge_transform.py      Python MERGE action selection and Arrow assignments
+      write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
+        commit_message_serializer.py Java v14 commit message decoding
+        merge_transform.py      Projection planning and first-match clause evaluation
+        merge_assignment.py     Arrow assignment and callable evaluation
       globalindex/              Index file codecs, option translation, readers and writers
-      index/                    Primary-key index source selection and sorted-index grouping
+      index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
@@ -241,8 +251,12 @@ executor; Native commits pass the spec to Rust.
 Public MAP projections and VARIANT values remain in `data`. The Python
 executor owns Parquet shredding schemas, physical field IDs, offset handling
 and column comment conversion. Native execution uses the Rust schema and
-file reader. The shared MERGE layer defines callback inputs and the update
-schema. Each backend selects actions and builds its own result batches.
+file reader. Table MERGE action selection belongs to the selected backend.
+Python execution evaluates standalone Arrow assignments and SQL conditions.
+Native MERGE passes a table source's read builder directly to Rust, which resolves
+its schema and metadata columns on the selected snapshot. Both executors use
+`execution/common/merge_inputs.py` for clause normalization and
+`execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
 
 Ray routes Data Evolution updates by the first row ID of each captured file
 group. The worker passes the complete group and its snapshot to the updater.
@@ -290,8 +304,11 @@ Python readers compile row filters in `execution/python/read/arrow_predicate`.
 Lance export shares the JSON mask parser to identify BLOB sources.
 Native execution evaluates the rules in Rust.
 
-Framework adapters keep their actual implementation in their original modules,
-including their public class identities, serialization and worker closures.
+The Ray datasink keeps its public class and serialization hooks. Ray tasks
+write blocks and report logical row counts. The coordinator filters empty
+increments once and records the snapshot from the commit callback. Rust
+filters batches of intact native messages. Edited messages and custom hooks
+use their current Python values. Format tables validate every message.
 Local and Ray MERGE use the target table's executor. A mixed UPDATE and
 DELETE joins the target and source once. Ray routes the joined rows by target
 file group so each worker can validate the selected actions before staging
@@ -359,6 +376,9 @@ snapshot_properties=None)`, `abort(messages)`,
 Message conversion happens during preparation; publication uses the selected
 executor's prepared messages. Batch/stream binding details stay in the Native
 adapter, and overwrite details stay in each backend.
+Native messages retain their Rust representation through publication and
+serialization. For edited metadata the adapter supplies individual file and
+index rows to Rust, avoiding a round trip through a version 14 message body.
 
 Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
@@ -400,12 +420,34 @@ persisted explicitly or after the caller resumes a yielded plan. Cancelling a
 yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
+Row and Pandas inputs use the selected writer's routing columns and required
+fields. Native obtains this layout once from the Rust table. Projected rows
+read only selected and routing values. Python passes the same values through
+bucket assignment and dedicated column writers. Shared adapters in
+`execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.
+Rust accepts iterators of batches or named rows directly.
+Incremental row-ID updates share the same captured file groups and overlap
+checks across Arrow and row inputs. Row updates read only the selected values.
+Python upserts reuse named values for both updates and appends.
+Python execution expands and sorts the target IDs
+and separates live BLOB values. Native passes the rows and their ID groups
+to Rust, which encodes selected columns and orders matches within each file.
+Arrow inputs for deletes, routing and file group selection reach Rust with
+their original integer types and chunks. The Rust plan visits chunks in order
+and groups selections across chunk boundaries. Rust returns group anchors or
+worker plans directly, retaining the snapshot and captured grants. Python
+execution prepares its own integer arrays for lookup. Rust update, delete
+and shard writers reuse the sorted groups in a captured plan. Workers check
+authorization and snapshot ownership again before using those groups.
+
 Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a
 complete read/update cycle before preparation and preserve prepared files when
 closed. This matters when deletion vectors hide physical rows. The selected
 executor owns the reader, writer, pending batches and read/update cycle state;
-the public facade only delegates these operations.
+the public facade only delegates these operations. Native passes simple column
+names to Rust. Nested paths, aliases and computed projections retain the
+read builder's output mapping.
 
 Python executors bind an explicit public context and retain its instance hooks;
 Native adapters own Rust handles. The context is not copied or hidden behind a

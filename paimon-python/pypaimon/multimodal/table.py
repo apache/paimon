@@ -41,7 +41,7 @@ from pypaimon.table.data_evolution_merge_into import (
     source_col as _source_col,
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.common.predicate import predicate_fields
 
 
 _ALL_SOURCE_COLUMNS = object()

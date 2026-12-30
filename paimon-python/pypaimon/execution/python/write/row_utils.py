@@ -15,58 +15,33 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Convert Python row values for the file-store writer."""
-
-from typing import Any, Dict, Iterable, List
+"""Prepare individual rows for Python file writers and bucket planning."""
 
 import pyarrow as pa
 
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser
-from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.table.row.generic_row import GenericRow
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 
 
-def normalize_inline_blob_row(
-        row: InternalRow,
-        values_by_name: Dict[str, Any],
-        field_dict: Dict[str, DataField],
-        column_names: List[str],
-        descriptor_fields: Iterable[str],
-        view_fields: Iterable[str]):
-    """Normalize inline BLOB reference fields in a row and value map to bytes."""
-    descriptor_set = set(descriptor_fields)
-    view_set = set(view_fields)
-    inline_columns = [
-        name for name in column_names
-        if name in descriptor_set or name in view_set
-    ]
-    if not inline_columns:
-        return row, values_by_name
-    values_by_name = dict(values_by_name)
-    for name in inline_columns:
-        values_by_name[name] = inline_blob_value(
-            values_by_name[name],
-            name in descriptor_set,
-            name in view_set,
-        )
-    from pypaimon.table.row.generic_row import GenericRow
-    row = GenericRow(
-        [values_by_name[name] for name in column_names],
-        [field_dict[name] for name in column_names],
+def normalize_inline_blob_row(table, row, values, columns, descriptors, views):
+    """Serialize inline references while preserving live BLOBs and the row kind."""
+    inline = [name for name in columns if name in descriptors or name in views]
+    if not inline:
+        return row, values
+    values = dict(values)
+    for name in inline:
+        values[name] = inline_blob_value(values[name], name in descriptors, name in views)
+    return GenericRow(
+        [values[name] for name in columns],
+        [table.field_dict[name] for name in columns],
         row.get_row_kind(),
-    )
-    return row, values_by_name
+    ), values
 
 
-def row_values_to_arrow_table(
-        values_by_name: Dict[str, Any],
-        fields: List[DataField],
-        column_names: List[str]) -> pa.Table:
-    field_by_name = {field.name: field for field in fields}
-    selected_fields = [field_by_name[name] for name in column_names]
-    schema = PyarrowFieldParser.from_paimon_schema(selected_fields)
-    data = {
-        name: [value_for_arrow(values_by_name[name], field_by_name[name])]
-        for name in column_names
-    }
+def row_values_to_arrow_table(table, values, columns):
+    """Build a single-row Arrow table in the selected write order."""
+    fields = [table.field_dict[name] for name in columns]
+    schema = PyarrowFieldParser.from_paimon_schema(fields)
+    data = {field.name: [value_for_arrow(values[field.name], field)] for field in fields}
     return pa.Table.from_pydict(data, schema=schema)
