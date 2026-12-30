@@ -59,6 +59,17 @@ def _rows(path):
     return rows
 
 
+def test_export_lance_reads_payloads_once(conn, tmp_path):
+    table = _table(conn, "payloads", {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": b"two"}, {"id": 3, "image": None},
+    ])
+    path = tmp_path / "payloads.lance"
+    query = table.copy({"blob-as-descriptor": "false"}).scan().where("id >= 2").select("image")
+    with patch("pypaimon.multimodal.lance_export.fetch_blob_bodies", side_effect=AssertionError("second fetch")):
+        query.export_lance(str(path))
+    assert _rows(path) == [{"image": b"two"}, {"image": None}]
+
+
 def test_export_lance_preserves_filter_projection_limit_and_vector(conn, tmp_path):
     table = _table(conn, "vectors", {
         "id": pa.int32(), "split": pa.string(),

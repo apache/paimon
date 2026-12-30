@@ -26,7 +26,7 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.fs as pafs
 
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.common.file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.source import (
     _read_remote_bytes,
     _relative_dataset_path,

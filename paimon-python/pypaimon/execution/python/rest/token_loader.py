@@ -28,9 +28,9 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 from pypaimon.execution.python.rest.client import ExponentialRetry
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.json_util import JSON, json_field, json_ignore_field
 
 
@@ -64,7 +64,6 @@ class DLFToken:
 
     @classmethod
     def from_options(cls, options: Options) -> Optional['DLFToken']:
-        from pypaimon.common.options.config import CatalogOptions
         if (options.get(CatalogOptions.DLF_ACCESS_KEY_ID) is None
                 or options.get(CatalogOptions.DLF_ACCESS_KEY_SECRET) is None):
             return None

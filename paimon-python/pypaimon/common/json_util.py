@@ -76,122 +76,64 @@ class JSON:
 
     @staticmethod
     def to_dict(obj: Any) -> Dict[str, Any]:
-        """Convert to dictionary with custom field names"""
-        # If object has custom to_dict method, use it
-        if hasattr(obj, "to_dict") and callable(getattr(obj, "to_dict")):
+        if callable(getattr(obj, "to_dict", None)):
             return obj.to_dict()
 
-        # Otherwise, use dataclass field-by-field serialization
         result = {}
-        for field_info in fields(obj):
-            if field_info.metadata.get("json_ignore", False):
+        for info in fields(obj):
+            meta = info.metadata
+            if meta.get("json_ignore"):
                 continue
-
-            field_value = getattr(obj, field_info.name)
-
-            # Get custom JSON name from metadata
-            json_name = field_info.metadata.get("json_name", field_info.name)
-
-            # Json include
-            if field_value is None:
-                if field_info.metadata.get("json_include", None) == "non_null":
-                    continue
-
-            # Custom value codec (e.g. Java LocalDateTime / Duration encodings)
-            encoder = field_info.metadata.get("encoder")
-            if encoder is not None and field_value is not None:
-                result[json_name] = encoder(field_value)
+            value = getattr(obj, info.name)
+            if value is None and meta.get("json_include") == "non_null":
                 continue
-
-            # Handle nested objects
-            if hasattr(field_value, "to_dict"):
-                result[json_name] = field_value.to_dict()
-            elif is_dataclass(field_value):
-                result[json_name] = JSON.to_dict(field_value)
-            elif isinstance(field_value, list):
-                result[json_name] = [
-                    item.to_dict() if hasattr(item, "to_dict")
-                    else JSON.to_dict(item) if is_dataclass(item)
-                    else item
-                    for item in field_value
-                ]
+            encoder = meta.get("encoder")
+            if encoder is not None and value is not None:
+                value = encoder(value)
+            elif isinstance(value, list):
+                value = [_encode(item) for item in value]
             else:
-                result[json_name] = field_value
-
+                value = _encode(value)
+            result[meta.get("json_name", info.name)] = value
         return result
 
     @staticmethod
     def from_dict(data: Dict[str, Any], target_class: Type[T]) -> T:
-        """Create instance from dictionary"""
-        # If target class has custom from_dict method, use it
-        if hasattr(target_class, "from_dict") and callable(getattr(target_class, "from_dict")):
+        if callable(getattr(target_class, "from_dict", None)):
             return target_class.from_dict(data)
 
-        # Otherwise, use dataclass field-by-field deserialization
-        # Create field name mapping (json_name -> field_name)
-        field_mapping = {}
-        type_mapping = {}
-        decoder_mapping = {}
-        for field_info in fields(target_class):
-            if field_info.metadata.get("json_ignore", False):
-                continue
-
-            json_name = field_info.metadata.get("json_name", field_info.name)
-            field_mapping[json_name] = field_info.name
-            decoder = field_info.metadata.get("decoder")
-            if decoder is not None:
-                decoder_mapping[json_name] = decoder
-            origin_type = getattr(field_info.type, '__origin__', None)
-            args = getattr(field_info.type, '__args__', None)
-            field_type = field_info.type
-            if origin_type is Union and len(args) == 2:
-                field_type = args[0]
-                origin_type = getattr(field_type, '__origin__', None)
-                args = getattr(field_type, '__args__', None)
-            if is_dataclass(field_type):
-                type_mapping[json_name] = field_type
-            elif origin_type in (list, List) and args and is_dataclass(args[0]):
-                type_mapping[json_name] = field_type
-
-        # Map JSON data to field names
         kwargs = {}
-        for json_name, value in data.items():
-            if json_name in field_mapping:
-                field_name = field_mapping[json_name]
-                if json_name in decoder_mapping:
-                    kwargs[field_name] = (
-                        None if value is None else decoder_mapping[json_name](value)
-                    )
-                elif value is None:
-                    kwargs[field_name] = None
-                elif json_name in type_mapping:
-                    tp = getattr(type_mapping[json_name], '__origin__', None)
-                    if tp in (list, List):
-                        item_type = getattr(type_mapping[json_name], '__args__', None)[0]
-                        if is_dataclass(item_type):
-                            kwargs[field_name] = [
-                                item_type.from_dict(item)
-                                if hasattr(item_type, "to_dict")
-                                else JSON.from_dict(item, item_type)
-                                for item in value]
-                        else:
-                            kwargs[field_name] = value
-                    else:
-                        kwargs[field_name] = JSON.from_dict(value, type_mapping[json_name])
-                else:
-                    kwargs[field_name] = value
-
-        for field_info in fields(target_class):
-            if field_info.metadata.get("json_ignore", False):
+        for info in fields(target_class):
+            meta = info.metadata
+            if meta.get("json_ignore"):
                 continue
-
-            json_name = field_info.metadata.get("json_name", field_info.name)
-            if (
-                json_name not in data
-                and "json_missing_default" in field_info.metadata
-            ):
-                kwargs[field_info.name] = field_info.metadata[
-                    "json_missing_default"
-                ]
-
+            key = meta.get("json_name", info.name)
+            if key not in data:
+                if "json_missing_default" in meta:
+                    kwargs[info.name] = meta["json_missing_default"]
+                continue
+            value = data[key]
+            if value is not None:
+                decoder = meta.get("decoder")
+                value = decoder(value) if decoder is not None else _decode(value, info.type)
+            kwargs[info.name] = value
         return target_class(**kwargs)
+
+
+def _encode(value):
+    if is_dataclass(value) or callable(getattr(value, "to_dict", None)):
+        return JSON.to_dict(value)
+    return value
+
+
+def _decode(value, field_type):
+    # Keep typing inspection compatible with Python 3.6.
+    if getattr(field_type, '__origin__', None) is Union and len(field_type.__args__) == 2:
+        field_type = field_type.__args__[0]
+    if is_dataclass(field_type):
+        return JSON.from_dict(value, field_type)
+    if getattr(field_type, '__origin__', None) in (list, List):
+        args = getattr(field_type, '__args__', ())
+        if args and is_dataclass(args[0]):
+            return [JSON.from_dict(item, args[0]) for item in value]
+    return value

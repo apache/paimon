@@ -96,7 +96,7 @@ def _read_arrow(table, projection=None):
     builder = table.new_read_builder()
     if projection is not None:
         builder = builder.with_projection(projection)
-    return builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    return builder.new_read().to_arrow(builder.new_scan().plan())
 
 
 def _lerobot_stats_functions():
@@ -557,7 +557,7 @@ class PaimonLeRobotWriter:
         use_episode_length = _stats_convention() == "0.7"
         stats = None
         with builder.new_read()._to_managed_arrow_batch_reader(
-                builder.new_scan().plan().splits(), parallelism=1) as reader:
+                builder.new_scan().plan(), parallelism=1) as reader:
             for batch in reader:
                 for offset in range(0, len(batch), 64):
                     for row in batch.slice(offset, 64).to_pylist():

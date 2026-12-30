@@ -49,7 +49,7 @@ def instrumentation(monkeypatch):
 @pytest.mark.parametrize('execution', ['python', 'native'])
 def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monkeypatch, instrumentation, execution):
     from pypaimon import CatalogFactory
-    from pypaimon.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 
     monkeypatch.setenv('PYPAIMON_TEST_EXECUTION', execution)
     fixture = instrumentation.catalog_execution_default.__wrapped__()

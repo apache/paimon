@@ -264,7 +264,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('FIRST_ROW', str(ctx.exception))
 
     def test_aggregation_last_value_respects_sequence_field(self):
@@ -297,7 +297,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('nope', str(ctx.exception))
 
     def test_duplicate_sequence_field_rejected(self):
@@ -308,7 +308,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('ts', str(ctx.exception))
 
     def test_empty_segment_sequence_field_rejected(self):
@@ -322,7 +322,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         # The empty field name is the one that can't be found in the schema.
         self.assertIn('can not be found', str(ctx.exception))
 
@@ -335,7 +335,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('cross partition', str(ctx.exception).lower())
 
     def test_aggregate_function_on_sequence_field_rejected(self):
@@ -350,7 +350,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('fields.ts.aggregate-function', str(ctx.exception))
 
     @pytest.mark.usefixtures("python_catalog")
@@ -395,6 +395,27 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             self._read(table),
             [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}],
         )
+
+    @pytest.mark.execution_defaults
+    def test_array_sequence_field_across_files(self):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if not native_runtime_available():
+            self.skipTest("Requires the native comparator")
+        schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('seq', pa.list_(pa.int64()))])
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': 'true'})
+        catalog.create_table('default.array_seq', Schema.from_pyarrow_schema(
+            schema, primary_keys=['id'], options={'bucket': '1', 'sequence.field': 'seq'}), False)
+        table = catalog.get_table('default.array_seq')
+        for seq in ([1, 10], [1, 5]):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({'id': [1], 'seq': [seq]}, schema=schema))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        self.assertEqual(self._read(table), [{'id': 1, 'seq': [1, 10]}])
 
     @pytest.mark.usefixtures("python_catalog")
     def test_complex_type_sequence_field_rejected(self):

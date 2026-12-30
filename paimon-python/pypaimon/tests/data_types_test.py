@@ -26,7 +26,7 @@ from pypaimon.schema.data_types import (DataField, AtomicType, ArrayType, Multis
 
 class DataTypesTest(unittest.TestCase):
     def test_decimal_arrow_precision(self):
-        from pypaimon.common.transform_schema import _paimon_type_to_arrow
+        from pypaimon.execution.python.common.transform_schema import _paimon_type_to_arrow
 
         for arrow_type in (pa.decimal128(38, 2), pa.decimal256(39, 0), pa.decimal256(76, 38)):
             data_type = PyarrowFieldParser.to_paimon_type(arrow_type, True)
@@ -491,7 +491,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         if not hasattr(time, "tzset"):
             self.skipTest("time.tzset is unavailable on this platform")

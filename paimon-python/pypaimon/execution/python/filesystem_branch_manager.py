@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, List, Optional
 from pypaimon.branch.branch_manager import BranchManager, BRANCH_PREFIX
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 
 if TYPE_CHECKING:
     from pypaimon.execution.python.tag_manager import PythonTagManager

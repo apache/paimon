@@ -21,7 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
@@ -76,7 +76,7 @@ def _read(catalog):
     if is_rust_table(table):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
-        assert scan._execution.plan_files(False, False) is not None
+        assert scan.file_scanner.plan_files() is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -141,7 +141,7 @@ def test_latest_delta_blob_only_positions(tmp_path):
     scan.file_scanner.limit = 2
     assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
         'id': [None, None], 'image': [b'x', b'y']}
-    assert scan.file_scanner.is_streaming and not scan.file_scanner.skip_level0
+    assert scan.file_scanner.skip_level0 is None
 
 
 def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):

@@ -121,7 +121,7 @@ def test_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overr
     table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
-        result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split], _SCHEMA)
+        result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split])
         assert list(result) == []
         native.assert_called_once()
 
@@ -171,10 +171,10 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
         read = NativeTableRead(table.new_read_builder().new_read())
         if kind == 'ordinary':
             with pytest.raises(OSError, match='native read failed'):
-                read.read_batches([split], _SCHEMA)
+                read.read_batches([split])
         else:
             with pytest.raises(ForkSafetyError):
-                read.read_batches([split], _SCHEMA)
+                read.read_batches([split])
     native.assert_called_once()
 
 

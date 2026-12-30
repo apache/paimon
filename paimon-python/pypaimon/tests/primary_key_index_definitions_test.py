@@ -20,12 +20,12 @@ from types import SimpleNamespace
 
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScan
@@ -242,7 +242,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 schema = TableSchema(fields=[field], options={key: 'content'})
                 table = _search_table(schema)
                 builder = FullTextSearchBuilderImpl(table).with_query('content', 'paimon').with_limit(2)
-                self.assertIsNone(builder._primary_key_full_text_definition())
+                from pypaimon.execution.python.read.search.factories import _primary_key_full_text_definition
+                self.assertIsNone(_primary_key_full_text_definition(builder))
 
     def test_primary_key_full_text_reader_cannot_bypass_fast_mode(self):
         field = DataField(1, "content", AtomicType("STRING"))
@@ -345,7 +346,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
     def test_pk_vector_refine_factor_overflow_is_rejected_before_search(self):
         table = SimpleNamespace(options=SimpleNamespace(
             options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-            vector_index_search_mode=lambda: GlobalIndexSearchMode.FAST))
+            family_index_search_mode=lambda option: GlobalIndexSearchMode.FAST))
         reader = PrimaryKeyVectorRead(
             table, 2147483647, DataField(1, "embedding", AtomicType("VECTOR(1)")),
             [0.0], options={"ivf.refine_factor": "2"})
@@ -369,7 +370,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 (GlobalIndexSearchMode.DETAIL, 1)):
             table = SimpleNamespace(options=SimpleNamespace(
                 options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-                vector_index_search_mode=lambda mode=mode: mode))
+                family_index_search_mode=lambda option, mode=mode: mode))
             reader = PrimaryKeyVectorRead(table, 1, field, [0.0])
             with self.subTest(mode=mode), mock.patch.object(
                     reader, "_raw_candidates", return_value=[]) as raw_candidates:

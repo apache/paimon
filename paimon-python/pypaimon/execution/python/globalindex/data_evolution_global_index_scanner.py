@@ -21,10 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -158,7 +161,7 @@ class DataEvolutionGlobalIndexScanner:
                 index_path=table.path_factory().global_index_path_factory().index_path(),
                 index_files=scalar_files,
                 composite_files=composite_files,
-                thread_num=core_options.global_index_thread_num(),
+                thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
                 options=core_options,
                 table=table,
                 snapshot=_resolve_snapshot(table, snapshot),
@@ -175,7 +178,7 @@ class DataEvolutionGlobalIndexScanner:
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             if not (is_supported_scalar_index(entry.index_file)
                     or allow_composite and _is_composite_btree(entry.index_file)):
@@ -200,7 +203,7 @@ class DataEvolutionGlobalIndexScanner:
             index_files=scanned_index_files,
             composite_files=[file for file in scanned_index_files
                              if allow_composite and _is_composite_btree(file)],
-            thread_num=core_options.global_index_thread_num(),
+            thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
             options=core_options,
             table=table,
             snapshot=snapshot,
@@ -389,7 +392,7 @@ class DataEvolutionGlobalIndexScanner:
             return []
         serializer = CompositeKeySerializer(fields)
         selected = []
-        budget = self._options.btree_index_fallback_scan_max_size()
+        budget = self._options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes()
         for row_range, metas in files.items():
             shard = []
             for meta in metas:
@@ -507,7 +510,7 @@ class _IndexMetaFileGroup:
 def _resolve_snapshot(table, snapshot):
     if snapshot is not None:
         return snapshot
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
     return TimeTravelUtil.resolve_snapshot(table)
 
 
@@ -599,7 +602,7 @@ def _create_inner_readers(
         total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
     core_options = options or CoreOptions(Options.from_none())
-    core_options = CoreOptions(core_options.global_index_options(index_type, field.name))
+    core_options = CoreOptions(IndexOptions(core_options.options).global_index_options(index_type, field.name))
     if index_type == 'btree':
         from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer
@@ -610,7 +613,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.btree_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
             total_row_count=total_row_count,
         )]
 
@@ -624,7 +627,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
         )]
 
     raise ValueError(

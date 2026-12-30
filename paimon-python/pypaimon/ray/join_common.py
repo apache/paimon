@@ -18,7 +18,7 @@
 """Shared driver/worker helpers for the co-located Ray joins (bucket_join, range_join)."""
 
 import threading
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Sequence, Union
 
 OnSpec = Union[str, Sequence[str]]
 
@@ -71,19 +71,7 @@ def read_splits(table_id, catalog_options, projection, splits, schema_id,
     return rb.new_read().to_arrow(splits)
 
 
-def pin_latest_snapshot(table) -> Optional[int]:
-    """Pin the table instance to its latest snapshot; returns the snapshot id or None
-    when the table is empty. Pinning keeps every manifest read of a plan consistent."""
-    from pypaimon.common.options.core_options import CoreOptions
+def pin_latest_snapshot(table):
+    """Select a full read at the branch head without mutating the cached table."""
     snapshot = table.latest_snapshot()
-    if snapshot is None:
-        return None
-    # Planning loads a fresh catalog table. Only persisted scan modes can conflict.
-    opts = table.options.options
-    for key in (CoreOptions.SCAN_MODE, CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS,
-                CoreOptions.SCAN_CREATION_TIME_MILLIS):
-        opts.data.pop(key.key(), None)
-    for key in CoreOptions.INCREMENTAL_SCAN_KEYS:
-        opts.data.pop(key, None)
-    opts.set(CoreOptions.SCAN_SNAPSHOT_ID, snapshot.id)
-    return snapshot.id
+    return None if snapshot is None else table._copy_with_snapshot(snapshot)

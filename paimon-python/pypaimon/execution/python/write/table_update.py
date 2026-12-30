@@ -30,6 +30,7 @@ from pypaimon.common.options.core_options import (
 )
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -40,11 +41,12 @@ from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
-from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
@@ -381,7 +383,7 @@ class PythonTableUpdate:
         return [
             entry for entry in IndexManifestFile(context.table).read(
                 snapshot.index_manifest)
-            if partition_filter.test(entry.partition)
+            if evaluate(partition_filter, entry.partition)
         ]
 
     def _partition_only_delete_filter(
@@ -619,8 +621,7 @@ class ShardTableUpdator:
                     raise
 
         iterator = _ShardBatchIterator(batches(), source)
-        reader = pa.ipc.RecordBatchReader.from_batches(output_schema, iterator)
-        self._reader = _ClosableArrowBatchReader(reader, iterator)
+        self._reader = _ClosableArrowBatchReader.from_batches(output_schema, iterator)
         return self._reader
 
     def prepare_commit(self) -> List[CommitMessage]:

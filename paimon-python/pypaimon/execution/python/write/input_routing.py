@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner, compute_assigner
 from pypaimon.index.dynamic_bucket import resolve_bucket_snapshot, to_signed_int32
@@ -373,8 +374,8 @@ class PythonDynamicBucketAssigner:
         self.restore_snapshot_id = snapshot.id if snapshot is not None else 0
         self._assigner = DynamicBucketAssigner(
             table, num_channels=num_channels, num_assigners=num_assigners, assign_id=assign_id,
-            target_bucket_row_number=table.options.dynamic_bucket_target_row_num(),
-            max_buckets_num=table.options.dynamic_bucket_max_buckets(),
+            target_bucket_row_number=table.options.get(py_options.DYNAMIC_BUCKET_TARGET_ROW_NUM),
+            max_buckets_num=table.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS),
             ignore_existing=ignore_existing, snapshot=snapshot)
 
     def assign(self, data, key_hashes=None) -> pa.Int32Array:

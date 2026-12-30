@@ -17,6 +17,8 @@
 
 """Build public explain results from one selected backend's plan and counters."""
 
+from collections import Counter
+from types import SimpleNamespace
 from typing import List, Optional
 
 from pypaimon.read.explain import ExplainResult, ExplainSplitInfo, PruningStat
@@ -65,7 +67,8 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
 def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStats],
                           predicate, projection, limit, verbose: bool) -> ExplainResult:
     """Translate one (Plan, ScanStats) pair into an ExplainResult."""
-    splits: List[Split] = plan.splits()
+    captured = plan._captured_plan()
+    summary = captured.summary() if captured is not None else _summarize_splits(plan.splits())
 
     bucket_mode_str = _safe_bucket_mode(table)
 
@@ -77,6 +80,70 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
         bucket_pruning = _bucket_pruning(stats, scan)
         file_skipping = _file_skipping(stats, scan)
 
+    return ExplainResult(
+        table_identifier=str(table.identifier.get_full_name()),
+        is_primary_key_table=bool(table.is_primary_key_table),
+        bucket_mode=bucket_mode_str,
+        deletion_vectors_enabled=bool(table.options.deletion_vectors_enabled()),
+        data_evolution_enabled=bool(table.options.data_evolution_enabled()),
+        snapshot_id=plan.snapshot_id,
+        schema_id=table.schema().id if plan.snapshot_id is not None else None,
+        predicate=render_predicate(predicate) if predicate is not None else None,
+        projection=list(projection) if projection else None,
+        limit=limit,
+        partition_pruning=partition_pruning,
+        bucket_pruning=bucket_pruning,
+        file_skipping=file_skipping,
+        file_count=summary.file_count,
+        total_file_size=summary.total_file_size,
+        estimated_row_count=summary.estimated_row_count,
+        estimated_merged_row_count=summary.estimated_merged_row_count,
+        deletion_file_count=summary.deletion_file_count,
+        level_histogram=summary.level_histogram,
+        split_count=summary.split_count,
+        splits_raw_convertible=summary.splits_raw_convertible,
+        splits_with_deletion_vectors=summary.splits_with_deletion_vectors,
+        splits_all_above_l0=summary.splits_all_above_l0,
+        files_per_split_min=summary.files_per_split_min,
+        files_per_split_max=summary.files_per_split_max,
+        files_per_split_avg=summary.files_per_split_avg,
+        split_size_min=summary.split_size_min,
+        split_size_max=summary.split_size_max,
+        split_size_avg=summary.split_size_avg,
+        split_size_p50=summary.split_size_p50,
+        split_size_p95=summary.split_size_p95,
+        has_auth=summary.has_auth,
+        native_planned=native_planned,
+        planning_counters=stats.planning_counters if stats is not None else None,
+        splits=[_split_info(split, table) for split in plan._explain_splits()] if verbose else None,
+    )
+
+
+def _split_info(split, table):
+    # Keep the plan's counts before exposing mutable file lists.
+    row_count = split.row_count
+    merged = split.merged_row_count()
+    files = getattr(split, 'files', []) or []
+    deletions = getattr(split, 'data_deletion_files', None) or []
+    deletion_count = sum(d is not None for d in deletions)
+    return ExplainSplitInfo(
+        partition=_format_partition(split, table),
+        bucket=int(getattr(split, 'bucket', -1)),
+        file_count=len(files),
+        row_count=row_count,
+        merged_row_count=merged,
+        file_size=int(getattr(split, 'file_size', 0) or 0),
+        raw_convertible=bool(getattr(split, 'raw_convertible', False)),
+        has_deletion_vectors=deletion_count > 0,
+        level_histogram=dict(Counter(getattr(f, 'level', 0) or 0 for f in files)),
+        deletion_file_count=deletion_count,
+        file_paths=list(getattr(split, 'file_paths', []) or []),
+        data_files=list(files),
+    )
+
+
+def _summarize_splits(splits: List[Split]):
+    """Summarize public split lists, including plans edited by callers."""
     files_per_split = [len(getattr(s, 'files', []) or []) for s in splits]
     sizes = [int(getattr(s, 'file_size', 0) or 0) for s in splits]
 
@@ -94,17 +161,14 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
     splits_raw_convertible = 0
     splits_with_dv = 0
     splits_all_above_l0 = 0
-    split_infos: List[ExplainSplitInfo] = []
 
     plan_has_auth = any(isinstance(s, QueryAuthSplit) for s in splits)
 
     for split in splits:
         files = getattr(split, 'files', []) or []
-        per_split_levels: dict = {}
         for f in files:
             lv = getattr(f, 'level', 0) or 0
             level_hist[lv] = level_hist.get(lv, 0) + 1
-            per_split_levels[lv] = per_split_levels.get(lv, 0) + 1
         dvs = getattr(split, 'data_deletion_files', None) or []
         dv_count_here = sum(1 for d in dvs if d is not None)
         deletion_file_total += dv_count_here
@@ -117,41 +181,12 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
         if files and all((getattr(f, 'level', 0) or 0) > 0 for f in files):
             splits_all_above_l0 += 1
 
-        if verbose:
-            split_infos.append(ExplainSplitInfo(
-                partition=_format_partition(split, table),
-                bucket=int(getattr(split, 'bucket', -1)),
-                file_count=len(files),
-                row_count=int(getattr(split, 'row_count', 0) or 0),
-                merged_row_count=split.merged_row_count(),
-                file_size=int(getattr(split, 'file_size', 0) or 0),
-                raw_convertible=raw,
-                has_deletion_vectors=has_dv,
-                level_histogram=per_split_levels,
-                deletion_file_count=dv_count_here,
-                file_paths=list(getattr(split, 'file_paths', []) or []),
-                data_files=list(files),
-            ))
-
     fps_min, fps_max, fps_avg = _min_max_avg(files_per_split)
     sz_min, sz_max, sz_avg = _min_max_avg(sizes)
     sz_p50 = _percentile(sizes, 50)
     sz_p95 = _percentile(sizes, 95)
 
-    return ExplainResult(
-        table_identifier=str(table.identifier.get_full_name()),
-        is_primary_key_table=bool(table.is_primary_key_table),
-        bucket_mode=bucket_mode_str,
-        deletion_vectors_enabled=bool(table.options.deletion_vectors_enabled()),
-        data_evolution_enabled=bool(table.options.data_evolution_enabled()),
-        snapshot_id=plan.snapshot_id,
-        schema_id=table.schema().id if plan.snapshot_id is not None else None,
-        predicate=render_predicate(predicate) if predicate is not None else None,
-        projection=list(projection) if projection else None,
-        limit=limit,
-        partition_pruning=partition_pruning,
-        bucket_pruning=bucket_pruning,
-        file_skipping=file_skipping,
+    return SimpleNamespace(
         file_count=file_count,
         total_file_size=total_size,
         estimated_row_count=rows_total,
@@ -171,9 +206,6 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
         split_size_p50=sz_p50,
         split_size_p95=sz_p95,
         has_auth=plan_has_auth,
-        native_planned=native_planned,
-        planning_counters=stats.planning_counters if stats is not None else None,
-        splits=split_infos if verbose else None,
     )
 
 

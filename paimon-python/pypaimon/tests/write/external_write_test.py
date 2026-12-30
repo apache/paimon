@@ -24,8 +24,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
@@ -66,7 +67,8 @@ def _write(table, data, streaming=False, identifier=1):
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         for message in messages:
             for file in message.new_files + message.changelog_files:
-                assert bool(file.external_path) == (table.options.data_file_external_paths_strategy() != 'none')
+                strategy = table.options.get(py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY)
+                assert bool(file.external_path) == (strategy != 'none')
                 assert table.file_io.exists(file.file_path), file.file_path
                 if file.external_path:
                     assert '/external-' in file.external_path
@@ -177,7 +179,7 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy):
 def test_external_blob_writer_and_readers(tmp_path, strategy):
     from pypaimon.schema.data_types import AtomicType, DataField
     table = _table(tmp_path, 'evolution', strategy, partitioned=False)
-    catalog = table.catalog_environment.catalog_loader.load()
+    catalog = table.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')),
               DataField(1, 'first', AtomicType('BLOB')), DataField(2, 'second', AtomicType('BLOB'))]

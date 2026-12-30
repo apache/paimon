@@ -130,7 +130,7 @@ class TableSchema:
             return list(self.fields) + [SpecialFields.SPARSE_UPDATE]
         if (
             not core_options.data_evolution_enabled(False)
-            or not core_options.data_evolution_write_cols_optimization_enabled(False)
+            or not core_options.get(CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
         ):
             return list(self.fields)
         inline_blob_fields = (

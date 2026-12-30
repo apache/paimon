@@ -39,38 +39,25 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Native index planning imported Python execution: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonExecution())
-from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
-from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
-# These are transport contracts, so retaining their original class identity
-# matters independently of where the two executors keep their internal state.
-source = PrimaryKeyIndexSourceFile('data.parquet', 3)
-metadata = (
-    PrimaryKeyIndexSourceMeta(1, [source]),
-    DataEvolutionIndexSourceMeta(7),
-    IndexFileMeta('btree', 'index', 17, 3,
-                  {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
-                  global_index_meta=GlobalIndexMeta(0, 2, 0)),
-)
+metadata = IndexFileMeta('btree', 'index', 17, 3,
+                         {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
+                         global_index_meta=GlobalIndexMeta(0, 2, 0))
 transported = pickle.loads(pickle.dumps(metadata))
-assert all(type(actual) is type(expected) for actual, expected in zip(transported, metadata))
-assert transported[0].source_files == (source,)
-assert transported[1].scan_snapshot_id == 7
-assert transported[2].dv_ranges == metadata[2].dv_ranges
-assert type(transported[2].global_index_meta) is GlobalIndexMeta
+assert type(transported) is IndexFileMeta
+assert transported.dv_ranges == metadata.dv_ranges
+assert type(transported.global_index_meta) is GlobalIndexMeta
 
 schema = TableSchema(fields=[
     DataField(0, 'id', AtomicType('INT')),
@@ -82,15 +69,9 @@ schema = TableSchema(fields=[
     'fields.embedding.pk-vector.index.type': 'ivf-flat',
     'pk-full-text.index.columns': 'body',
 })
-definitions = PrimaryKeyIndexDefinitions.create(schema).definitions
-assert [(value.column, value.field_id, value.family) for value in definitions] == [
-    ('id', 0, PrimaryKeyIndexFamily.BTREE),
-    ('embedding', 1, PrimaryKeyIndexFamily.VECTOR),
-    ('body', 2, PrimaryKeyIndexFamily.FULL_TEXT),
-]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory, schema)
+    table = RustTable(RustFileIO(object(), Options({})), Identifier('default', 'indexed'), directory, schema)
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
     core_scan = Mock()
@@ -114,6 +95,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     result = SimpleNamespace(snapshot_id=lambda: None, positions=lambda: [], data_splits=lambda: [])
     reader = SimpleNamespace(read_plan=Mock(return_value=result))
     search_builder = Mock()
+    search_builder.is_primary_key_search.return_value = True
     search_builder.with_limit.return_value = search_builder
     search_builder.new_vector_search_scan.return_value.scan.return_value = search_plan
     search_builder.new_full_text_scan.return_value.scan.return_value = search_plan
@@ -144,6 +126,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert answer.snapshot_id == 0 and answer.splits == ()
         assert convert.call_args[0][0] is plan
         reader.read_plan.assert_called_with(wire_plan)
+    assert search_builder.is_primary_key_search.call_count == 4
     search_builder.with_vector_column.assert_called_with('embedding')
     search_builder.with_query.assert_called_with('body', 'needle')
     failure = OSError('Core query failed')
@@ -162,3 +145,17 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_index_sources_retain_their_pickle_identity():
+    import pickle
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+
+    source = PrimaryKeyIndexSourceFile('data.parquet', 3)
+    metadata = (PrimaryKeyIndexSourceMeta(1, [source]), DataEvolutionIndexSourceMeta(7))
+    transported = pickle.loads(pickle.dumps(metadata))
+    assert all(type(actual) is type(expected) for actual, expected in zip(transported, metadata))
+    assert transported[0].source_files == (source,)
+    assert transported[1].scan_snapshot_id == 7

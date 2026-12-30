@@ -22,7 +22,7 @@ import pyarrow
 from pypaimon.execution.python.read.system.files import _render_partition
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.system.row_ranges_table import TABLE_TYPE
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def build_rows(table, predicate) -> pyarrow.Table:

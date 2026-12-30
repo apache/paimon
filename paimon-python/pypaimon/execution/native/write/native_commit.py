@@ -19,8 +19,8 @@
 
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.native_support import unsupported_native
-from pypaimon.execution.native.table import _catalog_metastore
+from pypaimon.execution.native.runtime import unsupported_native
+from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
@@ -44,52 +44,13 @@ def validate_file_store_messages(table, messages):
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Use the same table and snapshot publisher as the native writer."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if batch or overwrite_partition is not None:
         builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
         if overwrite_partition is not None:
             builder = builder.with_overwrite(overwrite_partition)
         return builder.new_commit()
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
-
-
-def _rest_source_uuid(table):
-    """Identity of the catalog table used to reconstruct a copied FUSE view."""
-    if table.catalog_environment.uuid is not None:
-        return table.catalog_environment.uuid
-    from pypaimon.execution.native.table import _validate_native_fuse_binding
-    try:
-        original = _validate_native_fuse_binding(table)
-        if table._native is None or original != table._file_io_identifier or original == table.identifier:
-            return None
-        return table._native.uuid()
-    except (ValueError, RuntimeError):
-        return None
-
-
-def create_native_write_table(table):
-    """Bind the writer and publisher to the same resolved table."""
-    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon_rust import TableType
-
-    environment = table.catalog_environment
-    loader = environment.catalog_loader
-    if not (loader and environment.supports_version_management
-            and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        return _native_table(table, for_write=True)
-
-    # A REST commit must publish with the UUID captured when the table was loaded.
-    if _catalog_metastore(loader) != 'rest' or not native_file_io_supported(table.file_io, rest=True):
-        unsupported_native("this REST catalog or FileIO")
-    source_uuid = _rest_source_uuid(table)
-    if source_uuid is None:
-        unsupported_native("the current REST table identity")
-    native = _native_table(table, for_write=True)
-    if (native.location() != table.table_path or native.uuid() != source_uuid
-            or native.branch() != table.current_branch()):
-        unsupported_native("the current REST table identity")
-    return native
 
 
 def to_native_commit_messages(table, messages):
@@ -208,6 +169,16 @@ class _PreparedMessage(CommitMessage):
         if self._native is None:
             return super().is_empty()
         return self._native.is_empty()
+
+    def _added_index_count(self):
+        if self._native is None:
+            return super()._added_index_count()
+        return len(self._native.new_files_increment().new_index_files())
+
+    def _deleted_index_count(self):
+        if self._native is None:
+            return super()._deleted_index_count()
+        return len(self._native.new_files_increment().deleted_index_files())
 
     def written_files(self):
         if self._native is None:

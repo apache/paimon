@@ -49,7 +49,6 @@ from pypaimon.multimodal.lerobot.metadata import (
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.multimodal.lerobot.schema import _video_feature_names, _widen_frame_feature
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
 
 
 _QUANTILES = ("q01", "q10", "q50", "q90", "q99")
@@ -148,7 +147,6 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
     with ExitStack() as stack:
         episode_groups = _prepare_episodes(source["episodes"], selected, batch_size, stack)
         reader = _PaimonTableFrameReader(source["frames"], columns=frame_schema.names,
-                                         row_group_cache=_ParquetRowGroupCacheRequest(64 * 1024 * 1024),
                                          require_index=True)
         stack.callback(reader.close)
         for ordinal, selected_source in enumerate(selected):

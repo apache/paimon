@@ -34,9 +34,9 @@ from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.catalog.rust_catalog import RustCatalog
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
 
 
 class FileSystemCatalogTest(unittest.TestCase):
@@ -156,7 +156,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(["target"], other.list_tables("db"))
 
     def test_s3_filesystem_catalog_with_paimon_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
                 "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
@@ -179,7 +179,7 @@ class FileSystemCatalogTest(unittest.TestCase):
             self.assertFalse(kwargs["force_virtual_addressing"])
 
     def test_s3_filesystem_catalog_with_legacy_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
                 "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
@@ -672,7 +672,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         catalog.create_database("test_db", False)
 
         # FileSystemCatalog has file_io attribute
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
         self.assertIsInstance(catalog, FileSystemCatalog)
         filesystem_catalog = catalog  # type: FileSystemCatalog
 
@@ -791,7 +791,7 @@ class FileSystemCatalogTest(unittest.TestCase):
 
     def test_list_partitions_preserves_colliding_specs(self):
         from pypaimon.execution.python.rest.rest_exception import NotImplementedException
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         from pypaimon.common.options.core_options import CoreOptions
 
         catalog = CatalogFactory.create({"warehouse": self.warehouse})

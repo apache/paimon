@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
 from pypaimon.table.row.generic_row import GenericRow

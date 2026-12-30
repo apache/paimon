@@ -129,7 +129,7 @@ def open_video(file_io, descriptor, cache):
     if cache is not None and cache._max_cached_video_files and descriptor.uri.endswith(".video"):
         import pyarrow.fs as pafs
         from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         if type(file_io) is RESTTokenFileIO:
             file_io = file_io.file_io()
@@ -151,7 +151,7 @@ def open_video(file_io, descriptor, cache):
 
 def configure_clip_reads(view, file_io, descriptor):
     from pypaimon.common.file_io import FileIO, pread, supports_pread
-    from pypaimon.filesystem.caching_file_io import CachingInputStream
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingInputStream
     from pypaimon.multimodal._video_clip_mp4 import VideoClipError
 
     if isinstance(file_io, FileIO):

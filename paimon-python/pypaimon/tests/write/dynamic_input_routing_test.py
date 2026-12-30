@@ -147,7 +147,7 @@ def test_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, sdk):
     expected = pa.record_batch([pa.array([0, 1], type=pa.int32()), pa.array([42, -3], type=pa.int32())],
                                names=['assigner', 'key_hash'])
     sdk.DynamicBucketAssignerRouter.return_value.route.return_value = expected
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+    with patch('pypaimon.execution.native.write.input_routing._native_table',
                return_value=native_table), \
             patch('pypaimon.execution.python.write.input_routing.DynamicBucketInputRouter.__init__',
                   side_effect=AssertionError('Python hashing')):
@@ -213,7 +213,7 @@ def test_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
     core.assign.return_value = pa.array([1, 0], type=pa.int32())
     batch = pa.record_batch([[2, 1], ['west', 'west']], names=['id', 'p'])
     hashes = pa.chunked_array([pa.array([42], type=pa.int32()), pa.array([-3], type=pa.int32())])
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+    with patch('pypaimon.execution.native.write.input_routing._native_table',
                return_value=native_table), \
             patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('Python write builder')), \
             patch('pypaimon.execution.python.write.dynamic_bucket.DynamicBucketAssigner.__init__',
@@ -245,7 +245,7 @@ def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
             sdk.DynamicBucketAssigner.side_effect = failure
     else:
         getattr(core, operation).side_effect = failure
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+    with patch('pypaimon.execution.native.write.input_routing._native_table',
                return_value=native_table), \
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssignerRouter.__init__',
                   side_effect=AssertionError('Python replay')), \
@@ -259,16 +259,13 @@ def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
 
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
-def test_missing_native_environment_requires_explicit_python(tmp_path, operation):
+def test_routing_uses_the_selected_backend(tmp_path, operation):
     table = _table(tmp_path)
 
     def create(table):
         return (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
                 create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
 
-    with patch.object(table.catalog_environment, 'table_query_auth', create=True):
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            create(table)
-        execution = create(python_table(table))
     expected_type = PythonDynamicBucketAssignerRouter if operation == 'route' else PythonDynamicBucketAssigner
-    assert isinstance(execution, expected_type)
+    assert not isinstance(create(table), expected_type)
+    assert isinstance(create(python_table(table)), expected_type)

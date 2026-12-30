@@ -16,7 +16,7 @@
 
 from dataclasses import dataclass
 
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 
 
 @dataclass(frozen=True)

@@ -21,14 +21,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata
 from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.schema.default_value import convert_default_value
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.schema.default_value import convert_default_value
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
@@ -363,7 +364,7 @@ class KeyValueDataWriter(DataWriter):
         sort_orders = ['ascending'] * len(sort_columns)
         sequence_fields = self.options.sequence_field()
         if sequence_fields:
-            sequence_order = ('ascending' if self.options.sequence_field_sort_order_is_ascending()
+            sequence_order = ('ascending' if py_options.sequence_field_sort_order_is_ascending(self.options)
                               else 'descending')
             for field in sequence_fields:
                 column = data.column(field)

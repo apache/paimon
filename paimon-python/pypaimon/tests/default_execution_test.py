@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_write import NativeTableWrite

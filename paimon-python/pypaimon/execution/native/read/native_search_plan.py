@@ -265,19 +265,28 @@ def to_native_scored_result(result, *, default_score=None):
     return GlobalIndexResult.from_scored_row_ids(scores)
 
 
-def to_native_index_result(result):
+def to_native_index_result(table, result):
     """Adapt the public scan selection once, retaining physical PK splits."""
     from pypaimon_rust import GlobalIndexResult
 
     if isinstance(result, GlobalIndexResult):
         return result
+    # With query authorization Core validates the result kind but ignores the
+    # raw selection. Do not evaluate lazy splits or scores just to discard them.
     if isinstance(result, GlobalIndexSplitResult):
+        if table.options.query_auth_enabled:
+            return GlobalIndexResult.from_splits(None, [])
         if isinstance(result, _NativePrimaryKeyScoredResult) and result._native_result is not None:
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
         splits = [plan_split(split) for split in result.splits]
         return GlobalIndexResult.from_splits(result.snapshot_id, splits)
+    from pypaimon.globalindex.global_index_result import GlobalIndexResult as RowRangeResult
+    if not isinstance(result, RowRangeResult):
+        raise TypeError("Expected a global-index result")
+    if table.options.query_auth_enabled:
+        return GlobalIndexResult.from_row_ranges([])
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
     return GlobalIndexResult.from_row_ranges([
@@ -442,7 +451,7 @@ def native_vector_scan(builder, batch=False):
     native = _native_vector_builder(builder, batch)
     return NativeSearchScan(
         builder._table, native.new_vector_search_scan(), False,
-        builder._is_primary_key_vector_search(), _capture_builder(builder), batch)
+        native.is_primary_key_search(), _capture_builder(builder), batch)
 
 
 def native_vector_read(builder, batch=False):
@@ -453,7 +462,7 @@ def native_vector_read(builder, batch=False):
     reader = native.new_batch_vector_search_read() if batch else native.new_vector_search_read()
     reader_type = _BatchSearchRead if batch else _SingleSearchRead
     return reader_type(
-        builder._table, reader, builder._is_primary_key_vector_search(), False,
+        builder._table, reader, native.is_primary_key_search(), False,
         builder, batch)
 
 
@@ -462,7 +471,7 @@ def native_full_text_scan(builder):
     native = _native_full_text_builder(builder)
     return NativeSearchScan(
         builder._table, native.new_full_text_scan(), True,
-        builder._primary_key_full_text_definition() is not None, _capture_builder(builder))
+        native.is_primary_key_search(), _capture_builder(builder))
 
 
 def native_full_text_read(builder):
@@ -470,7 +479,7 @@ def native_full_text_read(builder):
     native = _native_full_text_builder(builder)
     return _SingleSearchRead(
         builder._table, native.new_full_text_read(),
-        builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))
+        native.is_primary_key_search(), True, _capture_builder(builder))
 
 
 def new_vector_scan(request):
@@ -509,7 +518,7 @@ def new_full_text_read(request):
 
 
 def execute_hybrid(builder, executor):
-    from pypaimon.common.native_support import unsupported_native
+    from pypaimon.execution.native.runtime import unsupported_native
     from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_search
     if not _standard_hybrid_builder(builder):
         unsupported_native('custom hybrid search hooks')

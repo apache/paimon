@@ -38,7 +38,7 @@ TABLE_TYPE = RowType(False, [
     DataField(11, "changelog_record_count", AtomicType("BIGINT", nullable=True)),
     DataField(12, "watermark", AtomicType("BIGINT", nullable=True)),
     DataField(13, "next_row_id", AtomicType("BIGINT", nullable=True)),
-    # Keep the field ID aligned with Java; ID 14 is reserved for operation.
+    DataField(14, "operation", AtomicType("STRING", nullable=True)),
     DataField(15, "writer_version", AtomicType("STRING", nullable=True)),
 ])
 
