@@ -125,8 +125,9 @@ table = catalog.get_table('db.table')
 
 <TabItem value="jdbc-catalog" label="JDBC">
 
-Set `native.enabled` to `false` to use a JDBC catalog with Python DB-API drivers.
-Native execution rejects `metastore=jdbc`.
+Native execution supports JDBC catalogs backed by SQLite, MySQL and PostgreSQL.
+The Rust catalog opens the database connection. Set `native.enabled` to `false`
+to keep using the Python DB-API implementation.
 
 ```python
 from pypaimon import CatalogFactory
@@ -134,7 +135,7 @@ from pypaimon import CatalogFactory
 # Note that keys and values are all string
 catalog_options = {
   'metastore': 'jdbc',
-  'native.enabled': 'false',
+  'native.enabled': 'true',
   'warehouse': 'file:///path/to/warehouse',
   'uri': 'jdbc:sqlite:/path/to/catalog.db',
   # Optional. Defaults to 'jdbc'.
@@ -143,8 +144,8 @@ catalog_options = {
 catalog = CatalogFactory.create(catalog_options)
 ```
 
-For MySQL or PostgreSQL, install the corresponding Python DB-API driver and use the same Paimon
-JDBC catalog options:
+When using the Python implementation with MySQL or PostgreSQL, install the corresponding
+DB-API driver and use the same Paimon JDBC catalog options.
 
 ```python
 catalog_options = {
@@ -158,10 +159,9 @@ catalog_options = {
 }
 ```
 
-Unlike Flink or Spark, PyPaimon does not use JVM JDBC drivers or load JDBC connector jars.
-It keeps the `metastore='jdbc'` and `jdbc:` URI format for compatibility with Paimon's
-JDBC catalog configuration, but the database connection is created through native Python DB-API
-drivers such as `pymysql`, `mysql-connector-python`, `psycopg2`, or `psycopg`.
+Both backends accept Paimon's `metastore='jdbc'` and `jdbc:` URI syntax without
+JVM connector jars. The Python backend uses DB-API drivers such as `pymysql`,
+`mysql-connector-python`, `psycopg2`, or `psycopg`.
 
 </TabItem>
 

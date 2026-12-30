@@ -315,16 +315,11 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
-    def _travel_to_snapshot(self, options):
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = {key: str(value) for key, value in options.to_map().items() if key in SCAN_KEYS}
-        if selectors:
-            return _snapshot(self._native_table().snapshot_for_scan(selectors))
-
     def resolve_snapshot(self):
+        self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
             return self._read_snapshot
-        return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
+        return _snapshot(self._native_table().resolve_snapshot())
 
     def copy_with_latest_schema(self):
         self._require_file_store("schema refresh")

@@ -258,9 +258,10 @@ class _EpisodeVideoSources(dict):
         return clip
 
     def descriptors(self, uri, start, end, timestamps, *, source_length=None,
-                    required_timestamps=(), task_key=None, task_timestamps=None):
+                    required_timestamps=(), task_key=None, task_timestamps=None, file_io=None):
         """Return clip descriptors, or None when a task should copy the source."""
-        from pypaimon.table.row.blob import VideoFrameDescriptor
+        import pyarrow as pa
+        from pypaimon.multimodal.blob_read import blob_codec
 
         if self._remux_file_keys is not None:
             clip = self._task_clips.get(task_key)
@@ -291,6 +292,5 @@ class _EpisodeVideoSources(dict):
             if len(candidates) != 1:
                 raise ValueError("Remux cannot map source timestamp %r in [%r, %r); clip range %r."
                                  % (timestamp, start, end, (times[:1], times[-1:])))
-            result.append(VideoFrameDescriptor(
-                name, 0, length, ordinals[candidates[0]]).serialize())
-        return result
+            result.append(ordinals[candidates[0]])
+        return blob_codec(file_io).video_frame_descriptors(name, 0, length, pa.array(result, type=pa.int64()))

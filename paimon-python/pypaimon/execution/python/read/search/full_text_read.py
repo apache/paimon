@@ -16,14 +16,14 @@
 # under the License.
 
 
+"""Read full-text indexes with the Python executor."""
+
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.table.source.search_types import (FullTextRead)
-"""Full-text read to read index files."""
 
 from copy import copy
 from concurrent.futures import wait
 from io import BytesIO
-from typing import Dict, List
+from typing import Dict, List, TYPE_CHECKING
 
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
@@ -36,6 +36,7 @@ from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
+from pypaimon.table.source.search_types import FullTextRead
 from pypaimon.table.source.full_text_search_split import (
     FullTextSearchSplit,
     IndexFullTextSearchSplit,
@@ -44,6 +45,9 @@ from pypaimon.table.source.full_text_search_split import (
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScanPlan
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+if TYPE_CHECKING:
+    from pypaimon.execution.python.file_store_table import FileStoreTable
 
 _UNSET = object()
 
@@ -296,7 +300,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 "pypaimon[full-text]."
             ) from e
 
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         writer = FullTextIndexWriter(
             NativeFullTextIndexOptions.from_options(

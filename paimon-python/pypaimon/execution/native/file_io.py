@@ -58,8 +58,8 @@ class RustFileIO(FileIO):
         from pypaimon_rust import data
         return data
 
-    def _read_blob_batch(self, inputs, parallelism):
-        return self._io.read_blobs(inputs, parallelism=parallelism)
+    def _read_blob_batch(self, inputs, parallelism, **kwargs):
+        return self._io.read_blobs(inputs, parallelism=parallelism, **kwargs)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader

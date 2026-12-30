@@ -29,7 +29,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.schema.column_directive_utils import (
+from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
 from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
