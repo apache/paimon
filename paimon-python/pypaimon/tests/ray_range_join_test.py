@@ -406,6 +406,26 @@ class RayRangeJoinTest(unittest.TestCase):
             bounds = planner.plan_for_range_join("k")
             self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])
 
+    @pytest.mark.execution_defaults
+    def test_orc_char_primary_key_keeps_both_ranges(self):
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        # Each partition contributes a split. A cut at padded "AB  " would drop the decoded "AB".
+        name = "default.rj_orc_char"
+        catalog = CatalogFactory.create(self.catalog_options)
+        catalog.create_table(name, Schema(
+            fields=[DataField(0, "c", AtomicType("CHAR(4)", False)), DataField(1, "p", AtomicType("INT", False))],
+            partition_keys=["p"], primary_keys=["p", "c"], options={"bucket": "1", "file.format": "orc"}), False)
+        builder = catalog.get_table(name).new_batch_write_builder()
+        writer = builder.new_write()
+        writer.write_arrow(pa.table({"c": ["AB  ", "CD  "], "p": pa.array([0, 1], type=pa.int32())}))
+        builder.new_commit().commit(writer.prepare_commit())
+        writer.close()
+
+        joined = range_join(name, name, self.catalog_options, on="c",
+                            left_projection=["c"], right_projection=["c"], num_ranges=2)
+        self.assertEqual(sorted(row["c"] for row in joined.take_all()), ["AB", "CD"])
+
     def test_key_stats_avoid_footer_reads(self):
         schema = pa.schema([("k", pa.int64()), ("v", pa.string())])
         self._table("default.rj_key_stats", schema, [

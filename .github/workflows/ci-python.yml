@@ -60,6 +60,7 @@ jobs:
             83a15bae386c5b14649f4881266f1dd5c134440a  # paimon-rust #2055
             ae06e8cf3b07f4c8e525ca60fc2b42fa8bcf5253  # paimon-rust #2058
             30a2cb1cbb8f7d4595180b4552b489c46458e2b4  # paimon-rust #2059
+            18592aed433146d4dfb5079af30ec8700a6f5447  # paimon-rust #2055
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" cherry-pick --no-commit "${commits[@]}"
