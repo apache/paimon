@@ -251,12 +251,16 @@ class LocalFileIO(PythonFileIO):
                 or not target_directory.lower().startswith("file:")):
             return super().copy_files(source_directory, target_directory, overwrite)
 
+        self._copy_files_to_uri(source_directory, target_directory, overwrite, self.copy_file)
+
+    def _copy_files_to_uri(self, source_directory, target_directory, overwrite, copy_file):
+        # Preserve the caller's single-file copy and overwrite behavior.
+        directory = target_directory.partition("?")[0].partition("#")[0].rstrip("/")
         for status in self.list_status(source_directory):
             if status.type == pafs.FileType.File:
                 # Keep the original URI spelling until the child is joined, including drive roots.
-                directory = target_directory.partition("?")[0].partition("#")[0].rstrip("/")
                 name = status.path.rsplit("/", 1)[-1].translate(_FILE_URI_NAME_ESCAPES)
-                self.copy_file(status.path, f"{directory}/{name}", overwrite)
+                copy_file(status.path, f"{directory}/{name}", overwrite)
 
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
         if not overwrite and self.exists(target_path):

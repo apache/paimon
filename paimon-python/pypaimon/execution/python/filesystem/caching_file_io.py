@@ -600,6 +600,15 @@ class CachingFileIO(PythonFileIO):
     def to_filesystem_path(self, path: str) -> str:
         return self._delegate.to_filesystem_path(path)
 
+    def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+        # Let the local implementation escape literal filenames before joining a file URI.
+        if (isinstance(self._delegate, LocalFileIO) and self._delegate._is_plain_local
+                and isinstance(target_directory, str) and target_directory.lower().startswith("file:")):
+            return self._delegate._copy_files_to_uri(
+                source_directory, target_directory, overwrite, self.copy_file)
+        return super().copy_files(source_directory, target_directory, overwrite)
+
     def try_to_write_atomic(self, *args, **kwargs):
         return self._delegate.try_to_write_atomic(*args, **kwargs)
 
