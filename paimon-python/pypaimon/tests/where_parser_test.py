@@ -520,6 +520,18 @@ class WhereParserParseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_where_clause("id IN 1, 2, 3", self.fields)
 
+    def test_invalid_in_list_separators(self):
+        for operator in ("IN", "NOT IN"):
+            clauses = [f"id {operator} {items}" for items in ("(1,)", "(,1)", "(1,,2)", "(,)", "(1 2)")]
+            clauses.append(f"name {operator} ('a' 'b')")
+            for clause in clauses:
+                with self.subTest(clause=clause), self.assertRaisesRegex(ValueError, "IN list"):
+                    parse_where_clause(clause, self.fields)
+
+    def test_in_list_quoted_separators(self):
+        predicate = parse_where_clause("name IN ('a,b', ',', ')', 'it''s', NULL)", self.fields)
+        self.assertEqual(predicate.literals, ['a,b', ',', ')', "it's", None])
+
     def test_error_between_missing_and(self):
         with self.assertRaises(ValueError):
             parse_where_clause("age BETWEEN 20 30", self.fields)
