@@ -17,8 +17,8 @@
 
 from typing import Callable, Dict, List, Tuple
 
-from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import TESTERS, matches_stats
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
@@ -277,4 +277,4 @@ class DataEvolutionGroupStatsFilter:
             # PyArrow min/max can omit NaN, which still matches negative
             # predicates.
             return True
-        return predicate.test_by_simple_stats(stats, row_count)
+        return matches_stats(predicate, stats, row_count)

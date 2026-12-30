@@ -128,6 +128,21 @@ class UriReaderFactoryTest(unittest.TestCase):
         self.assertEqual(self.factory.get_cache_size(), 0)
         self.assertEqual(self.factory._owned_file_ios, [])
 
+    def test_close_releases_all_owned_file_ios_even_after_a_failure(self):
+        from unittest.mock import Mock, patch
+
+        first, second = Mock(), Mock()
+        first.close.side_effect = IOError('close failed')
+        with patch.object(FileIO, 'get', side_effect=[first, second]):
+            self.factory.create("file:///one")
+            self.factory.create("oss://bucket/two")
+        with self.assertRaisesRegex(IOError, 'close failed'):
+            self.factory.close()
+        self.factory.close()
+        first.close.assert_called_once_with()
+        second.close.assert_called_once_with()
+        self.assertEqual(self.factory.get_cache_size(), 0)
+
     def test_lru_eviction_keeps_owned_file_ios_until_close(self):
         from cachetools import LRUCache
 
@@ -264,55 +279,43 @@ class UriReaderFactoryTest(unittest.TestCase):
 
         file_io = TokenFileIO()
         factory = UriReaderFactory.from_file_io(file_io)
-        self.assertIs(factory, UriReaderFactory.from_file_io(file_io))
         self.assertIsInstance(factory.create("https://example.com/blob.bin"), HttpUriReader)
         reader = factory.create("file-backed/blob.bin")
         self.assertIsInstance(reader, FileUriReader)
         self.assertEqual(reader.new_input_stream("file-backed/blob.bin").read(), data)
         self.assertEqual(file_io.opened_paths, ["file-backed/blob.bin"])
 
-    def test_from_file_io_cache_does_not_pin_file_io(self):
+    def test_provided_file_io_lives_as_long_as_its_reader(self):
         import gc
         import weakref
 
-        class TokenFileIO:
-            def new_input_stream(self, path):
-                return io.BytesIO(b"x")
-
-        file_io = TokenFileIO()
+        file_io = FileIO.get(self.temp_dir)
+        ref = weakref.ref(file_io)
         factory = UriReaderFactory.from_file_io(file_io)
-        factory.create("file:///tmp/blob.bin")
-        factory.create("https://example.com/blob.bin")
-        self.assertIs(factory, UriReaderFactory.from_file_io(file_io))
-        self.assertEqual(factory.get_cache_size(), 1)
-        file_io_ref = weakref.ref(file_io)
         del file_io
         gc.collect()
-        self.assertIsNone(file_io_ref())
+        reader = factory.create(self.temp_file)
+        self.assertIs(reader.file_io, ref())
+        self.assertIs(reader, factory.create("another/path"))
+        self.assertIsNot(reader, UriReaderFactory.from_file_io(ref()).create(self.temp_file))
+        factory.close()
+        with reader.new_input_stream(self.temp_file) as stream:
+            self.assertEqual(stream.read(), b"test content")
+        del reader, factory
+        gc.collect()
+        self.assertIsNone(ref())
 
-    def test_from_file_io_factory_is_pickleable(self):
+    def test_from_file_io_factory_is_pickleable_on_its_own(self):
         import pickle
-        import weakref
 
-        file_io = FileIO.get(self.temp_dir)
-        factory = UriReaderFactory.from_file_io(file_io)
-        factory.create(f"file://{self.temp_file}")
+        factory = UriReaderFactory.from_file_io(FileIO.get(self.temp_dir))
         factory.create("https://example.com/blob.bin")
-        # The factory only weakly refs FileIO, so FileIO must be in the pickle
-        # graph (as it is on a table / ResolvingFileIO).
-        restored_file_io, restored = pickle.loads(pickle.dumps((file_io, factory)))
-        self.assertEqual(restored.get_cache_size(), 0)
-        self.assertIsInstance(restored._provided_file_io, weakref.ref)
-        self.assertIs(restored._provided_file_io(), restored_file_io)
-        reader = restored.create(f"file://{self.temp_file}")
+        restored = pickle.loads(pickle.dumps(factory))
+        reader = restored.create(self.temp_file)
         self.assertIsInstance(reader, FileUriReader)
-        stream = reader.new_input_stream(self.temp_file)
-        try:
-            self.assertEqual(stream.read().decode('utf-8'), "test content")
-        finally:
-            stream.close()
-        self.assertIsInstance(
-            restored.create("https://example.com/blob.bin"), HttpUriReader)
+        with reader.new_input_stream(self.temp_file) as stream:
+            self.assertEqual(stream.read(), b"test content")
+        self.assertIsInstance(restored.create("https://example.com/blob.bin"), HttpUriReader)
 
 
 if __name__ == '__main__':

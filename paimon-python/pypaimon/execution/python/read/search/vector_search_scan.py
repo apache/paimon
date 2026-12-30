@@ -15,12 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 """Vector search scan to scan index files."""
 
 from collections import defaultdict
 
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
@@ -86,7 +86,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
         def index_file_filter(entry):
             if partition_entries is None and partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             global_index_meta = entry.index_file.global_index_meta
             if global_index_meta is None:

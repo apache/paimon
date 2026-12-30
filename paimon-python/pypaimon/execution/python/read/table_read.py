@@ -188,7 +188,7 @@ class PythonTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
         ranges = []
@@ -197,7 +197,7 @@ class PythonTableRead:
         session = _range_session(dataset)
         limit = session.capacity if session.auto_oss else min(session.capacity, dataset._blob_parallelism or 1)
         fetch = dataset.table_read.table.file_io.read_ranges_coalesced
-        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
+        if getattr(fetch, '__func__', None) is PythonFileIO.read_ranges_coalesced:
             return fetch(ranges, limit, _session=session)
         return fetch(ranges, limit)
 

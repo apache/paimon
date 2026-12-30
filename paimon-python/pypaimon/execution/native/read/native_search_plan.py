@@ -518,7 +518,7 @@ def new_full_text_read(request):
 
 
 def execute_hybrid(builder, executor):
-    from pypaimon.common.native_support import unsupported_native
+    from pypaimon.execution.native.runtime import unsupported_native
     from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_search
     if not _standard_hybrid_builder(builder):
         unsupported_native('custom hybrid search hooks')

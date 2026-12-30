@@ -37,6 +37,7 @@ from concurrent.futures import Future
 from typing import Optional
 
 from pypaimon.common.file_io import FileIO, supports_pread, pread
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.utils.file_type import FileType
 
 
@@ -459,7 +460,7 @@ class CachingInputStream(io.RawIOBase):
         return False
 
 
-class CachingFileIO(FileIO):
+class CachingFileIO(PythonFileIO):
     """FileIO wrapper that caches reads at block granularity.
 
     Only file types in the whitelist are cached. Others are read directly

@@ -33,6 +33,7 @@ from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -954,7 +955,7 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(entry_counts['constructed'], in_size * 2)
 
     def test_partition_filter_test_handles_isnull(self):
-        # The early filter keeps/drops an entry via Predicate.test on its exact
+        # The early filter keeps/drops an entry by evaluating its exact
         # partition value: isNull keeps null, drops non-null; equal is the reverse.
         from pypaimon.table.row.generic_row import GenericRow
         from pypaimon.table.row.row_kind import RowKind
@@ -969,15 +970,15 @@ class AoReaderTest(unittest.TestCase):
         row_x = GenericRow([2, 'x'], fields, RowKind.INSERT)
 
         pb = table.new_read_builder().new_predicate_builder()
-        self.assertTrue(pb.is_null('pt').test(row_null))
-        self.assertFalse(pb.is_null('pt').test(row_x))
-        self.assertFalse(pb.equal('pt', 'x').test(row_null))
-        self.assertTrue(pb.equal('pt', 'x').test(row_x))
+        self.assertTrue(evaluate(pb.is_null('pt'), row_null))
+        self.assertFalse(evaluate(pb.is_null('pt'), row_x))
+        self.assertFalse(evaluate(pb.equal('pt', 'x'), row_null))
+        self.assertTrue(evaluate(pb.equal('pt', 'x'), row_x))
 
     @pytest.mark.usefixtures("python_catalog")
     def test_early_partition_filter_isnull_scan(self):
         # Black-box: drive the early manifest partition filter through an actual
-        # scan (not just Predicate.test), over a null + non-null partition mix.
+        # scan (including predicate evaluation), over a null + non-null partition mix.
         # isNull must keep only the null partition, and the non-matching entries
         # must be skipped before their _FILE block is deserialized.
         from pypaimon.manifest.schema.data_file_meta import DataFileMeta

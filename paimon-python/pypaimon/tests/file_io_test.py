@@ -28,9 +28,10 @@ import pyarrow.fs as pafs
 from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
 from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
-from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO, _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 
 class FileIOFactoryTest(unittest.TestCase):

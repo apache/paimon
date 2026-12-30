@@ -103,7 +103,7 @@ class NativeReadBuilder(ReadBuilder):
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
-        from pypaimon.common.native_support import propagate_fork_safety_error
+        from pypaimon.execution.native.runtime import propagate_fork_safety_error
         try:
             from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
             return StreamTableScan(

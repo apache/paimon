@@ -58,7 +58,7 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     class ForkSafetyError(RuntimeError):
         pass
@@ -78,7 +78,7 @@ def test_loaded_fork_error_is_propagated_without_loading_native(link):
 
 
 def test_loaded_fork_error_check_terminates_on_cyclic_exception_chain():
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     sdk = ModuleType('pypaimon_rust')
     sdk.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})

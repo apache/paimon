@@ -32,7 +32,7 @@ from pyarrow import RecordBatch
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.data.map_shared_shredding import (
     is_map_selected_keys_field,
     is_shared_shredding,

@@ -25,6 +25,7 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -175,7 +176,7 @@ class DataEvolutionGlobalIndexScanner:
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             if not (is_supported_scalar_index(entry.index_file)
                     or allow_composite and _is_composite_btree(entry.index_file)):

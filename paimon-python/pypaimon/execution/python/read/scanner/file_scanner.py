@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import evaluate, matches_stats
 from pypaimon.globalindex import ScoredGlobalIndexResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -815,8 +816,8 @@ class FileScanner:
                 return False
         if not self.partition_key_predicate:
             return True
-        return self.partition_key_predicate.test_by_simple_stats(
-            file.partition_stats,
+        return matches_stats(
+            self.partition_key_predicate, file.partition_stats,
             file.num_added_files + file.num_deleted_files)
 
     def _init_bucket_selector(self):
@@ -903,9 +904,9 @@ class FileScanner:
         # only sees ``(bucket, total_buckets)`` and never enforces
         # partition predicates, so this check is the sole partition gate
         # at the entry level — not a "redundant safety net".
-        if self.partition_key_predicate and not self.partition_key_predicate.test(entry.partition):
+        if self.partition_key_predicate and not evaluate(self.partition_key_predicate, entry.partition):
             return False
-        if self.auth_partition_predicate and not self.auth_partition_predicate.test(entry.partition):
+        if self.auth_partition_predicate and not evaluate(self.auth_partition_predicate, entry.partition):
             return False
         if stats is not None:
             stats.entries_after_partition += 1
@@ -941,10 +942,7 @@ class FileScanner:
             if self.skip_level0 and entry.file.level == 0:
                 return False
             if self.primary_key_predicate:
-                if not self.primary_key_predicate.test_by_simple_stats(
-                    entry.file.key_stats,
-                    entry.file.row_count
-                ):
+                if not matches_stats(self.primary_key_predicate, entry.file.key_stats, entry.file.row_count):
                     return False
             # Java enables value filtering only when batch scans exclude L0.
             # With L0 present, pruning an update can expose an older value.
@@ -959,10 +957,7 @@ class FileScanner:
                     entry.file.row_count,
                     stats_fields
                 )
-                if not stats_predicate.test_by_simple_stats(
-                    evolved_stats,
-                    entry.file.row_count
-                ):
+                if not matches_stats(stats_predicate, evolved_stats, entry.file.row_count):
                     return False
             if stats is not None:
                 stats.entries_after_stats += 1
@@ -984,10 +979,7 @@ class FileScanner:
                 entry.file.row_count,
                 stats_fields
             )
-            kept = stats_predicate.test_by_simple_stats(
-                evolved_stats,
-                entry.file.row_count
-            )
+            kept = matches_stats(stats_predicate, evolved_stats, entry.file.row_count)
             if kept and stats is not None:
                 stats.entries_after_stats += 1
             return kept

@@ -16,14 +16,14 @@
 # under the License.
 
 import io
-import weakref
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Optional, Union
 from urllib.parse import urlparse, ParseResult
 
 import requests
 from cachetools import LRUCache
-from readerwriterlock import rwlock
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
@@ -81,66 +81,29 @@ class HttpUriReader(UriReader):
             raise RuntimeError(f"Failed to read HTTP URI {uri}: {e}")
 
 
+@dataclass(frozen=True)
 class UriKey:
-
-    def __init__(self, scheme: Optional[str], authority: Optional[str]) -> None:
-        self._scheme = scheme
-        self._authority = authority
-        self._hash = hash((self._scheme, self._authority))
-
-    @property
-    def scheme(self) -> Optional[str]:
-        return self._scheme
-
-    @property
-    def authority(self) -> Optional[str]:
-        return self._authority
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, UriKey):
-            return False
-
-        return (self._scheme == other._scheme and
-                self._authority == other._authority)
-
-    def __hash__(self) -> int:
-        return self._hash
-
-    def __repr__(self) -> str:
-        return f"UriKey(scheme='{self._scheme}', authority='{self._authority}')"
+    scheme: Optional[str]
+    authority: Optional[str]
 
 
 class UriReaderFactory:
 
     def __init__(self, catalog_options: Union[Options, dict]) -> None:
         self.catalog_options = catalog_options if isinstance(catalog_options, Options) else Options(catalog_options)
-        self._readers_lock = rwlock.RWLockFair()
+        self._file_reader = None
+        self._lock = Lock()
         # FileIOs created by this factory. Do not close them on LRU eviction:
         # live BlobRefs may still hold the corresponding UriReader.
         self._owned_file_ios = []
-        self._closing = False
-        self._readers = self._new_reader_cache()
-
-    _FROM_FILE_IO_FACTORIES = weakref.WeakKeyDictionary()
+        self._readers = LRUCache(CatalogOptions.BLOB_FILE_IO_DEFAULT_CACHE_SIZE)
 
     @staticmethod
     def from_file_io(file_io: Any) -> 'UriReaderFactory':
-        """Reuse a token-aware FileIO for non-HTTP URIs (Java fromFileIO)."""
-        try:
-            cached = UriReaderFactory._FROM_FILE_IO_FACTORIES.get(file_io)
-        except TypeError:
-            return _ProvidedFileIOUriReaderFactory(file_io)
-        if cached is not None:
-            return cached
-        factory = _ProvidedFileIOUriReaderFactory(file_io)
-        try:
-            UriReaderFactory._FROM_FILE_IO_FACTORIES[file_io] = factory
-        except TypeError:
-            pass
+        """Reuse the supplied FileIO for non-HTTP URIs without taking ownership of close()."""
+        factory = UriReaderFactory({})
+        factory._file_reader = UriReader.from_file(file_io)
         return factory
-
-    def _new_reader_cache(self) -> LRUCache:
-        return LRUCache(CatalogOptions.BLOB_FILE_IO_DEFAULT_CACHE_SIZE)
 
     def create(self, input_uri: str) -> UriReader:
         try:
@@ -148,30 +111,19 @@ class UriReaderFactory:
         except Exception as e:
             raise ValueError(f"Invalid URI: {input_uri}") from e
 
+        if self._file_reader is not None and parsed_uri.scheme not in ('http', 'https'):
+            return self._file_reader
         key = UriKey(parsed_uri.scheme, parsed_uri.netloc or None)
-        rlock = self._readers_lock.gen_rlock()
-        rlock.acquire()
-        try:
+        # Cache hits also update the LRU order.
+        with self._lock:
             reader = self._readers.get(key)
-            if reader is not None:
-                return reader
-        finally:
-            rlock.release()
-        wlock = self._readers_lock.gen_wlock()
-        wlock.acquire()
-        try:
-            reader = self._readers.get(key)
-            if reader is not None:
-                return reader
-            reader = self._new_reader(key, parsed_uri)
-            self._readers[key] = reader
+            if reader is None:
+                reader = self._new_reader(parsed_uri)
+                self._readers[key] = reader
             return reader
-        finally:
-            wlock.release()
 
-    def _new_reader(self, key: UriKey, parsed_uri: ParseResult) -> UriReader:
-        scheme = key.scheme
-        if scheme in ('http', 'https'):
+    def _new_reader(self, parsed_uri: ParseResult) -> UriReader:
+        if parsed_uri.scheme in ('http', 'https'):
             return UriReader.from_http()
         try:
             # Import FileIO here to avoid circular imports
@@ -184,27 +136,16 @@ class UriReaderFactory:
             raise RuntimeError(f"Failed to create reader for URI {parsed_uri.geturl()}") from e
 
     def clear_cache(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
-        wlock = self._readers_lock.gen_wlock()
-        wlock.acquire()
-        try:
-            file_ios = list(self._owned_file_ios)
-            self._owned_file_ios = []
-            self._readers = self._new_reader_cache()
-        finally:
-            wlock.release()
+        with self._lock:
+            file_ios, self._owned_file_ios = self._owned_file_ios, []
+            self._readers.clear()
         first_error = None
-        try:
-            for file_io in file_ios:
-                try:
-                    file_io.close()
-                except Exception as error:
-                    if first_error is None:
-                        first_error = error
-        finally:
-            self._closing = False
+        for file_io in file_ios:
+            try:
+                file_io.close()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
         if first_error is not None:
             raise first_error
 
@@ -212,72 +153,12 @@ class UriReaderFactory:
         self.clear_cache()
 
     def get_cache_size(self) -> int:
-        return len(self._readers)
+        with self._lock:
+            return len(self._readers)
 
     def __getstate__(self):
-        state = self.__dict__.copy()
-        del state['_readers_lock']
-        del state['_readers']
-        del state['_owned_file_ios']
-        return state
+        return {'catalog_options': self.catalog_options, '_file_reader': self._file_reader}
 
     def __setstate__(self, state):
-        self.__dict__.update(state)
-        self._readers_lock = rwlock.RWLockFair()
-        self._owned_file_ios = []
-        self._closing = False
-        self._readers = self._new_reader_cache()
-
-
-class _ProvidedFileIOUriReaderFactory(UriReaderFactory):
-    """Resolves HTTP(S) via HttpUriReader and every other URI through file_io."""
-
-    def __init__(self, file_io: Any) -> None:
-        super().__init__({})
-        self._bind_provided_file_io(file_io)
-
-    def _bind_provided_file_io(self, file_io: Any) -> None:
-        try:
-            self._provided_file_io = weakref.ref(file_io)
-        except TypeError:
-            # Not weakref-able, and therefore also not a WeakKeyDictionary
-            # key — from_file_io does not cache these objects.
-            self._provided_file_io = lambda: file_io
-
-    def _resolved_file_io(self):
-        file_io = self._provided_file_io()
-        if file_io is None:
-            raise RuntimeError(
-                "FileIO used by UriReaderFactory.from_file_io was garbage collected")
-        return file_io
-
-    def __getstate__(self):
-        state = super().__getstate__()
-        # weakref.ref (and the TypeError fallback lambda) cannot be pickled.
-        # Resolve to a strong FileIO for the wire; __setstate__ re-wraps.
-        state['_provided_file_io'] = self._resolved_file_io()
-        return state
-
-    def __setstate__(self, state):
-        file_io = state.pop('_provided_file_io')
-        super().__setstate__(state)
-        self._bind_provided_file_io(file_io)
-
-    def create(self, input_uri: str) -> UriReader:
-        try:
-            parsed_uri = urlparse(input_uri)
-        except Exception as e:
-            raise ValueError("Invalid URI: %s" % input_uri) from e
-        scheme = (parsed_uri.scheme or '').lower()
-        if scheme in ('http', 'https'):
-            return super().create(input_uri)
-        # Do not LRU-cache FileUriReader: it holds FileIO strongly and would
-        # pin the WeakKeyDictionary key. Every non-HTTP URI already wraps the
-        # same provided FileIO, so the cache buys nothing here.
-        return UriReader.from_file(self._resolved_file_io())
-
-    def _new_reader(self, key: UriKey, parsed_uri: ParseResult) -> UriReader:
-        scheme = (key.scheme or '').lower()
-        if scheme in ('http', 'https'):
-            return UriReader.from_http()
-        return UriReader.from_file(self._resolved_file_io())
+        self.__init__(state['catalog_options'])
+        self._file_reader = state.get('_file_reader')

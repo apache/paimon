@@ -19,7 +19,7 @@
 
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage

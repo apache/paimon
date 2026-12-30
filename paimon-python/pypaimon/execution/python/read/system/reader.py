@@ -25,8 +25,9 @@ import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
-from pypaimon.execution.python.read.predicate import TESTERS, Like
+from pypaimon.execution.python.read.predicate import (
+    Like, TESTERS, _timestamp_literal_in_field_units, predicate_to_arrow)
+from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
@@ -67,7 +68,7 @@ def read_system_table(read, splits):
     if row_predicate is not None:
         rows = _filter_rows(rows, row_predicate, filter_fields)
     elif predicate is not None:
-        rows = pyarrow_dataset.dataset(rows).to_table(filter=predicate.to_arrow(rows.schema))
+        rows = pyarrow_dataset.dataset(rows).to_table(filter=predicate_to_arrow(predicate, rows.schema))
     if projected_names:
         rows = rows.select(projected_names)
     if read.limit is not None:

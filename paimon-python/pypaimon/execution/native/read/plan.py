@@ -17,7 +17,6 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
@@ -139,7 +138,7 @@ class NativeTableScan:
 
     def _scan_request(self):
         if self._has_scanner_hooks():
-            unsupported_native('custom Python scanner hooks')
+            runtime.unsupported_native('custom Python scanner hooks')
         return self._scan._scan_request()
 
     def plan(self):
@@ -178,7 +177,7 @@ class NativeTableScan:
             from pypaimon.execution.native.read.file_scan import from_native_file_plan
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:
-            runtime._raise_if_native_fork_safety_error(error)
+            runtime.propagate_fork_safety_error(error)
             raise
 
     def file_scanner_call(self, scanner, method):
@@ -201,5 +200,5 @@ class NativeTableScan:
         try:
             return native_plan(self._scan.table, self._scan_request(), all_files=all_files)
         except Exception as e:
-            runtime._raise_if_native_fork_safety_error(e)
+            runtime.propagate_fork_safety_error(e)
             raise

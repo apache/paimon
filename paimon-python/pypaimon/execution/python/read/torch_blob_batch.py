@@ -88,7 +88,7 @@ def _references(table, name, file, ranges):
 
 
 def _payloads(read, files, name, parallelism, session):
-    from pypaimon.common.file_io import FileIO
+    from pypaimon.execution.python.file_io import PythonFileIO
 
     table = read.table
     budget = session.capacity
@@ -99,7 +99,7 @@ def _payloads(read, files, name, parallelism, session):
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
         fetch_blobs = table.file_io.read_blobs_concurrent
-        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+        if getattr(fetch_blobs, '__func__', None) is PythonFileIO.read_blobs_concurrent:
             values = fetch_blobs(blobs, limit, _session=session)
         else:
             values = fetch_blobs(blobs, limit)

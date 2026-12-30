@@ -22,6 +22,7 @@ from typing import Collection, Dict, List, Optional, Union
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.read.push_down_utils import _get_all_fields
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.range import Range
@@ -148,7 +149,7 @@ class DataEvolutionGlobalIndexCoverage:
     def _entry_matches_partition(self, entry) -> bool:
         if self._partition_filter is None:
             return True
-        return self._partition_filter.test(entry.partition)
+        return evaluate(self._partition_filter, entry.partition)
 
 
 def _scalar_index_search_mode(table):

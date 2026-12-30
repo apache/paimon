@@ -19,6 +19,7 @@
 
 from typing import List, Optional, Sequence
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.utils.range import Range
@@ -72,7 +73,7 @@ def indexed_row_ranges(
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None
-                and not partition_filter.test(entry.partition)):
+                and not evaluate(partition_filter, entry.partition)):
             continue
 
         index_file = entry.index_file

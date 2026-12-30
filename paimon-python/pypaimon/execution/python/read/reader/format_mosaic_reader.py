@@ -27,6 +27,7 @@ from pyarrow import RecordBatch
 
 from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import matches_stats
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
@@ -132,7 +133,7 @@ class FormatMosaicReader(RecordBatchReader):
 
         try:
             stats = self._to_simple_stats(stats_map)
-            return self._row_group_predicate.test_by_simple_stats(stats, row_count)
+            return matches_stats(self._row_group_predicate, stats, row_count)
         except Exception:
             return True
 

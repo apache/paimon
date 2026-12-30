@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import pyarrow
 import pyarrow.fs as pafs
 
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.table.object.object_split import ObjectSplit
 
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
@@ -126,7 +127,7 @@ def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
 
     if self.predicate is not None:
         import pyarrow.dataset as ds
-        result = ds.dataset(result).to_table(filter=self.predicate.to_arrow(result.schema))
+        result = ds.dataset(result).to_table(filter=predicate_to_arrow(self.predicate, result.schema))
         if self.limit is not None:
             result = result.slice(0, self.limit)
 

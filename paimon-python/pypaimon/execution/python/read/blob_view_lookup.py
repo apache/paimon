@@ -62,7 +62,6 @@ class BlobViewLookup:
     def __init__(self, table):
         self._table = table
         self._descriptor_cache: Dict[BlobViewStruct, BlobDescriptor] = {}
-        self._uri_reader_cache: Dict[str, UriReader] = {}
         self._uri_reader_factory_cache: Dict[str, UriReaderFactory] = {}
         self._null_value_cache: Set[BlobViewStruct] = set()
 
@@ -122,18 +121,11 @@ class BlobViewLookup:
     def resolve_uri_reader(self, view_struct: BlobViewStruct) -> UriReader:
         table_key = view_struct.identifier.get_full_name()
         factory = self._uri_reader_factory_cache.get(table_key)
-        descriptor = self._descriptor_cache.get(view_struct)
-        if factory is not None and descriptor is not None:
-            # from_file_io: HTTP(S) stays on HttpUriReader; other URIs reuse
-            # the upstream table FileIO (REST table token).
-            return factory.create(descriptor.uri)
-        uri_reader = self._uri_reader_cache.get(table_key)
-        if uri_reader is None:
+        if factory is None:
             raise ValueError(
                 "Cannot resolve BlobViewStruct {} because upstream table {} "
-                "was not loaded.".format(view_struct, table_key)
-            )
-        return uri_reader
+                "was not loaded.".format(view_struct, table_key))
+        return factory.create(self.resolve_descriptor(view_struct).uri)
 
     def serialize_view_field_value(self, value):
         """Replace BlobViewStruct bytes with descriptor bytes for Arrow output."""
@@ -180,8 +172,6 @@ class BlobViewLookup:
     def _create_table_read_plan(self, table_refs: TableReferences) -> TableReadPlan:
         upstream_table = self._load_table(table_refs.identifier)
         table_key = table_refs.identifier.get_full_name()
-        self._uri_reader_cache[table_key] = UriReader.from_file(
-            upstream_table.file_io)
         self._uri_reader_factory_cache[table_key] = (
             UriReaderFactory.from_file_io(upstream_table.file_io))
 

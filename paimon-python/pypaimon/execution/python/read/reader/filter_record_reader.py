@@ -18,6 +18,7 @@
 from typing import Optional
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.internal_row import InternalRow
@@ -58,5 +59,5 @@ class FilterRecordIterator(RecordIterator[InternalRow]):
             record = self.iterator.next()
             if record is None:
                 return None
-            if self.predicate.test(record):
+            if evaluate(self.predicate, record):
                 return record

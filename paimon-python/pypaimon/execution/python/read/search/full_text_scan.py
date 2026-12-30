@@ -15,12 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 """Full-text scan to scan index files."""
 
 from collections import defaultdict
 
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.table.source.full_text_search_split import (
@@ -63,7 +63,7 @@ class DataEvolutionFullTextScan(FullTextScan):
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             global_index_meta = entry.index_file.global_index_meta
             if global_index_meta is None:
@@ -80,7 +80,7 @@ class DataEvolutionFullTextScan(FullTextScan):
         def selected(entry):
             if index_file_filter(entry):
                 return True
-            if partition_filter is not None and not partition_filter.test(entry.partition):
+            if partition_filter is not None and not evaluate(partition_filter, entry.partition):
                 return False
             file = entry.index_file
             meta = file.global_index_meta

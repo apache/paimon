@@ -162,7 +162,7 @@ class NativeTableRead:
                 read, splits, parallelism=parallelism,
                 ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
-            runtime._raise_if_native_fork_safety_error(error)
+            runtime.propagate_fork_safety_error(error)
             raise
 
     def read_rows(self, splits):

@@ -341,7 +341,7 @@ class PlanTest(unittest.TestCase):
 
     def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))
-        pred = Mock()
+        pred = Predicate('alwaysFalse', None, None)
         fs = Mock(partition_key_predicate=pred)
         scan = _scan(NativeTableScan, file_scanner=fs)
         scan.partition_predicate = pred
@@ -350,7 +350,6 @@ class PlanTest(unittest.TestCase):
             plan = scan.plan()
 
         np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
-        pred.test.assert_not_called()
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [keep])
 

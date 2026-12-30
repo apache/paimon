@@ -19,6 +19,7 @@ import struct
 from datetime import datetime
 
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.python.read.predicate import matches_stats
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.reader.format_mosaic_reader import (_convert_stats_value)
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -43,7 +44,7 @@ def test_timestamp9_stats_rounds_max_up_for_row_group_skipping():
 
     assert min_value == datetime(1970, 1, 1, 0, 0, 0, 123456)
     assert max_value == datetime(1970, 1, 1, 0, 0, 0, 123457)
-    assert predicate.test_by_simple_stats(stats, 1)
+    assert matches_stats(predicate, stats, 1)
 
 
 def test_timestamp9_stats_keeps_exact_microsecond_max():

@@ -22,6 +22,7 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.reader import ManifestFileReader
 
 try:
@@ -127,7 +128,7 @@ def _read_manifest_records(buffer, early_entry_filter, partition_filter,
             if partition_filter is not None:
                 partition = GenericRowDeserializer.from_bytes(
                     partition_bytes, partition_fields)
-                if not partition_filter.test(partition):
+                if not evaluate(partition_filter, partition):
                     _skip_record(stream, file_schema, named_schemas)
                     continue
 
@@ -277,7 +278,7 @@ class ManifestFileManager(ManifestFileReader):
             if partition_filter is not None and partition is None:
                 partition = GenericRowDeserializer.from_bytes(
                     record['_PARTITION'], self.partition_keys_fields)
-                if not partition_filter.test(partition):
+                if not evaluate(partition_filter, partition):
                     continue
             file_dict = dict(record['_FILE'])
             key_dict = dict(file_dict['_KEY_STATS'])

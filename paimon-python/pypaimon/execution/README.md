@@ -46,6 +46,9 @@ pypaimon/
   catalog/                      Public factory, shared catalog contracts and models
   common/
     external_path_provider.py   Shared external file placement strategies
+    file_io.py                  Storage contract and filesystem factory entry point
+    predicate.py                Predicate tree and literal validation
+    uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
     query_auth_split.py         Split and captured authorization result
     read_support.py             Shared output, schema and reader ownership
@@ -69,6 +72,7 @@ pypaimon/
       catalog.py                Load data and system tables on the selected branch
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
+      file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
       filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
@@ -80,6 +84,7 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
@@ -228,11 +233,17 @@ External-path round-robin, weighted selection and entropy directories are shared
 path utilities in `common`. Shared path factories retain configuration and
 existing-file resolution, loading a provider when a caller allocates a new file.
 MAP BLOB key serializers implement the physical file format and are
-shared within the Python backend. Generic URI/FileIO contracts, resource
-caches and integer codecs stay in `common`; Native Blob inputs also use the
-URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
-and Vortex codec construction belongs to the selected Python executor, rather
-than to format-specific FileIO convenience methods.
+shared within the Python backend.
+
+`FileIO` defines the storage operations shared by both backends. `PythonFileIO`
+provides the Python implementations and format writers. `RustFileIO` delegates
+to the SDK. A `UriReaderFactory` created from a FileIO reuses that instance for
+all non-HTTP URIs and leaves it open when the factory closes. A factory created
+from options owns the FileIOs it opens and closes them together.
+
+The shared `Predicate` describes a filter. Python readers evaluate rows, check
+file statistics and build Arrow expressions in `execution/python/read/predicate`.
+Native readers pass the filter to Rust.
 
 The catalog returns a `TableQueryAuthResult` containing the original row filters
 and column masks. `QueryAuthSplit` carries that result across serialization.

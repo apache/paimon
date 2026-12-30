@@ -20,6 +20,7 @@
 import logging
 
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.special_fields import SpecialFields
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
             return (is_supported_scalar_index(entry.index_file)
                     and bool(key_ids.intersection(
                         [meta.index_field_id] + (meta.extra_field_ids or [])))
-                    and (partition_filter is None or partition_filter.test(entry.partition)))
+                    and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
         indexes = IndexFileHandler(table).scan(snapshot, relevant_index)
         if not indexes:

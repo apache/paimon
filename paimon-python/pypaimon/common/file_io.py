@@ -41,11 +41,6 @@ def _is_local_path(path):
         os.name == "nt" and len(uri.scheme) == 1 and not uri.netloc)
 
 
-def normalize_naive_datetimes(value):
-    from pypaimon.execution.python.file_io import normalize_naive_datetimes as normalize
-    return normalize(value)
-
-
 def supports_pread(stream) -> bool:
     """Check if the stream supports position-based reads (thread-safe I/O)."""
     if hasattr(stream, 'read_at'):
@@ -198,85 +193,24 @@ class FileIO(ABC):
         finally:
             stream.close()
 
-    def _read_arrow_ranges(self, ranges, parallelism):
-        from pypaimon.execution.python.file_io import _read_arrow_ranges
-        return _read_arrow_ranges(self, ranges, parallelism)
-
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
-        """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
-        bytes in the same order. Same-file nearby ranges are merged into one read
-        to cut round trips, then sliced. Each worker lane reuses one exclusive
-        stream for consecutive spans of the same path. Known-length ranges
-        must be read in full. Negative length (read to EOF) is read on its
-        own, never merged.
-
-        A failed read propagates and aborts the whole batch (unlike a per-row
-        ``file.open()`` loop that fails one row at a time).
-        """
-        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
-        if _session is not None and _session.auto_oss:
-            from pypaimon.common.options.config import FileIOOptions
-            if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_GAP):
-                # Avoid fetching large gaps between sparse, small payloads.
-                sizes = [r[2] for r in ranges if r is not None and None not in r and r[2] > 0]
-                if sizes:
-                    max_gap = min(max_gap, sum(sizes) // len(sizes))
-        from pypaimon.execution.python.file_io import _read_ranges_coalesced
-        return _read_ranges_coalesced(
-            self, ranges, parallelism, max_gap, max_span, lane_limit,
-            max_retained_amplification=0, return_views=False, session=_session)
+        """Read ranges in input order, returning bytes for each non-null range."""
+        raise NotImplementedError
 
     def read_ranges_coalesced_views(self, ranges, parallelism, *,
-                                    max_retained_amplification=(
-                                        _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION)):
-        """Read coalesced ranges as zero-copy ``memoryview`` slices.
-
-        Member ranges from the same merged span share the span's backing buffer
-        instead of allocating one ``bytes`` object per member. Callers must
-        accept the Python buffer protocol. Use :meth:`read_ranges_coalesced`
-        when concrete ``bytes`` results are required. Each view keeps its backing
-        buffer alive. Sparse spans use independent views so they do not retain
-        excessive gap bytes; set ``max_retained_amplification`` to a non-positive
-        value to always share the merged buffer.
-        """
-        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
-        from pypaimon.execution.python.file_io import _read_ranges_coalesced
-        return _read_ranges_coalesced(
-            self, ranges, parallelism, max_gap, max_span, lane_limit, max_retained_amplification,
-            return_views=True)
-
-    def _resolve_coalesce_limits(self):
-        from pypaimon.execution.python.file_io import _resolve_coalesce_limits
-        return _resolve_coalesce_limits(self)
-
-    def _open_blob(self, descriptor, table_root=None):
-        from pypaimon.multimodal.blob_store import _resolve_blob_ref
-        return _resolve_blob_ref(self, table_root, descriptor).new_input_stream()
-
-    def _open_video(self, descriptor, cache=None):
-        from pypaimon.execution.python.video import open_video
-        return open_video(self, descriptor, cache)
-
-    @staticmethod
-    def _blob_codec():
-        from pypaimon.execution.python.read import blob_batch
-        return blob_batch
-
-    def _read_blob_batch(self, arrays, parallelism):
-        from pypaimon.execution.python.read.blob_batch import read_batch
-        return read_batch(self, arrays, parallelism)
+                                    max_retained_amplification=_COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION):
+        """Read ranges as buffer views."""
+        raise NotImplementedError
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
-        from pypaimon.execution.python.file_io import read_blobs_concurrent
-        return read_blobs_concurrent(self, blobs, parallelism, _session=_session)
+        raise NotImplementedError
 
     def read_file_utf8(self, path: str) -> str:
         with self.new_input_stream(path) as input_stream:
             return input_stream.read().decode('utf-8')
 
     def try_to_write_atomic(self, path: str, content: str) -> bool:
-        from pypaimon.execution.python.file_io import try_to_write_atomic
-        return try_to_write_atomic(self, path, content)
+        raise NotImplementedError
 
     def write_file(self, path: str, content: str, overwrite: bool = False):
         if not overwrite and self.exists(path):
@@ -290,8 +224,7 @@ class FileIO(ABC):
             output_stream.write(content.encode('utf-8'))
 
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
-        from pypaimon.execution.python.file_io import copy_file
-        return copy_file(self, source_path, target_path, overwrite)
+        raise NotImplementedError
 
     def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
         file_infos = self.list_status(source_directory)
@@ -367,23 +300,6 @@ class FileIO(ABC):
             return uri.scheme, uri.netloc, uri.path
         else:
             return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
-
-    def write_parquet(self, path: str, data, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_parquet must be implemented by FileIO subclasses")
-
-    @staticmethod
-    def _cast_time_columns_for_orc(data):
-        from pypaimon.execution.python.file_io import _cast_time_columns_for_orc
-        return _cast_time_columns_for_orc(data)
-
-    def write_orc(self, path: str, data, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_orc must be implemented by FileIO subclasses")
-
-    def write_avro(self, path: str, data, avro_schema=None,
-                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_avro must be implemented by FileIO subclasses")
 
     def close(self):
         pass

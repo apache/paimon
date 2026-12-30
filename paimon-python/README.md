@@ -34,6 +34,16 @@ and optional branch.
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
 The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
 import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
+`FileIO.get()` still creates a Python filesystem. Custom Python filesystems can
+extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
+and BLOB reads, atomic writes, file copies and format writers.
+
+Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
+For direct Python evaluation, import `evaluate`, `matches_stats` and
+`predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.
+These functions take the predicate as their first argument and replace
+`Predicate.test()`, `Predicate.test_by_simple_stats()` and `Predicate.to_arrow()`,
+respectively.
 
 Use `CatalogFactory` and table builders to select a backend. Code that needs
 a concrete implementation can import it from `pypaimon.execution.python` or

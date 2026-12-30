@@ -1934,7 +1934,7 @@ class BlobTest(unittest.TestCase):
     def test_read_blobs_concurrent_preserves_blob_ref_readers(self):
         from unittest.mock import MagicMock
 
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.common.uri_reader import FileUriReader, UriReader
 
         shared_uri = "s3://shared/blob"
@@ -1968,7 +1968,7 @@ class BlobTest(unittest.TestCase):
         ]
         target_file_io = MagicMock()
 
-        result = FileIO.read_blobs_concurrent(target_file_io, blobs, 4)
+        result = PythonFileIO.read_blobs_concurrent(target_file_io, blobs, 4)
 
         self.assertEqual(result, [b"AAAA", b"BBBB", b"HTTP", b"SUBC"])
         source_a.read_ranges_coalesced.assert_called_once_with(
@@ -2883,7 +2883,7 @@ class BlobTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.uri_reader import UriReader
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
@@ -2905,7 +2905,7 @@ class BlobTest(unittest.TestCase):
 
         class TargetFileIO:
             def read_blobs_concurrent(self, blobs, parallelism):
-                return FileIO.read_blobs_concurrent(self, blobs, parallelism)
+                return PythonFileIO.read_blobs_concurrent(self, blobs, parallelism)
 
             def read_ranges_coalesced(self, ranges, parallelism):
                 raise AssertionError("HTTP blobs must not use the target FileIO")
@@ -2971,7 +2971,7 @@ class BlobTest(unittest.TestCase):
 
     def test_offset_row_get_blob_view_keeps_per_table_uri_reader(self):
         from pypaimon.common.identifier import Identifier
-        from pypaimon.common.uri_reader import FileUriReader, UriReaderFactory
+        from pypaimon.common.uri_reader import UriReaderFactory
         from pypaimon.table.row.offset_row import OffsetRow
         from pypaimon.execution.python.read.blob_view_lookup import BlobViewLookup
 
@@ -2994,8 +2994,6 @@ class BlobTest(unittest.TestCase):
         file_io_a = TokenFileIO(data_a)
         file_io_b = TokenFileIO(data_b)
         lookup = BlobViewLookup(object())
-        lookup._uri_reader_cache["db.src_a"] = FileUriReader(file_io_a)
-        lookup._uri_reader_cache["db.src_b"] = FileUriReader(file_io_b)
         lookup._uri_reader_factory_cache["db.src_a"] = (
             UriReaderFactory.from_file_io(file_io_a))
         lookup._uri_reader_factory_cache["db.src_b"] = (

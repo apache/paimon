@@ -26,6 +26,7 @@ from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -913,7 +914,7 @@ class FileStoreCommit:
             return None
         for msg in commit_messages:
             row = OffsetRow(msg.partition, 0, len(msg.partition))
-            if not partition_filter.test(row):
+            if not evaluate(partition_filter, row):
                 raise RuntimeError(f"Trying to overwrite partition {overwrite_partition}, but the changes "
                                    f"in {msg.partition} does not belong to this partition")
         return partition_filter
