@@ -199,7 +199,8 @@ public class HiveCatalog extends AbstractCatalog {
         }
     }
 
-    private ClientPool<IMetaStoreClient, TException> clients() {
+    /** Returns the HMS client pool. Only use a borrowed client within the pool callback. */
+    public ClientPool<IMetaStoreClient, TException> clients() {
         ClientPool<IMetaStoreClient, TException> local = clients;
         if (local == null) {
             synchronized (this) {

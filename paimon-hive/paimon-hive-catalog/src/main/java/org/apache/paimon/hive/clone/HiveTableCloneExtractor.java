@@ -20,6 +20,7 @@ package org.apache.paimon.hive.clone;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.client.ClientPool;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryWriter;
 import org.apache.paimon.fs.FileIO;
@@ -39,6 +40,7 @@ import org.apache.hadoop.hive.metastore.api.Partition;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
+import org.apache.thrift.TException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,6 +55,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.FILE_COMPRESSION;
@@ -118,7 +121,43 @@ public class HiveTableCloneExtractor implements HiveCloneExtractor {
             boolean recursive)
             throws Exception {
         return listFromPureHiveTable(
-                client,
+                () -> listPartitions(client, identifier),
+                identifier,
+                table,
+                fileIO,
+                partitionRowType,
+                defaultPartitionName,
+                predicate,
+                recursive);
+    }
+
+    @Override
+    public List<HivePartitionFiles> extractFiles(
+            Map<String, String> catalogOptions,
+            ClientPool<IMetaStoreClient, TException> clients,
+            Table table,
+            FileIO fileIO,
+            Identifier identifier,
+            RowType partitionRowType,
+            String defaultPartitionName,
+            @Nullable PartitionPredicate predicate,
+            boolean recursive)
+            throws Exception {
+        // Subclasses may override only the original IMetaStoreClient overload.
+        if (getClass() != HiveTableCloneExtractor.class) {
+            return HiveCloneExtractor.super.extractFiles(
+                    catalogOptions,
+                    clients,
+                    table,
+                    fileIO,
+                    identifier,
+                    partitionRowType,
+                    defaultPartitionName,
+                    predicate,
+                    recursive);
+        }
+        return listFromPureHiveTable(
+                () -> clients.run(client -> listPartitions(client, identifier)),
                 identifier,
                 table,
                 fileIO,
@@ -196,8 +235,14 @@ public class HiveTableCloneExtractor implements HiveCloneExtractor {
         return false;
     }
 
+    private static List<Partition> listPartitions(IMetaStoreClient client, Identifier identifier)
+            throws TException {
+        return client.listPartitions(
+                identifier.getDatabaseName(), identifier.getTableName(), (short) -1);
+    }
+
     private static List<HivePartitionFiles> listFromPureHiveTable(
-            IMetaStoreClient client,
+            Callable<List<Partition>> partitionLoader,
             Identifier identifier,
             Table sourceTable,
             FileIO fileIO,
@@ -211,9 +256,7 @@ public class HiveTableCloneExtractor implements HiveCloneExtractor {
                         identifier,
                         INSTANCE.extractPartitionKeys(sourceTable),
                         partitionRowType.getFieldNames());
-        List<Partition> partitions =
-                client.listPartitions(
-                        identifier.getDatabaseName(), identifier.getTableName(), (short) -1);
+        List<Partition> partitions = partitionLoader.call();
         String format = parseFormat(sourceTable);
 
         if (partitions.isEmpty()) {

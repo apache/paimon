@@ -23,10 +23,14 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FormatTable.Format;
 import org.apache.paimon.types.RowType;
 
+import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.PrimaryKeysRequest;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -47,6 +51,8 @@ import static org.apache.paimon.hive.HiveCatalog.isView;
 
 /** Utils for converting between Paimon and Hive tables. */
 public class HiveTableUtils {
+
+    private static final Logger LOG = LoggerFactory.getLogger(HiveTableUtils.class);
 
     /**
      * Max length of a Hive column comment. The metastore stores column comments in {@code
@@ -159,5 +165,17 @@ public class HiveTableUtils {
             builder.field(fs.getName(), HiveTypeUtils.toPaimonType(fs.getType()), fs.getComment());
         }
         return builder.build();
+    }
+
+    public static void checkPrimaryKey(IMetaStoreClient client, String database, String table) {
+        PrimaryKeysRequest primaryKeysRequest = new PrimaryKeysRequest(database, table);
+        try {
+            if (!client.getPrimaryKeys(primaryKeysRequest).isEmpty()) {
+                throw new IllegalArgumentException("Can't migrate primary key table yet.");
+            }
+        } catch (Exception e) {
+            LOG.warn(
+                    "Your Hive version is low which not support get_primary_keys, skip primary key check firstly!");
+        }
     }
 }
