@@ -214,6 +214,8 @@ def _capture_builder(builder):
 
 
 class NativeScoredResult(DictBasedScoredIndexResult):
+    _score_source = None
+
     def __init__(self, native):
         self._native_result = native
         self._bitmap = None
@@ -221,6 +223,16 @@ class NativeScoredResult(DictBasedScoredIndexResult):
     @cached_property
     def _id_to_scores(self):
         return self._native_result.row_ids()
+
+    def score_getter(self):
+        def get_score(row_id):
+            score = self._id_to_scores.get(row_id)
+            # A caller can add an original hit back to the mutable top-k bitmap.
+            if score is None and self._score_source is not None:
+                return self._score_source._id_to_scores.get(row_id)
+            return score
+
+        return get_score
 
     def is_empty(self):
         return len(self._native_result) == 0 if self._native_result is not None else super().is_empty()
@@ -230,7 +242,9 @@ class NativeScoredResult(DictBasedScoredIndexResult):
             return super().top_k(k)
         if len(self._native_result) <= k:
             return self
-        return NativeScoredResult(self._native_result.top_k(k))
+        best = NativeScoredResult(self._native_result.top_k(k))
+        best._score_source = self._score_source or self
+        return best
 
     def results(self):
         result = super().results()

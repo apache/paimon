@@ -268,6 +268,18 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertEqual(bridge.call_count, len(plan.splits()))
         self.assertGreaterEqual(rust_read.call_count, 1)
 
+    def test_read_indexed_split_starting_before_the_first_row(self):
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+
+        self.cat.create_table('default.signed_bounds', Schema.from_pyarrow_schema(self.schema), False)
+        self._write('signed_bounds', [{'k': k, 'v': str(k)} for k in range(3)])
+        builder = self.cat.get_table('default.signed_bounds').new_read_builder().with_projection(['k'])
+        split, = builder.new_scan().plan().splits()
+        frame = serialize_split_v1(IndexedSplit(split, [Range(-1, 1)]))
+        restored = deserialize_split_v1(frame, [])
+        self.assertEqual(builder.new_read().to_arrow([restored]).to_pylist(), [{'k': 0}, {'k': 1}])
+
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
     def test_read_bridges_python_indexed_data_evolution_split(self):

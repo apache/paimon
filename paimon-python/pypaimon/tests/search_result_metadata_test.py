@@ -102,6 +102,23 @@ def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
     assert hits.is_empty()
 
 
+@pytest.mark.parametrize("inspect_first", [False, True])
+def test_top_k_can_restore_original_hits(docs, inspect_first):
+    single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
+    hits = single._execute_vector(single)
+    if inspect_first:
+        hits.results()
+    best = hits.top_k(2).top_k(1)
+    if is_rust_table(single._table) and not inspect_first:
+        assert "_id_to_scores" not in vars(hits)
+        best = pickle.loads(pickle.dumps(best))
+    row_id = next(row["_ROW_ID"] for row in docs.scan().select(["id"]).with_row_id().to_list()
+                  if row["id"] == 2)
+    best.results().add(row_id)
+    assert single._read_global_index_result(best).to_pylist() == [
+        {"id": 1, "_score": 1.0}, {"id": 2, "_score": .5}]
+
+
 @pytest.mark.parametrize("column", ["id", "_ROW_ID"])
 def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column, monkeypatch):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult

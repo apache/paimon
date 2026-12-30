@@ -138,6 +138,29 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
 
 
 @requires_native
+def test_transported_partition_cannot_commit_to_unpartitioned_table_with_same_bucket_path(tmp_path):
+    import pickle
+
+    source = _table(tmp_path)
+    messages = _prepare(source.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    transported = pickle.loads(pickle.dumps(messages))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'other')})
+    catalog.create_database('default', True)
+    options = {'data-file.path-directory': source.location() + '/pt=a'}
+    catalog.create_table('default.target', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('pt', pa.string())]), options=options), False)
+    target = catalog.get_table('default.target')
+    assert target.path_factory().bucket_path((), 0, True) == source.path_factory().bucket_path(('a',), 0, True)
+    commit = target.new_batch_write_builder().new_commit()
+    try:
+        with pytest.raises(ValueError, match='partitioned schema'):
+            commit.commit(transported)
+    finally:
+        commit.close()
+    assert target.latest_snapshot() is None
+
+
+@requires_native
 def test_commit_increment_metadata_matches_v14(tmp_path):
     from dataclasses import replace
     from pypaimon_rust import CommitMessage as NativeMessage
