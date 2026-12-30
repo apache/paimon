@@ -20,6 +20,7 @@
 from functools import cached_property
 
 from pypaimon.execution.native.file_metadata import data_file
+from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slices
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
@@ -78,7 +79,6 @@ class _DataSplit(DataSplit):
 
 
 def from_native_split(table, native):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.utils.range import Range
 
     split = _DataSplit(table, native)
@@ -102,7 +102,6 @@ def _with_auth(split, native):
 
 def _captured_split(split):
     """Share the reuse check between reads and row ID routing."""
-    from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.query_auth_split import QueryAuthSplit
 
     native = getattr(split, '_native_split', None)
@@ -142,45 +141,6 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def _native_read_split(split, ranges_use_row_ids):
-    """Express Python's file slices with the existing indexed-split selector."""
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-    from pypaimon.read.sliced_split import SlicedSplit
-    from pypaimon.utils.range import Range
-
-    def select_rows(base, ranges):
-        if isinstance(base, QueryAuthSplit):
-            return QueryAuthSplit(select_rows(base.split, ranges), base.auth_result)
-        if isinstance(base, IndexedSplit):
-            return select_rows(base.data_split(), Range.and_(base.row_ranges(), ranges))
-        return IndexedSplit(base, ranges)
-
-    if isinstance(split, QueryAuthSplit):
-        base = _native_read_split(split.split, ranges_use_row_ids)
-        return split if base is split.split else QueryAuthSplit(base, split.auth_result)
-    if isinstance(split, IndexedSplit):
-        base = _native_read_split(split.data_split(), ranges_use_row_ids)
-        return split if base is split.data_split() else select_rows(base, split.row_ranges())
-    if not isinstance(split, SlicedSplit):
-        return split
-    if ranges_use_row_ids is None:
-        raise ValueError('Native file-slice conversion requires the reader row-tracking mode')
-    ranges = []
-    offset = 0
-    slices = split.shard_file_idx_map()
-    for file in split.files:
-        start, end = slices.get(file.file_name, (0, file.row_count))
-        start, end = max(0, start), min(file.row_count, end)
-        if start < end:
-            base = file.first_row_id if ranges_use_row_ids else offset
-            if base is None:
-                raise ValueError("Row-tracked file '%s' is missing first_row_id" % file.file_name)
-            ranges.append(Range(base + start, base + end - 1))
-        offset += file.row_count
-    return select_rows(_native_read_split(split.data_split(), ranges_use_row_ids), ranges)
-
-
 def native_split_from_python(split, *, ranges_use_row_ids=None):
     """Convert a Python-planned split for the Rust reader.
 
@@ -192,7 +152,7 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     from pypaimon.table.object.object_split import ObjectSplit
     if isinstance(split, (FormatDataSplit, ObjectSplit)):
         raise ValueError("Native reads require splits planned by the native table")
-    data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
+    data = split_serializer.serialize_split_v1(normalize_file_slices(split, ranges_use_row_ids), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
     return NativeSplit.deserialize(data)
 

@@ -160,7 +160,7 @@ class RayDatasource(Datasource):
             if not chunk_splits:
                 continue
 
-            total_rows, total_size, input_files = _chunk_metadata(chunk_splits)
+            total_rows, total_size, input_files = _chunk_metadata(chunk_splits, table)
 
             # For PrimaryKey tables, we can't accurately estimate num_rows before merge
             if table and table.is_primary_key_table:

@@ -75,6 +75,24 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
     assert rows == expected
 
 
+@pytest.mark.parametrize("index_end,expected", [(0, []), (2, [1, 2])])
+def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_end, expected):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.utils.range import Range
+
+    table = CatalogFactory.create(catalog_options).get_table("default.data")
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    sliced = SlicedSplit(split, {split.files[0].file_name: (1, 4)})
+    selected = IndexedSplit(sliced, [Range(0, index_end)])
+    provider = PreResolvedSplitProvider(table, [selected], builder.read_type())
+    task, = RayDatasource(provider).get_read_tasks(1)
+    assert task.metadata.num_rows == len(expected)
+    assert [value for block in task() for value in block.column("id").to_pylist()] == expected
+
+
 @pytest.mark.execution_defaults
 def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
     provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))

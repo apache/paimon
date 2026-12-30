@@ -32,7 +32,7 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
 from pypaimon.read.plan import Plan
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.table import Table
@@ -59,7 +59,7 @@ def _estimated_size(splits):
     return sum(estimate_split_size(split) for split in splits)
 
 
-def _chunk_metadata(splits):
+def _chunk_metadata(splits, table=None):
     if hasattr(splits, "estimated_size"):
         paths = [to_file_io_path(path) for path in splits.file_paths()]
         return splits.merged_row_count(), splits.estimated_size(), paths
@@ -67,6 +67,9 @@ def _chunk_metadata(splits):
     # Compatibility for callers supplying their own split list.
     total_rows = 0
     for split in splits:
+        if table is not None and has_indexed_slice(split):
+            use_ids = table.options.row_tracking_enabled() or table.options.data_evolution_enabled()
+            split = normalize_file_slices(split, use_ids)
         count = getattr(split, "merged_row_count", None)
         rows = count() if count is not None else None
         if rows is None:
