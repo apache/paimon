@@ -124,6 +124,11 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
         return schemaId == schema.id() ? schema : schemaManager.schema(schemaId);
     }
 
+    @Nullable
+    protected String getFileBranch(DataFileMeta fileMeta) {
+        return null;
+    }
+
     protected BinaryRow getLogicalPartition() {
         return partition;
     }
@@ -174,7 +179,8 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
         FormatReaderMapping formatReaderMapping =
                 reuseFormat
                         ? formatReaderMappings.computeIfAbsent(
-                                new FormatKey(schemaId, formatIdentifier),
+                                new FormatKey(
+                                        schemaId, formatIdentifier, null, getFileBranch(file)),
                                 key -> formatSupplier.get())
                         : formatSupplier.get();
         Path filePath = pathFactory.toPath(file);

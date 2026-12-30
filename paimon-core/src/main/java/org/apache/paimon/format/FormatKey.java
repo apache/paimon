@@ -29,15 +29,25 @@ public class FormatKey {
     public final long schemaId;
     public final String format;
     @Nullable public final List<String> fieldNames;
+    @Nullable public final String branch;
 
     public FormatKey(long schemaId, String format) {
-        this(schemaId, format, null);
+        this(schemaId, format, null, null);
     }
 
     public FormatKey(long schemaId, String format, @Nullable List<String> fieldNames) {
+        this(schemaId, format, fieldNames, null);
+    }
+
+    public FormatKey(
+            long schemaId,
+            String format,
+            @Nullable List<String> fieldNames,
+            @Nullable String branch) {
         this.schemaId = schemaId;
         this.format = format;
         this.fieldNames = fieldNames;
+        this.branch = branch;
     }
 
     @Override
@@ -51,11 +61,12 @@ public class FormatKey {
         FormatKey formatKey = (FormatKey) o;
         return schemaId == formatKey.schemaId
                 && Objects.equals(format, formatKey.format)
-                && Objects.equals(fieldNames, formatKey.fieldNames);
+                && Objects.equals(fieldNames, formatKey.fieldNames)
+                && Objects.equals(branch, formatKey.branch);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(schemaId, format, fieldNames);
+        return Objects.hash(schemaId, format, fieldNames, branch);
     }
 }

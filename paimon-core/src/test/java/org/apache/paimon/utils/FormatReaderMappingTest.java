@@ -21,6 +21,9 @@ package org.apache.paimon.utils;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
+import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.IndexCastMapping;
 import org.apache.paimon.schema.SchemaEvolutionUtil;
 import org.apache.paimon.schema.TableSchema;
@@ -467,6 +470,47 @@ public class FormatReaderMappingTest {
                 DataTypes.FIELD(id, name, selectedKeysType),
                 selectedKeysType,
                 Collections.singletonList("key1"));
+    }
+
+    @Test
+    public void testReadFiltersDevolvesWhenSameSchemaIdHasDifferentFields() throws Exception {
+        List<DataField> tableFields =
+                Arrays.asList(
+                        DataTypes.FIELD(0, "k", DataTypes.INT()),
+                        DataTypes.FIELD(2, "v_new", DataTypes.BIGINT()),
+                        DataTypes.FIELD(1, "extra", DataTypes.STRING()));
+        List<DataField> fileFields =
+                Arrays.asList(
+                        DataTypes.FIELD(0, "k", DataTypes.INT()),
+                        DataTypes.FIELD(1, "extra", DataTypes.STRING()),
+                        DataTypes.FIELD(2, "v_old", DataTypes.BIGINT()));
+        TableSchema tableSchema = tableSchema(tableFields, Collections.emptyMap());
+        TableSchema fileSchema = tableSchema(fileFields, Collections.emptyMap());
+
+        PredicateBuilder builder = new PredicateBuilder(new RowType(tableFields));
+        Predicate filter = builder.equal(1, 42L);
+
+        FormatReaderMapping.Builder mappingBuilder =
+                new FormatReaderMapping.Builder(
+                        null, Collections.emptyList(), null, null, null, null);
+        Method method =
+                FormatReaderMapping.Builder.class.getDeclaredMethod(
+                        "readFilters", List.class, TableSchema.class, TableSchema.class);
+        method.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        List<Predicate> devolved =
+                (List<Predicate>)
+                        method.invoke(
+                                mappingBuilder,
+                                Collections.singletonList(filter),
+                                tableSchema,
+                                fileSchema);
+
+        Assertions.assertThat(devolved).hasSize(1);
+        LeafPredicate leaf = (LeafPredicate) devolved.get(0);
+        Assertions.assertThat(leaf.index()).isEqualTo(2);
+        Assertions.assertThat(leaf.fieldName()).isEqualTo("v_old");
     }
 
     private static TableSchema tableSchema(List<DataField> fields, Map<String, String> options) {
