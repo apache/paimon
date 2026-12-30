@@ -27,7 +27,7 @@ import org.apache.paimon.types.RowType
 import org.apache.spark.sql.{Column, SparkSession}
 import org.apache.spark.sql.PaimonUtils.{normalizeExprs, translateFilterV2}
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, Expression, GetStructField, Literal, PredicateHelper, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, Cast, Expression, ExprId, GetStructField, Literal, OuterReference, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -124,7 +124,7 @@ trait ExpressionHelperBase extends PredicateHelper {
     } else {
       val newPlan = FakeLogicalPlan(Seq(expr), plan.children)
       spark.sessionState.analyzer.execute(newPlan) match {
-        case analyzedPlan @ FakeLogicalPlan(resolvedExpr, _) =>
+        case analyzedPlan @ FakeLogicalPlan(resolvedExpr, analyzedChildren) =>
           resolvedExpr.find(expr => !expr.resolved).foreach {
             unresolvedExpr =>
               // Let Spark report the concrete unresolved column or type error with its structured
@@ -132,7 +132,21 @@ trait ExpressionHelperBase extends PredicateHelper {
               spark.sessionState.analyzer.checkAnalysis(analyzedPlan)
               throw new RuntimeException(s"cannot resolve ${unresolvedExpr.sql} from $plan")
           }
-          resolvedExpr.head
+          // `ApplyCharTypePadding` gives a CHAR column of this analyzed copy a new attribute,
+          // which `plan` does not have; refer to the column of `plan` instead.
+          val mapping = plan.children
+            .zip(analyzedChildren)
+            .flatMap {
+              case (child, analyzed) =>
+                child.output.zip(analyzed.output).collect {
+                  case (original, copy)
+                      if original.name == copy.name &&
+                        original.exprId != copy.exprId =>
+                    copy.exprId -> original
+                }
+            }
+            .toMap
+          rewriteAttributes(mapping)(resolvedExpr.head)
         case _ =>
           throw new RuntimeException(s"Could not resolve expression $expr in plan: $plan")
       }
@@ -245,4 +259,19 @@ object ExpressionHelper {
         newChildren: IndexedSeq[LogicalPlan]): FakeLogicalPlan = copy(children = newChildren)
   }
 
+  /** Rewrites references to the keys of `mapping`, outer references in subqueries included. */
+  def rewriteAttributes(mapping: Map[ExprId, Attribute])(expression: Expression): Expression = {
+    if (mapping.isEmpty) {
+      expression
+    } else {
+      expression.transform {
+        case attr: AttributeReference if mapping.contains(attr.exprId) => mapping(attr.exprId)
+        case subquery: SubqueryExpression =>
+          subquery.withNewPlan(subquery.plan.transformAllExpressions {
+            case OuterReference(attr) if mapping.contains(attr.exprId) =>
+              OuterReference(mapping(attr.exprId))
+          })
+      }
+    }
+  }
 }

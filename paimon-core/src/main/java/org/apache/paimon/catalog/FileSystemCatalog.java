@@ -193,6 +193,26 @@ public class FileSystemCatalog extends AbstractCatalog {
     }
 
     @Override
+    protected boolean alterTableImpl(
+            Identifier identifier, TableSchema expectedBaseSchema, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        SchemaManager schemaManager = schemaManager(identifier);
+        try {
+            return runWithLock(
+                            identifier,
+                            () -> schemaManager.commitChanges(expectedBaseSchema, changes, true))
+                    .isPresent();
+        } catch (TableNotExistException
+                | ColumnAlreadyExistException
+                | ColumnNotExistException
+                | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
     protected void replaceTableImpl(
             Identifier identifier, FileStoreTable existingTable, Schema newSchema) {
         truncateTable(existingTable);

@@ -52,7 +52,12 @@ object PaimonDeleteTable extends Rule[LogicalPlan] with RowLevelHelper {
                 throw new RuntimeException(
                   "Can only perform deletion operation on data evolution tables with DeletionVector enabled.")
               }
-              DeleteFromPaimonTableCommand(relation, paimonTable, condition)
+              // The command plans on `relation`; for a CHAR column the condition references the
+              // `readSidePadding` Project over it. The column is read padded, as a SELECT reads it.
+              val padded = readSidePaddedColumns(d.table, relation)
+              val v1Condition = relationAttributeRewriter(d.table.output, relation.output)(
+                padReads(padded)(condition))
+              DeleteFromPaimonTableCommand(relation, paimonTable, v1Condition)
 
             case _ =>
               throw new RuntimeException("Delete Operation is only supported for FileStoreTable.")

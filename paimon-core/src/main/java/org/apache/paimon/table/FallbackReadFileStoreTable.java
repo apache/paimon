@@ -126,6 +126,20 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         return isFallback ? wrapped : other;
     }
 
+    /** Returns the branch table that produced {@code split}, matching {@link Read#createReader}. */
+    public FileStoreTable tableForSplit(Split split) {
+        if (split instanceof FallbackSplit) {
+            FallbackSplit fallbackSplit = (FallbackSplit) split;
+            FileStoreTable target = branchTable(fallbackSplit.isFallback());
+            Split inner = fallbackSplit.wrapped();
+            if (target instanceof FallbackReadFileStoreTable && inner != split) {
+                return ((FallbackReadFileStoreTable) target).tableForSplit(inner);
+            }
+            return target;
+        }
+        return wrapped;
+    }
+
     @Override
     public FileStoreTable copy(Map<String, String> dynamicOptions) {
         return new FallbackReadFileStoreTable(

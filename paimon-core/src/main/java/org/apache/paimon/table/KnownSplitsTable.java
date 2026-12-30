@@ -45,6 +45,10 @@ public class KnownSplitsTable implements ReadonlyTable {
         return new KnownSplitsTable(origin, splits);
     }
 
+    public InnerTable origin() {
+        return origin;
+    }
+
     public Split[] splits() {
         return splits;
     }

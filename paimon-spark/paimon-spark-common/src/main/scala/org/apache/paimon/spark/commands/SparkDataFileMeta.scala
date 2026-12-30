@@ -32,7 +32,9 @@ case class SparkDataFileMeta(
     bucket: Int,
     totalBuckets: Int,
     dataFileMeta: DataFileMeta,
-    deletionFile: Option[DeletionFile] = None) {
+    deletionFile: Option[DeletionFile] = None,
+    splitTotalBuckets: Option[Int] = None,
+    snapshotId: Long = -1L) {
 
   def filePath(): String = {
     if (dataFileMeta.externalPath().isPresent) {
@@ -51,6 +53,7 @@ object SparkDataFileMeta {
 
     val dvFactory =
       DeletionFile.factory(dataSplit.dataFiles(), dataSplit.deletionFiles().orElse(null))
+    val splitTotalBuckets = Option(dataSplit.totalBuckets()).map(_.intValue())
     dataSplit.dataFiles().asScala.map {
       file =>
         SparkDataFileMeta(
@@ -59,7 +62,10 @@ object SparkDataFileMeta {
           dataSplit.bucket,
           totalBuckets,
           file,
-          dvFactory.create(file.fileName()))
+          dvFactory.create(file.fileName()),
+          splitTotalBuckets,
+          dataSplit.snapshotId()
+        )
     }
   }.toSeq
 
@@ -73,14 +79,18 @@ object SparkDataFileMeta {
         case ((partition, bucket), files) =>
           val (dataFiles, deletionFiles) =
             files.map(file => (file.dataFileMeta, file.deletionFile.orNull)).unzip
-          new DataSplit.Builder()
+          val builder = new DataSplit.Builder()
             .withPartition(partition)
             .withBucket(bucket)
             .withDataFiles(dataFiles.toList.asJava)
             .withDataDeletionFiles(deletionFiles.toList.asJava)
             .rawConvertible(rawConvertible)
             .withBucketPath(pathFactory.bucketPath(partition, bucket).toString)
-            .build()
+          files.head.splitTotalBuckets.foreach(tb => builder.withTotalBuckets(Int.box(tb)))
+          if (files.head.snapshotId > 0) {
+            builder.withSnapshot(files.head.snapshotId)
+          }
+          builder.build()
       }
       .toArray
   }

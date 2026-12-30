@@ -52,6 +52,11 @@ public abstract class ResetRowKindRecordIterator
     }
 
     @Override
+    public final boolean lastRecordPreservedCharKeyBytes() {
+        return keyValue != null && keyValue.charKeyBytesPreserved();
+    }
+
+    @Override
     public final void releaseBatch() {
         kvIterator.releaseBatch();
     }

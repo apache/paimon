@@ -36,6 +36,7 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.system.SystemTableLoader;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TraceableFileIO;
@@ -700,5 +701,65 @@ public class FileSystemCatalogTest extends CatalogTestBase {
         Path schemaPath = schemaManager.toSchemaPath(id);
         fileIO.mkdirs(schemaPath.getParent());
         fileIO.overwriteFileUtf8(schemaPath, legacySchema.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testConditionalAlterTable(boolean cacheEnabled) throws Exception {
+        if (cacheEnabled) {
+            catalog = new CachingCatalog(catalog, new Options());
+        }
+        String database = "cond_alter_db";
+        Identifier identifier = Identifier.create(database, "cond_alter_table");
+        catalog.createDatabase(database, false);
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("k", DataTypes.CHAR(3))
+                        .column("v", DataTypes.INT())
+                        .column("other", DataTypes.INT())
+                        .primaryKey("k")
+                        .build(),
+                false);
+
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        TableSchema baseSchema = table.schema();
+
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("v", "old_v"),
+                        SchemaChange.renameColumn("other", "v")),
+                false);
+
+        boolean applied =
+                catalog.alterTable(
+                        identifier,
+                        baseSchema,
+                        Collections.singletonList(
+                                SchemaChange.updateColumnType("v", DataTypes.BIGINT())),
+                        false);
+        assertThat(applied).isFalse();
+
+        FileStoreTable reopened = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(reopened.schemaManager().listAllIds()).containsExactly(0L, 1L);
+        assertThat(reopened.schema().id()).isEqualTo(1L);
+        assertThat(reopened.schema().fields())
+                .containsExactly(
+                        new DataField(0, "k", DataTypes.CHAR(3).notNull()),
+                        new DataField(1, "old_v", DataTypes.INT()),
+                        new DataField(2, "v", DataTypes.INT()));
+
+        boolean appliedOnLatest =
+                catalog.alterTable(
+                        identifier,
+                        reopened.schema(),
+                        Collections.singletonList(
+                                SchemaChange.updateColumnType("v", DataTypes.BIGINT())),
+                        false);
+        assertThat(appliedOnLatest).isTrue();
+        FileStoreTable afterUpdate = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(afterUpdate.schema().id()).isEqualTo(2L);
+        assertThat(afterUpdate.schema().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
     }
 }

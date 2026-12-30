@@ -74,6 +74,21 @@ public interface SchemaManager extends Serializable {
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException;
 
+    /**
+     * Atomically apply {@code changes} only if the latest persisted schema still matches {@code
+     * expectedBaseSchema}.
+     *
+     * @return the newly committed (or reused) schema, or {@link Optional#empty()} if the latest
+     *     schema changed concurrently before publication.
+     */
+    default Optional<TableSchema> commitChanges(
+            TableSchema expectedBaseSchema, List<SchemaChange> changes, boolean allowSchemaReuse)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not support conditional schema alteration.");
+    }
+
     boolean mergeSchema(
             RowType rowType,
             boolean typeWidening,

@@ -35,7 +35,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{SparkSession, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, NoSuchTableException}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, Literal, MetadataAttribute}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, Expression, GreaterThanOrEqual, InheritAnalysisRules, LessThanOrEqual, Literal, MetadataAttribute, RuntimeReplaceable}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Assignment, ColumnDefinition, CTERelationRef, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, SubqueryAlias, TableSpec, UnresolvedWith, UpdateAction}
@@ -367,6 +367,25 @@ class Spark4Shim extends SparkShim {
       expressions: Seq[Expression],
       requiredNumPartitions: Option[Int]): Distribution = {
     ClusteredDistribution(expressions, requiredNumPartitions = requiredNumPartitions)
+  }
+
+  override def expandBetweenForPruning(
+      expr: Expression,
+      canPrune: (Expression, Expression, Expression) => Boolean): Expression = expr match {
+    // Spark 4 keeps BETWEEN until optimization, after this pruning rule has run.
+    case between: RuntimeReplaceable with InheritAnalysisRules if between.prettyName == "between" =>
+      between.replacement match {
+        // With inlining enabled, Spark has already analyzed both comparisons and
+        // may have padded their literals. Keep those bounds for pruning.
+        case range: And => range
+        case _ =>
+          between.parameters match {
+            case Seq(column, lower, upper) if canPrune(column, lower, upper) =>
+              And(GreaterThanOrEqual(column, lower), LessThanOrEqual(column, upper))
+            case _ => between
+          }
+      }
+    case other => other
   }
 
   override def earlyBatchRules(): Seq[Rule[LogicalPlan]] = Seq(CTESubstitution)
