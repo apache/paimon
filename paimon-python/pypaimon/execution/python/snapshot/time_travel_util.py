@@ -160,7 +160,7 @@ class TimeTravelUtil:
         core_options = CoreOptions(options)
 
         if key == CoreOptions.SCAN_TAG_NAME.key():
-            tag_name = core_options.scan_tag_name()
+            tag_name = core_options.get(CoreOptions.SCAN_TAG_NAME)
             tag = tag_manager.get(tag_name)
             if tag is None:
                 raise ValueError(f"Tag '{tag_name}' doesn't exist.")

@@ -15,13 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import sys
-import warnings
 from datetime import timedelta
 from enum import Enum
-from typing import List, Optional
-from urllib.parse import urlparse
+from typing import List
 
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options.options import Options
@@ -87,32 +84,14 @@ class GlobalIndexSearchMode(str, Enum):
 class CoreOptions:
     """Core options for Paimon tables."""
 
-    # File format constants
-    FILE_FORMAT_ORC: str = "orc"
-    FILE_FORMAT_AVRO: str = "avro"
-    FILE_FORMAT_PARQUET: str = "parquet"
-    FILE_FORMAT_BLOB: str = "blob"
-    FILE_FORMAT_VIDEO: str = "video"
-    FILE_FORMAT_VORTEX: str = "vortex"
-    FILE_FORMAT_ROW: str = "row"
-    FILE_FORMAT_MOSAIC: str = "mosaic"
-
-    FIELDS_PREFIX = "fields"
-
     # Basic options
     AUTO_CREATE: ConfigOption[bool] = ConfigOption(
         "auto-create", bool, default_value=False,
         description="Whether to auto create table.")
 
-    PATH: ConfigOption[str] = ConfigOption("path", str, description="The file path of this table in the filesystem.")
-
     TYPE: ConfigOption[str] = ConfigOption(
         "type", str, default_value="table",
         description="Specify what type of table this is.")
-
-    BRANCH: ConfigOption[str] = ConfigOption(
-        "branch", str, default_value="main",
-        description="The branch name of this table.")
 
     BUCKET: ConfigOption[int] = ConfigOption(
         "bucket", int, default_value=-1,
@@ -142,42 +121,17 @@ class CoreOptions:
         "postpone.batch-write-fixed-bucket", bool, default_value=True,
         description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
-    POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM: ConfigOption[int] = ConfigOption(
-        "postpone.batch-write-fixed-bucket.max-parallelism", int, default_value=2048,
-        description="Maximum bucket number inferred for a postpone batch write.")
-
     POSTPONE_DEFAULT_BUCKET_NUM: ConfigOption[int] = ConfigOption(
         "postpone.default-bucket-num", int,
         description=(
             "Exact bucket count for new postpone partitions and overwrite writes. Takes precedence over "
             "automatic bucket estimation."))
 
-    POSTPONE_TARGET_ROW_NUM_PER_BUCKET: ConfigOption[int] = ConfigOption(
-        "postpone.target-row-num-per-bucket", int,
-        description="Target row number per bucket when batch writing a postpone partition without real bucket data.")
-
-    POSTPONE_TARGET_SIZE_PER_BUCKET: ConfigOption[MemorySize] = ConfigOption(
-        "postpone.target-size-per-bucket", MemorySize, default_value=MemorySize.parse("1 gb"),
-        description=(
-            "Target uncompressed input size per bucket when batch writing a postpone partition without real "
-            "bucket data. This option is ignored when postpone.target-row-num-per-bucket is configured."))
-
-    MANIFEST_COMPRESSION: ConfigOption[str] = ConfigOption(
-        "manifest.compression", str, default_value="zstd",
-        description="Default file compression for manifest.")
-
-    MANIFEST_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "manifest.target-file-size", MemorySize, default_value=MemorySize.of_mebi_bytes(8),
-        description="Suggested file size of a manifest file.")
-
     # File format options
+    FILE_FORMAT_PARQUET = "parquet"
     FILE_FORMAT: ConfigOption[str] = ConfigOption(
         "file.format", str, default_value=FILE_FORMAT_PARQUET,
         description="Specify the message format of data files.")
-
-    FILE_COMPRESSION: ConfigOption[str] = ConfigOption(
-        "file.compression", str, default_value="zstd",
-        description="Default file compression format. For faster read and write, it is recommended to use zstd.")
 
     BLOB_AS_DESCRIPTOR: ConfigOption[bool] = ConfigOption(
         "blob-as-descriptor", bool, default_value=False,
@@ -218,10 +172,6 @@ class CoreOptions:
     VECTOR_FILE_FORMAT: ConfigOption[str] = ConfigOption(
         "vector.file.format", str,
         description="Store VECTOR type columns separately in the specified file format.")
-
-    DATA_FILE_PREFIX: ConfigOption[str] = ConfigOption(
-        "data-file.prefix", str, default_value="data-",
-        description="Specify the file name prefix of data files.")
 
     DATA_FILE_PATH_DIRECTORY: ConfigOption[str] = ConfigOption(
         "data-file.path-directory", str,
@@ -305,10 +255,6 @@ class CoreOptions:
     DELETION_VECTORS_ENABLED: ConfigOption[bool] = ConfigOption(
         "deletion-vectors.enabled", bool, default_value=False,
         description="Whether to enable deletion vectors.")
-
-    DELETION_VECTORS_MERGE_ON_READ: ConfigOption[bool] = ConfigOption(
-        "deletion-vectors.merge-on-read", bool, default_value=False,
-        description="Whether batch reads merge level-0 files when deletion vectors are enabled.")
 
     INDEX_FILE_IN_DATA_FILE_DIR: ConfigOption[bool] = ConfigOption(
         "index-file-in-data-file-dir", bool, default_value=False,
@@ -405,10 +351,6 @@ class CoreOptions:
             "Search mode for scalar prefilters in vector and full-text search. If unset, use an explicit "
             "scalar-index.search-mode, then an explicit global-index.search-mode, then fast."))
 
-    GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
-        "global-index.external-paths", str,
-        description="Comma-separated global index root directories.")
-
     GLOBAL_INDEX_BUILD_PARALLELISM: ConfigOption[int] = ConfigOption(
         "global-index.build.parallelism", int, default_value=1,
         description=(
@@ -421,45 +363,6 @@ class CoreOptions:
         description=(
             "Defines the action to take when an update modifies columns that are covered by a global index. "
             "IGNORE leaves existing index files unchanged and may make the index stale."))
-
-    WRITE_LEROBOT_REMUX_EPISODES: ConfigOption[bool] = ConfigOption(
-        "write.lerobot.remux-episodes", bool, default_value=False,
-        description=(
-            "Remux each LeRobot Episode without re-encoding. When false, Ray copies task-exclusive MP4s and "
-            "remuxes shared files by task."))
-
-    READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = ConfigOption(
-        "read.video.max-open-decoders", int, default_value=16,
-        description="Maximum cached video decoders per video feature in a PyPaimon LeRobot DataLoader worker.")
-
-    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = ConfigOption(
-        "read.video.max-cached-files", int, default_value=0,
-        description="Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
-
-    READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = ConfigOption(
-        "read.video.prefetch-max-bytes", int, default_value=0,
-        description=(
-            "Encoded video bytes retained by whole-payload prefetch across cached decoders per video "
-            "feature and worker. 0 disables prefetch. Decoder buffers, decoded frames and temporary copies "
-            "are additional."))
-
-    READ_VIDEO_DECODE_PARALLELISM: ConfigOption[int] = ConfigOption(
-        "read.video.decode-parallelism", int, default_value=16,
-        description=(
-            "Maximum concurrent video payload decodes shared by all cameras in a PyPaimon LeRobot Dataset "
-            "worker."))
-
-    READ_VIDEO_CODEC_THREADS: ConfigOption[int] = ConfigOption(
-        "read.video.codec-threads", int, default_value=1,
-        description=(
-            "FFmpeg threads per PyAV or indexed TorchCodec decoder in a LeRobot worker. 0 keeps automatic "
-            "selection; 1 avoids nested codec parallelism."))
-
-    READ_VIDEO_DECODERS_PER_PAYLOAD: ConfigOption[int] = ConfigOption(
-        "read.video.decoders-per-payload", int, default_value=4,
-        description=(
-            "Maximum independent decoders for single-payload LeRobot video windows, bounded by "
-            "read.video.decode-parallelism and read.video.max-open-decoders."))
 
     READ_PARALLELISM: ConfigOption[int] = ConfigOption(
         "read.parallelism", int,
@@ -491,10 +394,6 @@ class CoreOptions:
         self.options.set(key, value)
 
     @staticmethod
-    def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions(options.options.copy())
-
-    @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
         return CoreOptions(Options(options))
 
@@ -502,67 +401,11 @@ class CoreOptions:
     def primary_key_nullable_from_dict(options: dict) -> bool:
         return Options(options).get(CoreOptions.PRIMARY_KEY_NULLABLE)
 
-    def path(self, default=None):
-        return self.options.get(CoreOptions.PATH, default)
-
-    def type(self, default=None):
-        return self.options.get(CoreOptions.TYPE, default)
-
-    def branch(self, default=None):
-        return self.options.get(CoreOptions.BRANCH, default)
-
     def bucket(self, default=None):
         return self.options.get(CoreOptions.BUCKET, default)
 
-    def dynamic_bucket_max_buckets(self, default=None):
-        return self.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS, default)
-
-    def postpone_batch_write_fixed_bucket(self, default=None):
-        return self.options.get(
-            CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET, default
-        )
-
-    def postpone_batch_write_fixed_bucket_max_parallelism(self, default=None):
-        return self.options.get(
-            CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM,
-            default,
-        )
-
-    def postpone_default_bucket_num(self):
-        value = self.options.get(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM)
-        if value is not None and not 0 < value <= 2147483647:
-            raise ValueError('postpone.default-bucket-num must be a positive 32-bit integer')
-        return value
-
-    def postpone_target_row_num_per_bucket(self, default=None):
-        return self.options.get(
-            CoreOptions.POSTPONE_TARGET_ROW_NUM_PER_BUCKET, default
-        )
-
-    def postpone_target_size_per_bucket(self, default=None):
-        if default is not None and not isinstance(default, MemorySize):
-            default = (
-                MemorySize.of_bytes(default)
-                if isinstance(default, int)
-                else MemorySize.parse(default)
-            )
-        return self.options.get(
-            CoreOptions.POSTPONE_TARGET_SIZE_PER_BUCKET, default
-        ).get_bytes()
-
-    def manifest_compression(self, default=None):
-        return self.options.get(CoreOptions.MANIFEST_COMPRESSION, default)
-
-    def manifest_target_size(self, default=None):
-        if default is not None and not isinstance(default, MemorySize):
-            default = MemorySize.of_bytes(default) if isinstance(default, int) else MemorySize.parse(default)
-        return self.options.get(CoreOptions.MANIFEST_TARGET_FILE_SIZE, default).get_bytes()
-
     def file_format(self, default=None):
         return self.options.get(CoreOptions.FILE_FORMAT, default).lower()
-
-    def file_compression(self, default=None):
-        return self.options.get(CoreOptions.FILE_COMPRESSION, default)
 
     def blob_as_descriptor(self, default=None):
         return self.options.get(CoreOptions.BLOB_AS_DESCRIPTOR, default)
@@ -583,9 +426,6 @@ class CoreOptions:
         value = self.options.get(CoreOptions.VIDEO_FRAME_FIELD, default)
         return CoreOptions.parse_field_set(value)
 
-    def blob_view_resolve_enabled(self, default=True):
-        return self.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED, default)
-
     @staticmethod
     def parse_field_set(value):
         if value is None:
@@ -599,69 +439,11 @@ class CoreOptions:
     def with_vector_format(self) -> bool:
         return self.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
 
-    def data_file_prefix(self, default=None):
-        return self.options.get(CoreOptions.DATA_FILE_PREFIX, default)
-
-    def data_file_path_directory(self, default=None):
-        return self.options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY, default)
-
-    def scan_mode(self, default=None):
-        return self.options.get(CoreOptions.SCAN_MODE, default)
-
-    def startup_mode(self) -> 'StartupMode':
-        """Resolve the effective startup mode, matching Java CoreOptions.startupMode().
-
-        If scan.mode is DEFAULT, auto-detects from other scan options.
-        Maps deprecated FULL to LATEST_FULL.
-        """
-        mode = self.scan_mode()
-        if mode == StartupMode.DEFAULT:
-            if (self.options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
-                    or self.options.contains(CoreOptions.SCAN_TIMESTAMP)):
-                return StartupMode.FROM_TIMESTAMP
-            elif (self.options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
-                  or self.options.contains(CoreOptions.SCAN_TAG_NAME)
-                  or self.options.contains(CoreOptions.SCAN_WATERMARK)
-                  or self.options.contains(CoreOptions.SCAN_VERSION)):
-                return StartupMode.FROM_SNAPSHOT
-            elif self.options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS):
-                return StartupMode.FROM_FILE_CREATION_TIME
-            elif self.options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS):
-                return StartupMode.FROM_CREATION_TIMESTAMP
-            elif any(self.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS):
-                return StartupMode.INCREMENTAL
-            else:
-                return StartupMode.LATEST_FULL
-        elif mode == StartupMode.FULL:
-            warnings.warn(
-                "scan.mode 'full' is deprecated, use 'latest-full' instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            return StartupMode.LATEST_FULL
-        else:
-            return mode
-
-    def scan_tag_name(self, default=None):
-        return self.options.get(CoreOptions.SCAN_TAG_NAME, default)
-
-    def commit_user_prefix(self, default=None):
-        return self.options.get(CoreOptions.COMMIT_USER_PREFIX, default)
-
     def row_tracking_enabled(self, default=None):
         return self.options.get(CoreOptions.ROW_TRACKING_ENABLED, default)
 
     def data_evolution_enabled(self, default=None):
         return self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED, default)
-
-    def data_evolution_merge_into_file_pruning(self):
-        return self.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING)
-
-    def data_evolution_write_cols_optimization_enabled(self, default=None):
-        return self.options.get(
-            CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED,
-            default,
-        )
 
     def data_evolution_row_id_conflict_rewrite_max_size(self, default=None):
         value = self.options.get(
@@ -670,20 +452,8 @@ class CoreOptions:
         )
         return value.get_bytes()
 
-    def global_index_column_update_action(self, default=None):
-        return self.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION, default)
-
     def deletion_vectors_enabled(self, default=None):
         return self.options.get(CoreOptions.DELETION_VECTORS_ENABLED, default)
-
-    def batch_scan_skip_level0(self):
-        """Match Java CoreOptions.batchScanSkipLevel0."""
-        if self.deletion_vectors_enabled():
-            return not self.options.get(CoreOptions.DELETION_VECTORS_MERGE_ON_READ)
-        return self.merge_engine() == MergeEngine.FIRST_ROW
-
-    def index_file_in_data_file_dir(self, default=None):
-        return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
 
     def merge_engine(self, default=None):
         return self.options.get(CoreOptions.MERGE_ENGINE, default)
@@ -721,12 +491,6 @@ class CoreOptions:
                 return OptionsUtils.convert_to_boolean(val)
         return False
 
-    def snapshot_ignore_empty_commit(self) -> bool:
-        return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
-
-    def commit_max_retries(self) -> int:
-        return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
-
     def commit_timeout(self) -> int:
         timeout = self.options.get(CoreOptions.COMMIT_TIMEOUT)
         if timeout is None:
@@ -741,180 +505,14 @@ class CoreOptions:
         wait = self.options.get(CoreOptions.COMMIT_MAX_RETRY_WAIT)
         return int(wait.total_seconds() * 1000)
 
-    def global_index_search_mode(self):
-        return self.options.get(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)
-
     def scalar_scan_search_mode(self):
         return self.family_index_search_mode(CoreOptions.SCALAR_INDEX_SEARCH_MODE)
 
     def family_index_search_mode(self, option, default=None):
         if self.options.contains(option):
             return self.options.get(option, default)
-        global_mode = self.global_index_search_mode()
+        global_mode = self.get(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)
         return global_mode if global_mode is not None else self.options.get(option, default)
-
-    def global_index_external_paths(self) -> List[str]:
-        """Return configured index roots, with a legacy single-URI fallback."""
-        if self.options.contains(self.GLOBAL_INDEX_EXTERNAL_PATHS):
-            values = (self.options.get(self.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
-            return [path for path in map(str.strip, values) if path]
-
-        value = self.options.to_map().get("global-index.external-path")
-        if value is None:
-            return []
-        value = str(value).strip()
-        if not value:
-            return []
-        if not urlparse(value).scheme:
-            raise ValueError("scheme should not be null: %s" % value)
-        return [value]
-
-    def btree_index_columns(self) -> List[str]:
-        return self.global_index_columns("btree")
-
-    def bitmap_index_columns(self) -> List[str]:
-        return self.global_index_columns("bitmap")
-
-    def full_text_index_columns(self) -> List[str]:
-        return self.global_index_columns("full-text")
-
-    def global_index_types(self) -> List[str]:
-        prefix = "global-index."
-        return sorted({key[len(prefix):key.rfind('.')]
-                       for key in self.options.to_map()
-                       if key.startswith(prefix) and key.endswith((".index-columns", ".index-column"))
-                       and key.rfind('.') >= len(prefix)})
-
-    @staticmethod
-    def _is_vector_index_type(index_type: str) -> bool:
-        return index_type not in ("btree", "bitmap", "multivalue", "fm", "full-text")
-
-    def global_index_columns(self, index_type: str) -> List[str]:
-        values = self.options.to_map()
-        columns = values.get("global-index.%s.index-columns" % index_type)
-        if columns is None:
-            columns = values.get("global-index.%s.index-column" % index_type)
-        if columns is None:
-            columns = values.get("pk-%s.index.columns" % index_type)
-        return self._index_columns(columns)
-
-    def global_index_columns_option_key(self, index_type: str) -> str:
-        values = self.options.to_map()
-        for suffix in ("index-columns", "index-column"):
-            key = "global-index.%s.%s" % (index_type, suffix)
-            if values.get(key) is not None:
-                return key
-        legacy = "pk-%s.index.columns" % index_type
-        return legacy if values.get(legacy) is not None else "global-index.%s.index-columns" % index_type
-
-    @staticmethod
-    def _index_columns(columns) -> List[str]:
-        return [] if columns is None else [column.strip() for column in str(columns).split(',')]
-
-    @staticmethod
-    def _field_index_option_keys(index_type: str, column: str):
-        field = "fields.%s." % column
-        family = "vector" if CoreOptions._is_vector_index_type(index_type) else index_type
-        return (field + "index-options", field + "global-index.%s.index-options" % family,
-                field + "pk-%s.index.options" % family)
-
-    def global_index_options(self, index_type: Optional[str], column: str) -> Options:
-        """Resolve the same implementation and field options for either table mode."""
-        values = dict(self.options.to_map())
-        if index_type is None:
-            return Options(values)
-        vector = self._is_vector_index_type(index_type)
-        prefix = index_type + ("." if vector or index_type == "full-text" else "-index.")
-        field_prefix = "fields.%s." % column
-        keys = self._field_index_option_keys(index_type, column)
-        option_key = next((key for key in keys if values.get(key) is not None), keys[-1])
-        shared = option_key == keys[0]
-        serialized = values.get(option_key)
-        if serialized is not None and str(serialized).strip():
-            try:
-                parsed = json.loads(serialized)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("%s must be a JSON object of option key-value pairs." % option_key) from exc
-            if not isinstance(parsed, dict):
-                raise ValueError("%s must be a JSON object of option key-value pairs." % option_key)
-            for key, value in parsed.items():
-                if not key.strip() or value is None:
-                    raise ValueError("%s contains an invalid option." % option_key)
-                if isinstance(value, bool):
-                    value = str(value).lower()
-                elif index_type == 'full-text' and isinstance(value, list):
-                    value = ';'.join(str(item) for item in value)
-                qualified = key if key.startswith((prefix, "fields.")) else prefix + key
-                previous = values.get(qualified)
-                if not shared and previous is not None and previous != str(value):
-                    raise ValueError("%s defines conflicting values for %s." % (option_key, qualified))
-                values[qualified] = str(value)
-                if vector and qualified.startswith(prefix):
-                    short_key = qualified[len(prefix):]
-                    if shared or option_key == keys[1] or short_key == "sharding":
-                        values[field_prefix + short_key] = str(value)
-        return Options(values)
-
-    def full_text_index_options(self, column: str) -> Options:
-        return Options({key: value for key, value in self.global_index_options(
-            "full-text", column).to_map().items() if key.startswith("full-text.")})
-
-    def btree_index_options(self, column: str) -> Options:
-        return self._sorted_index_options(column, "btree")
-
-    def bitmap_index_options(self, column: str) -> Options:
-        return self._sorted_index_options(column, "bitmap")
-
-    def _sorted_index_options(self, column: str, index_type: str) -> Options:
-        resolved = self.global_index_options(index_type, column).to_map()
-        resolved.pop("sorted-index.records-per-file", None)
-        resolved.pop("sorted-index.records-per-range", None)
-        return Options(resolved)
-
-    def read_video_max_open_decoders(self) -> int:
-        return self._positive_video_option(CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS)
-
-    def read_video_max_cached_files(self) -> int:
-        return self._non_negative_video_option(CoreOptions.READ_VIDEO_MAX_CACHED_FILES)
-
-    def read_video_decode_parallelism(self) -> int:
-        return self._positive_video_option(CoreOptions.READ_VIDEO_DECODE_PARALLELISM)
-
-    def read_video_decoders_per_payload(self) -> int:
-        return self._positive_video_option(CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD)
-
-    def read_video_codec_threads(self) -> int:
-        return self._non_negative_video_option(CoreOptions.READ_VIDEO_CODEC_THREADS)
-
-    def read_video_prefetch_max_bytes(self) -> int:
-        return self._non_negative_video_option(CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES)
-
-    def _non_negative_video_option(self, option) -> int:
-        raw = self.options.to_map().get(option.key())
-        try:
-            value = self.options.get(option)
-            if isinstance(raw, (bool, float)) or value < 0:
-                raise ValueError()
-        except (TypeError, ValueError) as error:
-            raise ValueError(
-                "%s must be a non-negative integer." % option.key()) from error
-        return value
-
-    def _positive_video_option(self, option) -> int:
-        raw = self.options.to_map().get(option.key())
-        if isinstance(raw, (bool, float)):
-            raise ValueError("%s must be a positive integer." % option.key())
-        try:
-            value = self.options.get(option)
-        except (TypeError, ValueError) as error:
-            raise ValueError(
-                "%s must be a positive integer." % option.key()) from error
-        if value <= 0:
-            raise ValueError("%s must be a positive integer." % option.key())
-        return value
-
-    def read_parallelism(self, default=None) -> Optional[int]:
-        return self.options.get(CoreOptions.READ_PARALLELISM, default)
 
     @property
     def query_auth_enabled(self) -> bool:

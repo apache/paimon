@@ -18,9 +18,7 @@
 
 from dataclasses import replace
 
-from pypaimon.common.options.core_options import StartupMode
 from pypaimon.read.scan_request import capture_row_ranges, scan_partition_predicate
-from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.utils.range import Range
 
 
@@ -57,9 +55,8 @@ class FileScanner:
         self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
         self._partition_predicate = scan.partition_predicate
-        self.is_streaming = self.table.options.startup_mode() in (StartupMode.INCREMENTAL, StartupMode.LATEST_DELTA)
-        self._default_filters = (False if self.is_streaming else self.table.options.batch_scan_skip_level0(),
-                                 self.table.options.bucket() == BucketMode.POSTPONE_BUCKET.value)
+        self.is_streaming, skip_level0, real_buckets = scan._planner_type.file_scan_defaults(self.table)
+        self._default_filters = skip_level0, real_buckets
         self.auth_partition_predicate = None
         self.scan_stats = None
         self._scanned_snapshot = None

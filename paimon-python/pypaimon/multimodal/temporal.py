@@ -627,7 +627,7 @@ def _pin_scan_to_snapshot(query):
     if not options.row_tracking_enabled(False):
         raise ValueError(
             "Temporal alignment requires 'row-tracking.enabled' = 'true'.")
-    if (options.scan_mode() == StartupMode.INCREMENTAL
+    if (options.get(CoreOptions.SCAN_MODE) == StartupMode.INCREMENTAL
             or any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS)):
         raise ValueError(
             "Temporal alignment does not support incremental scans; "
@@ -640,7 +640,7 @@ def _pin_scan_to_snapshot(query):
     snapshot = table.resolve_snapshot()
     empty = snapshot is None
     tag_name = (
-        options.scan_tag_name()
+        options.get(CoreOptions.SCAN_TAG_NAME)
         if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )

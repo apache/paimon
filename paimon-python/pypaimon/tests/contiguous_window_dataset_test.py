@@ -849,7 +849,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         raw_table.file_io.delete_quietly(
             raw_table.snapshot_manager().get_snapshot_path(dataset.snapshot_id))
 
-        self.assertEqual("v1", dataset._table.options.scan_tag_name())
+        self.assertEqual("v1", dataset._table.options.get(CoreOptions.SCAN_TAG_NAME))
         self.assertIsNone(dataset._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
         restored = pickle.loads(pickle.dumps(dataset))
         for pinned in (dataset, restored):

@@ -21,7 +21,6 @@ import pyarrow.compute as pc
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
@@ -203,7 +202,7 @@ class ValueStatsCollector:
                 field_mode = ('none', None)
             else:
                 field_mode = default_mode
-            if (file_format == CoreOptions.FILE_FORMAT_ROW and field_mode[0] in ('full', 'truncate')
+            if (file_format == py_options.FILE_FORMAT_ROW and field_mode[0] in ('full', 'truncate')
                     and isinstance(field.type, AtomicType)
                     and field.type.type.upper().startswith('TIMESTAMP')
                     and PyarrowFieldParser.from_paimon_type(field.type).unit == 'ns'):

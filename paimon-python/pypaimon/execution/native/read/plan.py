@@ -127,6 +127,10 @@ def _from_native_plan(table, rust_plan) -> Plan:
 class NativeTableScan:
     """Adapt the public scan configuration to Core planning."""
 
+    @staticmethod
+    def file_scan_defaults(table):
+        return table._native_table().file_scan_defaults()
+
     def __init__(self, scan):
         self._scan = scan
 

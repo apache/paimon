@@ -23,7 +23,7 @@ from functools import reduce
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
 

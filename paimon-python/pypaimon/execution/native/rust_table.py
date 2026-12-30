@@ -91,6 +91,8 @@ class NativeReadBuilder(ReadBuilder):
     def reader_type(read):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.read.table_read import NativeTableRead
+        if read.table.is_primary_key_table:
+            read.table._native_table().validate_sequence_field()
         if read.table.table_type is TableType.OBJECT_TABLE:
             from pypaimon.schema.data_types import PyarrowFieldParser
             read._schema_for_read = PyarrowFieldParser.from_paimon_schema

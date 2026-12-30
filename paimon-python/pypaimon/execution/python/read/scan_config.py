@@ -34,7 +34,7 @@ def _validate_scan_mode(table):
     from pypaimon.common.options.core_options import StartupMode
 
     core_options = table.options
-    mode = core_options.startup_mode()
+    mode = py_options.startup_mode(core_options)
     options = core_options.options
 
     has_timestamp_millis = options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)

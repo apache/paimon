@@ -72,7 +72,6 @@ from pypaimon.tests.data_evolution_test_helpers import (
     DataEvolutionTestBase,
 )
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import IndexPathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -525,8 +524,9 @@ class GlobalIndexBuildTest(
                   .with_query_vector([1.0, 0.0]))
         batch = (table.new_batch_vector_search_builder().with_vector_column('embedding').with_limit(1)
                  .with_query_vectors([[0.0, 1.0]]))
-        self.assertFalse(single._is_primary_key_vector_search())
-        self.assertFalse(batch._is_primary_key_vector_search())
+        from pypaimon.execution.python.read.search.factories import _is_primary_key_vector_search
+        self.assertFalse(_is_primary_key_vector_search(single))
+        self.assertFalse(_is_primary_key_vector_search(batch))
         self.assertEqual([0], list(single.execute_local().results()))
         self.assertEqual([1], list(batch.execute_batch_local()[0].results()))
 
@@ -1358,11 +1358,7 @@ class GlobalIndexBuildTest(
 
     def test_fulltext_writer_accepts_jieba_tokenizer(self):
         table = self._create_table()
-        index_path = (
-            table.path_factory()
-            .global_index_path_factory()
-            .global_index_root_path()
-        )
+        index_path = IndexPathProvider(table).root
         ftindex = _FakeFullTextForBuild()
         old_ftindex = sys.modules.get("paimon_ftindex")
         sys.modules["paimon_ftindex"] = ftindex
@@ -1758,7 +1754,7 @@ class GlobalIndexBuildTest(
         table = self._create_table(pa_schema=schema, options=self.table_options)
         writer = VindexVectorIndexWriter(
             table.file_io,
-            table.path_factory().global_index_path_factory().global_index_root_path(),
+            IndexPathProvider(table).root,
             ArrayType(True, AtomicType('FLOAT')),
             'ivf-flat',
             {'ivf-flat.dimension': '2'},
@@ -1825,7 +1821,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
 
     def _index_paths(self, roots=None):
         paths = self.builder._table.path_factory.return_value
-        paths.global_index_path_factory.return_value = IndexPathFactory('/unused', roots)
+        paths.index_path.return_value = '/unused'
+        self.builder._table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
         return IndexPathProvider(self.builder._table)
 
     def _batch(self, values, row_ids):

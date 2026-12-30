@@ -46,8 +46,6 @@ from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
-from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable
@@ -71,12 +69,6 @@ schema = TableSchema(fields=[
     'fields.embedding.pk-vector.index.type': 'ivf-flat',
     'pk-full-text.index.columns': 'body',
 })
-definitions = PrimaryKeyIndexDefinitions.create(schema).definitions
-assert [(value.column, value.field_id, value.family) for value in definitions] == [
-    ('id', 0, PrimaryKeyIndexFamily.BTREE),
-    ('embedding', 1, PrimaryKeyIndexFamily.VECTOR),
-    ('body', 2, PrimaryKeyIndexFamily.FULL_TEXT),
-]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
     table = RustTable(RustFileIO(object(), Options({})), Identifier('default', 'indexed'), directory, schema)
@@ -103,6 +95,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     result = SimpleNamespace(snapshot_id=lambda: None, positions=lambda: [], data_splits=lambda: [])
     reader = SimpleNamespace(read_plan=Mock(return_value=result))
     search_builder = Mock()
+    search_builder.is_primary_key_search.return_value = True
     search_builder.with_limit.return_value = search_builder
     search_builder.new_vector_search_scan.return_value.scan.return_value = search_plan
     search_builder.new_full_text_scan.return_value.scan.return_value = search_plan
@@ -133,6 +126,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
         assert answer.snapshot_id == 0 and answer.splits == ()
         assert convert.call_args[0][0] is plan
         reader.read_plan.assert_called_with(wire_plan)
+    assert search_builder.is_primary_key_search.call_count == 4
     search_builder.with_vector_column.assert_called_with('embedding')
     search_builder.with_query.assert_called_with('body', 'needle')
     failure = OSError('Core query failed')

@@ -61,7 +61,7 @@ class ScalarGlobalIndexSearchModeTest(unittest.TestCase):
 
     def test_default_values(self):
         options = CoreOptions(Options.from_none())
-        self.assertIsNone(options.global_index_search_mode())
+        self.assertIsNone(options.get(CoreOptions.GLOBAL_INDEX_SEARCH_MODE))
         self.assertEqual(GlobalIndexSearchMode.FULL, CoreOptions.SCALAR_INDEX_SEARCH_MODE.default_value())
         self.assertEqual(
             GlobalIndexSearchMode.FULL, options.scalar_scan_search_mode())

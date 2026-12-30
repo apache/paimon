@@ -135,12 +135,11 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         self.mock_table = Mock()
         self.mock_table.partition_keys = ['dt', 'region']
         self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', 'parquet',
-            'data-', 'changelog-', False, False, 'zstd')
+            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
+        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
         self.mock_snapshot_commit = Mock()
 
     def _create_file_store_commit(self):
@@ -357,12 +356,11 @@ class TestFileStoreCommit(unittest.TestCase):
             DataField(1, 'region', AtomicType('STRING')),
         ]
         self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', 'parquet',
-            'data-', 'changelog-', False, False, 'zstd')
+            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
+        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
 
         # Mock snapshot commit
         self.mock_snapshot_commit = Mock()

@@ -21,14 +21,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pyarrow as pa
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.common.options.core_options import StartupMode
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
 from pypaimon.table.special_fields import SpecialFields
 
 
 def _reject_latest_delta_vector_search(table):
-    if (table.options.startup_mode() == StartupMode.LATEST_DELTA
+    if (table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA
             and table.options.data_evolution_enabled()):
         raise ValueError(
             "scan.mode 'latest-delta' is not supported for Data Evolution "
@@ -346,7 +346,6 @@ class ScanQuery:
                 yield materialize(batch)
 
     def _descriptor_scan(self):
-        from pypaimon.common.options.core_options import CoreOptions
         table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         builder = self._configured_read_builder(table)
         scan = builder.new_scan()
@@ -356,13 +355,12 @@ class ScanQuery:
 
     def _prepare_blob_read(self, columns, parallelism):
         names = self._resolve_blob_columns(columns)
-        if (not self._table.options.blob_view_resolve_enabled()
+        if (not self._table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                 and self._table.options.blob_view_fields().intersection(names)):
             raise ValueError("Cannot read unresolved blob-view columns")
         return self._table._read_builder_type.prepare_blob_read(self, names, parallelism)
 
     def _blob_read_builder(self, blob_cols, *, as_descriptor):
-        from pypaimon.common.options.core_options import CoreOptions
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true" if as_descriptor else "false"
         })

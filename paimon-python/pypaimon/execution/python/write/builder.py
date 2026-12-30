@@ -17,6 +17,8 @@
 
 """Construct writers and mutation operations for FileStoreTable."""
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.auth_support import _authorize_update
 
 
@@ -228,3 +230,17 @@ def merge_into(table, source, on, when_matched, when_not_matched, commit_user, c
 def merge_transforms():
     from pypaimon.execution.python.write import merge_transform
     return merge_transform
+
+
+def validate_commit_options(table):
+    from pypaimon.manifest import avro_codec
+
+    options = table.options
+    avro_codec(options.get(py_options.MANIFEST_COMPRESSION))
+    options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes()
+    options.get(CoreOptions.COMMIT_MAX_RETRIES)
+    options.commit_timeout()
+    options.commit_min_retry_wait()
+    options.commit_max_retry_wait()
+    options.data_evolution_row_id_conflict_rewrite_max_size()
+    options.data_evolution_enabled()

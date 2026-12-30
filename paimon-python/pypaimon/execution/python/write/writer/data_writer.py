@@ -70,16 +70,16 @@ class DataWriter(ABC):
         self.target_file_row_num = self.options.get(py_options.TARGET_FILE_ROW_NUM)
         # POSTPONE_BUCKET uses AVRO format, otherwise default to PARQUET
         default_format = (
-            CoreOptions.FILE_FORMAT_AVRO
+            py_options.FILE_FORMAT_AVRO
             if self.bucket == BucketMode.POSTPONE_BUCKET.value
             else CoreOptions.FILE_FORMAT_PARQUET
         )
         self.file_format = self.options.file_format(default_format)
-        self.compression = self.options.file_compression()
+        self.compression = self.options.get(py_options.FILE_COMPRESSION)
         self.zstd_level = self.options.get(py_options.FILE_COMPRESSION_ZSTD_LEVEL)
         self.mosaic_writer_options = (
             create_mosaic_writer_options(self.options)
-            if self.file_format == CoreOptions.FILE_FORMAT_MOSAIC
+            if self.file_format == py_options.FILE_FORMAT_MOSAIC
             else None
         )
         self.sequence_generator = SequenceGenerator(max_seq_number)
@@ -331,20 +331,20 @@ class DataWriter(ABC):
         """Write the file and return its shredding statistics and optional Parquet metadata."""
         if file_format == CoreOptions.FILE_FORMAT_PARQUET:
             return self._write_parquet_data(file_path, data, stats_collector)
-        elif file_format == CoreOptions.FILE_FORMAT_ORC:
+        elif file_format == py_options.FILE_FORMAT_ORC:
             self.file_io.write_orc(file_path, data, compression=self.compression, zstd_level=self.zstd_level)
-        elif file_format == CoreOptions.FILE_FORMAT_AVRO:
+        elif file_format == py_options.FILE_FORMAT_AVRO:
             self.file_io.write_avro(file_path, data, compression=self.compression, zstd_level=self.zstd_level)
-        elif file_format == CoreOptions.FILE_FORMAT_BLOB:
+        elif file_format == py_options.FILE_FORMAT_BLOB:
             write_blob_file(self.file_io, file_path, data)
-        elif file_format == CoreOptions.FILE_FORMAT_VORTEX:
+        elif file_format == py_options.FILE_FORMAT_VORTEX:
             write_vortex_file(self.file_io, file_path, data,
                               compact=self.options.get(py_options.VORTEX_COMPACT_ENCODINGS),
                               edition=self.options.get(py_options.VORTEX_WRITE_EDITION),
                               cleanup_on_failure=False)
-        elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
+        elif file_format == py_options.FILE_FORMAT_MOSAIC:
             self.file_io.write_mosaic(file_path, data, options=self.mosaic_writer_options)
-        elif file_format == CoreOptions.FILE_FORMAT_ROW:
+        elif file_format == py_options.FILE_FORMAT_ROW:
             write_row_file(self.file_io, file_path, data, zstd_level=self.zstd_level)
         else:
             raise ValueError(f"Unsupported file format: {file_format}")
@@ -353,7 +353,7 @@ class DataWriter(ABC):
     def _write_data_to_file(self, data: pa.Table):
         if data.num_rows == 0:
             return
-        file_name = f"{CoreOptions.data_file_prefix(self.options)}{uuid.uuid4()}-0.{self.file_format}"
+        file_name = f"{self.options.get(py_options.DATA_FILE_PREFIX)}{uuid.uuid4()}-0.{self.file_format}"
         file_path = self._generate_file_path(file_name)
 
         is_external_path = self.external_path_provider is not None
@@ -470,7 +470,7 @@ class DataWriter(ABC):
             self.options, fields, self.table.table_schema.data_file_fields(self.write_cols),
             level=0 if self.table.is_primary_key_table else None, changelog=is_changelog,
             table_mode='none' if (self.bucket == BucketMode.POSTPONE_BUCKET.value
-                                  and self.file_format == CoreOptions.FILE_FORMAT_AVRO) else None,
+                                  and self.file_format == py_options.FILE_FORMAT_AVRO) else None,
             file_format=self.changelog_file_format if is_changelog else self.file_format,
         )
 
@@ -576,8 +576,8 @@ class DataWriter(ABC):
 
         try:
             if cl_fmt not in (CoreOptions.FILE_FORMAT_PARQUET,
-                              CoreOptions.FILE_FORMAT_ORC,
-                              CoreOptions.FILE_FORMAT_AVRO):
+                              py_options.FILE_FORMAT_ORC,
+                              py_options.FILE_FORMAT_AVRO):
                 raise ValueError(f"Unsupported changelog file format: {cl_fmt}. "
                                  f"Supported formats: parquet, orc, avro.")
             collector = self._file_value_stats_collector(data, is_changelog=True)

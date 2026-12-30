@@ -18,6 +18,7 @@
 """On-demand, position-aligned reads for a simple Data Evolution layout."""
 from concurrent.futures import ThreadPoolExecutor
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.split import DataSplit
@@ -177,7 +178,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
-    if (options.query_auth_enabled or options.read_parallelism() is not None
+    if (options.query_auth_enabled or options.get(CoreOptions.READ_PARALLELISM) is not None
             or read.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None

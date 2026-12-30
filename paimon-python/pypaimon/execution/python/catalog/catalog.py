@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.execution.python.schema_manager import validate_table_schema
@@ -41,7 +42,7 @@ def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
     """
     scan = table.new_read_builder().new_scan()
     # Include partitions whose files are all at level zero, even with deletion vectors.
-    if table.options.batch_scan_skip_level0():
+    if py_options.batch_scan_skip_level0(table.options):
         scan.file_scanner.skip_level0 = False
     return PagedList(elements=[
         Partition(spec=entry.spec, record_count=entry.record_count, file_size_in_bytes=entry.file_size_in_bytes,

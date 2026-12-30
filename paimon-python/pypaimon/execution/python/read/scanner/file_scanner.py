@@ -440,7 +440,7 @@ class FileScanner:
             return splits
 
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+        from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
         from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )

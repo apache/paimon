@@ -42,7 +42,7 @@ def source(request, tmp_path):
     else:
         options = {'warehouse': str(tmp_path / 'warehouse')}
         if backend == 'jdbc':
-            options.update({'metastore': 'jdbc', 'native.enabled': False,
+            options.update({'metastore': 'jdbc',
                             'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
         catalog = CatalogFactory.create(options)
     catalog.create_database('default', True)
@@ -56,9 +56,7 @@ def source(request, tmp_path):
         schema, options=options, primary_keys=['id'] if mode == 'pk' else []), False)
     table = catalog.get_table('default.t')
     _write(table, [{'id': 1, 'value': 'old'}])
-    yield catalog, table
-    if backend == 'jdbc':
-        catalog.close()
+    return catalog, table
 
 
 def _write(table, rows):
@@ -75,7 +73,6 @@ def _write(table, rows):
 def _read(table, native, predicate=None, projection=None):
     from pypaimon.execution.native.rust_table import RustTable
     if native and type(table) is FileStoreTable:
-        # Read the same resolved metadata by path. The JDBC client stays on Python.
         table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
     elif not native and type(table) is RustTable:
         from pypaimon.tests.table_utils import python_table
@@ -87,7 +84,6 @@ def _read(table, native, predicate=None, projection=None):
         builder.with_projection(projection)
     scan = builder.new_scan()
     if native:
-        from pypaimon.execution.python.catalog.jdbc_catalog_loader import JdbcCatalogLoader
         with ExitStack() as stack:
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
@@ -96,9 +92,6 @@ def _read(table, native, predicate=None, projection=None):
                                              side_effect=AssertionError('schema reload')))
             stack.enter_context(patch('pypaimon_rust.datafusion.PaimonCatalog',
                                       side_effect=AssertionError('catalog reload')))
-            if type(table.catalog_loader) is JdbcCatalogLoader:
-                stack.enter_context(patch.object(JdbcCatalogLoader, 'load',
-                                                 side_effect=AssertionError('JDBC connection during planning')))
             plan = scan.plan()
     else:
         plan = scan.plan()

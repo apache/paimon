@@ -17,13 +17,69 @@
 
 """Table settings interpreted by the Python execution engine."""
 
+import warnings
 from enum import Enum
 from typing import Dict, Optional
 
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode, MergeEngine, StartupMode
 from pypaimon.common.options.options_utils import OptionsUtils
+
+
+FILE_FORMAT_ORC = "orc"
+FILE_FORMAT_AVRO = "avro"
+FILE_FORMAT_BLOB = "blob"
+FILE_FORMAT_VIDEO = "video"
+FILE_FORMAT_VORTEX = "vortex"
+FILE_FORMAT_ROW = "row"
+FILE_FORMAT_MOSAIC = "mosaic"
+
+FIELDS_PREFIX = "fields"
+
+PATH: ConfigOption[str] = ConfigOption("path", str, description="The file path of this table in the filesystem.")
+
+BRANCH: ConfigOption[str] = ConfigOption(
+    "branch", str, default_value="main",
+    description="The branch name of this table.")
+
+POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM: ConfigOption[int] = ConfigOption(
+    "postpone.batch-write-fixed-bucket.max-parallelism", int, default_value=2048,
+    description="Maximum bucket number inferred for a postpone batch write.")
+
+POSTPONE_TARGET_ROW_NUM_PER_BUCKET: ConfigOption[int] = ConfigOption(
+    "postpone.target-row-num-per-bucket", int,
+    description="Target row number per bucket when batch writing a postpone partition without real bucket data.")
+
+POSTPONE_TARGET_SIZE_PER_BUCKET: ConfigOption[MemorySize] = ConfigOption(
+    "postpone.target-size-per-bucket", MemorySize, default_value=MemorySize.parse("1 gb"),
+    description=(
+        "Target uncompressed input size per bucket when batch writing a postpone partition without real "
+        "bucket data. This option is ignored when postpone.target-row-num-per-bucket is configured."))
+
+MANIFEST_COMPRESSION: ConfigOption[str] = ConfigOption(
+    "manifest.compression", str, default_value="zstd",
+    description="Default file compression for manifest.")
+
+MANIFEST_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
+    "manifest.target-file-size", MemorySize, default_value=MemorySize.of_mebi_bytes(8),
+    description="Suggested file size of a manifest file.")
+
+FILE_COMPRESSION: ConfigOption[str] = ConfigOption(
+    "file.compression", str, default_value="zstd",
+    description="Default file compression format. For faster read and write, it is recommended to use zstd.")
+
+DATA_FILE_PREFIX: ConfigOption[str] = ConfigOption(
+    "data-file.prefix", str, default_value="data-",
+    description="Specify the file name prefix of data files.")
+
+DELETION_VECTORS_MERGE_ON_READ: ConfigOption[bool] = ConfigOption(
+    "deletion-vectors.merge-on-read", bool, default_value=False,
+    description="Whether batch reads merge level-0 files when deletion vectors are enabled.")
+
+GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
+    "global-index.external-paths", str,
+    description="Comma-separated global index root directories.")
 
 
 class ExternalPathStrategy(str, Enum):
@@ -539,3 +595,45 @@ def sorted_index_records_per_range(options) -> int:
         if value is not None:
             return OptionsUtils.convert_to_int(value)
     return option.default_value()
+
+
+def startup_mode(options) -> 'StartupMode':
+    """Resolve the effective startup mode, matching Java CoreOptions.startupMode().
+
+    If scan.mode is DEFAULT, auto-detects from other scan options.
+    Maps deprecated FULL to LATEST_FULL.
+    """
+    mode = options.get(CoreOptions.SCAN_MODE)
+    if mode == StartupMode.DEFAULT:
+        if (options.options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
+                or options.options.contains(CoreOptions.SCAN_TIMESTAMP)):
+            return StartupMode.FROM_TIMESTAMP
+        elif (options.options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
+              or options.options.contains(CoreOptions.SCAN_TAG_NAME)
+              or options.options.contains(CoreOptions.SCAN_WATERMARK)
+              or options.options.contains(CoreOptions.SCAN_VERSION)):
+            return StartupMode.FROM_SNAPSHOT
+        elif options.options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS):
+            return StartupMode.FROM_FILE_CREATION_TIME
+        elif options.options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS):
+            return StartupMode.FROM_CREATION_TIMESTAMP
+        elif any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS):
+            return StartupMode.INCREMENTAL
+        else:
+            return StartupMode.LATEST_FULL
+    elif mode == StartupMode.FULL:
+        warnings.warn(
+            "scan.mode 'full' is deprecated, use 'latest-full' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return StartupMode.LATEST_FULL
+    else:
+        return mode
+
+
+def batch_scan_skip_level0(options):
+    """Match Java CoreOptions.batchScanSkipLevel0."""
+    if options.deletion_vectors_enabled():
+        return not options.options.get(DELETION_VECTORS_MERGE_ON_READ)
+    return options.merge_engine() == MergeEngine.FIRST_ROW

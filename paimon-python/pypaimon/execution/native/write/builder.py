@@ -40,9 +40,6 @@ def prepare_native(factory, *args, **kwargs):
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.execution.native.write.native_write import create_native_write
-    from pypaimon.read.merge_engine_support import check_sequence_field_valid
-    if table.is_primary_key_table:
-        check_sequence_field_valid(table)
     return prepare_native(create_native_write, table, commit_user, static_partition, stream,
                           restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
 
@@ -55,6 +52,10 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
     owner._execution = new_writer(table, commit_user, static_partition, stream,
                                   restore_snapshot_id=restore_snapshot_id,
                                   fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
+
+
+def validate_commit_options(table):
+    table._native_table().validate_commit_options()
 
 
 def prepare_commit(owner, messages):

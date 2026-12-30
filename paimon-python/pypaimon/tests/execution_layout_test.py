@@ -81,8 +81,7 @@ from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
-    '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', global_index_external_paths=['/a', '/b'])
+    '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
 indexes = factory.global_index_path_factory()
 assert indexes.to_path('existing') == factory.index_path() + '/existing'
 assert factory.relative_bucket_path(('x',), 0, canonical_partition=True) == 'p=x/bucket-0'
@@ -103,9 +102,9 @@ def test_python_writers_allocate_external_paths():
     from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 
     factory = FileStorePathFactory(
-        '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-        False, False, 'zstd', global_index_external_paths=['/a', '/b'])
+        '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
     table = SimpleNamespace(path_factory=lambda: factory, options=CoreOptions.from_dict({
+        'global-index.external-paths': '/a,/b',
         'data-file.external-paths': 'file:///external',
         'data-file.external-paths.strategy': 'round-robin',
     }))

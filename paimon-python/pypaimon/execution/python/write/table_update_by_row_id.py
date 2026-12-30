@@ -141,7 +141,7 @@ class _RowIdUpdateFileWriter:
         """Write one file while keeping input and output row groups bounded."""
         writer = self._data_writer
         file_name = '{}{}-0.parquet'.format(
-            writer.options.data_file_prefix(), uuid.uuid4())
+            writer.options.get(py_options.DATA_FILE_PREFIX), uuid.uuid4())
         file_path = writer._generate_file_path(file_name)
         groups = self._row_groups(batches)
         file_writer = None

@@ -24,7 +24,7 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.index.pk.primary_key_index_definition import (
+from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
     PrimaryKeyIndexDefinition, PrimaryKeyIndexFamily)
 from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta

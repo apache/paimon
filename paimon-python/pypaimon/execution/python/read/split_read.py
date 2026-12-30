@@ -109,7 +109,7 @@ KEY_FIELD_ID_START = SpecialFields.SYSTEM_FIELD_ID_START
 NULL_FIELD_INDEX = -1
 
 
-ROW_SIDECAR_FORMAT = CoreOptions.FILE_FORMAT_ROW
+ROW_SIDECAR_FORMAT = py_options.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
 
@@ -344,10 +344,10 @@ class SplitRead(ABC):
         row_indices = None
         parquet_row_ranges = None
         if effective_row_ranges is not None:
-            row_index_formats = (CoreOptions.FILE_FORMAT_BLOB,
-                                 CoreOptions.FILE_FORMAT_VIDEO,
-                                 CoreOptions.FILE_FORMAT_VORTEX,
-                                 CoreOptions.FILE_FORMAT_ROW)
+            row_index_formats = (py_options.FILE_FORMAT_BLOB,
+                                 py_options.FILE_FORMAT_VIDEO,
+                                 py_options.FILE_FORMAT_VORTEX,
+                                 py_options.FILE_FORMAT_ROW)
             if file_format in row_index_formats:
                 row_indices = [
                     row_id - row_range_base
@@ -403,7 +403,7 @@ class SplitRead(ABC):
                 name_to_field.setdefault(f.name, f)
 
         format_reader: RecordBatchReader
-        if file_format == CoreOptions.FILE_FORMAT_AVRO:
+        if file_format == py_options.FILE_FORMAT_AVRO:
             avro_nested_paths = (
                 [nested_path_by_name[name] for name in read_file_fields]
                 if has_nested else None
@@ -417,8 +417,8 @@ class SplitRead(ABC):
                 read_arrow_predicate, batch_size=batch_size,
                 nested_name_paths=avro_nested_paths)
         elif file_format in (
-                CoreOptions.FILE_FORMAT_BLOB,
-                CoreOptions.FILE_FORMAT_VIDEO):
+                py_options.FILE_FORMAT_BLOB,
+                py_options.FILE_FORMAT_VIDEO):
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on BLOB files")
@@ -431,7 +431,7 @@ class SplitRead(ABC):
                                              blob_parallelism=blob_parallelism,
                                              file_size=file.file_size,
                                              index_cache=self.table.catalog_environment.blob_index_cache())
-        elif file_format == CoreOptions.FILE_FORMAT_VORTEX:
+        elif file_format == py_options.FILE_FORMAT_VORTEX:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on Vortex files")
@@ -446,7 +446,7 @@ class SplitRead(ABC):
                                                row_indices=row_indices,
                                                shard_range=shard_range,
                                                predicate_fields=predicate_fields)
-        elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
+        elif file_format == py_options.FILE_FORMAT_MOSAIC:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on Mosaic files")
@@ -458,7 +458,7 @@ class SplitRead(ABC):
             format_reader = FormatMosaicReader(self.table.file_io, file_path, ordered_read_fields,
                                                read_arrow_predicate, batch_size=batch_size,
                                                row_group_predicate=row_group_predicate)
-        elif file_format == CoreOptions.FILE_FORMAT_PARQUET or file_format == CoreOptions.FILE_FORMAT_ORC:
+        elif file_format == CoreOptions.FILE_FORMAT_PARQUET or file_format == py_options.FILE_FORMAT_ORC:
             ordered_read_fields = [name_to_field[n] for n in read_file_fields if n in name_to_field]
             ordered_nested_paths = (
                 [nested_path_by_name[f.name] for f in ordered_read_fields]
@@ -476,7 +476,7 @@ class SplitRead(ABC):
                 row_ranges=parquet_row_ranges,
                 row_group_cache=self._parquet_row_group_cache,
                 file_size=file.file_size)
-        elif file_format == CoreOptions.FILE_FORMAT_ROW:
+        elif file_format == py_options.FILE_FORMAT_ROW:
             if has_nested:
                 raise NotImplementedError(
                     "Nested-field projection is not supported on ROW files")
@@ -524,7 +524,7 @@ class SplitRead(ABC):
         # starting from shard_range[0], so _ROW_ID must be offset accordingly.
         effective_first_row_id = file.first_row_id
         if (shard_range is not None and file.first_row_id is not None
-                and file_format == CoreOptions.FILE_FORMAT_VORTEX):
+                and file_format == py_options.FILE_FORMAT_VORTEX):
             effective_first_row_id = file.first_row_id + shard_range[0]
 
         if for_merge_read:
@@ -574,7 +574,7 @@ class SplitRead(ABC):
                 reader, row_range_base, effective_row_ranges)
 
         # For formats without native shard support, wrap with ShardBatchReader
-        if shard_range is not None and file_format != CoreOptions.FILE_FORMAT_VORTEX:
+        if shard_range is not None and file_format != py_options.FILE_FORMAT_VORTEX:
             reader = ShardBatchReader(reader, shard_range[0], shard_range[1])
 
         return reader
@@ -896,7 +896,7 @@ class SplitRead(ABC):
 
     def _has_vortex_files(self) -> bool:
         return any(
-            format_identifier(os.path.basename(file.physical_path())) == CoreOptions.FILE_FORMAT_VORTEX
+            format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_VORTEX
             for file in self.split.files)
 
     def _genarate_deletion_file_readers(self):

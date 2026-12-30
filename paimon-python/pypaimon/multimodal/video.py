@@ -34,7 +34,7 @@ try:
 except ImportError:  # Python 3.6
     copy_context = None
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.multimodal import video_options
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
 
@@ -854,8 +854,7 @@ class VideoFrameCollator:
         self.decode_parallelism = decode_parallelism
         self._decode_pool = _VideoDecodePool()
         self._decoders = OrderedDict()
-        self._max_cached_video_files = (options.read_video_max_cached_files()
-                                        if isinstance(options, CoreOptions) else 0)
+        self._max_cached_video_files = video_options.decoder_limit(options, video_options.READ_VIDEO_MAX_CACHED_FILES)
         self._video_file_pool = None
         self._video_metadata_cache = (metadata_cache if metadata_cache is not None
                                       else VideoMetadataCache())

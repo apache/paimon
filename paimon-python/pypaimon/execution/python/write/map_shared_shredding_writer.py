@@ -104,7 +104,7 @@ class MapSharedShreddingWriter:
                                  else _DEFAULT_ROW_GROUP_BYTES)
         if self._row_group_bytes <= 0:
             raise ValueError('file.block-size must be positive')
-        self._validate_compression("file.compression", options.file_compression())
+        self._validate_compression("file.compression", options.get(py_options.FILE_COMPRESSION))
         if options.bucket() == BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "MAP shared-shredding does not support postpone bucket mode.")
@@ -156,7 +156,7 @@ class MapSharedShreddingWriter:
                 converter.overflow_set,
                 num_columns,
                 converter.max_row_width,
-                self._options.file_compression(),
+                self._options.get(py_options.FILE_COMPRESSION),
             ))
             metadata.update(_field_id_metadata(logical_field.id))
             fields[index] = pa.field(

@@ -25,7 +25,7 @@ from concurrent.futures import wait
 from io import BytesIO
 from typing import Dict, List
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.full_text_search import FullTextSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
@@ -401,7 +401,7 @@ def _raw_search_options(table, column):
         options = dict(table_options.to_map())
     else:
         options = dict(getattr(getattr(table, "table_schema", None), "options", {}) or {})
-    resolved = CoreOptions(Options(options)).global_index_options("full-text", column).to_map()
+    resolved = IndexOptions(Options(options)).global_index_options("full-text", column).to_map()
     resolved["full-text.searcher-pool.max-size"] = "0"
     return resolved
 

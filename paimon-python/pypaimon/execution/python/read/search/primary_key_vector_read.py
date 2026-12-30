@@ -21,7 +21,7 @@ from heapq import nsmallest
 from itertools import islice
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.primary_key_scored_result import (

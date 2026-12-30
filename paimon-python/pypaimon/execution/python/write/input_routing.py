@@ -375,7 +375,7 @@ class PythonDynamicBucketAssigner:
         self._assigner = DynamicBucketAssigner(
             table, num_channels=num_channels, num_assigners=num_assigners, assign_id=assign_id,
             target_bucket_row_number=table.options.get(py_options.DYNAMIC_BUCKET_TARGET_ROW_NUM),
-            max_buckets_num=table.options.dynamic_bucket_max_buckets(),
+            max_buckets_num=table.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS),
             ignore_existing=ignore_existing, snapshot=snapshot)
 
     def assign(self, data, key_hashes=None) -> pa.Int32Array:

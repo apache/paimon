@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -84,7 +85,8 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         for meta in manifest_lists.read_base(snapshot):
             entries.extend(manifest_files.read(meta.file_name, drop_stats=False))
         compacted = manifest_files.rolling_write(
-            entries, cls.table.options.manifest_target_size(), 'manifest-compacted-fixture')
+            entries, cls.table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes(),
+            'manifest-compacted-fixture')
         assert len(compacted) == 1
         manifest_lists.write(snapshot.base_manifest_list, compacted)
 

@@ -20,7 +20,7 @@
 import logging
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.special_fields import SpecialFields
 
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
     """Check whether IGNORE may have left indexed match keys stale."""
-    if table.options.global_index_column_update_action() != GlobalIndexColumnUpdateAction.IGNORE:
+    if table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) != GlobalIndexColumnUpdateAction.IGNORE:
         return True
     if snapshot is None or not match_keys:
         return True

@@ -867,7 +867,7 @@ def _validate_sequence_group_sort_order(schema: TableSchema):
     from pypaimon.common.options.core_options import MergeEngine
     from pypaimon.execution.python.common.table_options import SortOrder
 
-    prefix = CoreOptions.FIELDS_PREFIX + "."
+    prefix = py_options.FIELDS_PREFIX + "."
     suffix = ".sequence-group.sort-order"
     options = CoreOptions.from_dict(schema.options)
     for key, value in schema.options.items():
@@ -1135,7 +1135,7 @@ class SchemaManager(SchemaPaths):
                 raise ValueError(
                     "External table {} do not match the existing schema.".format(key.replace('_', ' ')))
         for key, value in schema.options.items():
-            if key not in ('owner', CoreOptions.PATH.key()) and (
+            if key not in ('owner', py_options.PATH.key()) and (
                     key not in existing.options or existing.options[key] != value):
                 raise ValueError("External table option '{}' does not match the existing schema.".format(key))
 

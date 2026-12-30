@@ -61,7 +61,7 @@ pypaimon/
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
-  index/                        Shared index metadata, definitions and input routing
+  index/                        Shared index metadata and input routing
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
@@ -101,7 +101,7 @@ pypaimon/
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    Row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
-      index/                    Primary-key index source selection and sorted-index grouping
+      index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
@@ -127,8 +127,8 @@ The public factory selects the backend before loading a built-in catalog.
 `CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
 An entry overrides the built-in catalog with the same name. Removing the entry
 restores the default selection based on `native.enabled`. Native passes the
-metastore to Rust, which rejects unsupported types. Set `native.enabled=false`
-for JDBC. Python execution handles Python and custom catalog constructors.
+metastore to Rust, including JDBC. Python execution handles Python and custom
+catalog constructors.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 

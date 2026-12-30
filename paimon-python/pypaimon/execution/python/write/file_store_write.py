@@ -76,14 +76,14 @@ class FileStoreWrite:
         self.blob_consumer = None
         self.blob_uri_reader_factory = None
         self.commit_identifier = 0
-        self.options = CoreOptions.copy(table.options)
+        self.options = CoreOptions(table.options.options.copy())
         self.changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER)
         self._configure_data_file_prefix(commit_user)
 
     def _configure_data_file_prefix(self, commit_user):
         if self.table.bucket_mode() == BucketMode.POSTPONE_MODE:
-            self.options.set(CoreOptions.DATA_FILE_PREFIX,
-                             (f"{self.options.data_file_prefix()}-u-{commit_user}"
+            self.options.set(py_options.DATA_FILE_PREFIX,
+                             (f"{self.options.get(py_options.DATA_FILE_PREFIX)}-u-{commit_user}"
                               f"-s-{random.randint(0, 2 ** 31 - 2)}-w-"))
 
     def disable_rolling(self):

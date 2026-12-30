@@ -38,6 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -4329,7 +4330,7 @@ class LeRobotImportTest(unittest.TestCase):
         for reader in (dataset.reader, restored.reader):
             self.assertEqual(snapshots["frames"], reader._snapshot_id)
             self.assertEqual(
-                2, reader._read_table.options.read_video_max_open_decoders())
+                2, video_options.decoder_limit(reader._read_table.options, video_options.READ_VIDEO_MAX_OPEN_DECODERS))
         self.assertEqual(dataset.meta.episodes[:], restored.meta.episodes[:])
         self.assertEqual(
             dataset.meta.episodes._fingerprint,

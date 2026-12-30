@@ -22,7 +22,7 @@ from pypaimon.common.options.core_options import CoreOptions
 def create_mosaic_writer_options(options: CoreOptions):
     import mosaic
 
-    compression = options.file_compression()
+    compression = options.get(py_options.FILE_COMPRESSION)
     if compression is not None and compression.lower() != "zstd":
         raise ValueError(f"Mosaic format only supports zstd compression, but got: {compression}")
 

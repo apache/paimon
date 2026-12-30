@@ -84,7 +84,7 @@ class VectorWriter(AppendOnlyDataWriter):
         if data.num_rows == 0:
             return
 
-        file_name = (f"{CoreOptions.data_file_prefix(self.options)}"
+        file_name = (f"{self.options.get(py_options.DATA_FILE_PREFIX)}"
                      f"{self.file_uuid}-{self.file_count}.vector.{self.vector_file_format}")
         self.file_count += 1
         file_path = self._generate_file_path(file_name)
@@ -97,7 +97,7 @@ class VectorWriter(AppendOnlyDataWriter):
                                        compression=self.compression,
                                        zstd_level=self.zstd_level,
                                        **self.parquet_writer_options)
-        elif self.vector_file_format == CoreOptions.FILE_FORMAT_VORTEX:
+        elif self.vector_file_format == py_options.FILE_FORMAT_VORTEX:
             write_vortex_file(self.file_io, file_path, data,
                               compact=self.options.get(py_options.VORTEX_COMPACT_ENCODINGS),
                               edition=self.options.get(py_options.VORTEX_WRITE_EDITION))

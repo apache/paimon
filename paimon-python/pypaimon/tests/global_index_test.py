@@ -22,10 +22,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
@@ -46,10 +47,10 @@ class GlobalIndexTest(unittest.TestCase):
 
     def test_generic_merge_does_not_interpret_vector_parameters(self):
         values = {'fields.embedding.index-options': '{"metric":"INNER-PRODUCT","nlist":64}'}
-        resolved = CoreOptions(Options(values)).global_index_options('ivf-pq', 'embedding').to_map()
+        resolved = IndexOptions(Options(values)).global_index_options('ivf-pq', 'embedding').to_map()
         self.assertEqual('INNER-PRODUCT', resolved['ivf-pq.metric'])
         self.assertNotIn('ivf-pq.distance.metric', resolved)
-        self.assertNotIn('ivf-pq.metric', CoreOptions(Options({})).global_index_options(
+        self.assertNotIn('ivf-pq.metric', IndexOptions(Options({})).global_index_options(
             'ivf-pq', 'embedding').to_map())
 
     def test_legacy_primary_key_metric_resolution_is_idempotent(self):
@@ -72,14 +73,14 @@ class GlobalIndexTest(unittest.TestCase):
             with self.subTest(index_type=index_type):
                 values = {"pk-%s.index.columns" % legacy: "old",
                           "fields.old.pk-vector.index.type": "ivf-pq"}
-                core = CoreOptions(Options(values))
-                columns = (VectorIndexOptions.columns(core.options) if CoreOptions._is_vector_index_type(index_type)
+                core = IndexOptions(Options(values))
+                columns = (VectorIndexOptions.columns(core.options) if IndexOptions._is_vector_index_type(index_type)
                            else core.global_index_columns(index_type))
                 self.assertEqual(["old"], columns)
                 values["global-index.%s.index-column" % index_type] = "single"
-                self.assertEqual(["single"], CoreOptions(Options(values)).global_index_columns(index_type))
+                self.assertEqual(["single"], IndexOptions(Options(values)).global_index_columns(index_type))
                 values["global-index.%s.index-columns" % index_type] = " first, second "
-                core = CoreOptions(Options(values))
+                core = IndexOptions(Options(values))
                 self.assertEqual(["first", "second"], core.global_index_columns(index_type))
                 self.assertEqual([index_type], core.global_index_types())
 
@@ -92,7 +93,7 @@ class GlobalIndexTest(unittest.TestCase):
                 values = {prefix + key: "old",
                           "fields.payload.index-options": '{"%s":"new"}' % key,
                           "sorted-index.records-per-file": "20"}
-                core = CoreOptions(Options(values))
+                core = IndexOptions(Options(values))
                 resolved = core.global_index_options(index_type, "payload").to_map()
                 self.assertEqual("new", resolved[prefix + key])
                 self.assertEqual("20", resolved["sorted-index.records-per-file"])
@@ -106,13 +107,13 @@ class GlobalIndexTest(unittest.TestCase):
                   "ivf-pq.dimension": "768",
                   "fields.embedding.nlist": "48",
                   "fields.embedding.distance.metric": "cosine"}
-        core = CoreOptions(Options(values))
+        core = IndexOptions(Options(values))
         self.assertEqual(["embedding"], VectorIndexOptions.columns(core.options))
         self.assertEqual("ivf-pq", VectorIndexOptions.resolve(
             core.options, None, "embedding", default_metric=False).index_type)
         self.assertEqual("cosine", VectorIndexOptions.resolve(core.options, None, "embedding").metric)
         values["fields.embedding.index-options"] = '{"nlist":64,"distance.metric":"inner_product"}'
-        core = CoreOptions(Options(values))
+        core = IndexOptions(Options(values))
         self.assertEqual("inner_product", VectorIndexOptions.resolve(core.options, None, "embedding").metric)
         resolved = VectorIndexOptions.resolve(core.options, None, "embedding").options.to_map()
         self.assertEqual("768", resolved["ivf-pq.dimension"])
@@ -122,12 +123,12 @@ class GlobalIndexTest(unittest.TestCase):
     def test_shared_field_options_reject_invalid_values(self):
         for serialized in ('[]', '{"nlist":null}', '{"":64}', 'invalid'):
             with self.subTest(serialized=serialized):
-                core = CoreOptions(Options({"fields.embedding.index-options": serialized}))
+                core = IndexOptions(Options({"fields.embedding.index-options": serialized}))
                 with self.assertRaisesRegex(ValueError, 'fields.embedding.index-options'):
                     core.global_index_options("ivf-pq", "embedding")
 
     def test_primary_key_sorted_index_columns_preserve_java_split_semantics(self):
-        options = CoreOptions(Options({
+        options = IndexOptions(Options({
             "pk-btree.index.columns": "name, id",
             "pk-bitmap.index.columns": "category",
         }))

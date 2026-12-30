@@ -24,7 +24,7 @@ from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
     is_supported_scalar_index,

@@ -47,7 +47,7 @@ def requires_native(test):
 def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     options = {'warehouse': str(tmp_path / 'warehouse')}
     if backend == 'jdbc':
-        options.update({'metastore': 'jdbc', 'native.enabled': False,
+        options.update({'metastore': 'jdbc',
                         'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
     if catalog is None:
         catalog = CatalogFactory.create(options)
@@ -65,8 +65,6 @@ def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     if backend == 'path':
         from pypaimon.table.table import Table
         table = Table.from_path(table.table_path)
-    if backend == 'jdbc':
-        catalog.close()
     return table
 
 

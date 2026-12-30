@@ -78,7 +78,6 @@ def _scan(planner, file_scanner):
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
     scan.table.options.query_auth_enabled = False
-    scan.table.options.data_file_path_directory.return_value = None  # no relocated dir
     scan.table.current_branch.return_value = 'main'
     scan.table.is_primary_key_table = False        # not a pk table
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
@@ -559,7 +558,7 @@ class PlanTest(unittest.TestCase):
                 scan.plan()
         fs.scan.assert_not_called()
 
-    def test_jdbc_catalog_does_not_use_native_planning(self):
+    def test_python_jdbc_catalog_keeps_python_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(PythonTableScan, file_scanner=fs)
         scan.table.catalog_loader = JdbcCatalogLoader(

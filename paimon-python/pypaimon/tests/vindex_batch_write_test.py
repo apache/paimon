@@ -27,7 +27,6 @@ from pypaimon.execution.python.common.external_path_provider import IndexPathPro
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _write_vector_batch
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import VindexVectorIndexWriter
 from pypaimon.schema.data_types import ArrayType, AtomicType
-from pypaimon.utils.file_store_path_factory import IndexPathFactory
 from pypaimon.utils.range import Range
 
 
@@ -174,7 +173,8 @@ class VindexBatchWriteTest(unittest.TestCase):
         builder = object.__new__(PythonGlobalIndexBuilder)
         builder._table = Mock()
         paths = builder._table.path_factory.return_value
-        paths.global_index_path_factory.return_value = IndexPathFactory('/unused')
+        paths.index_path.return_value = '/unused'
+        builder._table.options = CoreOptions.from_dict({})
         builder._core_options = CoreOptions.from_dict({'global-index.row-count-per-shard': '10'})
         builder._index_type = 'ivf-flat'
         builder._index_columns = ['embedding']

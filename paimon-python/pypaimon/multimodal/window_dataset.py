@@ -740,7 +740,7 @@ def _pin_table(table, snapshot_id):
         # Search already captured the complete read view. Replacing it with
         # a raw ID would lose tag-retained metadata after snapshot expiration.
         return table
-    tag_name = table.options.scan_tag_name()
+    tag_name = table.options.get(CoreOptions.SCAN_TAG_NAME)
     scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
     scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:

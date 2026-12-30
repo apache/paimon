@@ -146,23 +146,41 @@ class WeightedExternalPathProvider(ExternalPathProvider):
         return _data_path(root, self._relative_bucket_path, file_name)
 
 
+def global_index_external_paths(options) -> List[str]:
+    """Return configured index roots, with a legacy single-URI fallback."""
+    if options.options.contains(py_options.GLOBAL_INDEX_EXTERNAL_PATHS):
+        values = (options.options.get(py_options.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
+        return [path for path in map(str.strip, values) if path]
+
+    value = options.options.to_map().get("global-index.external-path")
+    if value is None:
+        return []
+    value = str(value).strip()
+    if not value:
+        return []
+    if not urlparse(value).scheme:
+        raise ValueError("scheme should not be null: %s" % value)
+    return [value]
+
+
 class IndexPathProvider:
     """Keep index root rotation local to one Python writer or index build."""
 
     def __init__(self, table):
         self._table = table
         self._paths = table.path_factory()
-        self._indexes = self._paths.global_index_path_factory()
-        roots = self._indexes.external_paths
+        roots = [path.rstrip('/') for path in global_index_external_paths(table.options)]
+        self.is_external = bool(roots)
+        self.root = roots[0] if roots else self._paths.index_path()
         self._rotation = RoundRobinExternalPathProvider(roots) if len(roots) > 1 else None
 
     def new_root_path(self) -> str:
-        return self._rotation.next_root() if self._rotation else self._indexes.global_index_root_path()
+        return self._rotation.next_root() if self._rotation else self.root
 
     def new_bucket_index_path(self, partition: Tuple, bucket: int, file_name: str) -> Tuple[str, bool]:
         """Return the new path and whether it must be recorded in the manifest."""
         if not self._paths.index_file_in_data_file_dir:
-            return f"{self.new_root_path()}/{file_name}", self._indexes.is_external_path()
+            return f"{self.new_root_path()}/{file_name}", self.is_external
         external = ExternalPathProvider.for_bucket(self._table, partition, bucket)
         if external is not None:
             return external.get_next_external_data_path(file_name), True

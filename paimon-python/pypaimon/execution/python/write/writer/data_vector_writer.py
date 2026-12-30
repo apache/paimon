@@ -73,7 +73,7 @@ class DataVectorWriter(CompositeDataWriter):
         self.write_cols = (
             None
             if options.data_evolution_enabled(False)
-            and options.data_evolution_write_cols_optimization_enabled(False)
+            and options.get(CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
             and self.normal_column_names == all_normal_column_names
             else self.normal_column_names
         )

@@ -25,8 +25,9 @@ from typing import List, Optional, Union
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider, global_index_external_paths
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import (
     BTREE_IDENTIFIER,
     BTreeIndexWriter,
@@ -47,7 +48,7 @@ from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     ADD_BATCH_SIZE,
@@ -100,7 +101,7 @@ class PythonGlobalIndexBuilder:
             self._options, layout = self._resolve_vector_build_options(column)
             self._centroid_sharding = layout == "centroid"
         else:
-            self._options = CoreOptions(self._options).global_index_options(self._index_type, column)
+            self._options = IndexOptions(self._options).global_index_options(self._index_type, column)
         self._core_options = CoreOptions(self._options)
         if not self._table.options.row_tracking_enabled():
             raise ValueError(
@@ -119,7 +120,7 @@ class PythonGlobalIndexBuilder:
         # Keep flat procedure overrides separate from the table's field JSON.
         # A procedure can also replace a field JSON definition in the defaults.
         table_values = dict(self._table.options.options.to_map())
-        field_keys = CoreOptions._field_index_option_keys(self._index_type, column)
+        field_keys = IndexOptions._field_index_option_keys(self._index_type, column)
         for key, value in self._user_options.items():
             if value is None:
                 table_values.pop(key, None)
@@ -581,12 +582,12 @@ def _to_index_manifest_entries(
     index_path: str,
     source_meta=None,
 ) -> List[IndexManifestEntry]:
-    path_factory = table.path_factory().global_index_path_factory()
+    is_external = bool(global_index_external_paths(table.options))
     entries = []
     for result in result_entries:
         file_path = f"{index_path}/{result.file_name}"
         file_size = table.file_io.get_file_size(file_path)
-        external_path = file_path if path_factory.is_external_path() else None
+        external_path = file_path if is_external else None
         index_file = IndexFileMeta(
             index_type=index_type,
             file_name=result.file_name,

@@ -22,6 +22,7 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import ChangelogProducer, StartupMode
+from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
 from threading import local
@@ -52,6 +53,12 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
 class PythonTableScan:
     """Plan with Python's file scanner and the public scan configuration."""
 
+    @staticmethod
+    def file_scan_defaults(table):
+        incremental = py_options.startup_mode(table.options) in (StartupMode.INCREMENTAL, StartupMode.LATEST_DELTA)
+        skip = not incremental and py_options.batch_scan_skip_level0(table.options)
+        return incremental, skip, table.options.bucket() == BucketMode.POSTPONE_BUCKET.value
+
     def __init__(self, scan):
         self._scan = scan
         self._file_scanner_cache = None
@@ -70,7 +77,7 @@ class PythonTableScan:
         manifest_list_manager = ManifestListManager(scan.table)
 
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
-        startup_mode = scan.table.options.startup_mode()
+        startup_mode = py_options.startup_mode(scan.table.options)
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
         has_incremental = startup_mode == StartupMode.INCREMENTAL
 
@@ -163,7 +170,7 @@ class PythonTableScan:
                     scan.predicate,
                     scan.limit,
                     partition_predicate=scan.partition_predicate,
-                    skip_level0=scan.table.options.batch_scan_skip_level0(),
+                    skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
                 )
 
             def latest_manifests_with_creation_filter():
@@ -176,7 +183,7 @@ class PythonTableScan:
                 scan.predicate,
                 scan.limit,
                 partition_predicate=scan.partition_predicate,
-                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
                 file_creation_time_millis=creation_time_millis,
             )
 
@@ -195,7 +202,7 @@ class PythonTableScan:
                 scan.predicate,
                 scan.limit,
                 partition_predicate=scan.partition_predicate,
-                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
             )
 
         def all_manifests():
@@ -208,7 +215,7 @@ class PythonTableScan:
             scan.predicate,
             scan.limit,
             partition_predicate=scan.partition_predicate,
-            skip_level0=scan.table.options.batch_scan_skip_level0(),
+            skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
         )
 
     def file_scanner_call(self, scanner, method):

@@ -325,7 +325,7 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
         self._table = table
         self.base_snapshot_id = 0
         target_bucket_row_number = opts.get(py_options.DYNAMIC_BUCKET_TARGET_ROW_NUM)
-        max_buckets_num = opts.dynamic_bucket_max_buckets()
+        max_buckets_num = opts.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS)
 
         if table is None:
             self._assigner = SimpleDynamicBucketAssigner(

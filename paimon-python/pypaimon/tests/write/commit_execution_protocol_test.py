@@ -108,7 +108,7 @@ def test_partition_truncate_does_not_consume_the_append_commit(backend):
 @pytest.mark.parametrize('failure', [False, True])
 def test_public_commit_calls_one_executor_protocol_without_replay(backend, failure):
     options = Mock()
-    options.snapshot_ignore_empty_commit.return_value = False
+    options.get.return_value = False
     table = Mock(options=options, identifier='default.test')
     owner = BatchTableCommit(table, 'user', None)
     executor = Mock()

@@ -22,6 +22,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -156,9 +157,9 @@ class FileStoreCommit:
         self.manifest_file_manager = ManifestFileManager(table)
         self.manifest_list_manager = ManifestListManager(table)
 
-        self.manifest_target_size = table.options.manifest_target_size()
+        self.manifest_target_size = table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes()
 
-        self.commit_max_retries = table.options.commit_max_retries()
+        self.commit_max_retries = table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
         self.commit_timeout = table.options.commit_timeout()
         self.commit_min_retry_wait = table.options.commit_min_retry_wait()
         self.commit_max_retry_wait = table.options.commit_max_retry_wait()
@@ -191,7 +192,8 @@ class FileStoreCommit:
             snapshot_properties: Optional[Dict[str, str]] = None,
             *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
-        ignore_empty_commit = not allow_empty_commit and self.table.options.snapshot_ignore_empty_commit()
+        ignore_empty_commit = not allow_empty_commit and self.table.options.get(
+            CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
         if not commit_messages and ignore_empty_commit:
             return
 

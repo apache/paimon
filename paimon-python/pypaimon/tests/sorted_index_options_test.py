@@ -19,6 +19,7 @@ import pytest
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 
 
 @pytest.mark.parametrize("options, expected", [
@@ -44,7 +45,7 @@ def test_primary_key_options_exclude_global_index_file_size(index_type):
         "write-buffer-size": "8 mb",
     })
 
-    resolve_options = getattr(core_options, "%s_index_options" % index_type)
+    resolve_options = getattr(IndexOptions(core_options.options), "%s_index_options" % index_type)
     options = resolve_options("name").to_map()
 
     assert "sorted-index.records-per-file" not in options

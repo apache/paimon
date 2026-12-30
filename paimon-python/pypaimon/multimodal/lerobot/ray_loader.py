@@ -25,7 +25,7 @@ from pathlib import Path
 
 from pyarrow.fs import FileType
 
-from pypaimon.common.options import CoreOptions
+from pypaimon.multimodal import video_options
 from pypaimon.multimodal.lerobot.loader import (
     _abort_messages, _prepare_dataset,
 )
@@ -285,7 +285,7 @@ def _prepare_sources_ray(table, plans, open_source, batch_size, parallelism, max
     ray = _require_ray()
     automatic = parallelism == "auto"
     limit = (max_parallelism or _AUTO_MAX_PARALLELISM) if automatic else parallelism
-    remux_episodes = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES)
+    remux_episodes = table.options.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES)
     table_ref = ray.put(table)
     owner = ray.remote(num_cpus=0)(_PreparedFiles).remote(table_ref)
     prepare = ray.remote(num_cpus=1, max_retries=0)(_prepare_merged_source)

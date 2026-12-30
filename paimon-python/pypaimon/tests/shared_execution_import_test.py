@@ -152,8 +152,7 @@ assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type)
     {'values': [1, None]}, None]
 
 factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', index_file_in_data_file_dir=True,
+    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', False, index_file_in_data_file_dir=True,
     partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
 table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))

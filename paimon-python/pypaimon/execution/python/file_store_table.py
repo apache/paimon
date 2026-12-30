@@ -460,7 +460,7 @@ class FileStoreTable(Table):
                     raise
                 # The copy can carry a branch identifier before that branch exists.
                 return table
-            location = schema.options.get(CoreOptions.PATH.key())
+            location = schema.options.get(py_options.PATH.key())
             if location != table.table_path:
                 from pypaimon.common.file_io import _is_local_path
                 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
@@ -491,7 +491,7 @@ class FileStoreTable(Table):
         validate_scan_options(self)
         if snapshot is None:
             return self._copy_with_snapshot(None)
-        mode = self.options.startup_mode()
+        mode = py_options.startup_mode(self.options)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
             cutoff = self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
@@ -530,7 +530,8 @@ class FileStoreTable(Table):
         if video_key in options and options[video_key] != self.table_schema.options.get(video_key):
             raise ValueError("Cannot change immutable option " + video_key)
         directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
-        if directory_key in options and options[directory_key] != self.options.data_file_path_directory():
+        if (directory_key in options
+                and options[directory_key] != self.options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY)):
             raise ValueError('Cannot change immutable option ' + directory_key)
         if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
             raise ValueError("Cannot change bucket number")
@@ -541,7 +542,7 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = CoreOptions.copy(self.options).options.to_map()
+        new_options = dict(self.options.options.to_map())
         for k, v in options.items():
             if v is None:
                 new_options.pop(k, None)
@@ -556,14 +557,14 @@ class FileStoreTable(Table):
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-                CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
+                CoreOptions.SCAN_MODE.key(), py_options.BRANCH.key()])
 
         # Re-encode the branch into the identifier when the option changes, so
         # current_branch() and any catalog-routed snapshot commit see the
         # branched object name without an extra side channel.
         new_identifier = self.identifier
         catalog_env = self.catalog_environment
-        branch_key = CoreOptions.BRANCH.key()
+        branch_key = py_options.BRANCH.key()
         if branch_key in options:
             new_branch = options[branch_key]
             new_identifier = Identifier.create(

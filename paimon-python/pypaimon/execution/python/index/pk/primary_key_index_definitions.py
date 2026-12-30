@@ -14,13 +14,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
-from pypaimon.common.options.core_options import CoreOptions
+from dataclasses import dataclass
+from enum import Enum
+
 from pypaimon.common.options.options import Options
-from pypaimon.index.pk.primary_key_index_definition import (
-    PrimaryKeyIndexDefinition,
-    PrimaryKeyIndexFamily,
-)
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
+
+
+class PrimaryKeyIndexFamily(str, Enum):
+    BTREE = "BTREE"
+    BITMAP = "BITMAP"
+    VECTOR = "VECTOR"
+    FULL_TEXT = "FULL_TEXT"
+
+
+@dataclass(frozen=True)
+class PrimaryKeyIndexDefinition:
+    column: str
+    field_id: int
+    index_type: str
+    options: Options
+    family: PrimaryKeyIndexFamily
 
 
 class PrimaryKeyIndexDefinitions:
@@ -29,10 +44,10 @@ class PrimaryKeyIndexDefinitions:
 
     @staticmethod
     def create(schema):
-        return PrimaryKeyIndexDefinitions.from_fields(schema.fields, CoreOptions(Options(dict(schema.options))))
+        return PrimaryKeyIndexDefinitions.from_fields(schema.fields, IndexOptions(Options(dict(schema.options))))
 
     @staticmethod
-    def from_fields(fields, core: CoreOptions):
+    def from_fields(fields, core: IndexOptions):
         """Resolve index definitions from table fields and their effective options."""
         btree = core.btree_index_columns()
         bitmap = core.bitmap_index_columns()

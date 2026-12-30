@@ -19,6 +19,7 @@ from datetime import date, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.utils.numeric_utils import java_floating_string
 from pypaimon.utils.row_to_string import cast_value_to_string, _format_timestamp, _is_unsupported
 from pypaimon.utils.path import resolve_path, to_file_io_path
@@ -86,23 +87,15 @@ def canonical_data_file_path(table, partition, bucket, file_name):
 class FileStorePathFactory:
     @classmethod
     def from_table(cls, table):
-        from pypaimon.common.options.core_options import CoreOptions
         options = table.options
         return cls(
             root=str(table.table_path),
             partition_keys=table.partition_keys,
             partition_types=[field.type for field in table.partition_keys_fields],
-            default_part_value=options.options.get(
-                CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__"),
-            format_identifier=options.file_format(),
-            data_file_prefix="data-",
-            changelog_file_prefix="changelog-",
-            legacy_partition_name=options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
-            file_suffix_include_compression=False,
-            file_compression=options.file_compression(),
-            data_file_path_directory=options.data_file_path_directory(),
-            index_file_in_data_file_dir=options.index_file_in_data_file_dir(),
-            global_index_external_paths=options.global_index_external_paths(),
+            default_part_value=options.get(CoreOptions.PARTITION_DEFAULT_NAME),
+            legacy_partition_name=options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
+            data_file_path_directory=options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY),
+            index_file_in_data_file_dir=options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR),
         )
 
     MANIFEST_PATH = "manifest"
@@ -123,33 +116,21 @@ class FileStorePathFactory:
         root: str,
         partition_keys: List[str],
         default_part_value: str,
-        format_identifier: str,
-        data_file_prefix: str,
-        changelog_file_prefix: str,
         legacy_partition_name: bool,
-        file_suffix_include_compression: bool,
-        file_compression: str,
         data_file_path_directory: Optional[str] = None,
         index_file_in_data_file_dir: bool = False,
-        global_index_external_paths: Optional[List[str]] = None,
         partition_types: Optional[List[DataType]] = None,
     ):
         self._root = root.rstrip('/')
         self.partition_keys = partition_keys
         self.partition_types = partition_types
         self.default_part_value = default_part_value
-        self.format_identifier = format_identifier
-        self.data_file_prefix = data_file_prefix
-        self.changelog_file_prefix = changelog_file_prefix
-        self.file_suffix_include_compression = file_suffix_include_compression
-        self.file_compression = file_compression
         if data_file_path_directory == '':
             raise ValueError('data-file.path-directory must not be empty')
         self.data_file_path_directory = data_file_path_directory
         self.index_file_in_data_file_dir = index_file_in_data_file_dir
         self.legacy_partition_name = legacy_partition_name
-        self._global_index_path_factory = IndexPathFactory(
-            self.index_path(), global_index_external_paths)
+        self._global_index_path_factory = IndexPathFactory(self.index_path())
 
     def root(self) -> str:
         return self._root
@@ -269,27 +250,13 @@ class FileStorePathFactory:
 
 
 class IndexPathFactory:
-
-    def __init__(
-        self,
-        index_path: str,
-        external_paths: Optional[List[str]] = None,
-    ):
+    def __init__(self, index_path: str):
         self._index_path = index_path
-        self.external_paths = [path.rstrip('/') for path in external_paths or []]
 
     def index_path(self) -> str:
         """Return the default table index directory."""
         return self._index_path
 
-    def global_index_root_path(self) -> str:
-        """Return the default root for the single-directory layout."""
-        return self.external_paths[0] if self.external_paths else self._index_path
-
     def to_path(self, file_name: str) -> str:
         """Resolve an existing file whose metadata has no external path."""
         return f"{self._index_path}/{file_name}"
-
-    def is_external_path(self) -> bool:
-        """Return whether this is an external path."""
-        return bool(self.external_paths)

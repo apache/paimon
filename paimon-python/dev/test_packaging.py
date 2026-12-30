@@ -168,6 +168,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/read/read_explain.py",
             "pypaimon/write/table_write.py",
             "pypaimon/globalindex/vindex_input.py",
+            "pypaimon/multimodal/video_options.py",
             "pypaimon/write/input_adapter.py",
             "pypaimon/write/merge_condition.py",
             "pypaimon/write/merge_transform.py",
@@ -234,6 +235,9 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/globalindex/btree/block_handle.py",
             "pypaimon/execution/python/globalindex/block_compression.py",
             "pypaimon/execution/python/globalindex/key_serializer.py",
+            "pypaimon/execution/python/common/index_options.py",
+            "pypaimon/execution/python/globalindex/vector_index_options.py",
+            "pypaimon/execution/python/index/pk/primary_key_index_definitions.py",
             "pypaimon/execution/python/index/pk/primary_key_index_source_policy.py",
             "pypaimon/execution/python/index/pksorted/pk_sorted_bucket_index_state.py",
             "pypaimon/execution/python/index/pksorted/pk_sorted_index_group.py",
@@ -261,7 +265,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/globalindex/vindex_reader.py",
             "pypaimon/execution/python/write/postpone_bucket.py",
             "pypaimon/table/source/search_filters.py",
-            "pypaimon/write/commit_options.py",
             "pypaimon/execution/python/write/input_routing.py",
         )
         for name in execution_files:

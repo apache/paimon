@@ -90,7 +90,7 @@ class BlobInlineConvertReader(RecordBatchReader):
         # view resolution (Stage 1) and descriptor-to-data resolution (Stage 2).
         view_fields = CoreOptions.blob_view_fields(table.options)
         resolve_enabled = (
-            CoreOptions.blob_view_resolve_enabled(table.options)
+            table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
             and (not view_fields
                  or self._table.catalog_environment.catalog_context() is not None))
         self._view_fields = view_fields if resolve_enabled else set()

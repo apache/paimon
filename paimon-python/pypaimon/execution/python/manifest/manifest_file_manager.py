@@ -159,7 +159,7 @@ class ManifestFileManager(ManifestFileReader):
         self.primary_keys_fields = self.table.primary_keys_fields
         self.trimmed_primary_keys_fields = self.table.trimmed_primary_keys_fields
         from pypaimon.manifest import avro_codec
-        self._codec = avro_codec(table.options.manifest_compression())
+        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
         manifests = self.table.manifest_list_reader().read_all(snapshot)

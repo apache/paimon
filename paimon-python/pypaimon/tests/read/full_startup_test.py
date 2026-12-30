@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
@@ -108,7 +109,7 @@ def test_full_batch_startup_reads(source, mode, method, filtered):
     expected = ([{'value': 'second'}] if not historical else []) if filtered else (
         [{'id': 1, 'value': 'first'}] + ([] if historical else [{'id': 2, 'value': 'second'}]))
     assert sorted(rows, key=lambda row: row.get('id', 0)) == expected
-    assert table.options.scan_mode() == mode
+    assert table.options.get(CoreOptions.SCAN_MODE) == mode
     assert original.snapshot_manager().get_latest_snapshot().id == first + 1
 
 

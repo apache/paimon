@@ -19,9 +19,9 @@ import json
 
 import pytest
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 
 
 def _assert_metric(options, expected):
@@ -77,7 +77,7 @@ def test_legacy_registration_is_only_a_compatibility_fallback(suffix):
 @pytest.mark.parametrize('key', ['index_type', 'index-type', 'vector.index-type', 'fields.embedding.index-type'])
 def test_generic_merge_does_not_infer_historical_vector_types(key):
     values = {key: 'ivf-pq', 'fields.embedding.index-options': '{"nlist":64}'}
-    assert CoreOptions(Options(values)).global_index_options(None, 'embedding').to_map() == values
+    assert IndexOptions(Options(values)).global_index_options(None, 'embedding').to_map() == values
 
 
 @pytest.mark.parametrize('key', ['index_type', 'index-type', 'vector.index-type', 'fields.embedding.index-type'])
