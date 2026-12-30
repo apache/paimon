@@ -59,7 +59,7 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
-    merge_transform.py          Output schemas and standalone Arrow entry points
+    merge_transform.py          Update schema and MERGE callback entry points
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
@@ -89,7 +89,7 @@ pypaimon/
         external_path_provider.py Placement of new data and index files
         options.py              Python catalog, storage and per-field options
         table_options.py        Python scan, writer, cache and index settings
-      schema/                   Type casts and field defaults
+      schema/                   Type casts, field defaults, column directives and physical schemas
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
       partition_spec.py         Typed partition values for reads and commits
@@ -116,7 +116,7 @@ pypaimon/
         commit_message_serializer.py Java-compatible commit message encoding
         merge_transform.py      Projection planning and first-match clause evaluation
         merge_assignment.py     Arrow assignment and callable evaluation
-      globalindex/              Index file codecs, readers, writers and build algorithms
+      globalindex/              Index file codecs, option translation, readers and writers
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
@@ -143,8 +143,8 @@ The public factory selects the backend before loading a built-in catalog.
 `CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
 An entry overrides the built-in catalog with the same name. Removing the entry
 restores the default selection based on `native.enabled`. Native passes the
-metastore to Rust, including JDBC. Python execution handles Python and custom
-catalog constructors.
+metastore to Rust, including JDBC connections for SQLite, MySQL and PostgreSQL.
+Set `native.enabled=false` to use Python DB-API drivers for JDBC catalogs.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 
@@ -236,14 +236,20 @@ type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
 
-Physical MAP/VARIANT codecs and Blob View resolution belong to Python
-execution. Public value objects, schema/spec parsing and selected-key metadata
-stay in `data`. Table MERGE action selection belongs to the selected backend.
+Public MAP projections and VARIANT values remain in `data`. The Python
+executor owns Parquet shredding schemas, physical field IDs, offset handling
+and column comment conversion. Native execution uses the Rust schema and
+file reader. Table MERGE action selection belongs to the selected backend.
 Python execution evaluates standalone Arrow assignments and SQL conditions.
 Native MERGE passes a table source's read builder directly to Rust, which resolves
 its schema and metadata columns on the selected snapshot. Both executors use
 `execution/common/merge_inputs.py` for clause normalization and
 `execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
+
+Ray routes Data Evolution updates by the first row ID of each captured file
+group. The worker passes the complete group and its snapshot to the updater.
+Deletion vectors are shared within a partition and bucket, so deletes keep
+their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Dynamic bucket HASH index publication and writer-owned pending state belong
 to the Python writer. The shared input bucket assigner remains in `index`:
@@ -291,8 +297,17 @@ write blocks and report logical row counts. The coordinator filters empty
 increments once and records the snapshot from the commit callback. Rust
 filters batches of intact native messages. Edited messages and custom hooks
 use their current Python values. Format tables validate every message.
-Local and Ray MERGE take their executors from the target table. Ray prepares
-the update, delete and insert transforms before sending work to workers.
+Local and Ray MERGE use the target table's executor. A mixed UPDATE and
+DELETE joins the target and source once. Ray routes the joined rows by target
+file group so each worker can validate the selected actions before staging
+updates. Only deletion IDs continue to bucket routing. Self-merges read the
+captured group once and return references to the deletion batches.
+
+Native primary-key batch searches pass all selections to Rust. Compatible
+lookups share reads of overlapping files and retain per-query row limits.
+Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
+The backend reads visible children and restores row boundaries and MAP keys.
+
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters
 before projection and limit. Native readers pass these operations to Rust.

@@ -198,7 +198,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     _append(table, [5])
     submitted = []
 
-    def submit(context, captured, collect_row_ids):
+    def submit(context, captured):
         assert not hasattr(context, 'row_id_plan'), 'shared context includes whole-table metadata'
         assert isinstance(captured, CapturedRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
@@ -212,9 +212,9 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
     scheduler = SimpleNamespace(
         put=lambda value: value, remote=lambda function: SimpleNamespace(remote=submit),
-        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, []))
+        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, None))
     with patch.dict(sys.modules, {'ray': scheduler}):
-        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, [])
+        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, None)
     assert submitted == list(expected)
 
 
@@ -362,7 +362,9 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     # A caller requesting a group by its unwrapped split cannot discard its grant.
     group = captured.groups[0][2]
     retained = captured.for_split(original).plan.splits()[0]
-    for routed in (captured.plan.splits()[0], group, retained):
+    key = captured.route(pa.array([1]))[0].as_py()
+    by_key = captured.for_first_row_id(key).plan.splits()[0]
+    for routed in (captured.plan.splits()[0], group, retained, by_key):
         assert isinstance(routed, QueryAuthSplit)
         assert routed.auth_result.filter == grant.filter
         assert routed.auth_result.column_masking == grant.column_masking

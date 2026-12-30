@@ -26,8 +26,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.common.row_input import require_columns
-from pypaimon.execution.python.write.row_input import normalize_inline_blob_row, row_values_to_arrow_table
-from pypaimon.schema.arrow_schema import project_arrow_batch
+from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
+from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 from pypaimon.execution.python.write.writer.data_vector_writer import DataVectorWriter

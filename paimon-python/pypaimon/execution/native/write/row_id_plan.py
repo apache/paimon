@@ -136,5 +136,9 @@ class NativeRowIdPlan:
                                         {file.file_name for file in split.files})
         return NativeRowIdPlan(self.table, self._template._with_splits([]), native=native)
 
+    def for_first_row_id(self, first_row_id):
+        group = self._native.for_first_row_id(first_row_id)
+        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=group)
+
     def for_group(self, index):
         return NativeRowIdPlan(self.table, self._template._with_splits([]), native=self._native.for_group(index))

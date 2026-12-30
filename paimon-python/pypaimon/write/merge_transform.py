@@ -16,69 +16,11 @@
 # limitations under the License.
 ################################################################################
 
-from typing import Any, Dict, Optional, Sequence, Tuple
+"""Arrow inputs shared by MERGE callbacks and distributed updates."""
+
+from typing import Sequence
 
 import pyarrow as pa
-
-from pypaimon.write.merge_types import (
-    LiteralValue as LiteralValue,
-    OnSpec as OnSpec,
-    SetSpec as SetSpec,
-    SourceColumnRef as SourceColumnRef,
-    TargetColumnRef as TargetColumnRef,
-    WhenMatched as WhenMatched,
-    WhenNotMatched as WhenNotMatched,
-    _NormalizedClause as _NormalizedClause,
-    lit as lit,
-    source_col as source_col,
-    target_col as target_col,
-)
-
-
-__all__ = [
-    'LiteralValue', 'OnSpec', 'SetSpec', 'SourceColumnRef', 'TargetColumnRef',
-    'WhenMatched', 'WhenNotMatched', '_NormalizedClause', 'lit', 'source_col', 'target_col',
-    'vectorized_matched_transform', 'vectorized_delete_transform', 'vectorized_insert_transform',
-]
-
-
-# Standalone Arrow helpers retain their public signatures. Table operations
-# select an executor directly and never use these adapters.
-def vectorized_matched_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    on_pairs: Sequence[Tuple[str, str]],
-    update_cols: Sequence[str],
-    row_id_name: str,
-    update_schema: pa.Schema,
-    callable_input: Optional[pa.Table] = None,
-) -> pa.Table:
-    from pypaimon.execution.python.write.merge_assignment import vectorized_matched_transform as execute
-    return execute(batch, spec, on_pairs, update_cols, row_id_name, update_schema, callable_input)
-
-
-def vectorized_delete_transform(
-    batch: pa.Table,
-    row_id_name: str,
-    delete_schema: pa.Schema,
-) -> pa.Table:
-    from pypaimon.execution.python.write.merge_assignment import vectorized_delete_transform as execute
-    return execute(batch, row_id_name, delete_schema)
-
-
-def vectorized_insert_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    target_field_names: Sequence[str],
-    target_pa_schema: pa.Schema,
-) -> pa.Table:
-    from pypaimon.execution.python.write.merge_assignment import vectorized_insert_transform as execute
-    return execute(batch, spec, target_field_names, target_pa_schema)
-
-
-def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
-    from pypaimon.execution.python.write.merge_assignment import cast_to_schema as execute
-    return execute(batch, schema)
 
 
 def build_update_schema(target_pa_schema: pa.Schema, update_cols: Sequence[str], row_id_name: str) -> pa.Schema:

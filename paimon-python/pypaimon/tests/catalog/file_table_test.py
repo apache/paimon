@@ -137,6 +137,8 @@ def test_table_types_share_builders(tmp_path):
             assert table.uuid() == table.copy({}).uuid() == identifier
             with pytest.raises(NotImplementedError, match='snapshots'):
                 view.latest_snapshot()
+            with pytest.raises(NotImplementedError, match='snapshots'):
+                view.resolve_snapshot()
             with pytest.raises(NotImplementedError, match='tags'):
                 view.list_tags()
             with pytest.raises(NotImplementedError, match='branches'):

@@ -406,8 +406,8 @@ class PythonFileIO(FileIO):
         from pypaimon.execution.python.read import blob_batch
         return blob_batch
 
-    def _read_blob_batch(self, arrays, parallelism):
-        return self._blob_codec().read_batch(self, arrays, parallelism)
+    def _read_blob_batch(self, arrays, parallelism, **kwargs):
+        return self._blob_codec().read_batch(self, arrays, parallelism, **kwargs)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         """Read a list of Blobs concurrently, coalescing same-file ranged reads.

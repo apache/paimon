@@ -4010,6 +4010,51 @@ class MultimodalTableTest(unittest.TestCase):
             "assets": [[("cover", b"234"), ("missing", None)]],
         }, bodies)
 
+    def test_blob_map_preserves_nanosecond_keys_across_row_transforms(self):
+        pytest.importorskip("pandas")
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        class MapExtension(pa.ExtensionType):
+            def __arrow_ext_serialize__(self):
+                return b""
+
+            @classmethod
+            def __arrow_ext_deserialize__(cls, storage_type, serialized):
+                return cls(storage_type, "test.blob_map")
+
+        path = os.path.join(self.temp_dir, "map.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"abc")
+        ref = BlobDescriptor(path, 1, 2).serialize()
+        keys = pa.array([12345678907, 12345678908], type=pa.timestamp("ns"))
+        first, second = keys.to_pylist()
+        maps = pa.MapArray.from_arrays([0, 2], keys, pa.array([ref, None]))
+        wrapped = pa.ExtensionArray.from_storage(MapExtension(maps.type, "test.blob_map"), maps)
+        pairs = [(first, ref), (second, None)]
+        cells = {"wrapped": wrapped, "rows": [None, [], pairs + pairs, dict(pairs)]}
+        result = fetch_blob_bodies(self.conn.catalog.file_io, cells, list(cells), 2, list(cells))
+        expected = [(first, b"bc"), (second, None)]
+        self.assertEqual(result["wrapped"], [expected])
+        self.assertEqual(result["rows"], [None, [], expected + expected, expected])
+
+    def test_nested_blob_input_preserves_decimal_keys_and_visible_children(self):
+        from decimal import Decimal
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "child.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"abc")
+        ref = BlobDescriptor(path, 1, 2).serialize()
+        cells = {"m": [[(Decimal("1.2"), ref)], [(Decimal("123.4"), None)]]}
+        if hasattr(pa, "list_view"):
+            cells["v"] = pa.array([None, [ref]], type=pa.list_view(pa.binary()))
+        result = fetch_blob_bodies(self.conn.catalog.file_io, cells, list(cells), 2, ["m"], ["v"])
+        self.assertEqual(result["m"], [[(Decimal("1.2"), b"bc")], [(Decimal("123.4"), None)]])
+        if "v" in cells:
+            self.assertEqual(result["v"], [None, [b"bc"]])
+
     def test_fetch_bodies_only_decodes_legacy_bytes_in_descriptor_fields(self):
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobDescriptor

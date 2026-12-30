@@ -21,7 +21,7 @@ from typing import List, Mapping
 
 from pypaimon.execution.python.globalindex.index_file_utils import new_global_index_file_name
 from pypaimon.execution.python.globalindex.result_entry import ResultEntry
-from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 from pypaimon.schema.data_types import AtomicType, DataType
 
 

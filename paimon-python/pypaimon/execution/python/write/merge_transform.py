@@ -19,21 +19,20 @@
 """Select the first matching MERGE action for each Python input row."""
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
 from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
-    vectorized_delete_transform,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
 from pypaimon.execution.python.write.merge_condition import (
-    _load_datafusion, extract_columns, filter_batch, has_subquery, rewrite_condition,
+    _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
 )
 from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
-from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 
 
 def _condition_columns(clauses, source_names, target_names=None):
@@ -150,59 +149,100 @@ def scan_predicate(plan, fields):
     return PredicateBuilder.or_predicates(predicates) if predicates else None
 
 
-def _transform(clauses, on_pairs, output_schema, project, *, delete=False):
-    """Consume each matching row once, even if this pass emits a different action."""
-    prepared = [(clause, rewrite_condition(clause.condition) if clause.condition is not None else None)
-                for clause in clauses]
-    if any(condition is not None for _, condition in prepared):
+def _matched(
+    clauses: List[_NormalizedClause],
+    on_pairs: List[Tuple[str, str]],
+    output_schema: pa.Schema,
+    callable_input_columns=None, *, updates, deletes,
+):
+    row_id_name, *update_cols = output_schema.names
+    prepared_clauses = []
+    for clause in clauses:
+        rewritten = None
+        if clause.condition is not None:
+            rewritten = rewrite_condition(clause.condition)
+        prepared_clauses.append((clause.spec, rewritten, clause.delete))
+
+    if any(r is not None for _, r, _ in prepared_clauses):
         _load_datafusion()
 
-    def execute(batch):
+    def _transform(batch: pa.Table) -> pa.Table:
         remaining = restore_join_keys(batch, on_pairs)
-        parts = []
-        for clause, condition in prepared:
-            if not remaining.num_rows:
+        parts, deleted = [], []
+        for spec, rewritten, is_delete in prepared_clauses:
+            if remaining.num_rows == 0:
                 break
-            matched = (remaining if condition is None else
-                       filter_batch(remaining, condition, _pre_rewritten=True))
-            if not matched.num_rows:
+            matched, remaining = partition_batch(remaining, rewritten)
+            if matched.num_rows == 0:
                 continue
-            if clause.delete == delete:
-                parts.append(project(matched, clause.spec))
-            if matched.num_rows == remaining.num_rows:
-                break
-            # A SQL NULL condition leaves the row for the next clause.
-            remaining = filter_batch(remaining, f"COALESCE(NOT ({condition}), TRUE)", _pre_rewritten=True)
-        return pa.concat_tables(parts) if parts else output_schema.empty_table()
+            if is_delete and deletes:
+                deleted.extend(matched.column(f"t.{row_id_name}").chunks)
+            if not is_delete and updates:
+                callable_input = None
+                if (callable_input_columns is not None
+                        and any(callable(value) and not isinstance(value, type)
+                                for value in spec.values())):
+                    callable_input = pa.Table.from_arrays(
+                        [matched.column(f"t.{col}")
+                         for col in callable_input_columns],
+                        names=list(callable_input_columns),
+                    )
+                parts.append(vectorized_matched_transform(
+                    matched, spec, on_pairs,
+                    update_cols, row_id_name,
+                    output_schema,
+                    callable_input=callable_input,
+                ))
+        ids = pa.chunked_array(deleted, type=pa.int64())
+        if not updates:
+            return pa.Table.from_arrays([ids], schema=output_schema)
+        selected = pa.concat_tables(parts) if parts else output_schema.empty_table()
+        if not deletes:
+            return selected
+        import pyarrow.compute as pc
+        actions = pa.chunked_array(selected.column(row_id_name).chunks + deleted, type=pa.int64())
+        if pc.count_distinct(actions).as_py() != len(actions):
+            raise ValueError("MERGE matched multiple source rows to the same target _ROW_ID")
+        return selected, ids.combine_chunks()
 
-    return execute
+    return _transform
+
+
+def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=True)
 
 
 def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
-    row_id, *columns = output_schema.names
-
-    def project(batch, spec):
-        view = None
-        if callable_input_columns is not None and any(
-                callable(value) and not isinstance(value, type) for value in spec.values()):
-            view = pa.Table.from_arrays([batch.column(f"t.{name}") for name in callable_input_columns],
-                                        names=list(callable_input_columns))
-        return vectorized_matched_transform(batch, spec, (), columns, row_id, output_schema,
-                                            callable_input=view)
-
-    return _transform(clauses, on_pairs, output_schema, project)
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=False)
 
 
 def for_deletes(clauses, on_pairs, output_schema):
-    def project(batch, spec):
-        return vectorized_delete_transform(batch, output_schema.names[0], output_schema)
-
-    return _transform(clauses, on_pairs, output_schema, project, delete=True)
+    return _matched(clauses, on_pairs, output_schema, updates=False, deletes=True)
 
 
-def for_inserts(clauses, output_schema):
-    def project(batch, spec):
-        return vectorized_insert_transform(batch, spec, output_schema.names, output_schema)
+def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
+    target_field_names = output_schema.names
+    prepared_clauses = []
+    for clause in clauses:
+        rewritten = None
+        if clause.condition is not None:
+            rewritten = rewrite_condition(clause.condition)
+        prepared_clauses.append((clause.spec, rewritten))
 
-    execute = _transform(clauses, (), output_schema, project)
-    return lambda batch: cast_to_schema(execute(batch), output_schema)
+    if any(r is not None for _, r in prepared_clauses):
+        _load_datafusion()
+
+    def _transform(batch: pa.Table) -> pa.Table:
+        remaining = batch
+        parts = []
+        for spec, rewritten in prepared_clauses:
+            if remaining.num_rows == 0:
+                break
+            matched, remaining = partition_batch(remaining, rewritten)
+            if matched.num_rows:
+                parts.append(vectorized_insert_transform(matched, spec, target_field_names, output_schema))
+        if not parts:
+            return output_schema.empty_table()
+        return cast_to_schema(pa.concat_tables(parts), output_schema)
+
+    return _transform

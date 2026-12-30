@@ -42,16 +42,6 @@ def vectorized_matched_transform(
     return pa.Table.from_arrays(arrays, schema=update_schema)
 
 
-def vectorized_delete_transform(
-    batch: pa.Table,
-    row_id_name: str,
-    delete_schema: pa.Schema,
-) -> pa.Table:
-    return pa.Table.from_arrays(
-        [batch.column(f"t.{row_id_name}")], schema=delete_schema
-    )
-
-
 def vectorized_insert_transform(
     batch: pa.Table,
     spec: Dict[str, Any],

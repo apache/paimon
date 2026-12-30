@@ -23,7 +23,7 @@ import pyarrow as pa
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.schema.arrow_schema import project_arrow_batch
+from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.schema.data_types import (
     PyarrowFieldParser,
     VectorType,
@@ -35,7 +35,7 @@ from pypaimon.table.row.blob import (
     video_payload_descriptor,
 )
 from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values
-from pypaimon.execution.python.write.row_input import row_values_to_arrow_table
+from pypaimon.execution.python.write.row_utils import row_values_to_arrow_table
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
 

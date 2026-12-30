@@ -25,7 +25,7 @@ import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.options import field_option, map_storage_layout
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.execution.python.schema.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
 )
