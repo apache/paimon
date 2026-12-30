@@ -143,7 +143,7 @@ def _make_read(table, read_type, nested_name_paths=None):
     if nested_name_paths:
         from pypaimon.read.read_type import project_read_type
         read.read_type = project_read_type(table.fields, nested_name_paths)
-    from pypaimon.read.read_type import reader_adapter
+    from pypaimon.execution.python.read.projection import reader_adapter
     read._adapter_read_type, read._adapter_paths = reader_adapter(read.read_type, table.fields)
     if nested_name_paths:
         from pypaimon.read.read_type import OutputProjection

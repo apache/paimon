@@ -126,7 +126,7 @@ class PlanTest(unittest.TestCase):
     def test_plan_stats_do_not_recount_the_returned_files(self):
         from pypaimon.read.scan_stats import ScanStats
 
-        counters = ScanStats.empty_native(limit=1)
+        counters = ScanStats(native_planned=True, planning_counters={'limit': 1})
         counters.planning_counters.update(
             final_splits=1, splits_after_limit=1, final_files=2, planned_data_file_bytes=100)
 
@@ -144,7 +144,7 @@ class PlanTest(unittest.TestCase):
 
     def test_selected_plan_preserves_work_and_saturates_unknown_sizes(self):
         from pypaimon.read.scan_stats import ScanStats
-        counters = ScanStats.empty_native(limit=1)
+        counters = ScanStats(native_planned=True, planning_counters={'limit': 1})
         counters.planning_counters.update(
             manifest_entries_read=10, split_candidates_built=5, splits_before_limit=5)
         maximum = 2 ** 63 - 1
@@ -167,7 +167,8 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(actual['planned_data_file_bytes'], 2 ** 64 - 1)
         self.assertEqual(actual['limit'], 1)
         zero = Plan([], 7, _native_stats=object())
-        with patch.object(ScanStats, 'from_native', return_value=ScanStats.empty_native(limit=0)):
+        empty = ScanStats(native_planned=True, planning_counters={'limit': 0})
+        with patch.object(ScanStats, 'from_native', return_value=empty):
             self.assertEqual(zero.stats().planning_counters['limit'], 0)
 
     def test_variant_read_type_matches_java_interop_fixture(self):
@@ -571,7 +572,7 @@ class PlanTest(unittest.TestCase):
         from pypaimon.read.scan_stats import ScanStats
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        counters = ScanStats.empty_native()
+        counters = ScanStats(native_planned=True, planning_counters={})
         native = Plan([], 7, _scan_stats=counters)
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=native) as np:
             plan, stats = scan.scan_with_stats()

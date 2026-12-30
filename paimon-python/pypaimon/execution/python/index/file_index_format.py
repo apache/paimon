@@ -20,7 +20,7 @@
 import struct
 from typing import BinaryIO, List, Tuple
 
-from pypaimon.read.split_serializer import _Reader
+from pypaimon.common.binary_io import BinaryReader
 
 
 _MAGIC = 1493475289347502
@@ -74,7 +74,7 @@ def read_file_index_metadata(stream: BinaryIO, container_size: int) -> List[Tupl
     else:
         raise ValueError("Unsupported file index version {}".format(version))
 
-    reader = _Reader(_read_exact(stream, directory_size))
+    reader = BinaryReader(_read_exact(stream, directory_size))
     read_position = reader.i32 if version == 1 else reader.i64
     entries = {}
     for _ in range(_read_count(reader)):
@@ -95,6 +95,6 @@ def read_file_index_metadata(stream: BinaryIO, container_size: int) -> List[Tupl
     if version == 1:
         # The V1 header ends with a length-prefixed area reserved for extensions.
         reader.take(reader.i32())
-    if reader.p != directory_size:
+    if reader.remaining:
         raise ValueError("Unexpected trailing bytes in file index metadata")
     return list(entries.values())

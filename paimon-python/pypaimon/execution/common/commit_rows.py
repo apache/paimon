@@ -17,13 +17,12 @@
 
 """Binary file rows shared by the Java v14 codec and native metadata imports."""
 
-from dataclasses import replace
 from itertools import compress
 import struct
 from typing import List
 
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.read.split_serializer import _binary_array_header, _round_to_word, _serialize_data_file_meta
+from pypaimon.common.binary_io import binary_array_header, round_to_word
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 
@@ -72,21 +71,21 @@ def _row(values, fields):
 
 def _array_rows(rows: List[bytes]) -> bytes:
     count = len(rows)
-    header = _binary_array_header(count)
-    data = bytearray(_round_to_word(header + count * 8))
+    header = binary_array_header(count)
+    data = bytearray(round_to_word(header + count * 8))
     struct.pack_into('<i', data, 0, count)
     for i, row in enumerate(rows):
         offset = len(data)
         data.extend(row)
-        data.extend(b'\x00' * (_round_to_word(len(row)) - len(row)))
+        data.extend(b'\x00' * (round_to_word(len(row)) - len(row)))
         struct.pack_into('<Q', data, header + i * 8,
                          (offset << 32) | len(row))
     return bytes(data)
 
 
 def _int_array(values: List[int]) -> bytes:
-    header = _binary_array_header(len(values))
-    data = bytearray(_round_to_word(header + len(values) * 4))
+    header = binary_array_header(len(values))
+    data = bytearray(round_to_word(header + len(values) * 4))
     struct.pack_into('<i', data, 0, len(values))
     for i, value in enumerate(values):
         struct.pack_into('<i', data, header + i * 4, value)
@@ -113,8 +112,3 @@ def _index_row(meta: IndexFileMeta) -> bytes:
     return _row([meta.index_type, meta.file_name, meta.file_size,
                  meta.row_count, dv, meta.external_path, global_meta],
                 _INDEX_FIELDS)
-
-
-def _file_row(meta):
-    # A local file_path is not Java's externalPath field.
-    return _serialize_data_file_meta(replace(meta, file_path=None), '')

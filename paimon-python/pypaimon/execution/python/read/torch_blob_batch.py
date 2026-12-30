@@ -19,8 +19,10 @@
 from concurrent.futures import ThreadPoolExecutor
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import AtomicType
@@ -46,7 +48,7 @@ def _range_session(dataset):
             auto_oss = (read is not None and dataset._blob_parallelism is None
                         and isinstance(read.table.file_io, OssFileIO))
             session = range_read_session.RangeReadSession(
-                TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
+                MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
             # Publish the session only after discarding any inherited cache and in-flight loads.
             dataset._scalar_cache = None
             dataset._io_session = session
@@ -107,7 +109,7 @@ def _payloads(read, files, name, parallelism, session):
         return dict(zip(ids, values))
 
     def one_file(pair):
-        return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
+        return fetch(_references(table, name, *pair), cap_blob_parallelism(workers, parallelism))
 
     if workers == 1:
         if session.auto_oss and len(files) > 1:

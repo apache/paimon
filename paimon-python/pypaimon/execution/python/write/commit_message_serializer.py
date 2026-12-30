@@ -21,15 +21,14 @@ import struct
 from typing import List, Optional
 
 from pypaimon.execution.common.commit_rows import (
-    _DV_FIELDS, _GLOBAL_FIELDS, _INDEX_FIELDS, _file_row, _index_row, partition_row,
+    _DV_FIELDS, _GLOBAL_FIELDS, _INDEX_FIELDS, _index_row, partition_row,
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.read.split_serializer import (
-    _DFM_FIELDS, _Reader, _Writer, _binary_array_header, _datafilemeta_from_row, _round_to_word,
-)
+from pypaimon.common.binary_io import BinaryReader, BinaryWriter, binary_array_header, round_to_word
+from pypaimon.common.data_file_meta_serializer import deserialize_data_file_meta, serialize_data_file_meta
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
@@ -43,8 +42,8 @@ def _read_array_rows(data: bytes) -> List[bytes]:
     count = struct.unpack_from('<i', data)[0]
     if count < 0:
         raise ValueError('negative BinaryArray<row> count')
-    header = _binary_array_header(count)
-    fixed = _round_to_word(header + count * 8)
+    header = binary_array_header(count)
+    fixed = round_to_word(header + count * 8)
     if fixed > len(data):
         raise ValueError('truncated BinaryArray<row> fixed part')
     result = []
@@ -63,7 +62,7 @@ def _read_int_array(data: bytes) -> List[int]:
     if len(data) < 4:
         raise ValueError('truncated BinaryArray<int>')
     count = struct.unpack_from('<i', data)[0]
-    header = _binary_array_header(count)
+    header = binary_array_header(count)
     if count < 0 or header + count * 4 > len(data):
         raise ValueError('invalid BinaryArray<int> size')
     return [struct.unpack_from('<i', data, header + i * 4)[0]
@@ -92,7 +91,7 @@ def _index_from_row(data: bytes) -> IndexFileMeta:
                          row.get_field(3), dv, row.get_field(5), global_meta)
 
 
-def _write_list(writer: _Writer, values, encode):
+def _write_list(writer: BinaryWriter, values, encode):
     writer.i32(len(values))
     for value in values:
         row = encode(value)
@@ -100,29 +99,17 @@ def _write_list(writer: _Writer, values, encode):
         writer.take(row)
 
 
-def _read_list(reader: _Reader, decode):
+def _read_list(reader: BinaryReader, decode):
     count = reader.i32()
     if count < 0:
         raise ValueError('negative CommitMessage list count')
     return [decode(reader.take(reader.i32())) for _ in range(count)]
 
 
-def _file_from_row(raw, key_fields):
-    if not key_fields:
-        row = BinaryRow(struct.pack('>i', len(_DFM_FIELDS)) + raw, _DFM_FIELDS)
-        for pos in (3, 4):
-            key = row.get_field(pos)
-            if key is not None and (len(key) < 4 or struct.unpack_from('>i', key)[0] != 0):
-                raise ValueError('key_fields are required to decode primary-key files')
-    meta = _datafilemeta_from_row(raw, '', len(_DFM_FIELDS), key_fields)
-    meta.file_path = None
-    return meta
-
-
 def serialize_commit_message(message: CommitMessage,
                              partition_fields: List[DataField]) -> bytes:
     """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
-    writer = _Writer()
+    writer = BinaryWriter()
     partition = partition_row(message, partition_fields)
     writer.i32(len(partition))
     writer.take(partition)
@@ -132,12 +119,12 @@ def serialize_commit_message(message: CommitMessage,
         writer.i32(message.total_buckets)
     for values in (message.new_files, message.deleted_files,
                    message.changelog_files):
-        _write_list(writer, values, _file_row)
+        _write_list(writer, values, serialize_data_file_meta)
     for values in (message.index_adds, message.index_deletes):
         _write_list(writer, values, lambda entry: _index_row(entry.index_file))
     for values in (message.compact_before, message.compact_after,
                    message.compact_changelog_files):
-        _write_list(writer, values, _file_row)
+        _write_list(writer, values, serialize_data_file_meta)
     for values in (message.compact_index_adds, message.compact_index_deletes):
         _write_list(writer, values, lambda entry: _index_row(entry.index_file))
     check = message.check_from_snapshot
@@ -153,7 +140,7 @@ def deserialize_commit_message(data: bytes, partition_fields: List[DataField],
     """Read a Java v14 body; ``version`` is supplied by the enclosing format."""
     if version != VERSION:
         raise ValueError('unsupported CommitMessage version %d' % version)
-    reader = _Reader(data)
+    reader = BinaryReader(data)
     partition_bytes = reader.take(reader.i32())
     if (len(partition_bytes) < 4 or
             struct.unpack_from('>i', partition_bytes)[0] != len(partition_fields)):
@@ -162,7 +149,7 @@ def deserialize_commit_message(data: bytes, partition_fields: List[DataField],
         partition_bytes, partition_fields).values)
     bucket = reader.i32()
     total_buckets = reader.i32() if reader.u8() else None
-    file_reader = lambda raw: _file_from_row(raw, key_fields)
+    file_reader = lambda raw: deserialize_data_file_meta(raw, key_fields, require_key_fields=True)
     new_files = _read_list(reader, file_reader)
     deleted_files = _read_list(reader, file_reader)
     changelog_files = _read_list(reader, file_reader)

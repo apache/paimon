@@ -44,6 +44,27 @@ RAY_VERSION_SCHEMA_IN_READ_TASK = "2.48.0"  # Schema moved from BlockMetadata to
 RAY_VERSION_PER_TASK_ROW_LIMIT = "2.52.0"  # per_task_row_limit parameter introduced
 
 
+def create_ray_dataset(provider, *, ray_remote_args, concurrency, override_num_blocks, read_args):
+    """Build a Ray dataset from a catalog or an already planned table read."""
+    if override_num_blocks is not None and override_num_blocks < 1:
+        raise ValueError(f"override_num_blocks must be at least 1, got {override_num_blocks}")
+    if not provider.read_input():
+        return ray.data.from_arrow(provider.arrow_schema().empty_table())
+
+    ds = ray.data.read_datasource(
+        RayDatasource(provider),
+        ray_remote_args=ray_remote_args,
+        concurrency=concurrency,
+        override_num_blocks=override_num_blocks,
+        **read_args
+    )
+    # Each Ray worker applies the per-task limit independently, so N
+    # workers can collectively yield up to N * limit rows. Cap the
+    # final dataset to the user-visible limit on top.
+    limit = provider.limit()
+    return ds.limit(limit) if limit is not None else ds
+
+
 class RayDatasource(Datasource):
     """Ray Data ``Datasource`` implementation for reading Paimon tables.
 
@@ -143,10 +164,7 @@ class RayDatasource(Datasource):
                     yield cast_arrow_read_table(table, schema)
 
                 if not has_data:
-                    yield pyarrow.Table.from_arrays(
-                        [pyarrow.array([], type=field.type) for field in schema],
-                        schema=schema
-                    )
+                    yield schema.empty_table()
             except BaseException as error:
                 failure = error
                 raise
@@ -160,7 +178,7 @@ class RayDatasource(Datasource):
             if not chunk_splits:
                 continue
 
-            total_rows, total_size, input_files = _chunk_metadata(chunk_splits)
+            total_rows, total_size, input_files = _chunk_metadata(chunk_splits, table)
 
             # For PrimaryKey tables, we can't accurately estimate num_rows before merge
             if table and table.is_primary_key_table:

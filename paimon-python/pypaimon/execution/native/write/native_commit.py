@@ -23,7 +23,8 @@ from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.execution.common.commit_rows import _file_row, _index_row, partition_row
+from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta as _file_row
+from pypaimon.execution.common.commit_rows import _index_row, partition_row
 
 
 def validate_file_store_messages(table, messages):

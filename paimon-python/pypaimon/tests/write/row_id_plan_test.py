@@ -97,6 +97,21 @@ def test_single_group_uses_the_captured_index(table):
 
 
 @pytest.mark.execution_defaults
+def test_reused_file_scanner_keeps_the_receiving_projection(table):
+    _append(table, [1, 2])
+    write = table.new_batch_write_builder()
+    update = write.new_update().new_update_by_row_id()
+    write.new_commit().commit(update.update_columns(pa.table({'_ROW_ID': [0], 'v': [9]}), ['v']))
+
+    source = table.new_read_builder().with_projection(['id']).new_scan()
+    builder = table.new_read_builder().with_projection(['v'])
+    scan = builder.new_scan()
+    scan.file_scanner = source.file_scanner
+    assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
+    assert [field.name for field in source._scan_request().read_type] == ['id']
+
+
+@pytest.mark.execution_defaults
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
     _append(table, [3])
@@ -121,6 +136,10 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         restored = pickle.loads(pickle.dumps(routing))
         assert len(restored) == len(routing)
         selected = restored.select(pa.array([0]))
+        counters = selected.stats().planning_counters
+        assert counters['final_splits'] == counters['final_files'] == 1
+        assert counters['manifest_entries_read'] == plan.stats().planning_counters['manifest_entries_read']
+        assert counters['planned_data_file_bytes'] == selected._captured_plan().stats().planned_data_file_bytes
         recaptured = pickle.loads(pickle.dumps(capture_row_id_plan(table, selected)))
         assert recaptured.route(pa.array([0])).to_pylist() == [0]
     assert recaptured.plan.stats().planning_counters == selected.stats().planning_counters

@@ -120,7 +120,7 @@ class TestStreamReadBuilderValidation:
         })
         scan = builder.new_streaming_scan()
         assert [field.name for field in scan._read_type] == ['id', 'payload']
-        with patch('pypaimon.read.stream_read_builder.TableRead') as read:
+        with patch('pypaimon.read.read_builder.TableRead') as read:
             builder.new_read()
         assert read.call_args.kwargs['output_projection'] == OutputProjection([
             ('id_alias', ['id']), ('ratio', ['payload', '0'])], True)

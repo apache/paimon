@@ -20,12 +20,15 @@
 from typing import List
 
 import pyarrow
+import pyarrow.compute as pc
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema, reader_adapter
+from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
+from pypaimon.read.read_type import OutputProjection, output_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import DataField, MapType, RowType
+from pypaimon.utils.projection import MapKey, Projection
 from pypaimon.utils.arrow_utils import zero_column_batch
 
 
@@ -59,6 +62,75 @@ def nested_name_paths(read):
         return None
     paths = read._adapter_paths
     return paths if any(len(path) > 1 for path in paths) else None
+
+
+def _adapter_source(source, requested):
+    if isinstance(source.type, RowType) and isinstance(requested.type, RowType):
+        requested_by_id = {field.id: field for field in requested.type.fields}
+        children = [_adapter_source(child, requested_by_id[child.id])
+                    if child.id in requested_by_id else child for child in source.type.fields]
+        return DataField(source.id, source.name, RowType(source.type.nullable, children),
+                         source.description, source.default_value)
+    if isinstance(requested.type, RowType) and not isinstance(source.type, MapType):
+        return requested
+    return source
+
+
+def reader_adapter(read_type, table_fields, projection=None):
+    """Derive flat Python-format adapter fields from the canonical read type.
+
+    Python split readers consume flat leaf requests. A result projection also
+    supplies their local extraction view, including leaves under a whole ROW.
+    Native and Ray still receive the complete canonical reader type.
+    """
+    paths = []
+    source_fields = list(table_fields)
+    table_by_id = {field.id: field for field in table_fields}
+    positions_by_id = {field.id: i for i, field in enumerate(table_fields)}
+
+    def visit(target, source, path):
+        if is_map_selected_keys_field(target):
+            for child in target.type.fields:
+                paths.append(path + [child.name])
+            return
+        if (isinstance(target.type, RowType) and isinstance(source.type, RowType)
+                and target.type != source.type):
+            by_id = {field.id: field for field in source.type.fields}
+            for child in target.type.fields:
+                visit(child, by_id.get(child.id, child), path + [child.name])
+        else:
+            paths.append(path)
+
+    for field in read_type:
+        source = table_by_id.get(field.id, field)
+        adapted = _adapter_source(source, field)
+        if field.id in positions_by_id:
+            source_fields[positions_by_id[field.id]] = adapted
+        else:
+            source_fields.append(adapted)
+        visit(field, source, [field.name])
+    if projection is not None and not projection.named:
+        paths = [path for _, path in projection.columns]
+        if all(len(path) == 1 for path in paths):
+            paths = [[name] for name in dict.fromkeys(path[0] for path in paths)]
+    # Resolve aliases against the complete table, including unprojected
+    # physical columns which can be referenced by a predicate.
+    indexes = []
+    for path in paths:
+        fields = source_fields
+        steps = []
+        for index, name in enumerate(path):
+            position = next(i for i, field in enumerate(fields) if field.name == name)
+            field = fields[position]
+            steps.append(position)
+            if index + 1 < len(path):
+                if isinstance(field.type, MapType):
+                    steps.append(MapKey(path[index + 1]))
+                    break
+                fields = field.type.fields
+        indexes.append(steps)
+    flat_fields = Projection.of(indexes).project(source_fields)
+    return flat_fields, paths
 
 
 def _reader_adapter(read, adapter):
@@ -166,6 +238,38 @@ def _declared_output_schema(read):
         cached = (key, output_schema(read_arrow_schema(read.read_type), read.output_projection))
         read._declared_output_schema_cache = cached
     return cached[1]
+
+
+def extract_array(batch, path):
+    array = batch.column(path[0])
+    parents = []
+    for name in path[1:]:
+        if pyarrow.types.is_struct(array.type):
+            if array.null_count:
+                parents.append(pc.is_null(array))
+            array = array.field(name)
+        elif pyarrow.types.is_map(array.type):
+            array = pc.map_lookup(array, name, 'first')
+        else:
+            raise ValueError("Cannot project path %r through %s" % (path, array.type))
+    for nulls in reversed(parents):
+        array = pc.if_else(nulls, pyarrow.scalar(None, type=array.type), array)
+    return array
+
+
+def adapter_output_paths(projection, adapter_fields, adapter_paths):
+    """Resolve final outputs against a derived format adapter."""
+    if projection is None:
+        return [(field.name, [field.name]) for field in adapter_fields]
+    outputs = []
+    for alias, requested in projection.columns:
+        matches = [(field, path) for field, path in zip(adapter_fields, adapter_paths)
+                   if requested[:len(path)] == path]
+        if not matches:
+            raise ValueError("Projection path %r is missing from the reader type" % requested)
+        field, path = max(matches, key=lambda pair: len(pair[1]))
+        outputs.append((alias, [field.name] + requested[len(path):]))
+    return outputs
 
 
 def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
