@@ -271,6 +271,13 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertEqual(bridge.call_count, len(plan.splits()))
         self.assertGreaterEqual(rust_read.call_count, 1)
 
+        native_plan = builder.new_scan().plan()
+        python_read = self._python_table('python_plan_native_read').new_read_builder().with_projection(['k']).new_read()
+        self.assertEqual(python_read.to_arrow(native_plan).to_pylist(), rows)
+        with python_read.to_arrow_batch_reader(native_plan.splits()) as batches:
+            self.assertEqual(batches.read_all().to_pylist(), rows)
+        self.assertTrue(all(is_native_split(split) for split in native_plan.splits()))
+
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
     def test_read_bridges_python_indexed_data_evolution_split(self):
@@ -296,6 +303,8 @@ class PlanIntegrationTest(unittest.TestCase):
 
         self.assertEqual(rows, [{'k': 20, 'v': 'b'}])
         self.assertGreaterEqual(rust_read.call_count, 1)
+        python_read = self._python_table('python_indexed_native_read').new_read_builder().new_read()
+        self.assertEqual(python_read.to_arrow(plan.splits()).to_pylist(), rows)
 
     def test_query_auth_uses_python_plan_and_reader(self):
         self.cat.create_table(
@@ -424,6 +433,9 @@ class PlanIntegrationTest(unittest.TestCase):
                 plan.splits()).to_pylist()
 
         self.assertEqual(native, normal)
+        python_read = self._python_table('native_read_pk').new_read_builder().new_read()
+        merged = sorted((r.get_field(0), r.get_field(1)) for r in python_read.to_iterator(plan.splits()))
+        self.assertEqual(merged, [(1, 'a'), (2, 'new'), (3, 'c')])
         self.assertEqual(
             {row['_row_kind'] for row in with_row_kind}, {'+I'})
         self.assertEqual(

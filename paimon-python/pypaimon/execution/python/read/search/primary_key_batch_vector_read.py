@@ -22,6 +22,7 @@ from itertools import chain
 
 import pyarrow as pa
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
@@ -65,6 +66,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
             return self._with_executor(executor).read_batch_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(

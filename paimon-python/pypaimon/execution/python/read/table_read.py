@@ -50,6 +50,7 @@ from pypaimon.read.split import Split
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
 from pypaimon.read.read_support import close_read_source
+from pypaimon.execution.python.read.split_adapter import read_splits
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
@@ -267,6 +268,7 @@ class PythonTableRead:
 
     def read_rows(self, splits):
         read = self._read
+        splits = read_splits(read.table, splits)
         _begin_auth_read(read, splits)
         return self._rows(splits)
 
@@ -1004,6 +1006,7 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
+        splits = read_splits(read.table, splits)
         workers = py_options.read_parallelism(read._read_parallelism, parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
@@ -1030,6 +1033,7 @@ class PythonTableRead:
         read = self._read
         blob_parallelism = read._resolve_blob_parallelism(blob_parallelism)
         validate_read(read)
+        splits = read_splits(read.table, splits)
         workers = py_options.read_parallelism(read._read_parallelism, parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):

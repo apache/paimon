@@ -23,6 +23,7 @@ import tarfile
 import pytest
 
 from pypaimon.tests.commit_utils import python_messages
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -372,7 +373,7 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     plan = builder.new_vector_search_scan().scan()
     raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
         replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split.data_split.files)) for split in plan.splits()])
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
@@ -417,7 +418,7 @@ def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     plan = builder.new_vector_search_scan().scan()
     raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
         replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split.data_split.files)) for split in plan.splits()])
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
     reader = builder.new_vector_search_read()
     with mock.patch.object(scoring, "_compute_scores", lambda *args: None):
         expected = list(reader._raw_candidates(raw_plan))

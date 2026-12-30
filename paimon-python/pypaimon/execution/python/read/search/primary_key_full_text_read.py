@@ -17,6 +17,7 @@
 
 from concurrent.futures import wait
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.read.search.full_text_read import (
@@ -51,6 +52,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyFullTextScanPlan):
             raise ValueError("Primary-key full-text read requires a PrimaryKeyFullTextScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         futures = []
         contexts = []
         for split in plan.splits():

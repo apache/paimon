@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
@@ -57,6 +58,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(

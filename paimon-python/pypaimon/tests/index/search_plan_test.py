@@ -26,6 +26,7 @@ import pytest
 import pyarrow as pa
 
 from pypaimon.tests.table_utils import python_table
+from pypaimon.read.split import is_native_split
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
@@ -378,14 +379,20 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
     assert appended
 
 
-@pytest.mark.parametrize('family', ['vector', 'full-text'])
+@pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 @pytest.mark.parametrize('filtered', [False, True])
 def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, filtered):
     table = source[0] if family == 'full-text' else pk_vector_table
 
     def builder(value):
-        query = text._builder(value) if family == 'full-text' else vectors._single(value, [1., 0., 0., 0.], 2)
-        if filtered and family == 'vector':
+        if family == 'full-text':
+            return text._builder(value)
+        if family == 'batch':
+            query = (value.new_batch_vector_search_builder().with_vector_column('embedding')
+                     .with_query_vectors([[1., 0., 0., 0.], [0., 1., 0., 0.]]).with_limit(2))
+        else:
+            query = vectors._single(value, [1., 0., 0., 0.], 2)
+        if filtered:
             query.with_filter(value.new_read_builder().new_predicate_builder().equal('id', 3))
         return query
 
@@ -402,6 +409,7 @@ def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, f
     _assert_results(actual, expected)
     transported = pickle.loads(pickle.dumps(plan))
     _assert_results(_read(_reader(classic, family), family, transported), expected)
+    assert all(is_native_split(s.data_split) for s in transported.splits())
 
 
 def test_pk_native_search_uses_one_metric(pk_vector_table):
