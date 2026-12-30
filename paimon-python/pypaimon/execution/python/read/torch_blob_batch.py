@@ -26,7 +26,7 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import ArrayType, AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 
@@ -129,7 +129,9 @@ def _scalar_rows(dataset, read, splits, files, key):
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
         _DecodedRowGroupCache, _FileFormatDatasetCache)
 
-    if len(read.read_type) > 8 or any(f.type.type not in ('INT', 'BIGINT') for f in read.read_type):
+    if len(read.read_type) > 8 or any(
+            not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT')
+            for f in read.read_type):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     # The range session has already reset inherited state after a fork.
@@ -176,6 +178,14 @@ def _scalar_rows(dataset, read, splits, files, key):
         return [row for group in pool.map(gather, jobs) for row in group]
 
 
+def _batch_field_supported(dtype):
+    # Integer arrays (e.g. multi-label targets) can be projected intact by
+    # the same Parquet read. Keep nested BLOBs and complex types on the planner.
+    return isinstance(dtype, AtomicType) or (
+        isinstance(dtype, ArrayType) and isinstance(dtype.element, AtomicType)
+        and dtype.element.type in ('TINYINT', 'SMALLINT', 'INT', 'BIGINT'))
+
+
 def try_read_blob_batch(dataset, splits, row_ids):
     """Return ordered rows or None when the general merge path is required."""
     read = dataset.table_read
@@ -184,7 +194,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     fields = read.read_type
     if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
             or read._execution.output_projection is not None
-            or any(not isinstance(f.type, AtomicType) for f in fields)
+            or any(not _batch_field_supported(f.type) for f in fields)
             or read.predicate is not None or read.limit is not None
             or options.get(CoreOptions.BLOB_AS_DESCRIPTOR) or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
