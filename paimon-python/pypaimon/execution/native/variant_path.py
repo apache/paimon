@@ -22,18 +22,25 @@ import pyarrow as pa
 from pypaimon_rust import data
 
 
-def _chunks(column):
-    if isinstance(column, (pa.Array, pa.ChunkedArray)):
-        if not pa.types.is_struct(column.type) or [f.name for f in column.type] != ["value", "metadata"]:
-            raise TypeError("VARIANT input must contain value and metadata fields")
-        for field in column.type:
-            if not (pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)):
-                raise TypeError(f"VARIANT {field.name} field must be binary")
-    if isinstance(column, pa.ChunkedArray):
-        return column.chunks
+def _map_chunks(column, apply):
+    if not isinstance(column, (pa.Array, pa.ChunkedArray)):
+        raise TypeError("VARIANT input must be a PyArrow Array or ChunkedArray")
+    if not pa.types.is_struct(column.type) or [f.name for f in column.type] != ["value", "metadata"]:
+        raise TypeError("VARIANT input must contain value and metadata fields")
+    for field in column.type:
+        if not (pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)):
+            raise TypeError(f"VARIANT {field.name} field must be binary")
     if isinstance(column, pa.Array):
-        return [column]
-    raise TypeError("VARIANT input must be a PyArrow Array or ChunkedArray")
+        return [apply(column, 0)]
+    if not column.num_chunks:
+        # Validate paths and types in Rust without manufacturing an output chunk.
+        apply(pa.array([], type=column.type), 0)
+        return []
+    result, start = [], 0
+    for chunk in column.iterchunks():
+        result.append(apply(chunk, start))
+        start += len(chunk)
+    return result
 
 
 def variant_get(column, path, data_type=None):
@@ -41,11 +48,8 @@ def variant_get(column, path, data_type=None):
     if mapping and data_type is not None:
         raise TypeError("VARIANT data_type must be omitted for path mappings")
     paths = dict(path) if mapping else {path: data_type}
-    chunks = _chunks(column)
-    results = [data.variant_get(chunk, paths) for chunk in chunks]
+    results = _map_chunks(column, lambda chunk, _: data.variant_get(chunk, paths))
     if isinstance(column, pa.ChunkedArray):
-        if not chunks:
-            data.variant_get(pa.array([], type=column.type), paths)
         result = {key: pa.chunked_array([item[key] for item in results], type=dtype)
                   for key, dtype in paths.items()}
     else:
@@ -72,26 +76,26 @@ def _edit(operation, column, path, value, **kwargs):
         updates = {path: value}
     if not updates:
         return column
-    scalars, arrays = {}, {}
+    scalars = {}
     for key, item in updates.items():
         if isinstance(item, pa.Scalar):
             scalars[key] = pa.array([item], type=item.type)
-        elif isinstance(item, (pa.Array, pa.ChunkedArray)):
-            if len(item) != len(column):
-                raise ValueError("VARIANT replacement length must match the input column")
-            arrays[key] = item
-        else:
+        elif not isinstance(item, (pa.Array, pa.ChunkedArray)):
             raise TypeError("VARIANT replacement must be an Arrow Scalar or Array")
-    start, output = 0, []
-    for chunk in _chunks(column):
-        def replacement(key):
-            if key in scalars:
-                return scalars[key]
-            sliced = arrays[key].slice(start, len(chunk))
-            return sliced.combine_chunks() if isinstance(sliced, pa.ChunkedArray) else sliced
+        elif len(item) != len(column):
+            raise ValueError("VARIANT replacement length must match the input column")
 
-        output.append(operation(chunk, {key: replacement(key) for key in updates}, **kwargs))
-        start += len(chunk)
+    def apply(chunk, start):
+        values = {}
+        for key, array in updates.items():
+            if key in scalars:
+                values[key] = scalars[key]
+            else:
+                part = array.slice(start, len(chunk))
+                values[key] = part.combine_chunks() if isinstance(part, pa.ChunkedArray) else part
+        return operation(chunk, values, **kwargs)
+
+    output = _map_chunks(column, apply)
     return pa.chunked_array(output, type=column.type) if isinstance(column, pa.ChunkedArray) else output[0]
 
 
@@ -101,4 +105,5 @@ def variant_to_pylist(column, fields):
     names = list(dict.fromkeys(fields))
     if not all(isinstance(name, str) for name in names):
         raise TypeError("VARIANT field names must be strings")
-    return [row for chunk in _chunks(column) for row in data.variant_to_pylist(chunk, names)]
+    chunks = _map_chunks(column, lambda chunk, _: data.variant_to_pylist(chunk, names))
+    return chunks[0] if len(chunks) == 1 else [row for chunk in chunks for row in chunk]

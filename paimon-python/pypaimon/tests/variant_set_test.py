@@ -420,6 +420,25 @@ class TestVariantSetLayouts(unittest.TestCase):
         self.assertEqual(
             _decode(result), [{'value': 1.0, 'processed': True}])
 
+    def test_zero_chunks_validate_paths_without_adding_chunks(self):
+        column = pa.chunked_array([], type=_variants([{}]).type)
+        for operation, arg in [(variant_get, pa.int64()), (variant_set, pa.scalar(1)),
+                               (variant_replace, pa.scalar(1))]:
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(ValueError):
+                    operation(column, "bad", arg)
+                self.assertEqual(operation(column, "$.k", arg).num_chunks, 0)
+
+    def test_mixed_insert_replace_and_sql_nulls_across_slices(self):
+        data = _variants([{}, {"key": 1}, None, {"key": 2, "label": "old"}])
+        column = pa.chunked_array([data.slice(1, 2), data.slice(3)])
+        labels = pa.chunked_array([["a"], ["ignored", "b"]])
+        result = variant_set(column, {"$.label": labels, "$.active": pa.scalar(True)})
+        self.assertEqual(_decode(result), [
+            {"key": 1, "label": "a", "active": True}, None,
+            {"key": 2, "label": "b", "active": True},
+        ])
+
     def test_preserves_chunk_boundaries_without_combine(self):
         column = pa.chunked_array([
             _variants([{'value': 1.0}]),
