@@ -183,7 +183,7 @@ public class FileKeyRangesTable implements ReadonlyTable {
             }
 
             return () ->
-                    snapshotReader.partitions().stream()
+                    FilesTable.listFileMetadataPartitions(fileStoreTable, snapshotReader).stream()
                             .map(p -> new FilesTable.FilesSplit(p, bucketPredicate, levelPredicate))
                             .collect(Collectors.toList());
         }

@@ -191,7 +191,7 @@ public class FileIndexesTable implements ReadonlyTable {
             }
 
             return () ->
-                    snapshotReader.partitions().stream()
+                    FilesTable.listFileMetadataPartitions(storeTable, snapshotReader).stream()
                             .map(
                                     partition ->
                                             // Keep file inventory planning aligned with FilesTable.

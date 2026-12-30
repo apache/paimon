@@ -28,8 +28,11 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.UpperTransform;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
@@ -77,6 +80,39 @@ public class FileKeyRangesTableTest extends TableTestBase {
         write(table, GenericRow.of(1, 1, 10), GenericRow.of(1, 2, 20));
         // snapshot 2: write more rows
         write(table, GenericRow.of(2, 1, 30), GenericRow.of(2, 2, 40));
+    }
+
+    @Test
+    public void testKeyRangesAtTagBeforeTruncate() throws Exception {
+        table.createTag("first", 1L);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.truncateTable();
+        }
+
+        assertThat(read(fileKeyRangesTable)).isEmpty();
+        assertThat(
+                        read(
+                                fileKeyRangesTable.copy(
+                                        Collections.singletonMap("scan.tag-name", "first"))))
+                .extracting(row -> row.getString(0).toString())
+                .containsExactlyInAnyOrder("{1}", "{2}");
+    }
+
+    @Test
+    public void testSnapshotDoesNotAddFallbackOnlyPartitions() throws Exception {
+        table.createBranch("backup");
+        table.schemaManager()
+                .copyWithBranch("backup")
+                .commitChanges(SchemaChange.setOption("snapshot.num-retained.min", "5"));
+        FileStoreTable backup = table.switchToBranch("backup");
+        write(backup, GenericRow.of(10, 3, 99));
+        write(table, GenericRow.of(11, 1, 99));
+
+        FileKeyRangesTable ranges =
+                new FileKeyRangesTable(new FallbackReadFileStoreTable(table, backup, true));
+        assertThat(read(ranges.copy(Collections.singletonMap("scan.snapshot-id", "3"))))
+                .extracting(row -> row.getString(0).toString())
+                .containsExactlyInAnyOrder("{1}", "{1}", "{1}", "{2}", "{2}");
     }
 
     @Test

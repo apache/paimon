@@ -175,6 +175,14 @@ public class FilesTable implements ReadonlyTable {
         return new FilesTable(storeTable.copy(dynamicOptions));
     }
 
+    static List<BinaryRow> listFileMetadataPartitions(FileStoreTable table, SnapshotReader latest) {
+        // Index and key range readers do not resolve schemas on the fallback branch.
+        if (table instanceof FallbackReadFileStoreTable) {
+            return latest.partitions();
+        }
+        return FilesScan.listSnapshotPartitions(table, latest);
+    }
+
     private static class FilesScan extends ReadOnceTableScan {
 
         @Nullable private LeafPredicate partitionPredicate;
@@ -231,6 +239,11 @@ public class FilesTable implements ReadonlyTable {
                 return scan.listPartitions();
             }
 
+            return listSnapshotPartitions(fileStoreTable, latest);
+        }
+
+        private static List<BinaryRow> listSnapshotPartitions(
+                FileStoreTable fileStoreTable, SnapshotReader latest) {
             CoreOptions options = fileStoreTable.coreOptions();
             try {
                 // A dedicated stream scan overrides the startup mode (e.g. file monitoring
