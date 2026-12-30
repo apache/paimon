@@ -1307,13 +1307,12 @@ class PlanIntegrationTest(unittest.TestCase):
         ])
         table = self.cat.get_table('default.de_range_t')
         builder = table.new_read_builder()
-        scan = builder.new_scan().with_global_index_result(
-            GlobalIndexResult.from_range(Range(1, 1)))
-
-        self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
-        with patch(
-                'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
-                side_effect=AssertionError("fallback")):
+        selection = GlobalIndexResult.from_ranges([Range(1, 1), Range((1 << 32) - 1, (1 << 32) + 1)])
+        with patch.object(type(selection.results()), '__iter__', side_effect=AssertionError("expanded row IDs")), \
+                patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+                      side_effect=AssertionError("fallback")):
+            scan = builder.new_scan().with_global_index_result(selection)
+            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
             plan = scan.plan()
         rows = self._native_rows(builder, plan)
 

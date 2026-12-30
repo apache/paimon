@@ -22,7 +22,6 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -34,16 +33,20 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.execution.native.read.split_adapter import (_native_read_split)
+from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.manifest.schema.simple_stats import SimpleStats
+from pypaimon.execution.native.read.split_adapter import native_split_from_python, read_split
+from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import DataSplit
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.read.split_serializer import deserialize_split_v1
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -133,12 +136,12 @@ def test_python_planned_append_slices_read_natively_without_changing_selected_ro
     assert result.to_pylist() == rows
     assert _read(table, splits, []).num_rows == len(expected)
 
-    # Exercise the actual existing indexed selector with the Python reader too,
-    # so its file offsets, deletion-vector positions and predicate/LIMIT order
-    # are checked even when the local Native extension is unavailable.
-    converted = [deserialize_split_v1(serialize_split_v1(_native_read_split(split, tracked)),
-                                      table.partition_keys_fields) for split in splits]
-    assert _read(table, converted, columns).to_pylist() == rows
+    # A Rust selection can be transported back to a Python reader.
+    if not native_runtime_available():
+        return
+    converted = [deserialize_split_v1(read_split(split, tracked).serialize(), table.partition_keys_fields)
+                 for split in splits]
+    assert _read(python_table(table), converted, columns).to_pylist() == rows
     assert converted[0].data_split().snapshot_id == splits[0].snapshot_id
     assert converted[0].data_deletion_files == splits[0].data_deletion_files
 
@@ -157,10 +160,11 @@ def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, tra
         filter=[rule], column_masking={'text': mask})
     splits = _plan(table, 'slice')
     assert isinstance(splits[0], QueryAuthSplit)
-    adapted = _native_read_split(splits[0], tracked)
-    assert isinstance(adapted, QueryAuthSplit)
-    assert adapted.auth_result is splits[0].auth_result
-    assert isinstance(adapted.split, IndexedSplit)
+    if native_runtime_available():
+        adapted = read_split(splits[0], tracked)
+        assert adapted.auth_result().filter == [rule]
+        assert adapted.auth_result().column_masking == {'text': mask}
+        assert adapted.row_ranges() is not None
     predicate = table.new_read_builder().new_predicate_builder().equal('text', 'masked')
     assert _read(table, splits, ['id', 'text'], predicate=predicate).to_pylist() == [
         {'id': 9, 'text': 'masked'}, {'id': 10, 'text': 'masked'}]
@@ -182,36 +186,61 @@ def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, t
     assert _read(table, splits, ['id']).to_pylist() == [{'id': 8}, {'id': 9}]
 
 
-@pytest.mark.python_only
+def _data_split():
+    row = GenericRow([], [])
+    stats = SimpleStats.empty_stats()
+    files = [DataFileMeta(name, 1, 4, row, row, stats, stats, 0, 0, 0, 0, [], first_row_id=first)
+             for name, first in [('first.parquet', 100), ('second.parquet', 200)]]
+    return DataSplit(files, row, 0, snapshot_id=7, bucket_path='/table/bucket-0')
+
+
+def test_slice_counts_are_clipped_and_respect_unknown_deletions():
+    data = _data_split()
+    data.raw_convertible = True
+    sliced = SlicedSplit(data, {'first.parquet': (-1, -1), 'second.parquet': (1, 8)})
+    assert sliced.row_count == sliced.merged_row_count() == 3
+    data.data_deletion_files = [None, DeletionFile('/dv', 0, 10, 1)]
+    assert sliced.merged_row_count() is None
+    assert SlicedSplit(data, {}).merged_row_count() == 7
+    data.data_deletion_files = [None, DeletionFile('/dv', 0, 10, None)]
+    assert SlicedSplit(data, {'first.parquet': (0, 4)}).merged_row_count() is None
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='requires native slice conversion')
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
 @pytest.mark.parametrize('indexed_outside', [False, True])
 def test_slice_conversion_intersects_an_existing_selector_and_preserves_authorization(tracked, indexed_outside):
-    files = [SimpleNamespace(file_name='first.parquet', row_count=4, first_row_id=100),
-             SimpleNamespace(file_name='second.parquet', row_count=4, first_row_id=200)]
-    data = DataSplit(files, GenericRow([], []), 0, snapshot_id=7)
+    data = _data_split()
     existing = [Range(100, 102), Range(201, 203)] if tracked else [Range(0, 2), Range(5, 7)]
     selected = {'first.parquet': (1, 4), 'second.parquet': (0, 2)}
     split = (IndexedSplit(SlicedSplit(data, selected), existing) if indexed_outside else
              SlicedSplit(IndexedSplit(data, existing), selected))
     rules = TableQueryAuthResult(None, {'value': '{}'})
-    result = _native_read_split(QueryAuthSplit(split, rules), tracked)
-    assert isinstance(result, QueryAuthSplit)
-    assert result.auth_result is rules
-    assert result.split.data_split() is data
-    expected = [Range(101, 102), Range(201, 201)] if tracked else [Range(1, 2), Range(5, 5)]
-    assert result.split.row_ranges() == expected
+    with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')):
+        result = read_split(QueryAuthSplit(split, rules), tracked)
+    assert result.auth_result().column_masking == rules.column_masking
+    assert result.snapshot_id() == 7
+    assert result.row_ranges() == ([(101, 102), (201, 201)] if tracked else [(1, 2), (5, 5)])
 
 
-@pytest.mark.python_only
 def test_slice_conversion_requires_the_readers_coordinate_system():
-    data = DataSplit([SimpleNamespace(file_name='data.parquet', row_count=4, first_row_id=100)],
-                     GenericRow([], []), 0)
-    split = SlicedSplit(data, {'data.parquet': (1, 3)})
     with pytest.raises(ValueError, match='reader row-tracking mode'):
-        _native_read_split(split, None)
-    # A read option can disable metadata even when a file has first_row_id.
-    assert _native_read_split(split, False).row_ranges() == [Range(1, 2)]
-    assert _native_read_split(split, True).row_ranges() == [Range(101, 102)]
+        native_split_from_python(SlicedSplit(_data_split(), {}))
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='requires native slice conversion')
+def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
+    from pypaimon.execution.native.read.split_adapter import from_native_split
+    from unittest.mock import Mock
+
+    native = native_split_from_python(_data_split())
+    data = from_native_split(Mock(partition_keys_fields=[], trimmed_primary_keys_fields=[]), native)
+    sliced = SlicedSplit(data, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
+    with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
+        assert read_split(sliced, False).row_ranges() == [(5, 6)]
+        assert read_split(sliced, True).row_ranges() == [(201, 202)]
+    assert '_files' not in vars(data)
+    assert native.row_ranges() is None
 
 
 @pytest.mark.python_only

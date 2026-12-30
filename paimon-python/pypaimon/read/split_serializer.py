@@ -286,9 +286,7 @@ class _Writer:
 def serialize_split_v1(split: Split, include_scores: bool = True) -> bytes:
     """Serialize a Python DataSplit/IndexedSplit as SplitSerializer v1.
 
-    ``include_scores=False`` is used by the Rust read bridge because native
-    DataSplit models row ranges but not vector scores. Scores stay attached to
-    the original Python IndexedSplit and are never needed to select rows.
+    Use ``include_scores=False`` to transport only the physical row selection.
     """
     writer = _Writer()
     writer.i64(_SPLIT_SER_MAGIC)

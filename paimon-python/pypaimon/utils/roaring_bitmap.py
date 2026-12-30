@@ -76,6 +76,10 @@ class _RoaringBitmap:
         """Return a sorted list of all values in the bitmap."""
         return list(self._data)
 
+    def to_range_list(self) -> list:
+        from pypaimon.utils.range import Range
+        return Range._from_sorted(self)
+
     def intersection_cardinality(self, other: '_RoaringBitmap') -> int:
         """Count common rows without materializing a new bitmap."""
         return self._data.intersection_cardinality(other._data)
@@ -130,7 +134,3 @@ class RoaringBitmap64(_RoaringBitmap):
     def __init__(self):
         from pyroaring import BitMap64
         self._data = BitMap64()
-
-    def to_range_list(self) -> list:
-        from pypaimon.utils.range import Range
-        return Range._from_sorted(self)

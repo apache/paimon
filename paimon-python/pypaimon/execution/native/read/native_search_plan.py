@@ -276,8 +276,7 @@ def to_native_index_result(table, result):
         return GlobalIndexResult.from_row_ranges([])
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
-    return GlobalIndexResult.from_row_ranges([
-        (item.from_, item.to) for item in result.results().to_range_list()])
+    return GlobalIndexResult.from_bitmap(result.results().serialize())
 
 
 class _NativePrimaryKeyScoredResult(PrimaryKeyScoredResult):

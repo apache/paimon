@@ -41,37 +41,21 @@ class Range:
         return Range.intersect(self.from_, self.to, other.from_, other.to)
 
     def exclude(self, ranges: List['Range']) -> List['Range']:
-        """
-        Exclude the given ranges from this range.
-        Returns a list of non-overlapping ranges.
-        """
+        """Subtract unordered, possibly overlapping ranges from this interval."""
         if not ranges:
             return [self]
-
-        # Sort ranges by start
-        sorted_ranges = sorted(ranges, key=lambda r: r.from_)
         result = []
-        current_start = self.from_
-
-        for r in sorted_ranges:
-            if r.to < current_start:
-                # Range is completely before current position, skip
-                continue
-            if r.from_ > self.to:
-                # Range is completely after our range, stop
+        start = self.from_
+        for span in sorted(ranges, key=lambda r: r.from_):
+            if span.from_ > self.to:
                 break
-
-            if r.from_ > current_start:
-                # There's a gap before this range
-                result.append(Range(current_start, min(r.from_ - 1, self.to)))
-
-            # Move current_start past this range
-            current_start = max(current_start, r.to + 1)
-
-        # Add remaining part after all ranges
-        if current_start <= self.to:
-            result.append(Range(current_start, self.to))
-
+            if span.from_ > start:
+                result.append(Range(start, span.from_ - 1))
+            start = max(start, span.to + 1)
+            if start > self.to:
+                break
+        if start <= self.to:
+            result.append(Range(start, self.to))
         return result
 
     @staticmethod
@@ -106,48 +90,22 @@ class Range:
 
     @staticmethod
     def and_(ranges1: List['Range'], ranges2: List['Range']) -> List['Range']:
-        """
-        Compute the intersection of two lists of ranges.
-
-        Similar to Java's Range.and(fileRanges, rowRanges).
-
-        Args:
-            ranges1: First list of ranges
-            ranges2: Second list of ranges
-
-        Returns:
-            List of ranges representing the intersection
-        """
+        """Intersect two lists in ascending range order."""
         if not ranges1 or not ranges2:
             return []
-
-        # Sort both lists
-        sorted1 = sorted(ranges1, key=lambda r: r.from_)
-        sorted2 = sorted(ranges2, key=lambda r: r.from_)
-
+        left = sorted(ranges1, key=lambda r: r.from_)
+        right = sorted(ranges2, key=lambda r: r.from_)
         result = []
-        i, j = 0, 0
-
-        while i < len(sorted1) and j < len(sorted2):
-            r1 = sorted1[i]
-            r2 = sorted2[j]
-
-            # Find intersection
-            start = max(r1.from_, r2.from_)
-            end = min(r1.to, r2.to)
-
+        i = j = 0
+        while i < len(left) and j < len(right):
+            a, b = left[i], right[j]
+            start, end = max(a.from_, b.from_), min(a.to, b.to)
             if start <= end:
                 result.append(Range(start, end))
-
-            # Move the range that ends first
-            if r1.to < r2.to:
+            if a.to <= b.to:
                 i += 1
-            elif r1.to > r2.to:
+            if b.to <= a.to:
                 j += 1
-            else:
-                i += 1
-                j += 1
-
         return result
 
     @staticmethod

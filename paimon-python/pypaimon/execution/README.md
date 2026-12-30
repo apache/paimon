@@ -301,6 +301,11 @@ Native search results carry the Rust selection through pickle. Workers reuse
 the snapshot, scores and physical positions with their own table scan. Accessing
 mutable splits or row IDs transfers the selection to the caller, whose edits
 must be reflected by the next scan.
+For unscored selections the Native adapter passes a serialized 64-bit Roaring
+bitmap to Rust. Rust reads contiguous runs directly. For Python-planned file
+slices it converts half-open file offsets to split positions or tracked row IDs
+and intersects them with existing ranges. File order, deletion vectors and
+the captured authorization stay with the physical split.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never
