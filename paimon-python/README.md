@@ -25,14 +25,19 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch. The existing
-manager imports and direct constructors remain available for compatibility.
-Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+and `table.branch_manager()` to share the table's backend and branch.
+`ChangelogManager` is the shared interface. To open changelogs directly with a
+Python `FileIO`, import `PythonChangelogManager` from
+`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
+and optional branch.
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
-Existing imports such as `from pypaimon.filesystem.local_file_io import LocalFileIO`
-and pickles using those paths remain supported. The fsspec entry point stays
-at `pypaimon.filesystem.pvfs`.
+The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
+import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
+
+Use `CatalogFactory` and table builders to select a backend. Code that needs
+a concrete implementation can import it from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Internal module paths can change between releases.
 
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
@@ -457,9 +462,10 @@ finally:
 ```
 
 The native writer and committer exchange standard commit messages using the
-Java v14 wire format. Batch and stream append commits retain the
-builder's commit user, identifier, empty-commit option, and batch one-shot
-lifecycle. Explicit abort also supports native cleanup of uncommitted files.
+Java v14 wire format. Batch append commits honor `snapshot.ignore-empty-commit`.
+Stream commits publish empty checkpoints with their identifier and snapshot
+properties so recovery can track progress even when no records arrive.
+Explicit abort also supports native cleanup of uncommitted files.
 
 For batch overwrite, configure the Python builder as usual:
 
@@ -583,7 +589,8 @@ Native planning, reading, writing, updating and committing use the matching
 older extensions. Install the companion release when upgrading PyPaimon.
 Filesystem tables and tables opened with `Table.from_path()` keep their resolved
 schema, FileIO and read options across copies. Use `copy()` for table read options.
-Opening a JDBC catalog or calling `FileStoreTable.from_path()` selects Python.
+Set `native.enabled=false` to open a JDBC catalog. Calling
+`FileStoreTable.from_path()` selects Python directly.
 REST tables use `Table.copy_with_resolved_schema()` to preserve the same schema
 and option semantics, including branches whose schemas are catalog-managed.
 Matching REST tables retain the native environment across scans and read-option
@@ -1008,6 +1015,9 @@ result = (table.new_full_text_search_builder()
           .with_limit(10)
           .execute_local())
 ```
+
+Primary-key full-text indexes accept partition filters only, as in Java.
+Both local and staged searches reject a filter on a non-partition field.
 
 Rust selects one snapshot, prunes partitions, evaluates scalar filters before
 ranking, and searches indexed and uncovered rows. Full-text and scalar

@@ -49,7 +49,7 @@ class FileStoreWrite:
     def __init__(self, table, commit_user):
         from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.common.options.core_options import MergeEngine
-        from pypaimon.read.merge_engine_support import check_sequence_field_supported
+        from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported
 
         # TableWrite constructs this before the row-key extractor, whose
         # dynamic bucket index must not retain hashes for rejected writes.

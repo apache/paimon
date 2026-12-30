@@ -116,6 +116,7 @@ class CatalogTableGuardTest(unittest.TestCase):
     def test_jdbc_catalog(self):
         catalog = CatalogFactory.create({
             "metastore": "jdbc",
+            "native.enabled": False,
             "warehouse": self.warehouse,
             "uri": "jdbc:sqlite:" + os.path.join(self.temp_dir, "catalog.db"),
             "catalog-key": "test-jdbc-catalog",

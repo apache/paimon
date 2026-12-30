@@ -28,8 +28,8 @@ from pypaimon.execution.python.rest.api_request import RollbackTableRequest
 from pypaimon.execution.python.rest.api_response import GetTableResponse
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableNotExistException, TableNoPermissionException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
-from pypaimon.catalog.table_rollback import TableRollback
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.table_rollback import TableRollback
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options

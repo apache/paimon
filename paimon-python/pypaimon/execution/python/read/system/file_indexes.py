@@ -23,7 +23,7 @@ import pyarrow
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.index.file_index_format import read_file_index_metadata
+from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.system.files import _render_partition

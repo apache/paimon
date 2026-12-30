@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
@@ -90,6 +89,18 @@ def _validate_update(table):
     check_update_access(table)
 
 
+class _InvalidRowId(ValueError):
+    """Malformed input, before any column update is staged."""
+
+
+def _validate_row_ids(row_ids):
+    import pyarrow.compute as pc
+    if len(pc.unique(row_ids)) != len(row_ids):
+        raise _InvalidRowId("Input data contains duplicate _ROW_ID values.")
+    if pc.min(row_ids).as_py() < 0:
+        raise _InvalidRowId("_ROW_ID values must be non-negative.")
+
+
 class _ColumnUpdate:
     def __init__(self, owner, raw):
         self.owner = owner
@@ -113,6 +124,8 @@ class _ColumnUpdate:
                 if error is None:
                     self.phase = "close"
                     error = close_error
+        if isinstance(error, _InvalidRowId):
+            return False
         if error is not None and isinstance(error, Exception):
             raise ColumnUpdateError(self) from error
         return False
@@ -120,6 +133,13 @@ class _ColumnUpdate:
     def keep(self, resource):
         self.resources.append(resource)
         return resource
+
+    def write_columns(self, table, source, columns):
+        self.phase = "write"
+        builder = table.new_batch_write_builder()
+        commit = self.keep(builder.new_commit())
+        messages = builder.new_update().with_update_type(columns).update_by_arrow_with_row_id(source)
+        return commit, messages
 
     def add_schema(self, fields):
         if not fields:
@@ -267,10 +287,6 @@ def update_columns_by_row_id(owner, data, *, columns):
         if data.column_names.count(name) != 1:
             raise ValueError("Input must contain exactly one %s column." % name)
     row_ids = normalize_row_ids(data[row_id])
-    if len(pc.unique(row_ids)) != data.num_rows:
-        raise ValueError("Input data contains duplicate _ROW_ID values.")
-    if data.num_rows and pc.min(row_ids).as_py() < 0:
-        raise ValueError("_ROW_ID values must be non-negative.")
     target_schema = _target_schema(raw)
     schema = pa.schema([target_schema.field(name) for name in columns])
     source = _normalize_output(data.select(columns), schema).append_column(row_id, row_ids)
@@ -278,18 +294,12 @@ def update_columns_by_row_id(owner, data, *, columns):
         if source.num_rows == 0:
             return operation.finish(0)
         operation.phase = "validate"
+        if operation.snapshot is None:
+            # An empty table has no snapshot on which to create an update writer.
+            _validate_row_ids(row_ids)
+            raise ValueError("Row IDs not found or deleted: %s" % row_ids.to_pylist())
         table = raw.copy_with_snapshot(operation.snapshot)
-        read = table.new_read_builder().with_projection([row_id])
-        # Read only the requested row IDs, retaining deletion-vector filtering.
-        plan = read.new_scan().with_row_ranges(row_ids).plan_all()
-        visible = read.new_read().to_arrow(plan)[row_id]
-        missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
-        if pc.any(missing).as_py():
-            raise ValueError("Row IDs not found or deleted: %s" % row_ids.filter(missing).to_pylist())
-        operation.phase = "write"
-        builder = table.new_batch_write_builder()
-        commit = operation.keep(builder.new_commit())
-        messages = builder.new_update().with_update_type(columns).update_by_arrow_with_row_id(source)
+        commit, messages = table._write.update_columns_by_row_id(operation, table, source, columns)
         return operation.finish(source.num_rows, commit=commit, messages=messages)
 
 

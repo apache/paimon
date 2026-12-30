@@ -35,7 +35,7 @@ from pypaimon.execution.python.rest.commit_lease import (
 )
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 
 
 def test_commit_lock_wire_format():

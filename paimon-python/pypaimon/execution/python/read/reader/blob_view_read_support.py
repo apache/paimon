@@ -20,7 +20,7 @@
 from typing import List
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 
 

@@ -34,10 +34,10 @@ import pytest
 from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.oss_blob_presigner import create_temporary_presigned_blob
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.execution.python.filesystem.oss_blob_presigner import create_temporary_presigned_blob
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.multimodal import (
     NoSuchKey, VideoClip, VideoClipError, VideoFrameDescriptor, connect,
 )
@@ -47,7 +47,7 @@ from pypaimon.multimodal._video_clip_codecs import (
 from pypaimon.multimodal._video_clip_mp4 import HEADER_FLOOR, VideoCopyPlan, _box, build_plan
 from pypaimon.multimodal.mp4 import _boxes, _timeline
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.utils.file_type import FileType
+from pypaimon.execution.python.utils.file_type import FileType
 
 
 def _clip_table(location, file_io):

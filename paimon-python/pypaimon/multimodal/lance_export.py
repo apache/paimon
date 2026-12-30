@@ -22,7 +22,7 @@ from copy import copy
 
 import pyarrow as pa
 
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
@@ -151,7 +151,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
     policies = {id(getattr(split, "auth_result", None)): getattr(split, "auth_result", None) for split in splits}
     result = None
     for policy in list(policies.values()) or [None]:
-        masks = policy.parsed_column_masking() if policy is not None else {}
+        masks = parse_column_masking(policy.column_masking) if policy is not None else {}
         blobs, descriptors, views = [], [], []
         for field in fields:
             if not is_blob_file_type(field.type):

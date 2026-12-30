@@ -25,8 +25,8 @@ from threading import local
 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.execution.python.read.auth_support import authorization_columns, authorize, prune_scanner_by_auth
-from pypaimon.read.query_auth_split import wrap_plan_with_auth
+from pypaimon.execution.python.read.auth_support import (
+    authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
 
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
@@ -41,7 +41,7 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
     for batch reads. ``None`` means every retained snapshot is older, so the
     caller falls back to the latest snapshot with a file creation-time filter.
     """
-    from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+    from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
     return resolve_creation_timestamp_snapshot(
         table.snapshot_manager(), creation_time_millis)
 
@@ -66,7 +66,7 @@ class PythonTableScan:
         snapshot_manager = scan.table.snapshot_manager()
         manifest_list_manager = ManifestListManager(scan.table)
 
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
         startup_mode = scan.table.options.startup_mode()
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
         has_incremental = startup_mode == StartupMode.INCREMENTAL
@@ -253,7 +253,7 @@ class PythonTableScan:
         if request.global_index_result is not None:
             scanner.with_global_index_result(request.global_index_result)
         if isinstance(request.row_ranges, pa.Int64Array):
-            scanner.with_row_ranges(Range.to_ranges(request.row_ranges.to_pylist()))
+            scanner.with_row_ranges(request.row_ranges)
         elif request.row_ranges is not None:
             scanner.with_row_ranges([Range(start, end) for start, end in request.row_ranges])
         if request.chunk_shuffle is not None:
@@ -360,7 +360,7 @@ class PythonTableScan:
         return self._run_file_scan('scan', self._authorize())
 
     def file_group_ranges(self):
-        from pypaimon.utils.range_helper import RangeHelper
+        from pypaimon.execution.python.utils.range_helper import RangeHelper
         files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]
         groups = RangeHelper(lambda file: file.non_null_row_id_range()).merge_overlapping_ranges(files)
         return sorted((Range(min(file.non_null_row_id_range().from_ for file in group),

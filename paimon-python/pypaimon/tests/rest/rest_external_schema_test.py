@@ -31,7 +31,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, RowType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.schema_manager import SchemaManager
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
@@ -112,6 +112,14 @@ def test_registers_latest_schema_without_changing_files(catalog, existing_table,
     else:
         assert loaded._native_table().is_external()
     assert loaded.table_path == path.as_uri()
+
+
+def test_external_branches_are_visible_on_the_filesystem(catalog, existing_table):
+    rest, _ = catalog
+    path, _ = existing_table
+    rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
+    rest.get_table('default.registered').branch_manager().create_branch('dev')
+    assert 'dev' in FileStoreTable.from_path(path.as_uri()).branch_manager().branches()
 
 
 def test_registered_table_reads_existing_data(catalog, existing_table):

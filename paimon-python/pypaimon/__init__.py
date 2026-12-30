@@ -25,7 +25,6 @@ if sys.version_info[:2] < (3, 8):
         pass
 
 if sys.version_info[:2] < (3, 7):
-    # Module-level __getattr__ is unavailable before Python 3.7.
     from pypaimon.catalog.catalog_factory import CatalogFactory
     from pypaimon.filesystem.pvfs import PaimonVirtualFileSystem
     from pypaimon.schema.schema import Schema

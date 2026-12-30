@@ -33,7 +33,7 @@ from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, MultisetType, RowType, VectorType)
-from pypaimon.schema.default_value import convert_default_value, validate_default_value
+from pypaimon.execution.python.schema.default_value import convert_default_value, validate_default_value
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
@@ -1521,7 +1521,7 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
 class TestOssSchemaLookup(unittest.TestCase):
     def setUp(self):
         from unittest.mock import Mock
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
         self.io = Mock(spec=OssFileIO)
         self.io._legacy_oss_mode.return_value = False

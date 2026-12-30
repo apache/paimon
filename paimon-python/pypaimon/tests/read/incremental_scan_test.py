@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
@@ -323,7 +323,6 @@ def test_incremental_does_not_evaluate_endpoint_global_indexes(catalog):
 
 
 def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
     table = _table(catalog, 'invalid_delta', True)
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}], overwrite=True)
@@ -331,26 +330,27 @@ def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
     data = json.loads(table.file_io.read_file_utf8(path))
     data['commitKind'] = 'APPEND'
     table.file_io.write_file(path, json.dumps(data), overwrite=True)
-    # Allow fallback here: both implementations must reject the malformed input.
-    table = table.copy({'incremental-between-timestamp': '0,200'})
+    batch = table.copy({'incremental-between-timestamp': '0,200'})
     with pytest.raises(ValueError, match='only ADD'):
-        table.new_read_builder().new_scan().plan()
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+        batch.new_read_builder().new_scan().plan()
+    scan = table.new_stream_read_builder().new_streaming_scan()
+    scan.restore(2)
     with pytest.raises(ValueError, match='only ADD'):
-        scan._create_delta_plan(table.snapshot_manager().get_snapshot_by_id(2))
+        scan.plan()
+    scan.close()
 
 
 def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
     import pyarrow.parquet as pq
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
     table = _table(catalog, 'row_kinds', True, {'bucket': '1'})
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+    scan = table.new_stream_read_builder().new_streaming_scan()
     expected = []
     for kind in range(4):
         # Write each physical kind through the public API so committed files
         # and manifest metadata remain consistent for both reader paths.
         snapshot_id = _write(table, (kind + 1) * 100, [{'k': 1, 'v': str(kind)}], kind=RowKind(kind))
-        plan = scan._create_delta_plan(table.snapshot_manager().get_snapshot_by_id(snapshot_id))
+        scan.restore(snapshot_id)
+        plan = scan.plan()
         file = plan.splits()[0].files[0]
         assert pq.read_table(file.file_path, columns=['_VALUE_KIND']).column(0).to_pylist() == [kind]
         assert file.file_size == table.file_io.get_file_size(file.file_path)
@@ -366,7 +366,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')))
-    plan = batch_scan.plan()
+        plan = batch_scan.plan()
     # InternalRow views are reused by the iterator; capture values as it advances.
     rows = [(row.get_field(1), row.get_row_kind().value)
             for row in builder.new_read().to_iterator(plan.splits())]
@@ -383,7 +383,9 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
             arrow.column('_row_kind').to_pylist(),
         )) == [('0', '+I'), ('1', '-U'), ('2', '+U'), ('3', '-D')]
     # Initial streaming bootstrap remains a merged snapshot, where the last -D removes the key.
-    initial = scan._create_initial_plan(table.snapshot_manager().get_snapshot_by_id(4))
+    scan.restore()
+    initial = scan.plan()
+    scan.close()
     assert all(not split.is_streaming for split in initial.splits())
     assert list(table.new_read_builder().new_read().to_iterator(initial.splits())) == []
 
@@ -773,8 +775,13 @@ def test_tag_window_default_diff_and_ordering(history):
     manager = history.snapshot_manager()
     for name, snapshot_id in [('start', 1), ('end', 3)]:
         history.tag_manager().create_tag(manager.get_snapshot_by_id(snapshot_id), name)
-    with pytest.raises(NotImplementedError, match='diff'):
-        _read_incremental_options(history, {'incremental-between': 'start,end'})
+    if isinstance(history, RustTable):
+        plan, rows = _read_incremental_options(history, {'incremental-between': 'start,end'})
+        assert plan.snapshot_id == 3
+        assert sorted((row['k'], row['v']) for row in rows) == [(1, 'latest'), (3, 'third'), (4, 'fourth')]
+    else:
+        with pytest.raises(NotImplementedError, match='diff'):
+            _read_incremental_options(history, {'incremental-between': 'start,end'})
     with pytest.raises(ValueError) as error:
         _read_incremental_options(history, {'incremental-between': 'end,start'})
     assert str(error.value) == 'Tag end start with snapshot id 1 should be >= tag start end with snapshot id 3'

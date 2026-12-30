@@ -37,7 +37,7 @@ from concurrent.futures import Future
 from typing import Optional
 
 from pypaimon.common.file_io import FileIO, supports_pread, pread
-from pypaimon.utils.file_type import FileType
+from pypaimon.execution.python.utils.file_type import FileType
 
 
 class _WorkerCacheRegistry:

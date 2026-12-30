@@ -90,6 +90,9 @@ class RustFileIO(FileIO):
                 results[index] = value
         return results
 
+    def _read_arrow_ranges(self, ranges, parallelism):
+        return self._io.read_ranges(ranges, parallelism=parallelism)
+
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         return [None if view is None else bytes(view)
                 for view in self.read_ranges_coalesced_views(ranges, parallelism)]

@@ -23,10 +23,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.row.projected_row import ProjectedRow
+from pypaimon.execution.python.table.row.projected_row import ProjectedRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 

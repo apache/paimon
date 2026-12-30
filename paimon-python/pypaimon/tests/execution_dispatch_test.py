@@ -65,11 +65,10 @@ def test_fork_error_is_never_retried_by_python():
 
 def test_write_error_cannot_trigger_python_replay():
     failure = OSError('write may already have created a file')
-    table = SimpleNamespace(options=SimpleNamespace())
+    table = SimpleNamespace(options=SimpleNamespace(), is_primary_key_table=False)
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
-    with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
+    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
             patch.object(table_write, 'new_writer') as python_write:
         from pypaimon.execution.native.write.builder import new_writer
         writer = new_writer(table, 'writer')

@@ -24,8 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.global_index_update_action_test import _index_entry

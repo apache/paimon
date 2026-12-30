@@ -235,6 +235,10 @@ class SplitSerializerTest(unittest.TestCase):
         self.assertEqual(
             [(r.from_, r.to) for r in split.row_ranges()], [(1, 4), (11, 13)])
         self.assertEqual(split.scores(), [0.5, 0.25, 0.125])
+        self.assertEqual(7, split.row_count)
+        self.assertIsNone(split.merged_row_count())
+        split.data_split().data_deletion_files = [None, None]
+        self.assertEqual(7, split.merged_row_count())
 
     def test_decode_modified_utf8_supplementary_char(self):
         # Java writeUTF encodes U+1F600 as a CESU-8 surrogate pair; must recombine.

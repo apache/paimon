@@ -138,7 +138,7 @@ class AoReaderTest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_avro_reader_with_resolving_file_io(self):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
         name = 'default.resolved_avro'

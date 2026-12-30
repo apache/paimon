@@ -48,7 +48,7 @@ def test_table_api_does_not_import_file_store_or_execution():
         from pypaimon.table.sink import BatchWriteBuilder, BatchTableWrite, BatchTableCommit
 
         assert Table is PublicTable
-        assert 'pypaimon.table.file_store_table' not in sys.modules
+        assert 'pypaimon.execution.python.file_store_table' not in sys.modules
         assert 'pypaimon.read.read_builder' not in sys.modules
         assert 'pypaimon.write.write_builder' not in sys.modules
         assert not any(name.startswith('pypaimon.execution.') for name in sys.modules)
@@ -114,7 +114,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())])), False)
-            from pypaimon.table.rust_table import RustTable
+            from pypaimon.execution.native.rust_table import RustTable
             table = catalog.get_table('default.lazy')
             assert isinstance(table, RustTable)
             builder = table.new_read_builder()
@@ -315,7 +315,7 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
 
 def _python_read_source(primary=None, cleanup=None):
     import pyarrow as pa
-    from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+    from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.table.row.offset_row import OffsetRow
 

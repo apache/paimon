@@ -41,7 +41,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 handle = Mock()
 handle.branch.return_value = 'main'

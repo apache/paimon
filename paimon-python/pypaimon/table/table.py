@@ -70,6 +70,8 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     # Canonical catalog name, usable without importing the optional Rust SDK.
+    FORMAT_TABLE = "format-table"
+    OBJECT_TABLE = "object-table"
     _table_type_name = "table"
 
     def _init_from_schema(self, file_io, identifier, table_path, table_schema):

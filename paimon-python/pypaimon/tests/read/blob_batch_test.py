@@ -74,6 +74,21 @@ def test_torch_index_uses_captured_plan(images):
         assert dataset[1]["key"] == "two"
 
 
+@pytest.mark.parametrize("batch_format", ["row", "pyarrow"])
+def test_streaming_torch_keeps_plan_across_workers(images, batch_format):
+    pytest.importorskip("torch")
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        builder = images.raw_table.new_read_builder().with_projection(["key"])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan(), streaming=True,
+                                              batch_format=batch_format, sharding_rank=0, sharding_world_size=2)
+        samples = list(dataset)
+        if batch_format == "row":
+            assert [row["key"] for row in samples] == ["one", "two"]
+        else:
+            assert pa.Table.from_batches(samples)["key"].to_pylist() == ["one", "two"]
+
+
 def test_iterator_blob_refs_share_one_batch(images):
     table = images.raw_table.copy({"blob-as-descriptor": "true"})
     builder = table.new_read_builder().with_projection(["payload"])

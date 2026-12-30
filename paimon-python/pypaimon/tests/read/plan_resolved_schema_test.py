@@ -26,7 +26,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -42,7 +42,8 @@ def source(request, tmp_path):
     else:
         options = {'warehouse': str(tmp_path / 'warehouse')}
         if backend == 'jdbc':
-            options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
+            options.update({'metastore': 'jdbc', 'native.enabled': False,
+                            'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
         catalog = CatalogFactory.create(options)
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int64()), ('value', pa.string())])
@@ -72,7 +73,7 @@ def _write(table, rows):
 
 
 def _read(table, native, predicate=None, projection=None):
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     if native and type(table) is FileStoreTable:
         # Read the same resolved metadata by path. The JDBC client stays on Python.
         table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
@@ -86,7 +87,7 @@ def _read(table, native, predicate=None, projection=None):
         builder.with_projection(projection)
     scan = builder.new_scan()
     if native:
-        from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
+        from pypaimon.execution.python.catalog.jdbc_catalog_loader import JdbcCatalogLoader
         with ExitStack() as stack:
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',

@@ -22,13 +22,13 @@ from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, P
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.index.pk.primary_key_index_source_meta import (
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import (
     PrimaryKeyIndexSourceMeta)
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import DataSplit
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScan
 

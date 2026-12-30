@@ -229,7 +229,7 @@ class NativeTableUpsert:
         self.data = data
 
     def upsert(self):
-        from pypaimon.common.native_support import unsupported_native
+        from pypaimon.execution.native.write.builder import prepare_native
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
@@ -241,22 +241,7 @@ class NativeTableUpsert:
                 blobs.encode_rows(self.table, data, fields)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
-            messages = self.writer.upsert_by_key(data, self.keys)
-        except NotImplementedError as error:
-            if not self.table.options.data_evolution_enabled():
-                raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.") from error
-            unsupported_native(str(error))
-        except ValueError as error:
-            # Restore PyPaimon's column diagnostics only when Rust rejects an Arrow input.
-            if isinstance(data, pa.Table) and self.keys:
-                columns = data.column_names
-                for key in self.keys:
-                    if key not in columns and key in self.table.field_names:
-                        raise ValueError(f"upsert_key '{key}' is not in input data columns: {columns}") from error
-                missing = [key for key in self.table.partition_keys if key not in columns]
-                if missing:
-                    raise ValueError(f"Input data is missing partition key columns: {missing}") from error
-            raise
+            messages = prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
             if blobs:
                 blobs.clear()

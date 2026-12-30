@@ -171,7 +171,7 @@ class PythonTableMergeInto:
 
         target_on, source_on = _normalize_on(on)
         self_merge = _is_self_merge(target_table, source, target_on, source_on)
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         base_snapshot = TimeTravelUtil.resolve_snapshot(target_table)
         target_table = target_table._copy_with_snapshot(base_snapshot)
         if self_merge:
@@ -620,7 +620,7 @@ def _read_table(table, projection: Optional[List[str]] = None,
 def _copy_at_snapshot(table, snapshot_id: Optional[int]):
     if snapshot_id is None:
         return table
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
     snapshot = TimeTravelUtil.resolve_snapshot(table)
     if snapshot is None or snapshot.id != snapshot_id:
         snapshot = table.snapshot_manager().get_snapshot_by_id(snapshot_id)

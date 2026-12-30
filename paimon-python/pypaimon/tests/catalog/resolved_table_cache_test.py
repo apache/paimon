@@ -31,7 +31,7 @@ from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -55,7 +55,7 @@ def test_filesystem_uses_configured_disk_cache(tmp_path, shared):
     native_directory, = directory.glob(prefix + '*')
     marker = native_directory / 'native-block'
     marker.write_bytes(b'native')
-    from pypaimon.filesystem.caching_file_io import LocalDiskCacheManager
+    from pypaimon.execution.python.filesystem.caching_file_io import LocalDiskCacheManager
     cache = LocalDiskCacheManager(str(directory), 1)
     cache._evict()
     assert marker.read_bytes() == b'native'

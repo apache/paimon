@@ -105,18 +105,19 @@ from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
 schema = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('embedding', pa.list_(pa.float32(), 2))])
+db.catalog._validate_table_schema(Schema.from_pyarrow_schema(schema))
 docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
     'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full'})
 docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))
 table = docs.raw_table
 assert is_rust_table(table) == native
 if native:
-    from pypaimon.table.rust_table import RustTable as expected
+    from pypaimon.execution.native.rust_table import RustTable as expected
     assert expected.__module__ == 'pypaimon.execution.native.rust_table'
-    assert 'pypaimon.catalog.catalog_environment' not in sys.modules
+    assert 'pypaimon.execution.python.catalog.catalog_environment' not in sys.modules
     assert not hasattr(table, 'catalog_environment')
 else:
-    from pypaimon.table.file_store_table import FileStoreTable as expected
+    from pypaimon.execution.python.file_store_table import FileStoreTable as expected
     assert expected.__module__ == 'pypaimon.execution.python.file_store_table'
     from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
     assert type(table.catalog_environment) is CatalogEnvironment
@@ -156,7 +157,7 @@ if native:
         assert view._native_table() is view._native
         assert view.uuid() == registered.uuid()
         assert not hasattr(view, 'catalog_environment')
-    assert 'pypaimon.catalog.catalog_environment' not in sys.modules
+    assert 'pypaimon.execution.python.catalog.catalog_environment' not in sys.modules
 assert not any(name.startswith(blocked) for name in sys.modules)
 """
     _, server = rest_catalog

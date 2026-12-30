@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.row_kind import RowKind
 

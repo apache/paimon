@@ -42,7 +42,7 @@ from pypaimon.execution.python.rest.rest_exception import NoSuchResourceExceptio
 from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.execution.python.rest.semantic_view import UpsertSemanticViewRequest
 from pypaimon.execution.python.rest.typedef import T
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions

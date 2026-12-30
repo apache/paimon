@@ -39,6 +39,18 @@ _DATE_EXTRACT_NAMES = frozenset((
 ))
 
 
+def parse_column_masking(column_masking):
+    parsed = {}
+    for column, transform_json in (column_masking or {}).items():
+        transform = json.loads(transform_json)
+        if transform is None:
+            raise ValueError(
+                "Column masking on '{}' is JSON null; refusing to read rather than "
+                "returning the column unmasked.".format(column))
+        parsed[column] = transform
+    return parsed
+
+
 def extract_referenced_fields(json_str: str) -> set:
     data = json.loads(json_str)
     fields = set()

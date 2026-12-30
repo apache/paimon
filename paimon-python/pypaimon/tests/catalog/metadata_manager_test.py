@@ -173,6 +173,68 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     assert tags.get("replaced").trim_to_snapshot() == source
 
 
+def test_explain_expands_splits_only_for_details(tmp_path):
+    from pypaimon.read.read_explain import _summarize_splits
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}))
+    builder = table.new_read_builder()
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError("materialized Python splits")):
+        result = builder.explain()
+    expected = _summarize_splits(builder.new_scan().plan().splits())
+    verbose = builder.explain(verbose=True)
+    for field, value in vars(expected).items():
+        assert getattr(result, field) == getattr(verbose, field) == value
+    assert result.splits is None
+    assert verbose.splits[0].data_files
+
+
+def test_format_explain_details_keep_unknown_row_counts(tmp_path):
+    table = _write_table(tmp_path, pa.table({"pt": ["a", "b"], "id": [1, 2]}),
+                         partition_keys=["pt"], options={"type": "format-table", "file.format": "parquet"})
+    result = table.new_read_builder().explain(verbose=True)
+    assert result.file_count == sum(s.file_count for s in result.splits) == 2
+    assert result.estimated_merged_row_count is None
+    assert result.estimated_row_count is None
+    assert table.new_read_builder().explain().estimated_row_count is None
+    assert "Estimated rows: unknown" in " ".join(str(result).split())
+    assert sorted(s.partition["pt"] for s in result.splits) == ["a", "b"]
+    assert all(s.merged_row_count is None and len(s.file_paths) == 1 for s in result.splits)
+
+
+def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
+    pytest.importorskip('torch')
+    from pypaimon.execution.native.read.table_read import NativeTableRead
+    from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
+                         partition_keys=["pt"])
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    expected = builder.new_read().to_arrow(plan)["id"].to_pylist()[:2]
+    reader = builder.with_limit(2).new_read()
+    dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
+    read_batches = NativeTableRead.read_batches
+    with patch.object(TorchIterDataset, '_iter_rows', side_effect=AssertionError("Python prefetch")), \
+            patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=read_batches) as read:
+        assert [row['id'] for row in dataset] == expected
+        read.assert_called_once()
+        assert read.call_args[1] == {'parallelism': 3, 'ordered': True}
+
+
+def test_unsorted_and_overlapping_row_ranges_are_frozen_at_selection(tmp_path):
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40, 50]}), options={
+        "data-evolution.enabled": "true", "row-tracking.enabled": "true", "bucket": "-1"})
+    builder = table.new_read_builder()
+    ranges = [Range(3, 3), Range(1, 2), Range(0, 1)]
+    scan = builder.new_scan().with_row_ranges(ranges)
+    ranges.clear()
+    assert builder.new_read().to_arrow(scan.plan())["id"].to_pylist() == [10, 20, 30, 40]
+    assert not builder.new_scan().with_row_ranges([]).plan().splits()
+
+
 def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     import pickle
 
@@ -201,12 +263,13 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
-        assert reader.to_arrow(index.select(index.take([0])))["id"].to_pylist() == [20]
+        indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
+        assert index.read(indexed_read, index.take([0])).to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
     snapshot = table.latest_snapshot()
-    with patch('pypaimon.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
                side_effect=AssertionError("Python publisher")):
         with table.new_snapshot_commit() as publisher:
             assert not publisher.commit(None, snapshot, [])
@@ -237,14 +300,20 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
     read.assert_called_once_with([descriptor.serialize()], 2)
 
 
-def test_catalog_translates_options_only_on_change(tmp_path):
+def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     loader = catalog.catalog_loader()
-    current = loader.native_catalog()
-    with patch.object(loader, '_translate_options', wraps=loader._translate_options) as translate:
-        for _ in range(3):
-            catalog.list_databases()
-        translate.assert_not_called()
-        loader.context().options.to_map()["warehouse"] = str(tmp_path / 'other')
-        assert loader.native_catalog() is not current
-        translate.assert_called_once()
+    context = catalog.context
+    other = tmp_path / "other"
+    context.options.to_map()["warehouse"] = str(other)
+    assert loader.context().options.to_map() == catalog._native.options()
+    loader.context().options.to_map()["warehouse"] = str(other)
+    loaded = loader.load()
+    assert loaded._native is catalog._native is catalog.file_io._owner
+    assert loaded.warehouse == catalog.warehouse == str(tmp_path)
+    assert loaded.file_io.properties.to_map()['warehouse'] == str(tmp_path)
+    assert loader.context().options.to_map() == catalog._native.options()
+    assert loaded.context.options is not catalog.context.options
+    loaded.create_database("db", False)
+    assert "db" in catalog.list_databases()
+    assert not other.exists()

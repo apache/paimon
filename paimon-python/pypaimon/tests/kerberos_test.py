@@ -57,7 +57,7 @@ class KerberosHdfsTest(unittest.TestCase):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
-            from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+            from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
             with patch.dict(os.environ, {
                 "HADOOP_HOME": "/opt/hadoop",
@@ -94,7 +94,7 @@ class KerberosHdfsTest(unittest.TestCase):
     def test_hdfs_with_ticket_cache(self, mock_hdfs_fs, mock_subprocess_run):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with patch.dict(os.environ, {
             "HADOOP_HOME": "/opt/hadoop",
@@ -120,7 +120,7 @@ class KerberosHdfsTest(unittest.TestCase):
     def test_hdfs_without_kerberos_uses_simple_auth(self, mock_hdfs_fs, mock_subprocess_run):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         env = {
             "HADOOP_HOME": "/opt/hadoop",
@@ -147,7 +147,7 @@ class KerberosHdfsTest(unittest.TestCase):
         self.assertNotIn("kerb_ticket", hdfs_kwargs)
 
     def test_keytab_not_found_raises_error(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
         with self.assertRaises(FileNotFoundError):
             PyArrowFileIO._kerberos_login_from_keytab("user@REALM", "/nonexistent/path.keytab")
 
@@ -155,7 +155,7 @@ class KerberosHdfsTest(unittest.TestCase):
     def test_principal_without_keytab_raises_error(self, mock_subprocess_run):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with patch.dict(os.environ, {
             "HADOOP_HOME": "/opt/hadoop",
@@ -178,7 +178,7 @@ class KerberosHdfsTest(unittest.TestCase):
     def test_keytab_without_principal_raises_error(self, mock_subprocess_run):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
             with patch.dict(os.environ, {
@@ -199,21 +199,21 @@ class KerberosHdfsTest(unittest.TestCase):
                     self.assertIn("must be both set or both unset", str(ctx.exception))
 
     def test_get_ticket_cache_from_krb5ccname(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with patch.dict(os.environ, {"KRB5CCNAME": "/tmp/custom_cc"}):
             path = PyArrowFileIO._get_ticket_cache_path()
             self.assertEqual(path, "/tmp/custom_cc")
 
     def test_get_ticket_cache_from_krb5ccname_file_prefix(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with patch.dict(os.environ, {"KRB5CCNAME": "FILE:/tmp/custom_cc"}):
             path = PyArrowFileIO._get_ticket_cache_path()
             self.assertEqual(path, "/tmp/custom_cc")
 
     def test_get_ticket_cache_default_path(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         env = dict(os.environ)
         env.pop("KRB5CCNAME", None)
@@ -224,7 +224,7 @@ class KerberosHdfsTest(unittest.TestCase):
                     self.assertEqual(path, "/tmp/krb5cc_1000")
 
     def test_get_ticket_cache_no_cache(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         env = dict(os.environ)
         env.pop("KRB5CCNAME", None)
@@ -240,7 +240,7 @@ class KerberosHdfsTest(unittest.TestCase):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
-            from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+            from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
             with patch.dict(os.environ, {
                 "HADOOP_HOME": "/opt/hadoop",
@@ -272,7 +272,7 @@ class KerberosHdfsTest(unittest.TestCase):
             self.assertNotIn("user", hdfs_kwargs)
 
     def test_keytab_not_readable_raises_error(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
             with patch("os.access", return_value=False):
@@ -284,7 +284,7 @@ class KerberosHdfsTest(unittest.TestCase):
     def test_kinit_success_but_no_cache_raises_error(self, mock_subprocess_run):
         mock_subprocess_run.return_value = MagicMock(stdout="/some/classpath")
 
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
             with patch.dict(os.environ, {
@@ -363,7 +363,7 @@ class KerberosCachePortabilityTest(unittest.TestCase):
 
     def test_native_keytab_without_cache_still_raises(self):
         from pypaimon.execution.python.filesystem import _kerberos
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
 
         file_io = HdfsNativeFileIO.__new__(HdfsNativeFileIO)
         file_io.properties = Options({
