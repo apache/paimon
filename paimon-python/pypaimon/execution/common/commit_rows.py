@@ -15,9 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Filter file increments and encode binary rows shared by the two commit backends."""
+"""Encode the binary metadata rows shared by the two commit backends."""
 
-from itertools import compress
 import struct
 from typing import List
 
@@ -25,28 +24,6 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.common.binary_io import binary_array_header, round_to_word
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
-
-
-class _NonEmptyIncrements(list):
-    """File-store increments already filtered by a coordinator such as Ray."""
-
-
-def messages_for_commit(table, messages):
-    # Format committers validate every message before an overwrite can clear a partition.
-    from pypaimon.table.table import Table
-    if table._table_type_name == Table.FORMAT_TABLE:
-        return list(messages)
-    if isinstance(messages, _NonEmptyIncrements):
-        return messages
-    if not isinstance(messages, (list, tuple)):
-        messages = list(messages)
-    if len(messages) > 1:
-        bulk = getattr(type(messages[0]), '_non_empty_mask', None)
-        if bulk is not None:
-            mask = bulk(messages)
-            if mask is not None:
-                return _NonEmptyIncrements(compress(messages, mask))
-    return _NonEmptyIncrements(message for message in messages if not message.is_empty())
 
 
 def partition_row(message, fields):

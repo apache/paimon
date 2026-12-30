@@ -35,7 +35,6 @@ class TableDeleteByRowId:
 
 def create_row_id_delete_execution(table, precomputed=None):
     """Select one deleter, reusing captured metadata when supplied."""
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
-    if isinstance(precomputed, CapturedRowIdPlan):
-        _validate_captured_row_id_plan(table, precomputed)
+    from pypaimon.execution.common.row_id import validate_captured_row_id_plan
+    validate_captured_row_id_plan(table, precomputed)
     return table._write.create_row_id_delete(table, precomputed)

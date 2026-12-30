@@ -76,7 +76,12 @@ def _prepare_without_replanning(context, plan):
     other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
              if is_rust_table(context[0])
              else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
+    if is_rust_table(context[0]):
+        from pypaimon_rust.datafusion import RowIdPlan
+        assert isinstance(plan, RowIdPlan)
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
+            patch("pypaimon.execution.native.write.row_id_plan.capture",
+                  side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
         return _prepare_shard(context, plan)
 
@@ -101,10 +106,10 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
     vector_type = pa.list_(pa.float32(), 2)
     driver = os.getpid()
     planned = []
-    plan_all = TableScan.plan_all
+    capture = ray_compute.capture_row_id_plan
 
-    def track_plan(scan):
-        plan = plan_all(scan)
+    def track_plan(table):
+        plan = capture(table)
         planned.append(plan.snapshot_id)
         return plan
 
@@ -120,7 +125,7 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
             [[float(image[0]), float(len(image))] for image in images], type=vector_type)})
 
     with monkeypatch.context() as patches:
-        patches.setattr(TableScan, "plan_all", track_plan)
+        patches.setattr(ray_compute, "capture_row_id_plan", track_plan)
         patches.setattr(ray_compute, "_prepare_shard", _prepare_without_replanning)
         options = dict(inputs=["image"], fn=embed, batch_size=2, execution="ray",
                        concurrency=2, ray_remote_args={"num_cpus": 1})
@@ -268,7 +273,7 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     def pause_before_writing(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        (tmp_path / ("worker-%s" % plan.splits()[0].files[0].first_row_id)).touch()
+        (tmp_path / ("worker-%s" % ray.get_runtime_context().get_task_id())).touch()
         time.sleep(3)
         return _prepare_shard(context, plan)
 

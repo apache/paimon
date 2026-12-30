@@ -15,11 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import uuid
 from abc import ABC
 from typing import Optional
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table import Table, sink
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
@@ -30,8 +28,9 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
+        from pypaimon.execution.common.commit import new_commit_user
         self.table = table
-        self.commit_user = self._create_commit_user()
+        self.commit_user = new_commit_user(table)
         self.restore_snapshot_id = None
 
     def new_write(self) -> TableWrite:
@@ -45,11 +44,9 @@ class WriteBuilder(ABC):
 
     def with_restore_snapshot(self, snapshot_id: int):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
-        from pypaimon.table.bucket_mode import BucketMode
-        if BucketMode.from_table(self.table) != BucketMode.HASH_DYNAMIC:
-            raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
+        self.table._write.validate_restore_snapshot(self.table, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 
@@ -63,13 +60,6 @@ class WriteBuilder(ABC):
         """
         self.commit_user = commit_user
         return self
-
-    def _create_commit_user(self):
-        commit_user_prefix = self.table.options.get(CoreOptions.COMMIT_USER_PREFIX)
-        if commit_user_prefix is not None:
-            return f"{commit_user_prefix}_{uuid.uuid4()}"
-        else:
-            return str(uuid.uuid4())
 
     def _new_writer(self, *args, **kwargs):
         return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)

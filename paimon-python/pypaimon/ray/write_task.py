@@ -25,19 +25,9 @@ from ray.data.block import BlockAccessor
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.table import Table
-from pypaimon.write.commit_callback import CommitCallback
-from pypaimon.write.table_commit import messages_for_commit
+from pypaimon.execution.common.commit import _SnapshotIdRecorder, messages_for_commit
 
 logger = logging.getLogger(__name__)
-
-
-class _SnapshotIdRecorder(CommitCallback):
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = context.snapshot.id
 
 
 class _TaskCommitMessages(list):

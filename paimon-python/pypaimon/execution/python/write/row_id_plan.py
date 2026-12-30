@@ -27,6 +27,13 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
+def capture(table):
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    view = table.copy_with_snapshot(table.resolve_snapshot())
+    plan = view.new_read_builder().new_scan().plan_all()
+    return CapturedRowIdPlan(view, PythonRowIdPlan(_mutation_plan(plan)))
+
+
 def _file_groups(split):
     if isinstance(split, QueryAuthSplit):
         for group in _file_groups(split.split):
@@ -195,6 +202,8 @@ class PythonRowIdPlan:
 
     def group_plan(self, start, end):
         return self.plan._with_splits(split for _, _, split in self.groups[start:end])
+
+    worker_plan = group_plan
 
     def for_split(self, split):
         names = {file.file_name for file in split.files}

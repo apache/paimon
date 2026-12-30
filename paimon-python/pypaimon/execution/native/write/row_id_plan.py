@@ -23,6 +23,20 @@ from dataclasses import replace
 from functools import cached_property
 
 
+def capture(table):
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    from pypaimon.execution.native.read.builder import _with_snapshot
+    from pypaimon.execution.native.table import _native_table
+    from pypaimon.read.plan import Plan
+
+    table._require_file_store("snapshots")
+    builder = _with_snapshot(table, _native_table(table).new_read_builder())
+    head, routing, stats = builder._capture_row_id_plan()
+    view = table._with_captured_head(head)
+    template = Plan([], snapshot_id=routing.snapshot_id(), _native_stats=stats)
+    return CapturedRowIdPlan(view, NativeRowIdPlan(view, template, native=routing))
+
+
 def _with_bucket_path(table, split):
     from copy import copy
     from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -62,6 +76,9 @@ def native_plan(table, plan):
 def mutation_plan(table, plan):
     """Reuse native grouping and convert raw split plans only on first use."""
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    from pypaimon_rust.datafusion import RowIdPlan
+    if isinstance(plan, RowIdPlan):
+        return plan
     if isinstance(plan, CapturedRowIdPlan):
         return plan._execution._native
     return native_plan(table, plan)
@@ -125,6 +142,9 @@ class NativeRowIdPlan:
     @property
     def first_row_ids(self):
         return self._native.first_row_ids()
+
+    def worker_plan(self, start, end):
+        return self._native.for_groups(start, end)
 
     def group_plan(self, start, end):
         from pypaimon.execution.native.read.plan import _NativeSplits

@@ -197,6 +197,41 @@ def _data_evolution_table(tmp_path, native=True):
     return catalog.get_table('default.t')
 
 
+def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
+    import pyarrow as pa
+    from pypaimon.execution.common.commit import _SnapshotIdRecorder
+
+    table = _data_evolution_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    recorder = _SnapshotIdRecorder()
+    try:
+        writer.write_arrow(pa.table({'id': [1], 'value': [10]}))
+        commit.add_commit_callback(recorder)
+        with patch('pypaimon.execution.native.write.native_commit.native_commit_callback',
+                   side_effect=AssertionError('created full callback context')):
+            commit.commit(writer.prepare_commit())
+        assert recorder.snapshot_id == 1
+    finally:
+        writer.close()
+        commit.close()
+
+
+def test_native_arrow_projection_defers_python_schema(tmp_path):
+    import pyarrow as pa
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    table = _data_evolution_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    with patch.object(PyarrowFieldParser, 'from_paimon_schema', side_effect=AssertionError('eager schema')):
+        writer = builder.new_write()
+        try:
+            writer.with_write_type(['value'])
+            writer.write_arrow(pa.table({'value': [10]}))
+        finally:
+            writer.close()
+    assert writer._schema.names == ['value']
+
+
 def _core_builder():
     table = Mock()
     builder = table.new_batch_write_builder.return_value

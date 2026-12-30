@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from functools import cached_property
 from typing import List, Optional
 
 import pyarrow as pa
@@ -45,7 +46,6 @@ class PythonTableWrite:
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
-        self.table_pyarrow_schema = PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)
         self.commit_user = commit_user
         self.static_partition = static_partition
         self.restore_snapshot_id = restore_snapshot_id
@@ -61,6 +61,10 @@ class PythonTableWrite:
             # writing unreferenced changelog files in the first place.
             self.file_store_write.changelog_producer = ChangelogProducer.NONE
         self.row_key_extractor = self._create_row_key_extractor(static_partition)
+
+    @cached_property
+    def table_pyarrow_schema(self):
+        return PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)
 
     def _create_file_store_write(self, commit_user):
         return FileStoreWrite(self.table, commit_user)
@@ -180,14 +184,18 @@ class PythonTableWrite:
             partition, bucket, row, values_by_name
         )
 
-    def _row_input_values(self, row):
+    @cached_property
+    def _row_input_layout(self):
         fields = self.table.table_schema.fields
         selected = self.file_store_write.write_cols
         if selected is not None:
             if self._sparse_update():
                 fields = [self.table.field_dict[name] for name in selected]
             selected = set(selected) | self._write_routing_columns(single_bucket=False)
-        return row_to_named_values(row, fields, selected)
+        return fields, selected
+
+    def _row_input_values(self, row):
+        return row_to_named_values(row, *self._row_input_layout)
 
     def _write_partition_bucket_row(
         self, partition, bucket, row, values_by_name
@@ -214,9 +222,9 @@ class PythonTableWrite:
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)
         for col in write_cols:
-            if col not in self.table_pyarrow_schema.names:
+            if col not in self.table.field_dict:
                 raise ValueError(f"Column {col} is not in table schema.")
-        full_names = self.table_pyarrow_schema.names
+        full_names = self.table.field_names
         sparse = self._sparse_update()
         if sparse:
             required = set(self.table.primary_keys) | self._write_routing_columns()
@@ -235,6 +243,7 @@ class PythonTableWrite:
                 return self
             raise RuntimeError('with_write_type must be called before any write operation')
         self.file_store_write.write_cols = write_cols
+        self.__dict__.pop('_row_input_layout', None)
         return self
 
     def _sparse_update(self):
@@ -270,6 +279,9 @@ class PythonTableWrite:
             abort = getattr(self.row_key_extractor, "abort", None)
             if abort is not None:
                 abort()
+
+    def _prepare_commit(self, commit_identifier):
+        return self.prepare_commit(commit_identifier)
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         commit_identifier = validate_commit_identifier(commit_identifier)

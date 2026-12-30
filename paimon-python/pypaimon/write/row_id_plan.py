@@ -23,6 +23,10 @@ The selected backend gives Ray workers complete groups from the original snapsho
 
 from dataclasses import dataclass, field
 
+from pypaimon.execution.common.row_id import capture_row_id_plan, create_row_id_plan_execution
+
+__all__ = ['CapturedRowIdPlan', 'capture_row_id_plan', 'create_row_id_plan_execution']
+
 
 @dataclass(frozen=True)
 class CapturedRowIdPlan:
@@ -84,35 +88,12 @@ class CapturedRowIdPlan:
         """Keep one complete logical group and its captured snapshot metadata."""
         return CapturedRowIdPlan(self.table, self._execution.for_split(split))
 
+    def _worker_plan(self, start, end):
+        """Transfer complete groups directly to the selected shard writer."""
+        return self._execution.worker_plan(start, end)
+
     def group_plan(self, start, end):
         """Return complete groups in [start, end) for a single worker."""
         if not 0 <= start <= end <= len(self):
             raise IndexError('Row-ID group range out of bounds')
         return self._execution.group_plan(start, end)
-
-
-def capture_row_id_plan(table, plan=None):
-    """Resolve one read view before planning, then retain it across Ray tasks."""
-    snapshot = table.resolve_snapshot()
-    if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
-        raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    table = table.copy_with_snapshot(snapshot)
-    if plan is None:
-        plan = table.new_read_builder().new_scan().plan_all()
-    return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
-
-
-def create_row_id_plan_execution(table, plan):
-    """Select pure routing once; execution errors never replay another backend."""
-    return table._write.create_row_id_plan_execution(table, plan)
-
-
-def _validate_captured_row_id_plan(table, captured):
-    from pypaimon.table.table_factory import is_rust_table
-    if is_rust_table(table) != is_rust_table(captured.table):
-        raise ValueError('Captured row-ID plan and table must use the same execution backend')
-    if (table.location() != captured.table.location()
-            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
-            or table.schema().id != captured.table.schema().id
-            or table.fields != captured.table.fields):
-        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')

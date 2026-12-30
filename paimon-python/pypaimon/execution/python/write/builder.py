@@ -23,12 +23,14 @@ from pypaimon.execution.python.read.auth_support import _authorize_update
 def new_writer(table, commit_user, static_partition=None, stream=False,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+    execution = create_write_execution(table, commit_user, static_partition, stream,
+                                       restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket,
+                                       bucket_plan=bucket_plan)
     if fixed_bucket:
         from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        return PostponeFixedBucketBatchTableWrite(table, commit_user, static_partition, bucket_plan)
-    if stream:
-        return StreamTableWrite(table, commit_user, restore_snapshot_id=restore_snapshot_id)
-    return BatchTableWrite(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
+        return PostponeFixedBucketBatchTableWrite._from_execution(execution)
+    writer = StreamTableWrite if stream else BatchTableWrite
+    return writer._from_execution(execution)
 
 
 def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
@@ -51,9 +53,18 @@ def prepare_commit(owner, messages):
     return owner._execution, messages
 
 
-def row_id_updater(table, commit_user, commit_identifier, precomputed):
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-    return TableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
+def update_columns(table, columns):
+    names = list(dict.fromkeys(columns))
+    for name in names:
+        if name not in table.field_dict:
+            raise ValueError(f"Column {name} is not in table schema.")
+    return None if len(names) == len(table.field_names) else names
+
+
+def validate_restore_snapshot(table, snapshot_id):
+    from pypaimon.table.bucket_mode import BucketMode
+    if BucketMode.from_table(table) != BucketMode.HASH_DYNAMIC:
+        raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
 
 
 def row_update(update, commit_identifier):
@@ -175,6 +186,11 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
 
 
+def capture_row_id_plan(table):
+    from pypaimon.execution.python.write.row_id_plan import capture
+    return capture(table)
+
+
 def create_row_id_plan_execution(table, plan):
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan, _mutation_plan
     return PythonRowIdPlan(_mutation_plan(plan))
@@ -186,7 +202,6 @@ def plan_row_id_rewrite(table, messages, snapshot):
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
-    _authorize_update(table)
     from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
     check(table, messages, latest_snapshot_id, check_from_snapshot)
 

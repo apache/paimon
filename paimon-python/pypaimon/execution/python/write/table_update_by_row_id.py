@@ -43,6 +43,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
+from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.execution.common.row_input import row_update_values
 from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
@@ -188,8 +189,10 @@ class _RowIdUpdateFileWriter:
         self._data_writer.close()
 
 
-class PythonTableUpdateByRowId:
-    FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
+class PythonTableUpdateByRowId(TableUpdateByRowId):
+    @property
+    def commit_messages(self):
+        return self._messages
 
     def __init__(
             self, table, commit_user: str, commit_identifier: int,
@@ -207,7 +210,7 @@ class PythonTableUpdateByRowId:
         self._first_row_id_index = info.first_row_id_index
         self.valid_row_id_ranges = info.valid_row_id_ranges
 
-        self.commit_messages: List[CommitMessage] = []
+        self._messages: List[CommitMessage] = []
         self._updated_first_row_ids_by_column: Dict[str, Set[int]] = {}
 
     def _load_existing_files_info(self) -> RowIdFileIndex:

@@ -42,10 +42,19 @@ class TableWrite:
         self._initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
     def _initialize(self, table, commit_user, static_partition=None, **options):
-        self.table = table
-        self.commit_user = commit_user
-        self.static_partition = static_partition
-        self._execution = table._write.create_write_execution(table, commit_user, static_partition, **options)
+        self._bind(table._write.create_write_execution(table, commit_user, static_partition, **options))
+
+    @classmethod
+    def _from_execution(cls, execution):
+        writer = cls.__new__(cls)
+        writer._bind(execution)
+        return writer
+
+    def _bind(self, execution):
+        self.table = execution.table
+        self.commit_user = execution.commit_user
+        self.static_partition = execution.static_partition
+        self._execution = execution
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
@@ -120,9 +129,7 @@ class TableWrite:
         return {}
 
     def _prepare_commit(self, commit_identifier):
-        if isinstance(self._execution, sink.BatchTableWrite):
-            return self._execution.prepare_commit()
-        return self._execution.prepare_commit(commit_identifier)
+        return self._execution._prepare_commit(commit_identifier)
 
 
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):

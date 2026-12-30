@@ -151,6 +151,32 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
     assert len(capture_row_id_plan(table, plan)) == 0
 
 
+@pytest.mark.execution_defaults
+def test_native_capture_and_shard_keep_the_selected_view(tmp_path):
+    from pypaimon_rust.datafusion import RowIdPlan
+    from pypaimon.execution.native.write.row_id_plan import mutation_plan
+
+    table = _create_table(tmp_path, **{'native.enabled': True})
+    empty = capture_row_id_plan(table)
+    _append(table, [1, 2])
+    _append(table, [3])
+    assert len(capture_row_id_plan(empty.table)) == 0
+    with patch.object(RustTable, 'resolve_snapshot', side_effect=AssertionError('separate head lookup')), \
+            patch.object(RustTable, 'copy_with_snapshot', side_effect=AssertionError('builder rebuilt')), \
+            patch('pypaimon.execution.native.rust_table._snapshot', side_effect=AssertionError('eager snapshot')):
+        captured = capture_row_id_plan(table)
+        _append(table, [4])
+        restored = capture_row_id_plan(pickle.loads(pickle.dumps(captured.table)))
+        assert restored.table.is_snapshot_pinned()
+    assert captured.snapshot_id == restored.snapshot_id == restored.table.resolve_snapshot().id == 2
+    assert restored.first_row_ids == [0, 2]
+    assert restored.plan.stats().planning_counters['final_files'] == 2
+    worker = pickle.loads(pickle.dumps(restored._worker_plan(1, 2)))
+    assert isinstance(worker, RowIdPlan)
+    assert worker.snapshot_id() == 2 and worker.first_row_ids() == [2]
+    assert mutation_plan(restored.table, worker) is worker
+
+
 def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table):
     _append(table, [1, 2])
     captured = pickle.loads(pickle.dumps(capture_row_id_plan(table)))

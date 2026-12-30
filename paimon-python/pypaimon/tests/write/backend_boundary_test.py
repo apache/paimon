@@ -66,6 +66,40 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
         create.return_value.upsert_by_key.assert_called_once()
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_update_selection_is_validated_before_modifying_configuration(tmp_path, native):
+    table = _table(tmp_path, native=native)
+    update = table.new_batch_write_builder().new_update()
+    assert update.with_update_type(iter(['value', 'value'])) is update
+    assert update.update_cols == ['value']
+    with pytest.raises(ValueError, match='missing'):
+        update.with_update_type(['missing'])
+    assert update.update_cols == ['value']
+    assert update.with_update_type(['value', 'id']).update_cols is None
+    assert update.with_update_type([]).update_cols == []
+
+
+def test_python_writer_reuses_only_the_current_row_projection(tmp_path):
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.table.row.generic_row import GenericRow
+    table = _table(tmp_path)
+    row = GenericRow([7, 'saved'], table.fields)
+    builder = table.new_batch_write_builder()
+    with patch.object(PyarrowFieldParser, 'from_paimon_schema', side_effect=AssertionError('eager schema')):
+        writer = builder.new_write()
+        try:
+            writer.with_write_type(['value'])
+            execution = writer._execution
+            with patch.object(execution, '_write_routing_columns', wraps=execution._write_routing_columns) as routing:
+                assert execution._row_input_values(row) == {'value': 'saved'}
+                assert execution._row_input_values(row) == {'value': 'saved'}
+                routing.assert_called_once()
+            writer.with_write_type(['id'])
+            assert execution._row_input_values(row) == {'id': 7}
+        finally:
+            writer.close()
+
+
 def test_native_simple_shard_projects_in_core(tmp_path):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_batch_write_builder()

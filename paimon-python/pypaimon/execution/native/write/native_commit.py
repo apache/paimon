@@ -25,6 +25,7 @@ from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.utils.path import resolve_path
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta as _file_row
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.execution.common.commit_rows import _index_row, partition_row
 
 
@@ -55,7 +56,7 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def to_native_commit_messages(table, messages):
+def to_native_commit_messages(table, messages, *, conflict_check=False):
     from pypaimon_rust import TableType
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import staged_files
@@ -68,6 +69,7 @@ def to_native_commit_messages(table, messages):
                 message._validate_target(table)
             if message._native is not None:
                 return message._native
+        baseline = conflict_baseline(message) if conflict_check else message.check_from_snapshot
         validate_file_store_messages(table, [message])
         # A mutable field escaped. Use the current Python metadata without
         # rebuilding a whole Java message just to parse it again in Rust.
@@ -77,7 +79,7 @@ def to_native_commit_messages(table, messages):
                 message.new_files, message.deleted_files, message.changelog_files)),
             tuple([_index_row(entry.index_file) for entry in entries] for entries in (
                 message.index_adds, message.index_deletes)),
-            total_buckets=message.total_buckets, check_from_snapshot=message.check_from_snapshot)
+            total_buckets=message.total_buckets, check_from_snapshot=baseline)
 
     return [convert(message) for message in messages]
 
@@ -255,15 +257,8 @@ def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
     from pypaimon.execution.native.write.commit import NativeTableCommit
 
+    converted = to_native_commit_messages(table, messages, conflict_check=True)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    try:
-        converted = to_native_commit_messages(table, messages)
-    except BaseException:
-        try:
-            native.close()
-        except BaseException:
-            pass
-        raise
     return NativeTableCommit(native, is_batch=True), converted
 
 

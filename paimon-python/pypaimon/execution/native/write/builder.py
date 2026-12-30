@@ -54,9 +54,14 @@ def prepare_commit(owner, messages):
     return prepare_native(prepare_native_commit, owner, messages)
 
 
-def row_id_updater(table, commit_user, commit_identifier, precomputed):
-    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
-    return create_row_id_update_execution(table, commit_user, commit_identifier, precomputed)
+def update_columns(table, columns):
+    from pypaimon.execution.native.table import _native_table
+    return _native_table(table)._normalize_update_columns(list(columns))
+
+
+def validate_restore_snapshot(table, snapshot_id):
+    from pypaimon.execution.native.table import _native_table
+    _native_table(table).new_stream_write_builder().with_restore_snapshot(snapshot_id)
 
 
 def row_update(update, commit_identifier):
@@ -146,6 +151,11 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
     assigner._prepare()
     return assigner
+
+
+def capture_row_id_plan(table):
+    from pypaimon.execution.native.write.row_id_plan import capture
+    return capture(table)
 
 
 def create_row_id_plan_execution(table, plan):

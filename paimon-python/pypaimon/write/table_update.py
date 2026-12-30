@@ -30,7 +30,7 @@ from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.write.table_update_by_row_id import TableUpdateByRowId, create_row_id_update_execution
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
@@ -45,18 +45,8 @@ class TableUpdate:
         self.update_cols = None
         self.projection = None
 
-    def _new_row_id_updater(self, commit_identifier: int, _precomputed_files_info=None) -> TableUpdateByRowId:
-        return self.table._write.row_id_updater(self.table, self.commit_user, commit_identifier,
-                                                _precomputed_files_info)
-
     def with_update_type(self, update_cols: List[str]):
-        update_cols = list(dict.fromkeys(update_cols))
-        for col in update_cols:
-            if col not in self.table.field_names:
-                raise ValueError(f"Column {col} is not in table schema.")
-        if len(update_cols) == len(self.table.field_names):
-            update_cols = None
-        self.update_cols = update_cols
+        self.update_cols = self.table._write.update_columns(self.table, update_cols)
         return self
 
     def with_read_projection(self, projection: List[str]):
@@ -113,8 +103,8 @@ class BatchTableUpdate(TableUpdate):
     def new_update_by_row_id(
             self, _precomputed_files_info=None) -> TableUpdateByRowId:
         """Create a row-id updater using this batch update's commit user."""
-        return self._new_row_id_updater(
-            BATCH_COMMIT_IDENTIFIER, _precomputed_files_info)
+        return create_row_id_update_execution(
+            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info)
 
     def update_by_arrow_with_row_id(self, table: pa.Table) -> List[CommitMessage]:
         """Apply column updates keyed by ``_ROW_ID`` to existing rows."""
@@ -190,8 +180,8 @@ class StreamTableUpdate(TableUpdate):
             _precomputed_files_info=None) -> TableUpdateByRowId:
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._new_row_id_updater(
-            commit_identifier, _precomputed_files_info)
+        return create_row_id_update_execution(
+            self.table, self.commit_user, commit_identifier, _precomputed_files_info)
 
     def update_by_arrow_with_row_id(
             self, table: pa.Table, commit_identifier: int
@@ -295,10 +285,5 @@ class ShardTableUpdator:
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
                                   stream=False, plan=None):
-    """Validate builder, direct and worker requests before capturing files."""
-    if not 0 <= shard < shard_count:
-        raise ValueError('Shard index must be smaller than a positive shard count')
-    if columns == []:
-        raise ValueError('Shard update columns must not be empty')
-    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan)
+    from pypaimon.execution.common.row_id import create_shard_update_execution as create
+    return create(table, projection, columns, commit_user, shard, shard_count, stream=stream, plan=plan)

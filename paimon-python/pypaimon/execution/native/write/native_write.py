@@ -64,13 +64,6 @@ class NativeTableWrite:
         self.static_partition = static_partition
         self._native_writer = native_writer
         self._native_table = native_table
-        from pypaimon_rust import TableType
-        if table.table_type is TableType.FORMAT_TABLE:
-            from pypaimon.execution.native.file_table import format_arrow_schema
-            self._table_schema = format_arrow_schema(table.fields)
-        else:
-            self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
-        self._schema = self._table_schema
         self._write_cols = None
         self._row_columns = None
         self._blob_rows = None
@@ -81,16 +74,32 @@ class NativeTableWrite:
             self._blob_rows = NativeBlobRows()
             self._native_writer.with_blob_uri_reader_factory(self._blob_rows)
 
+    @cached_property
+    def _table_schema(self):
+        # Native Arrow and row writers already know the schema. Pandas and
+        # explicit schema access are the only consumers of the PyArrow copy.
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_arrow_schema
+            return format_arrow_schema(self.table.fields)
+        return PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)
+
+    @cached_property
+    def _schema(self):
+        if self._write_cols is None:
+            return self._table_schema
+        return pa.schema([self._table_schema.field(name) for name in self._write_cols])
+
     def with_write_type(self, write_cols):
         names = validate_write_columns(write_cols)
         if self.table.is_primary_key_table and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE:
-            if len(names) == len(self._table_schema.names) and set(names) == set(self._table_schema.names):
+            if len(names) == len(self.table.field_names) and set(names) == set(self.table.field_names):
                 # Python treats a complete PK write type as the unchanged table
                 # schema. It does not configure a PK column-subset writer.
                 return self
             raise ValueError('Column-subset primary-key writes require the sparse-update merge engine')
         self._native_writer.with_write_type(names)
-        self._schema = pa.schema([self._table_schema.field(name) for name in names])
+        self.__dict__.pop('_schema', None)
         self._write_cols = names
         self._row_columns = None
         return self
@@ -196,6 +205,9 @@ class NativeTableWrite:
 class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
     _batch_committed = False
 
+    def _prepare_commit(self, commit_identifier):
+        return self.prepare_commit()
+
     def prepare_commit(self) -> List[CommitMessage]:
         if self._batch_committed:
             raise RuntimeError('BatchTableWrite only supports one-time committing.')
@@ -209,6 +221,9 @@ class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
 
 
 class NativeStreamTableWrite(NativeTableWrite):
+    def _prepare_commit(self, commit_identifier):
+        return self.prepare_commit(commit_identifier)
+
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         messages = self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
         return from_native_commit_messages(self.table, messages)
