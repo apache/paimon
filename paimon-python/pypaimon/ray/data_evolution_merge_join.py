@@ -107,7 +107,7 @@ def build_self_merge_update_plan(
         table.copy_without_time_travel(dynamic_options)
         if dynamic_options else table
     )
-    scan_table = scan_table.copy_with_snapshot(scan_table.resolve_snapshot())
+    scan_table = scan_table.pin_read_view()
     read_builder = scan_table.new_read_builder().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
@@ -164,7 +164,7 @@ def _apply_self_merge_update_group(context, group_plan):
         callable_input_columns=context.callable_input_columns,
     )
     update_parts, delete_parts = [], []
-    with table_read._to_managed_arrow_batch_reader(group_plan.plan) as batch_reader:
+    with table_read._to_managed_arrow_batch_reader(group_plan.plan()) as batch_reader:
         for batch in batch_reader:
             if batch.num_rows == 0:
                 continue
@@ -215,7 +215,7 @@ def distributed_self_merge_update_apply(
         if remote_args else ray.remote(_apply_self_merge_update_group)
     )
     context = ray.put(plan.context)
-    group_iter = captured.iter_groups()
+    group_iter = (captured.for_group(i) for i in range(len(captured)))
     max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
     messages = []
@@ -414,6 +414,7 @@ def distributed_update_apply(
     from pypaimon.write.row_id_plan import capture_row_id_plan
     # Recovery can reuse a partition-pruned plan with complete file groups.
     # capture_row_id_plan validates it against the pinned snapshot.
+    scan_table = scan_table.pin_read_view()
     planner = capture_row_id_plan(scan_table, scan_plan)
     group_count = len(planner)
     if not group_count:
@@ -465,7 +466,6 @@ def distributed_update_apply(
     ).append_column(frid_col, pa.array([sentinel_row_id], type=pa.int64()))
     with_frid = with_frid.union(ray.data.from_arrow(sentinel))
 
-    captured_table = planner.table
     captured_cols = cols
 
     def _apply_group(group: pa.Table) -> pa.Table:
@@ -487,7 +487,7 @@ def distributed_update_apply(
         msgs = []
         if for_update.num_rows:
             info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
-            update = captured_table.new_batch_write_builder().new_update()
+            update = scan_table.new_batch_write_builder().new_update()
             worker = update.new_update_by_row_id(_precomputed_files_info=info)
             msgs = worker.update_columns(for_update, list(captured_cols))
         return pa.Table.from_pydict({
@@ -567,6 +567,7 @@ def distributed_read_by_row_id(
 
     # The caller pinned the resolved snapshot, including any retained tag metadata.
     from pypaimon.write.row_id_plan import capture_row_id_plan
+    table = table.pin_read_view()
     planner = capture_row_id_plan(table)
     group_count = len(planner)
     if not group_count:
@@ -586,7 +587,6 @@ def distributed_read_by_row_id(
     def _assign_frid(batch: pa.Table) -> pa.Table:
         return batch.append_column(frid_col, planner.route(batch.column(row_id_name)))
 
-    captured_table = planner.table  # read the captured view used for routing
     captured_read_cols = read_cols
     captured_empty = empty_out
 
@@ -595,7 +595,7 @@ def distributed_read_by_row_id(
             return captured_empty
         info = ray.get(precomputed_info_ref)
         selected = info.select(group.column(row_id_name))
-        read = captured_table.new_read_builder().with_projection(
+        read = table.new_read_builder().with_projection(
             captured_read_cols
         ).new_read()
         return read.to_arrow(selected)
@@ -633,8 +633,9 @@ def distributed_delete_apply(
     )
 
     from pypaimon.write.row_id_plan import capture_row_id_plan
+    scan_table = scan_table.pin_read_view()
     anchor_info = capture_row_id_plan(scan_table)
-    unique_group_count = anchor_info.bucket_count
+    unique_group_count = anchor_info.bucket_count()
     if not unique_group_count:
         return [], 0
 
@@ -651,7 +652,6 @@ def distributed_delete_apply(
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_group = delete_ds.map_batches(_assign_group, **map_kwargs)
-    captured_table = anchor_info.table
 
     def _apply_group(group: pa.Table) -> pa.Table:
         if group.num_rows == 0:
@@ -672,7 +672,7 @@ def distributed_delete_apply(
 
         row_ids = group.column(row_id_name)
         worker = TableDeleteByRowId(
-            captured_table,
+            scan_table,
             _precomputed_anchor_ranges=ray.get(precomputed_info_ref),
         )
         msgs = worker.delete(row_ids)

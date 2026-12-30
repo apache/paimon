@@ -57,6 +57,4 @@ class TableUpdateByRowId:
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
     """Select one incremental updater before capturing target files."""
-    from pypaimon.execution.common.row_id import validate_captured_row_id_plan
-    validate_captured_row_id_plan(table, precomputed)
     return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

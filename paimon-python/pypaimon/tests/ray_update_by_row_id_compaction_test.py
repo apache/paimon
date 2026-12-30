@@ -344,7 +344,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.row_id_plan import CapturedRowIdPlan
+        from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -386,12 +386,12 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, CapturedRowIdPlan):
-                partitions = {tuple(split.partition.values) for _, _, split in value.groups}
-                self.assertEqual(value.snapshot_id, latest)
+            if isinstance(value, PythonRowIdPlan):
+                partitions = {tuple(split.partition.values) for _, _, split in value.groups()}
+                self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)
                 partition = next(iter(partitions))
-                names = {file.file_name for _, _, split in value.groups for file in split.files}
+                names = {file.file_name for _, _, split in value.groups() for file in split.files}
                 self.assertEqual(names, expected_files[partition])
                 self.assertGreater(len(names), 1)
                 routed.append(partition)

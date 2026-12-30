@@ -216,7 +216,7 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
             return _Plan(self._row_ids)
 
     class _Read:
-        _read_parallelism = 1
+        _execution = types.SimpleNamespace(_read_parallelism=1)
 
         def to_arrow(self, splits):
             row_ids = list(splits)
@@ -3099,7 +3099,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
                     "_ROW_ID": pa.array([5, 6], type=pa.int64()),
                 })
 
-            _read_parallelism = 1
+            _execution = types.SimpleNamespace(_read_parallelism=1)
 
             def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]

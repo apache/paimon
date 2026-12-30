@@ -81,7 +81,7 @@ def _prepare_without_replanning(context, plan):
         from pypaimon_rust.datafusion import RowIdPlan
         assert isinstance(plan, RowIdPlan)
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
-            patch("pypaimon.execution.native.write.row_id_plan.capture",
+            patch("pypaimon.ray.compute_columns.capture_row_id_plan",
                   side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
         return _prepare_shard(context, plan)
@@ -111,7 +111,7 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
 
     def track_plan(table):
         plan = capture(table)
-        planned.append(plan.snapshot_id)
+        planned.append(plan.snapshot_id())
         return plan
 
     def embed(batch):

@@ -3331,7 +3331,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             ):
                 messages, count, deletes = (
                     join_module._apply_self_merge_update_group(
-                        context, next(plan.row_id_plan.iter_groups()),
+                        context, plan.row_id_plan.for_group(0),
                     )
                 )
 
@@ -3384,7 +3384,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             before.update(os.path.join(root, name) for name in files)
 
         # The worker plan captures its paths before the public groups are materialized.
-        path = split_files(plan.row_id_plan.groups[-1][2])[0].file_path
+        path = split_files(plan.row_id_plan.groups()[-1][2])[0].file_path
         os.rename(path, path + '.missing')
         try:
             with self.assertRaises(ray.exceptions.RayTaskError):
