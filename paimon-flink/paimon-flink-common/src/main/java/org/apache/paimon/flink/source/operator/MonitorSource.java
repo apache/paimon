@@ -21,6 +21,7 @@ package org.apache.paimon.flink.source.operator;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.NestedProjectedRowData;
+import org.apache.paimon.flink.metrics.FlinkMetricRegistry;
 import org.apache.paimon.flink.source.AbstractNonCoordinatedSource;
 import org.apache.paimon.flink.source.AbstractNonCoordinatedSourceReader;
 import org.apache.paimon.flink.source.DelayedAvailability;
@@ -29,6 +30,7 @@ import org.apache.paimon.flink.source.PaimonDataStreamSource;
 import org.apache.paimon.flink.source.SimpleSourceSplit;
 import org.apache.paimon.flink.source.SplitListState;
 import org.apache.paimon.flink.utils.JavaTypeInfo;
+import org.apache.paimon.metrics.MetricRegistry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.ChannelComputer;
@@ -136,12 +138,17 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
     @Override
     public SourceReader<Split, SimpleSourceSplit> createReader(
             SourceReaderContext sourceReaderContext) throws Exception {
-        return new Reader(new DelayedAvailability("monitor-source-timer"));
+        return new Reader(
+                new DelayedAvailability("monitor-source-timer"),
+                new FlinkMetricRegistry(sourceReaderContext.metricGroup()));
     }
 
     @VisibleForTesting
-    SourceReader<Split, SimpleSourceSplit> createReaderWithTimer(ScheduledExecutorService timer) {
-        return new Reader(new DelayedAvailability(timer));
+    SourceReader<Split, SimpleSourceSplit> createReaderWithTimer(
+            SourceReaderContext sourceReaderContext, ScheduledExecutorService timer) {
+        return new Reader(
+                new DelayedAvailability(timer),
+                new FlinkMetricRegistry(sourceReaderContext.metricGroup()));
     }
 
     private class Reader extends AbstractNonCoordinatedSourceReader<Split> {
@@ -166,8 +173,10 @@ public class MonitorSource extends AbstractNonCoordinatedSource<Split> {
 
         private final DelayedAvailability availability;
 
-        private Reader(DelayedAvailability availability) {
+        private Reader(DelayedAvailability availability, MetricRegistry registry) {
             this.availability = availability;
+            TableScan activeScan = isBounded ? batchScan : scan;
+            activeScan.withMetricRegistry(registry);
         }
 
         @Override
