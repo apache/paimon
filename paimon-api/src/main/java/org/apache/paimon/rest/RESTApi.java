@@ -276,7 +276,7 @@ public class RESTApi {
             this.resourceConfig =
                     validWarehouse
                             ? ResourceConfig.from(config, localPrefix, options.get(PREFIX))
-                            : ResourceConfig.UNVERIFIED_PREFIX;
+                            : ResourceConfig.UNVERIFIED;
             baseHeaders.putAll(extractPrefixMap(options, HEADER_PREFIX));
         } else {
             this.resourceConfig = ResourceConfig.EXACT;
@@ -298,8 +298,9 @@ public class RESTApi {
     }
 
     /**
-     * Returns the effective options. They do not preserve the result of resource prefix validation
-     * or the server's case-sensitivity guarantee. Use the original client settings to renegotiate.
+     * Returns the effective options. They do not preserve the result of configuration verification
+     * for resources or the server's case-sensitivity guarantee. Use the original client settings to
+     * renegotiate.
      */
     public Options options() {
         return options;
@@ -1900,8 +1901,8 @@ public class RESTApi {
 
     private ResourcePaths checkedResourcePaths() {
         checkArgument(
-                resourceConfig != ResourceConfig.UNVERIFIED_PREFIX,
-                "Cannot verify resource prefix from catalog configuration.");
+                resourceConfig != ResourceConfig.UNVERIFIED,
+                "Resource request not sent. Cannot verify catalog configuration.");
         client.checkServiceRoot();
         return resourcePaths;
     }

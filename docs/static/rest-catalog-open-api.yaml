@@ -316,14 +316,22 @@ paths:
       summary: Get Config
       operationId: getConfig
       description: >-
-        For resources, encode the warehouse query value losslessly as UTF-8.
-        Decode the configuration as strict UTF-8 after decompression. Resolve
-        the prefix from overrides, client settings and defaults, in that order.
-        A server-supplied prefix requires HTTP 200 and one complete JSON object.
-        The effective layer and its string prefix must each occur once after
-        unescaping member names. Even when skipping negotiation, send resource
-        requests only if the same service and catalog as for other operations
-        can be verified.
+        For resource operations, clients must verify that the configuration
+        response contains a single UTF-8 JSON object with unique member names
+        after unescaping.
+
+        Encode the warehouse query value losslessly as UTF-8. After
+        decompression, decode the entire ConfigResponse as strict UTF-8
+        and verify it before sending any resource request.
+        Resolve the prefix from overrides, client settings and defaults, in
+        that order. A server-supplied prefix requires HTTP 200 and a JSON
+        string. The selected value must match the prefix used for requests.
+        If verification fails, do not send resource requests. These checks
+        do not change configuration handling for other operations.
+
+        Callers that skip negotiation must verify that the service and catalog
+        prefix match those used for other operations. In that case, match
+        resource identifiers exactly.
       parameters:
         - name: warehouse
           in: query
@@ -4545,8 +4553,13 @@ components:
     ConfigResponse:
       type: object
       description: >-
-        Only an HTTP 200 response containing one complete UTF-8 JSON object
-        without duplicate keys can establish case-insensitive resource matching.
+        Resource clients that negotiate configuration must verify a single
+        UTF-8 JSON object. Reject trailing values and duplicate member names
+        after unescaping within any object, including overridden settings and
+        unknown extensions. In either case, send no resource requests, even
+        when the client supplies the prefix.
+
+        Only HTTP 200 can establish case-insensitive resource matching.
         The server must explicitly set case-sensitive to the string "false" in
         overrides and guarantee that both database and object names are
         case-insensitive. Client settings, defaults and legacy keys do not qualify.

@@ -378,14 +378,16 @@ class RESTApiResourceTest {
         }
     }
 
-    private void assertRejectsResourcePaths(RESTApi client) {
+    private IllegalArgumentException assertRejectsResourcePaths(RESTApi client) {
         int before = requests.size();
-        assertThrows(IllegalArgumentException.class, () -> client.createResource(RESOURCE));
+        IllegalArgumentException failure =
+                assertThrows(IllegalArgumentException.class, () -> client.createResource(RESOURCE));
         assertThrows(IllegalArgumentException.class, () -> client.getResource(ID));
         assertThrows(IllegalArgumentException.class, () -> client.createResourceVersion(ID, FILE));
         assertThrows(IllegalArgumentException.class, () -> client.getResourceVersion(ID, 0));
         assertThrows(IllegalArgumentException.class, () -> client.getLatestResourceVersion(ID));
         assertThat(requests).hasSize(before);
+        return failure;
     }
 
     @Test
@@ -507,6 +509,16 @@ class RESTApiResourceTest {
         }
         reply(202, override);
         assertRejectsResourcePaths(assertDatabasePath("", "other"));
+        assertRejectsResourcePaths(negotiate(202, "{\"overrides\":{\"prefix\":\"cat/id\"}}"));
+        reply(202, "{\"extra\":{\"x\":1,\"x\":2}}");
+        assertRejectsResourcePaths(assertDatabasePath("", "cat%2Fid"));
+
+        options.set(PREFIX, "1");
+        reply(200, "{\"overrides\":{\"prefix\":1}}");
+        RESTApi numeric = assertDatabasePath("", "1");
+        assertThat(numeric.options().get(PREFIX)).isEqualTo(options.get(PREFIX));
+        assertRejectsResourcePaths(numeric);
+
         options.remove(PREFIX);
         for (String config :
                 Arrays.asList(
@@ -520,15 +532,17 @@ class RESTApiResourceTest {
     }
 
     @Test
-    void testOnlyEffectivePrefixRequiresVerification() {
-        String defaults = "\"defaults\":{\"prefix\":1.20,\"prefix\":\"other\"}";
+    void testOnlyEffectivePrefixMustBeAString() {
+        String defaults = "\"defaults\":{\"prefix\":1.20}";
         assertPublication(negotiate(200, "{" + defaults + "}"), "cat%2Fid");
         assertPublication(negotiate(202, "{\"defaults\":{\"prefix\":\"other\"}}"), "cat%2Fid");
         assertPublication(
                 negotiate(200, "{" + defaults + ",\"overrides\":{\"pre\\u0066ix\":\"1.20\"}}"),
                 "1.20");
         assertPublication(
-                negotiate(200, "{\"overrides\":{\"k\":\"a\",\"k\":\"b\",\"prefix\":\"chosen\"}}"),
+                negotiate(
+                        200,
+                        "{\"over\\u0072ides\":{\"prefix\":\"chosen\"},\"extra\":[{\"x\":1},{\"x\":2}]}"),
                 "chosen");
         options.remove(PREFIX);
         assertPublication(negotiate(200, "{\"defaults\":{\"prefix\":\"fallback\"}}"), "fallback");
@@ -722,15 +736,17 @@ class RESTApiResourceTest {
     }
 
     @Test
-    void testAmbiguousNegotiationNeverRelaxesResourceMatching() throws Exception {
-        String valid = "{\"overrides\":{\"case-sensitive\":\"false\"}}";
-        String other = "{\"overrides\":{\"case-sensitive\":\"true\"}}";
-        Resource canonical =
-                new Resource(Identifier.create("sales db", "A+B/C%2F"), ResourceType.JAR, null);
-        String receipt = toJson(new ResourceVersion(canonical, 42, null, FILE));
+    void testAmbiguousConfigBlocksOnlyResourceRequests() {
+        String defaults = "\"defaults\":{\"prefix\":1.20,\"prefix\":\"other\"}";
+        String insensitive = "{\"overrides\":{\"case-sensitive\":\"false\"}}";
+        String sensitive = "{\"overrides\":{\"case-sensitive\":\"true\"}}";
         options.set(CASE_SENSITIVE, false);
         for (String body :
                 Arrays.asList(
+                        "{" + defaults + "}",
+                        "{\"extra\":{\"x\":\"private\",\"x\":\"private\"}}",
+                        "{\"extra\":{\"x\":null,\"x\":null}}",
+                        "{\"extra\":[{\"x\":1,\"\\u0078\":2}]}",
                         "{\"overrides\":{\"case-sensitive\":\"true\",\"case-sensitive\":\"false\"}}",
                         "{\"overrides\":{\"case-sensitive\":\"false\",\"case-sensitive\":\"true\"}}",
                         "{\"overrides\":{},\"overrides\":{\"case-sensitive\":\"false\"}}",
@@ -738,21 +754,45 @@ class RESTApiResourceTest {
                         "{\"defaults\":{\"prefix\":\"p\",\"prefix\":\"q\"},\"overrides\":{\"case-sensitive\":\"false\"}}",
                         "{\"extra\":{\"x\":1,\"x\":2},\"overrides\":{\"prefix\":\"cat/id\",\"case-sensitive\":\"false\"}}",
                         "{\"overrides\":{\"prefix\":\"cat/id\",\"k\":\"1\",\"k\":\"2\",\"case-sensitive\":\"false\"}}",
-                        valid + other,
-                        other + valid,
-                        valid)) {
-            int start = requests.size();
-            reply(body.equals(valid) ? 202 : 200, body);
-            RESTApi configured = new RESTApi(options);
+                        insensitive + sensitive,
+                        sensitive + insensitive,
+                        "{} {}")) {
+            assertAmbiguousConfig(body, "cat%2Fid");
+        }
+        assertAmbiguousConfig(
+                "{" + defaults + ",\"overrides\":{\"pre\\u0066ix\":\"1.20\"}}", "1.20");
+        assertAmbiguousConfig(
+                "{\"overrides\":{\"k\":\"a\",\"k\":\"b\",\"prefix\":\"chosen\"}}", "chosen");
+        assertAmbiguousConfig("{\"overrides\":{\"prefix\":null,\"prefix\":\"chosen\"}}", "chosen");
+        options.remove(PREFIX);
+        assertAmbiguousConfig("{" + defaults + ",\"overrides\":{\"prefix\":\"chosen\"}}", "chosen");
+    }
+
+    private void assertAmbiguousConfig(String body, String encodedPrefix) {
+        reply(200, body);
+        RESTApi configured = assertDatabasePath("", encodedPrefix);
+        assertThat(assertRejectsResourcePaths(configured))
+                .hasMessage("Resource request not sent. Cannot verify catalog configuration.")
+                .hasNoCause();
+    }
+
+    @Test
+    void testUnconfirmedCaseInsensitivityRequiresExactMatch() throws Exception {
+        Resource canonical =
+                new Resource(Identifier.create("sales db", "A+B/C%2F"), ResourceType.JAR, null);
+        String receipt = toJson(new ResourceVersion(canonical, 42, null, FILE));
+        options.set(CASE_SENSITIVE, false);
+        for (RESTApi configured :
+                Arrays.asList(
+                        negotiate(200, "{}"),
+                        negotiate(202, "{\"overrides\":{\"case-sensitive\":\"false\"}}"))) {
             reply(200, receipt);
-            assertThrows(
-                    RESTException.class, () -> configured.createResourceVersion(ID, FILE), body);
-            reply(200, toJson(canonical));
-            assertThrows(RESTException.class, () -> configured.getResource(ID), body);
+            assertUnknownWrite(VERSIONS, () -> configured.createResourceVersion(ID, FILE));
+            int start = requests.size();
+            assertInvalidLookup(toJson(canonical), () -> configured.getResource(ID));
             reply(200, LOGICAL);
             assertThat(configured.getResource(ID)).isEqualTo(RESOURCE);
-            assertTargets(
-                    start, "GET /v1/config", "POST " + VERSIONS, "GET " + PATH, "GET " + PATH);
+            assertTargets(start, "GET " + PATH, "GET " + PATH);
         }
     }
 
