@@ -25,7 +25,7 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
-from pypaimon.read.push_down_utils import rewrite_predicate_indices
+from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -65,12 +65,13 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
             query._predicate, query._table.new_read_builder()._table_read_fields())
-    # Ordinary managed BLOBs can be materialized in the scan, before leaving Arrow.
-    # Keep descriptor provenance for masks, external descriptors and unresolved views.
+    # Materialize ordinary BLOBs in the scan only when the filter cannot observe
+    # the change from descriptors to payloads. Filter-only columns count too.
     options = query._table.options
-    if (options.blob_as_descriptor() and not options.query_auth_enabled
+    blobs = set(query._readable_blob_columns())
+    if (blobs and options.blob_as_descriptor() and not options.query_auth_enabled
             and not options.blob_descriptor_fields() and not options.blob_view_fields()
-            and any(is_blob_file_type(field.type) for field in query._table.fields)):
+            and (query._predicate is None or blobs.isdisjoint(predicate_field_names(query._predicate)))):
         query._table = query._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
     builder = query._configured_read_builder()
     fields = builder._output_fields()

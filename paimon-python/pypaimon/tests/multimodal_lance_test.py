@@ -78,7 +78,7 @@ def test_export_lance_keeps_managed_blobs_in_arrow(conn, tmp_path):
                side_effect=AssertionError("expanded a captured plan")), \
             patch("pypaimon.multimodal.lance_export.fetch_blob_bodies",
                   side_effect=AssertionError("round trip through Python bytes")):
-        table.scan().export_lance(str(path))
+        table.scan().where("id > 0").export_lance(str(path))
         table.scan().select("id").export_lance(str(tmp_path / "scalar.lance"))
     assert sorted(_rows(path), key=lambda row: row["id"]) == [
         {"id": 1, "image": b"one"}, {"id": 2, "image": None}]
