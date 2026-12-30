@@ -27,7 +27,7 @@ from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, i
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor, BlobRef
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 
 
 class _BlobRowReader:
@@ -96,19 +96,23 @@ class NativeBlobRows:
     def column(self, table, name, value):
         return _BlobColumn(self, table, name, value)
 
-    def encode_rows(self, table, rows, fields):
+    def row_encoder(self, table, fields):
         """Register live streams without consuming them. Rust builds columns in batches."""
         descriptors = table.options.blob_descriptor_fields()
         views = table.options.blob_view_fields()
-        for field in fields:
-            name = field.name
-            for row in rows:
+
+        def encode(row):
+            for field in fields:
+                name = field.name
                 if name not in row or row[name] is None:
                     continue
                 if name in descriptors or name in views:
                     row[name] = inline_blob_value(row[name], name in descriptors, name in views)
                 elif not isinstance(row[name], bytes):
                     row[name] = self.encode(row[name], field.type)
+            return row
+
+        return encode
 
     def to_batch(self, table, rows, names):
         """Transport existing row values; core owns physical input validation."""

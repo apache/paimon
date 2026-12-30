@@ -44,7 +44,7 @@ jobs:
         with:
           # Use the combined wheel sources until all eight binding changes land on main.
           repository: JingsongLi/paimon-rust
-          ref: 95f242aefad9ffdd95ed69aed07f87c60621165b
+          ref: 39a24d1adbcb87f63f74e76e5d16e5e4e93d4fad
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash

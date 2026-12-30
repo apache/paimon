@@ -73,10 +73,12 @@ def _with_snapshot(table, builder, *, search=None):
     """Attach a captured head to this read only. None captures an empty table."""
     if search is not None and '_native_snapshot' in vars(search):
         return builder.with_snapshot(search._native_snapshot)
-    if '_read_snapshot' not in vars(table):
-        return builder
-    from pypaimon.execution.native.metadata import _native_snapshot
-    return builder.with_snapshot(_native_snapshot(table._read_snapshot))
+    if '_read_snapshot' in vars(table):
+        from pypaimon.execution.native.metadata import _native_snapshot
+        return builder.with_snapshot(_native_snapshot(table._read_snapshot))
+    if '_native_read_snapshot' in vars(table):
+        return builder.with_snapshot(table._native_read_snapshot)
+    return builder
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,

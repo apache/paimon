@@ -141,9 +141,10 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids):
 
 
 @pytest.mark.execution_defaults
-def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
-    original = pa.chunked_array([pa.array([99, 1, 3], type=pa.int64()).slice(1),
-                                 pa.array([0], type=pa.int64())])
+@pytest.mark.parametrize('dtype', [pa.int16(), pa.uint32(), pa.int64()])
+def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
+    original = pa.chunked_array([pa.array([99, 1, 3], type=dtype).slice(1),
+                                 pa.array([0], type=dtype)])
     visited = []
 
     class ArrowOnlyDelete:
@@ -155,8 +156,11 @@ def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
             visited.append(ids)
             return []
 
-    assert NativeBatchTableUpdate(table, ArrowOnlyDelete()).delete_by_row_id(original) == []
-    assert len(visited) == 1
+    with patch('pypaimon.execution.native.write.native_update.create_native_delete',
+               return_value=NativeBatchTableUpdate(table, ArrowOnlyDelete())):
+        assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
+        assert TableDeleteByRowId(table).delete(original) == []
+    assert len(visited) == 2
 
 
 def test_sequence_callers_keep_integer_coercion():

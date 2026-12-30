@@ -18,6 +18,7 @@
 from typing import List, Optional, Set
 
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -36,6 +37,11 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+
+    @staticmethod
+    def selected_row_count(table, split):
+        use_ids = table.options.row_tracking_enabled() or table.options.data_evolution_enabled()
+        return normalize_file_slices(split, use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -397,6 +403,9 @@ class FileStoreTable(Table):
 
     _read_builder_type = PythonReadBuilder
 
+    def _row_id_index(self, splits):
+        return self._read_builder_type.row_id_index(splits)
+
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)
 
@@ -647,6 +656,24 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def _new_path_factory(self):
+        from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+        return FileStorePathFactory.from_table(self._table)
+
+    def partition_spec(self, partition) -> dict:
+        values = self.path_factory()._canonical_partition(tuple(partition.values))
+        return dict(zip(self._table.partition_keys, values))
+
+    def data_file_path(self, entry) -> str:
+        if entry.file.external_path is not None:
+            return entry.file.external_path
+        # Display the logical bucket path before filesystem URI conversions.
+        from pypaimon.utils.path import resolve_path
+        relative = self.path_factory().relative_bucket_path(
+            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+        bucket = resolve_path(self._table.location(), relative)
+        return bucket.rstrip('/') + '/' + entry.file.file_name
+
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 

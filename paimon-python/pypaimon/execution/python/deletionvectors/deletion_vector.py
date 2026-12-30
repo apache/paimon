@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
 
 
 class DeletionVector(ABC):

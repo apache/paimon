@@ -501,7 +501,7 @@ class FileScanner:
             if i == len(ranges) or not anchor.overlaps(ranges[i]):
                 continue
             vector = DeletionVector.read(self.table.file_io, deletion)
-            for r in Range.to_ranges(vector.bit_map()):
+            for r in vector.bit_map().to_range_list():
                 if r.to >= anchor.count():
                     raise ValueError("Deletion vector exceeds its data evolution anchor")
                 deleted.append(Range(anchor.from_ + r.from_, anchor.from_ + r.to))

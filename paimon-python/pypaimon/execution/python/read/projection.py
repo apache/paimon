@@ -30,7 +30,7 @@ from pypaimon.read.read_type import OutputProjection, output_schema, table_read_
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import DataField, MapType, RowType
 from pypaimon.utils.projection import MapKey, Projection
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 def configure(read):

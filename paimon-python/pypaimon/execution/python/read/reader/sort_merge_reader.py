@@ -28,7 +28,7 @@ from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.execution.python.read.sequence_fields import (
     _base_type_name, _COMPARABLE_TYPE_NAMES, is_comparable_seq_field)
-from pypaimon.utils.numeric_utils import java_float_compare
+from pypaimon.execution.python.utils.numeric_utils import java_float_compare
 
 
 class SortMergeReaderWithMinHeap(RecordReader):

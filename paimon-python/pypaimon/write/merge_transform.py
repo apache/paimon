@@ -23,31 +23,21 @@ from typing import Sequence
 import pyarrow as pa
 
 
-def build_update_schema(
-    target_pa_schema: pa.Schema,
-    update_cols: Sequence[str],
-    row_id_name: str,
-) -> pa.Schema:
-    return pa.schema(
-        [pa.field(row_id_name, pa.int64(), nullable=False)]
-        + [target_pa_schema.field(col) for col in update_cols]
-    )
+def build_update_schema(target_pa_schema: pa.Schema, update_cols: Sequence[str], row_id_name: str) -> pa.Schema:
+    from pypaimon.execution.common.merge_arrow import build_update_schema as build
+    return build(target_pa_schema, update_cols, row_id_name)
+
+
+def build_delete_schema(row_id_name: str) -> pa.Schema:
+    from pypaimon.execution.common.merge_arrow import build_delete_schema as build
+    return build(row_id_name)
 
 
 def restore_join_keys(batch: pa.Table, on_pairs):
-    # Arrow joins coalesce ON keys; callbacks still expose both SQL aliases.
-    for source, target in on_pairs:
-        source_name, target_name = "s." + source, "t." + target
-        if target_name in batch.column_names:
-            if source_name in batch.column_names:
-                batch = batch.set_column(batch.schema.get_field_index(source_name),
-                                         source_name, batch.column(target_name))
-            else:
-                batch = batch.append_column(source_name, batch.column(target_name))
-    return batch
+    from pypaimon.execution.common.merge_arrow import restore_join_keys as restore
+    return restore(batch, on_pairs)
 
 
 def _merge_callable_input(batch: pa.Table, on_pairs):
-    batch = restore_join_keys(batch, on_pairs)
-    return batch.select(sorted(name for name in batch.column_names
-                               if name.startswith(("t.", "s."))))
+    from pypaimon.execution.common.merge_arrow import _merge_callable_input as prepare
+    return prepare(batch, on_pairs)

@@ -34,7 +34,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.split_adapter import (native_split_from_python)
+from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
 from pypaimon.table.table import Table
@@ -256,8 +256,8 @@ class PlanIntegrationTest(unittest.TestCase):
             for split in plan.splits()))
 
         with patch(
-                'pypaimon.execution.native.read.split_adapter.native_split_from_python',
-                wraps=native_split_from_python) as bridge, patch(
+                'pypaimon.execution.native.read.split_adapter.plan_split',
+                wraps=plan_split) as bridge, patch(
                     'pypaimon.execution.native.read.table_read.native_read',
                     wraps=native_read) as rust_read, patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -267,6 +267,18 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertEqual(rows, [{'k': 1}, {'k': 2}, {'k': 3}])
         self.assertEqual(bridge.call_count, len(plan.splits()))
         self.assertGreaterEqual(rust_read.call_count, 1)
+
+    def test_read_indexed_split_starting_before_the_first_row(self):
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+
+        self.cat.create_table('default.signed_bounds', Schema.from_pyarrow_schema(self.schema), False)
+        self._write('signed_bounds', [{'k': k, 'v': str(k)} for k in range(3)])
+        builder = self.cat.get_table('default.signed_bounds').new_read_builder().with_projection(['k'])
+        split, = builder.new_scan().plan().splits()
+        frame = serialize_split_v1(IndexedSplit(split, [Range(-1, 1)]))
+        restored = deserialize_split_v1(frame, [])
+        self.assertEqual(builder.new_read().to_arrow([restored]).to_pylist(), [{'k': 0}, {'k': 1}])
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
@@ -1307,13 +1319,12 @@ class PlanIntegrationTest(unittest.TestCase):
         ])
         table = self.cat.get_table('default.de_range_t')
         builder = table.new_read_builder()
-        scan = builder.new_scan().with_global_index_result(
-            GlobalIndexResult.from_range(Range(1, 1)))
-
-        self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
-        with patch(
-                'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
-                side_effect=AssertionError("fallback")):
+        selection = GlobalIndexResult.from_ranges([Range(1, 1), Range((1 << 32) - 1, (1 << 32) + 1)])
+        with patch.object(type(selection.results()), '__iter__', side_effect=AssertionError("expanded row IDs")), \
+                patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+                      side_effect=AssertionError("fallback")):
+            scan = builder.new_scan().with_global_index_result(selection)
+            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
             plan = scan.plan()
         rows = self._native_rows(builder, plan)
 

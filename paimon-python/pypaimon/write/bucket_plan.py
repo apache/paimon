@@ -28,23 +28,8 @@ class PostponeBucketPlan:
 
     def to_arrow(self, table) -> pa.RecordBatch:
         """Encode resolved per-partition bucket counts as Arrow transport."""
-        from pypaimon.schema.data_types import PyarrowFieldParser
-
-        fields = [table.field_dict[name] for name in table.partition_keys]
-        schema = PyarrowFieldParser.from_paimon_schema(fields)
-        schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
-        partitions = list(self._num_buckets)
-        counts = list(self._num_buckets.values())
-        if any(len(partition) != len(fields) for partition in partitions):
-            raise ValueError('Bucket plan partition arity does not match the table schema')
-        if any(isinstance(count, bool) or not isinstance(count, int)
-               or not 0 < count <= 2147483647 for count in counts):
-            raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
-        # Use positional columns: a partition may itself be named total_buckets.
-        columns = [pa.array([partition[i] for partition in partitions], type=field.type)
-                   for i, field in enumerate(list(schema)[:-1])]
-        columns.append(pa.array(counts, type=pa.int32()))
-        return pa.RecordBatch.from_arrays(columns, schema=schema)
+        from pypaimon.execution.native.write.postpone_bucket import bucket_plan_batch
+        return bucket_plan_batch(table, self._num_buckets)
 
     def contains(self, partition: Tuple) -> bool:
         return tuple(partition) in self._num_buckets

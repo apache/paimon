@@ -33,7 +33,11 @@ pytestmark = pytest.mark.python_only
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    return _create_table(tmp_path)
+
+
+def _create_table(tmp_path, **options):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), **options})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('v', pa.int32())]), options={
@@ -122,13 +126,38 @@ def test_complete_shards_do_not_materialize_split_wrappers(table):
     routing = capture_row_id_plan(table)
     with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
                side_effect=AssertionError('expanded splits for a worker')):
-        first, second = (pickle.loads(pickle.dumps(routing.shard(index, 2))) for index in range(2))
-        for plan, expected in [(first, [0, 1]), (second, [2])]:
-            assert plan.snapshot_id == routing.snapshot_id
-            assert len(plan._read_input()) == len(expected)
-            values = table.new_read_builder().new_read().to_arrow(plan)
-            assert sorted(values['id'].to_pylist()) == expected
-        assert len(routing.shard(3, 4)._read_input()) == 0
+        for index, expected in enumerate(([0, 1], [2])):
+            part = pickle.loads(pickle.dumps(routing._worker_plan(index, 2)))
+            assert part.snapshot_id() == routing.snapshot_id
+            assert part.first_row_ids() == expected
+            assert len(part.plan()) == len(expected)
+        assert len(routing._worker_plan(3, 4)) == 0
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('native', [False, True])
+def test_integer_chunks_route_and_select_against_one_snapshot(tmp_path, native):
+    table = _create_table(tmp_path, **{'native.enabled': native})
+    assert isinstance(table, RustTable) == native
+    _append(table, [1, 2])
+    _append(table, [3])
+    plan = capture_row_id_plan(table)
+    ids = pa.chunked_array([[99, 2, 0], [], [1, 0]], type=pa.uint32()).slice(1)
+    assert plan.route(ids).to_pylist() == [2, 0, 0, 0]
+    assert plan.first_row_ids == [0, 2]
+    assert plan.for_split(plan.groups[1][2]).first_row_ids == [2]
+    assert [s.row_count for s in plan.group_plan(0, 2).splits()] == [2, 1]
+    with pytest.raises(IndexError):
+        plan.group_plan(0, 3)
+    assert plan.route_by_bucket(ids).to_pylist() == [0, 0, 0, 0]
+    assert [split.row_count for split in plan.select(ids).splits()] == [2, 1]
+    for execute in (plan.route, plan.route_by_bucket, plan.select):
+        with pytest.raises(TypeError):
+            execute(pa.chunked_array([], type=pa.float64()))
+        with pytest.raises(ValueError):
+            execute(pa.chunked_array([[1], [None]], type=pa.int16()))
+        with pytest.raises(pa.ArrowInvalid):
+            execute(pa.chunked_array([[1], [2 ** 63]], type=pa.uint64()))
 
 
 def test_single_group_uses_the_captured_index(table):
@@ -175,6 +204,10 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
             ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
         routing = capture_row_id_plan(table, plan)
+        assert routing.first_row_ids == [0, 2]
+        shard = pickle.loads(pickle.dumps(routing.group_plan(1, 2)))
+        assert shard.snapshot_id == 2
+        assert table.new_read_builder().new_read().to_arrow(shard)['id'].to_pylist() == [3]
         workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))
         assert [table.new_read_builder().new_read().to_arrow(worker.plan)['id'].to_pylist()
                 for worker in workers] == [[1, 2], [3]]
@@ -195,6 +228,45 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
     assert pickle.loads(pickle.dumps(plan)).splits()[0].row_count == plan.splits()[0].row_count
     plan.splits().clear()
     assert len(capture_row_id_plan(table, plan)) == 0
+
+
+@pytest.mark.execution_defaults
+def test_native_capture_and_shard_keep_the_selected_view(tmp_path):
+    from pypaimon_rust.datafusion import RowIdPlan
+    from pypaimon.execution.native.write.row_id_plan import mutation_plan
+
+    table = _create_table(tmp_path, **{'native.enabled': True})
+    empty = capture_row_id_plan(table)
+    _append(table, [1, 2])
+    _append(table, [3])
+    assert len(capture_row_id_plan(empty.table)) == 0
+    with patch.object(RustTable, 'resolve_snapshot', side_effect=AssertionError('separate head lookup')), \
+            patch.object(RustTable, 'copy_with_snapshot', side_effect=AssertionError('builder rebuilt')), \
+            patch('pypaimon.execution.native.rust_table._snapshot', side_effect=AssertionError('eager snapshot')):
+        captured = capture_row_id_plan(table)
+        _append(table, [4])
+        restored = capture_row_id_plan(pickle.loads(pickle.dumps(captured.table)))
+        assert restored.table.is_snapshot_pinned()
+    assert captured.snapshot_id == restored.snapshot_id == restored.table.resolve_snapshot().id == 2
+    assert restored.first_row_ids == [0, 2]
+    assert restored.plan.stats().planning_counters['final_files'] == 2
+    worker = pickle.loads(pickle.dumps(restored._worker_plan(1, 2)))
+    assert isinstance(worker, RowIdPlan)
+    assert worker.snapshot_id() == 2 and worker.first_row_ids() == [2]
+    assert mutation_plan(restored.table, worker) is worker
+
+
+@pytest.mark.execution_defaults
+def test_native_plan_keeps_incremental_head_without_promoting_changes_to_mutation_groups(tmp_path):
+    table = _create_table(tmp_path, **{'native.enabled': True})
+    for value in (1, 2, 3):
+        _append(table, [value])
+    incremental = table.copy({'incremental-between': '1,2'})
+    plan = incremental.new_read_builder().new_scan().plan_all()
+    assert plan.snapshot_id == 2
+    assert plan._captured_plan().snapshot().id() == 3
+    with pytest.raises(ValueError, match='full snapshot file groups'):
+        capture_row_id_plan(incremental)
 
 
 def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table):
@@ -317,11 +389,10 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     captured = capture_row_id_plan(table)
     core = Mock()
     update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
-    wire = object()
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core), \
-            patch('pypaimon.execution.native.write.row_id_plan.native_plan', return_value=wire):
+            patch('pypaimon.execution.native.write.row_id_plan.native_plan', side_effect=AssertionError):
         operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
-    update.with_plan.assert_called_once_with(wire)
+    update.with_plan.assert_called_once_with(captured._execution._native)
     update.new_update_by_row_id.assert_called_once_with()
     assert operation.writer is update.new_update_by_row_id.return_value
 

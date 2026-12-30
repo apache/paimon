@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Java-compatible numeric formatting and ordering."""
+"""Java-compatible numeric formatting and ordering for Python execution."""
 
 import math
 import struct

@@ -26,6 +26,28 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
+def _partition_schema(table):
+    return PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
+
+
+def _partition_columns(values, schema, label):
+    if any(len(partition) != len(schema) for partition in values):
+        raise ValueError(f'{label} partition arity does not match the table schema')
+    return [pa.array([partition[i] for partition in values], type=field.type)
+            for i, field in enumerate(schema)]
+
+
+def bucket_plan_batch(table, plan):
+    schema = _partition_schema(table)
+    columns = _partition_columns(plan, schema, 'Bucket plan')
+    if any(isinstance(count, bool) or not isinstance(count, int)
+           or not 0 < count <= 2147483647 for count in plan.values()):
+        raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
+    schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
+    columns.append(pa.array(list(plan.values()), type=pa.int32()))
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
 def _plan_dict(plan):
     # Both Core and Python use positional columns. Partition keys may be
     # called total_buckets, row_count or data_size.
@@ -96,8 +118,7 @@ class NativePostponeBucketPlanner:
         return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in stats.columns))}
 
     def _statistics_schema(self):
-        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
-        schema = PyarrowFieldParser.from_paimon_schema(fields)
+        schema = _partition_schema(self.table)
         schema = schema.append(pa.field('row_count', pa.int64(), nullable=False))
         schema = schema.append(pa.field('data_size', pa.int64(), nullable=False))
         return schema
@@ -110,13 +131,9 @@ class NativePostponeBucketPlanner:
 
     def _statistics_batch(self, partition_stats):
         schema = self._statistics_schema()
-        partitions = list(partition_stats)
-        if any(len(partition) != len(schema) - 2 for partition in partitions):
-            raise ValueError('Input statistics partition arity does not match the table schema')
-        columns = [pa.array([partition[i] for partition in partitions], type=field.type)
-                   for i, field in enumerate(list(schema)[:-2])]
+        columns = _partition_columns(partition_stats, list(schema)[:-2], 'Input statistics')
         columns.extend([
-            pa.array([partition_stats[partition][i] for partition in partitions], type=pa.int64())
+            pa.array([stats[i] for stats in partition_stats.values()], type=pa.int64())
             for i in range(2)])
         return pa.RecordBatch.from_arrays(columns, schema=schema)
 
