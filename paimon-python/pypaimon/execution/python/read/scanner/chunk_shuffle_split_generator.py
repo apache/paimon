@@ -431,8 +431,6 @@ class AppendChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
             )
             split_offset += seg.file.row_count
 
-        # set_file_path is already done once per unique file in
-        # ChunkShuffleSplitGeneratorBase.create_splits.
         data_deletion_files = self._get_deletion_files_for_split(
             files,
             chunk.partition,

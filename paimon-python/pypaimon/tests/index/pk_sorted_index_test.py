@@ -59,7 +59,7 @@ def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, i
     table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal(column, value)
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    assert plan.snapshot_id == 6
+    assert plan.snapshot_id() == 6
     # Java's fixture also contains an uncovered APPEND file. Keep it as an
     # ordinary split; only the compacted source can use index positions.
     indexed = [split for split in plan.splits() if split.row_ranges() is not None]
@@ -105,7 +105,7 @@ def test_index_uses_selected_snapshot(indexed_table, version):
         builder = base.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
-    assert plan.snapshot_id == version
+    assert plan.snapshot_id() == version
     assert sorted(rows, key=lambda row: row['id']) == sorted(expected, key=lambda row: row['id'])
 
 

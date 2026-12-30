@@ -17,6 +17,7 @@
 
 """Single-split planning for system tables."""
 
+from dataclasses import dataclass
 from typing import List, Optional
 
 from pypaimon.table.source import TableScan
@@ -48,13 +49,26 @@ class SystemSplit(Split):
         return -1
 
 
+@dataclass
+class SystemPlan:
+    """System tables plan a single metadata task independently of the data backend."""
+
+    _splits: List[SystemSplit]
+    snapshot_id = None
+
+    def splits(self) -> List[SystemSplit]:
+        return self._splits
+
+    def stats(self):
+        return None
+
+
 class SystemTableScan(TableScan):
     def __init__(self, base_table=None):
         self._base = base_table
 
-    def plan(self):
-        from pypaimon.execution.python.read.plan import Plan
+    def plan(self) -> SystemPlan:
         if self._base is None:
-            return Plan(_splits=[SystemSplit()])
+            return SystemPlan([SystemSplit()])
         snapshot = self._base.resolve_snapshot()
-        return Plan(_splits=[SystemSplit(snapshot)] if snapshot is not None else [])
+        return SystemPlan([SystemSplit(snapshot)] if snapshot is not None else [])

@@ -22,9 +22,10 @@ from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from pypaimon.execution.python.read.plan import Plan as PythonPlan
+    from pypaimon.table.system.system_table_scan import SystemPlan
     from pypaimon_rust import Plan as NativePlan
 
-ScanPlan = Union['PythonPlan', 'NativePlan']
+ScanPlan = Union['PythonPlan', 'NativePlan', 'SystemPlan']
 
 
 def is_native_plan(plan):

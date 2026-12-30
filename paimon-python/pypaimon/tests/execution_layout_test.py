@@ -66,7 +66,7 @@ modules = [
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
-    'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
+    'pypaimon.schema.schema_manager', 'pypaimon.table.paths',
     'pypaimon.read.predicate_json_parser',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
@@ -79,11 +79,15 @@ for name in modules:
 
 from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
-from pypaimon.utils.file_store_path_factory import TablePaths
-factory = TablePaths('/warehouse', ['p'], '__DEFAULT_PARTITION__', None, False)
-indexes = factory.global_index_path_factory()
-assert indexes.to_path('existing') == factory.index_path() + '/existing'
-assert factory.relative_bucket_path(('x',), 0) == 'p=x/bucket-0'
+from pypaimon.table.paths import TablePaths
+from types import SimpleNamespace
+from pypaimon.common.options import CoreOptions
+paths = TablePaths('/warehouse', CoreOptions.from_dict({}))
+index = SimpleNamespace(file_name='existing', external_path=None)
+assert paths.index_file_path(index) == '/warehouse/index/existing'
+assert paths.bucket_index_path(('x',), 0, index) == '/warehouse/index/existing'
+index.external_path = '/external/existing'
+assert paths.index_file_path(index) == paths.bucket_index_path(('x',), 0, index) == index.external_path
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """
@@ -98,19 +102,59 @@ def test_python_writers_allocate_external_paths():
 
     from pypaimon.common.options import CoreOptions
     from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider, IndexPathProvider
-    from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+    from pypaimon.execution.python.table_paths import PythonTablePaths
+    from pypaimon.schema.data_types import AtomicType, DataField
 
-    factory = FileStorePathFactory(
-        '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
-    table = SimpleNamespace(path_factory=lambda: factory, options=CoreOptions.from_dict({
+    options = CoreOptions.from_dict({
         'global-index.external-paths': '/a,/b',
         'data-file.external-paths': 'file:///external',
         'data-file.external-paths.strategy': 'round-robin',
-    }))
+    })
+    table = SimpleNamespace(table_path='/warehouse', options=options,
+                            partition_keys_fields=[DataField(0, 'p', AtomicType('STRING'))])
+    table.path_factory = lambda: PythonTablePaths(table)
     indexes = IndexPathProvider(table)
     assert {indexes.new_root_path(), indexes.new_root_path()} == {'/a', '/b'}
     provider = ExternalPathProvider.for_bucket(table, ('x',), 0)
     assert provider.get_next_external_data_path('data.parquet').endswith('/external/p=x/bucket-0/data.parquet')
+
+
+@pytest.mark.skipif(sys.version_info < (3, 7), reason='Python 3.6 retains eager package exports')
+def test_partition_listing_does_not_import_system_tables():
+    source = r"""
+import sys
+from types import SimpleNamespace
+from pypaimon.data.timestamp import Timestamp
+from pypaimon.execution.python.manifest.partition_listing import partition_entries
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
+from pypaimon.table.row.generic_row import GenericRow
+table = SimpleNamespace(metadata_reader=lambda: SimpleNamespace(partition_spec=lambda row: {}))
+file = SimpleNamespace(creation_time=Timestamp(metadata_local_millis(1700000000123)), file_size=8, row_count=1)
+entry = SimpleNamespace(partition=GenericRow([], []), file=file, total_buckets=1)
+stats, = partition_entries(table, [entry])
+assert stats.last_file_creation_time == 1700000000123
+assert not any(name.startswith("pypaimon.execution.python.read.system") for name in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', source], check=True, timeout=30)
+
+
+def test_bucket_indexes_preserve_literal_escapes_in_file_uris():
+    from types import SimpleNamespace
+
+    from pypaimon.common.options import CoreOptions
+    from pypaimon.execution.python.table_paths import PythonTablePaths
+    from pypaimon.schema.data_types import AtomicType, DataField
+
+    options = CoreOptions.from_dict({'index-file-in-data-file-dir': 'true'})
+    paths = PythonTablePaths(SimpleNamespace(
+        table_path='file:///warehouse/t', options=options,
+        partition_keys_fields=[DataField(0, 'p#t', AtomicType('STRING'))]))
+    index = SimpleNamespace(file_name='idx', external_path=None)
+    directory = paths.bucket_index_directory(('a/b%',), 2)
+    assert directory == '/warehouse/t/p%23t=a%2Fb%25/bucket-2'
+    assert paths.bucket_index_path(('a/b%',), 2, index) == directory + '/idx'
+    index.external_path = 'file:///external/p=a%2Fb/idx'
+    assert paths.bucket_index_path(('a/b%',), 2, index) == '/external/p=a%2Fb/idx'
 
 
 def test_snapshot_loader_annotation_resolves():

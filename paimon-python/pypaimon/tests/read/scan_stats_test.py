@@ -33,7 +33,6 @@ from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
-from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 
 guarded_table = query_auth_test.guarded_table
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -267,8 +266,8 @@ def test_explain_does_not_open_data_files(rest_catalog):
     with ExitStack() as cleanup:
         for message in python_messages(messages):
             for file in message.new_files:
-                path = LocalFileIO()._to_file(canonical_data_file_path(
-                    table, message.partition, message.bucket, file.file_name))
+                bucket = table.path_factory().bucket_path(message.partition, message.bucket)
+                path = LocalFileIO()._to_file(bucket) / file.file_name
                 hidden = path.with_suffix('.unavailable')
                 path.rename(hidden)
                 cleanup.callback(hidden.rename, path)

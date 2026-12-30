@@ -48,13 +48,19 @@ def create(catalog, schema, **kwargs):
     return catalog.get_table('default.t')
 
 
-def write(table, rows, schema):
+def write(table, rows, schema, *, compacted=False):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict(
             {name: [row[name] for row in rows] for name in schema.names}, schema=schema))
-        commit.commit(writer.prepare_commit())
+        messages = writer.prepare_commit()
+        if compacted:
+            # A compaction-produced L1 file is eligible for the sorted index.
+            file = messages[0].new_files[0]
+            file.level, file.file_source = 1, 1
+        commit.commit(messages)
+        return messages
     finally:
         writer.close()
         commit.close()
@@ -199,54 +205,98 @@ def test_scored_de_preserves_score_mapping_and_selection(catalog, dv):
         read(table, result=result, ranges=[Range(0, 0)])
 
 
-@pytest.mark.parametrize('covered', [True, False])
-@pytest.mark.python_only
-def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, covered):
+def _pk_sorted_index(catalog, index_type, covered=True, bucket_index=True):
     from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
     from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-    from pypaimon.tests.primary_key_sorted_index_scan_test import _Reader
+    from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
+    from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
+    from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 
-    schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
-    table = create(catalog, schema, primary_keys=['id'], options={
-        'bucket': '1', 'pk-btree.index.columns': 'v'})
-    builder = table.new_batch_write_builder()
-    writer, commit = builder.new_write(), builder.new_commit()
-    try:
-        writer.write_arrow(pa.Table.from_pydict(
-            {'id': [1, 2, 3], 'v': [10, 20, 10]}, schema=schema))
-        messages = writer.prepare_commit()
-        file = messages[0].new_files[0]
-        # A compaction-produced L1 file is eligible for the sorted index.
-        file.level, file.file_source = 1, 1
-        commit.commit(messages)
-    finally:
-        writer.close()
-        commit.close()
+    schema = pa.schema([('id', pa.int64()), ('v', pa.int64()), ('pt', pa.string())])
+    table = create(catalog, schema, primary_keys=['id', 'pt'], partition_keys=['pt'], options={
+        'bucket': '1', 'file.format': 'parquet', f'pk-{index_type}.index.columns': 'v',
+        'index-file-in-data-file-dir': str(bucket_index).lower()})
+    message, = write(table, [
+        {'id': i, 'v': v, 'pt': 'a/b%'} for i, v in enumerate([10, 20, 10], 1)
+    ], schema, compacted=True)
+    file = message.new_files[0]
     source_meta = PrimaryKeyIndexSourceMeta(1, [
         PrimaryKeyIndexSourceFile(file.file_name if covered else 'retired-file', 3)]).serialize()
-    payload = IndexFileMeta('btree', 'index', 1, 3,
-                            global_index_meta=GlobalIndexMeta(0, 2, 1, source_meta=source_meta))
-    entry = IndexManifestEntry(0, GenericRow([], []), 0, payload)
-    write(table, [{'id': 2, 'v': 99}], schema)
+    path, external = IndexPathProvider(table).new_bucket_index_path(message.partition, message.bucket, 'index')
+    assert not external
+    directory = path.rsplit('/', 1)[0]
+    assert directory.endswith('/pt=a%2Fb%25/bucket-0' if bucket_index else '/index')
+    field = table.field_dict['v']
+    writer_type = BTreeIndexWriter if index_type == 'btree' else BitmapIndexWriter
+    index_writer = writer_type(table.file_io, directory, create_serializer(field.type))
+    for value, position in [(10, 0), (10, 2), (20, 1)]:
+        index_writer.write(value, position)
+    index, = index_writer.finish()
+    payload = IndexFileMeta(
+        index_type, index.file_name, table.file_io.get_file_size(directory + '/' + index.file_name), 3,
+        global_index_meta=GlobalIndexMeta(0, 2, field.id, index_meta=index.meta, source_meta=source_meta))
+    partition = GenericRow(list(message.partition), table.partition_keys_fields)
+    entry = IndexManifestEntry(0, partition, message.bucket, payload)
+    return table, schema, entry
+
+
+@pytest.mark.parametrize('covered', [True, False])
+@pytest.mark.parametrize('bucket_index', [True, False])
+@pytest.mark.python_only
+def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, covered, bucket_index):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+
+    table, schema, entry = _pk_sorted_index(catalog, 'btree', covered, bucket_index)
+    write(table, [{'id': 2, 'v': 99, 'pt': 'a/b%'}], schema)
     predicate = table.new_read_builder().new_predicate_builder().equal('v', 20)
     with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan', return_value=[entry]) as scan_index, \
-            patch('pypaimon.execution.python.read.search.primary_key_sorted_index_scan.reader_factory',
-                  return_value=lambda *args: _Reader([Range(1, 1)])):
+            patch('pypaimon.execution.python.read.split_read.RowIdFilterRecordBatchReader',
+                  side_effect=AssertionError('Parquet must read physical ranges directly')):
         plan, rows = read(table.copy({'scan.version': '1'}), predicate)
-    assert rows == [{'id': 2, 'v': 20}]
+    assert rows == [{'id': 2, 'v': 20, 'pt': 'a/b%'}]
     assert plan_snapshot_id(plan) == 1
     assert scan_index.call_args[0][0].id == 1
     assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == covered
     # The latest snapshot includes a newer version. Index pruning must not
     # resurrect the old matching version from a merge-required split.
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan', return_value=[entry]), \
-            patch('pypaimon.execution.python.read.search.primary_key_sorted_index_scan.reader_factory',
-                  return_value=lambda *args: _Reader([Range(1, 1)])):
+    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan', return_value=[entry]):
         assert read(python_table(table), predicate)[1] == []
+
+
+@pytest.mark.python_only
+@pytest.mark.parametrize('index_type', ['btree', 'bitmap'])
+def test_pk_sorted_index_does_not_truncate_integer_comparisons(catalog, index_type):
+    from decimal import Decimal
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+
+    table, _, entry = _pk_sorted_index(catalog, index_type)
+    pb = table.new_read_builder().new_predicate_builder()
+    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan', return_value=[entry]):
+        plan, rows = read(table, pb.equal('v', 20))
+        assert isinstance(plan.splits()[0], IndexedSplit)
+        assert [row['id'] for row in rows] == [2]
+        for predicate in (pb.less_than('v', 20.5), pb.not_equal('v', Decimal('20.5'))):
+            plan, rows = read(table, predicate)
+            assert [row['id'] for row in rows] == [1, 2, 3]
+            assert not any(isinstance(split, IndexedSplit) for split in plan.splits())
+
+
+@pytest.mark.python_only
+def test_pk_full_text_only_skips_sorted_index_planning(catalog):
+    schema = pa.schema([('id', pa.int64()), ('v', pa.string())])
+    table = create(catalog, schema, primary_keys=['id'], options={
+        'bucket': '1', 'pk-full-text.index.columns': 'v'})
+    write(table, [{'id': 1, 'v': 'one'}], schema, compacted=True)
+    predicate = table.new_read_builder().new_predicate_builder().equal('v', 'one')
+    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+               side_effect=AssertionError('no scalar indexes')):
+        plan, rows = read(table, predicate)
+    assert plan.splits()[0].raw_convertible
+    assert rows == [{'id': 1, 'v': 'one'}]
 
 
 def test_scored_result_requires_a_score_for_each_selected_row(catalog):

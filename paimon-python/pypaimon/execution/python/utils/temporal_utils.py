@@ -15,7 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Integer calendar arithmetic for Python casts and predicates."""
+"""Java calendar arithmetic and signed timestamp conversions for Python execution."""
+
+from pypaimon.common import time_utils
+from pypaimon.utils.temporal_string import format_timestamp_parts
 
 
 def _epoch_day_to_date(days):
@@ -33,6 +36,27 @@ def _epoch_day_to_date(days):
 
 def _signed(value, bits):
     return (value + (1 << (bits - 1))) % (1 << bits) - (1 << (bits - 1))
+
+
+def metadata_local_millis(millis):
+    """Convert an epoch instant to local TIMESTAMP fields."""
+    millis = int(millis)
+    return _signed(millis + time_utils.local_offset(millis // 1000) * 1000, 64)
+
+
+def metadata_epoch_millis(millis):
+    """Resolve a local TIMESTAMP with Java long arithmetic."""
+    return _signed(time_utils.local_to_epoch_millis(int(millis)), 64)
+
+
+def format_timestamp_millis(millis, sub_milli, precision):
+    """Format local fields outside the range of Arrow's nanosecond timestamps."""
+    day, second_of_day = divmod(millis // 1000, 86400)
+    year, month, day = _epoch_day_to_date(_signed(day, 32))
+    hour, second_of_day = divmod(second_of_day, 3600)
+    minute, second = divmod(second_of_day, 60)
+    nanos = millis % 1000 * 1000000 + sub_milli
+    return format_timestamp_parts(year, month, day, hour, minute, second, nanos, precision)
 
 
 def _div(value, divisor):

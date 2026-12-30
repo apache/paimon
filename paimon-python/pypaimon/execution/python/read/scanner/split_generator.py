@@ -18,7 +18,6 @@
 from abc import ABC, abstractmethod
 from typing import Callable, List, Optional, Dict, Tuple
 
-from pypaimon.utils import path_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.read.scan_distribution import shard_range
@@ -27,7 +26,6 @@ from pypaimon.read.split import Split
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 
 
 class AbstractSplitGenerator(ABC):
@@ -51,8 +49,6 @@ class AbstractSplitGenerator(ABC):
         self.open_file_cost = open_file_cost
         self.deletion_files_map = deletion_files_map or {}
         self.snapshot_id = snapshot_id
-        self.default_part_value = table.options.get(
-            path_options.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__")
         
         # Shard configuration
         self.idx_of_this_subtask = None
@@ -136,10 +132,10 @@ class AbstractSplitGenerator(ABC):
         A row-sidecar read may not open the primary file at all. Its aligned
         path must still be correct when that primary file is unavailable.
         """
-        values = tuple(partition.values)
+        paths = self.table.path_factory()
         for data_file in files:
-            data_file.file_path = data_file.physical_path() if data_file.external_path else canonical_data_file_path(
-                self.table, values, bucket, data_file.file_name)
+            data_file.file_path = data_file.physical_path() if data_file.external_path else (
+                paths.physical_data_file_path(partition.values, bucket, data_file.file_name))
 
     def _get_deletion_files_for_split(
         self,

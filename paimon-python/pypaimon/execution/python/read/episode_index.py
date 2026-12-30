@@ -112,7 +112,7 @@ class EpisodeVideoIndex:
         self.names = names
         self.rows = rows
         self.serializer = create_serializer(field.type)
-        self.path = table.path_factory().global_index_path_factory().index_path()
+        self.path = table.path_factory().index_path()
         self.shards = []
         for file in files:
             meta = file.global_index_meta
