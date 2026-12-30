@@ -95,6 +95,45 @@ def _must_not_fallback(commit, method='commit'):
 
 
 @requires_native
+@pytest.mark.parametrize("transport", ["direct", "pickle", "inspect"])
+def test_commit_rejects_a_different_partition_directory(tmp_path, transport):
+    import pickle
+
+    target = _table(tmp_path)
+    source = target.copy({"partition.default-name": "other"})
+    messages = _prepare(source.new_batch_write_builder(), [{"id": 1, "pt": None}])
+    if transport == "inspect":
+        assert messages[0].new_files
+    if transport != "direct":
+        messages = pickle.loads(pickle.dumps(messages))
+    with pytest.raises(ValueError, match="different.*path"):
+        target.new_batch_write_builder().new_commit().commit(messages)
+    assert target.latest_snapshot() is None
+    source.new_batch_write_builder().new_commit().commit(messages)
+    assert _rows(source) == [{"id": 1, "pt": None}]
+
+
+@requires_native
+@pytest.mark.parametrize("transport", ["direct", "pickle", "inspect"])
+def test_commit_accepts_equivalent_file_uris(tmp_path, transport):
+    import pickle
+    from pathlib import Path
+    from pypaimon.table.table import Table
+
+    uri = Path(_table(tmp_path).location()).as_uri()
+    source = Table.from_path(uri)
+    target = Table.from_path(uri.replace("file:///", "file:/", 1))
+    rows = [{"id": 3, "pt": "a"}]
+    messages = _prepare(source.new_batch_write_builder(), rows)
+    if transport == "inspect":
+        assert messages[0].new_files
+    if transport != "direct":
+        messages = pickle.loads(pickle.dumps(messages))
+    target.new_batch_write_builder().new_commit().commit(messages)
+    assert _rows(target) == rows
+
+
+@requires_native
 @pytest.mark.parametrize("inspect_files", [False, True])
 def test_shared_data_directory_does_not_allow_cross_table_commits(tmp_path, inspect_files):
     import pickle
