@@ -276,7 +276,8 @@ public class SnapshotsTable implements ReadonlyTable {
             LeafPredicate snapshotPred =
                     predicate.visit(LeafPredicateExtractor.INSTANCE).get(leafName);
             if (snapshotPred != null) {
-                if (snapshotPred.function() instanceof Equal) {
+                if (snapshotPred.function() instanceof Equal
+                        && snapshotPred.literals().get(0) != null) {
                     optionalFilterSnapshotIdMin =
                             Optional.of((Long) snapshotPred.literals().get(0));
                     optionalFilterSnapshotIdMax =

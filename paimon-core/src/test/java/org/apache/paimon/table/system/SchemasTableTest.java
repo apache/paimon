@@ -106,6 +106,16 @@ public class SchemasTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithNull() throws Exception {
+        catalog.alterTable(identifier("T"), SchemaChange.addColumn("col2", DataTypes.INT()), false);
+        PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
+        int id = builder.indexOf("schema_id");
+
+        assertThat(readWithFilter(builder.in(id, Arrays.asList(null, 1L))))
+                .containsExactly(toExpectedRow(schemaManager.schema(1L)));
+    }
+
+    @Test
     public void testExecuteFilter() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
         int fields = builder.indexOf("fields");

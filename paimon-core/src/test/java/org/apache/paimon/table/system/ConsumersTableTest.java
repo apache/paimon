@@ -130,6 +130,14 @@ public class ConsumersTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithOnlyNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
+        Predicate predicate = builder.in(0, Collections.singletonList(null));
+
+        assertThat(readWithFilter(consumersTable, predicate, true)).isEmpty();
+    }
+
+    @Test
     public void testFilterByConsumerIdInNoMatch() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
         Predicate predicate = builder.in(0, Arrays.asList("id998", "id999"));

@@ -229,7 +229,9 @@ public class ConsumersTable implements ReadonlyTable {
         public void handleLeafPredicate(Predicate predicate, String leafName) {
             LeafPredicate consumerPred =
                     predicate.visit(LeafPredicateExtractor.INSTANCE).get(leafName);
-            if (consumerPred != null && consumerPred.function() instanceof Equal) {
+            if (consumerPred != null
+                    && consumerPred.function() instanceof Equal
+                    && consumerPred.literals().get(0) != null) {
                 consumerIds.add(consumerPred.literals().get(0).toString());
             }
         }

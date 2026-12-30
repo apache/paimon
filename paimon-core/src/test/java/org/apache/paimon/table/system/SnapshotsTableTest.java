@@ -185,6 +185,25 @@ public class SnapshotsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+
+        assertThat(readWithFilter(builder.in(id, Arrays.asList(1L, null))))
+                .containsExactlyElementsOf(getExpectedResult(new long[] {1}));
+        assertThat(readWithFilter(builder.in(id, Arrays.asList(null, null)), true)).isEmpty();
+    }
+
+    @Test
+    public void testInFilterWithOnlyNull() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        Predicate predicate =
+                builder.in(builder.indexOf("snapshot_id"), Collections.singletonList(null));
+
+        assertThat(readWithFilter(predicate, true)).isEmpty();
+    }
+
+    @Test
     public void testExecuteFilter() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
         int kind = builder.indexOf("commit_kind");
