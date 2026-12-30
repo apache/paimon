@@ -30,6 +30,7 @@ from urllib.parse import unquote, urlparse
 
 import pyarrow as pa
 
+from pypaimon.multimodal import video_options
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.schema import _feature_shape
@@ -113,9 +114,8 @@ def _abort_messages(table, messages):
 def _prepare_dataset(
         table, dataset, info, source, source_schema, batch_size, metadata,
         video_fields=(), episode_indices=None, transform=None, on_prepared=None):
-    from pypaimon.common.options import CoreOptions
     remux_file_keys = metadata.get("_remux_file_keys")
-    remux_videos = table.options.options.get(CoreOptions.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
+    remux_videos = table.options.options.get(video_options.WRITE_LEROBOT_REMUX_EPISODES) or bool(remux_file_keys)
     if video_fields and remux_videos:
         from pypaimon.multimodal.video_remux import _require_remux_av
         _require_remux_av()

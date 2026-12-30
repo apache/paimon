@@ -47,7 +47,7 @@ class StreamReadBuilder:
         table_read = stream_builder.new_read()
 
         async for plan in scan.stream():
-            arrow_table = table_read.to_arrow(plan.splits())
+            arrow_table = table_read.to_arrow(plan)
             process(arrow_table)
     """
 

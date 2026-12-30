@@ -15,18 +15,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import os
 import shutil
 import tempfile
 import unittest
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon import Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.read import push_down_utils
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -36,7 +38,6 @@ from pypaimon.schema.data_types import AtomicType, DataField
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
 def test_array_predicate_read(tmp_path, mode, monkeypatch):
     from functools import partial
-    import pyarrow.parquet as pq
 
     monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, use_compliant_nested_type=True))
 
@@ -109,7 +110,6 @@ def test_array_predicate_nested_pk_rows(tmp_path, monkeypatch):
     from datetime import date
     from decimal import Decimal
     from functools import partial
-    import pyarrow.parquet as pq
 
     monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, use_compliant_nested_type=True))
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -236,7 +236,7 @@ def _write_timestamp_table(tmp_path, monkeypatch, data, native):
     }), False)
     table = catalog.get_table('default.t')
     # Arrow 6 defaults to Parquet 1.0, which cannot store these nanosecond values.
-    monkeypatch.setattr(table.file_io, 'write_parquet', partial(table.file_io.write_parquet, version='2.6'))
+    monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, version='2.6'))
     write = table.new_batch_write_builder()
     writer, commit = write.new_write(), write.new_commit()
     try:
@@ -266,7 +266,7 @@ def scalar_predicate_table(tmp_path, monkeypatch, request):
         'bucket': '-1', 'file.format': 'parquet', 'metadata.stats-mode': request.param,
     }), False)
     table = catalog.get_table('db.t')
-    monkeypatch.setattr(table.file_io, 'write_parquet', partial(table.file_io.write_parquet, version='2.6'))
+    monkeypatch.setattr(pq, 'write_table', partial(pq.write_table, version='2.6'))
     for batch in (data.slice(0, 2), data.slice(2)):
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
@@ -352,7 +352,7 @@ def test_timestamp_scalar_prunes_parquet_row_groups(scalar_predicate_table):
     files = [f.physical_path() for split in read.new_scan().plan().splits() for f in split.files]
     assert len(files) == 2
     read.with_filter(read.new_predicate_builder().equal('ts', data.column('ts')[2]))
-    expr = read._predicate.to_arrow(data.schema)
+    expr = predicate_to_arrow(read._predicate, data.schema)
     fragments = ds.dataset(files, format='parquet').get_fragments()
     assert sum(len(f.split_by_row_group(filter=expr)) for f in fragments) == 1
 

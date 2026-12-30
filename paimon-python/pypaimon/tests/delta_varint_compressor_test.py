@@ -19,7 +19,7 @@ import random
 import sys
 import unittest
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 
 
 class DeltaVarintCompressorTest(unittest.TestCase):

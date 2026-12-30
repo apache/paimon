@@ -25,11 +25,11 @@ import pytest
 from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.filesystem import oss_blob_presigner
-from pypaimon.filesystem.oss_blob_presigner import create_presigned_url
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem import oss_blob_presigner
+from pypaimon.execution.python.filesystem.oss_blob_presigner import create_presigned_url
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 
 oss2 = pytest.importorskip("oss2")
@@ -112,7 +112,7 @@ def test_oss_file_io_uses_descriptor_bucket_and_closes_session(token):
     })
 
     with mock.patch('oss2.Session', return_value=session), mock.patch(
-            'pypaimon.filesystem.oss_blob_presigner.create_presigned_url',
+            'pypaimon.execution.python.filesystem.oss_blob_presigner.create_presigned_url',
             return_value='https://example') as create:
         assert file_io.create_blob_presigned_url(
             'oss://bucket/table', descriptor, validity) == 'https://example'

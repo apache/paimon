@@ -25,6 +25,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -666,8 +667,8 @@ def test_table_option_and_copy_control_page_index_reads(tmp_path, nested):
             actual = builder.new_read().to_arrow(builder.new_scan().plan().splits())
         assert create.called == enabled
         assert actual.to_pydict() == {'id': list(range(4500, 4541)), '_ROW_ID': list(range(4500, 4541))}
-    assert table.options.parquet_column_index_enabled()
-    assert catalog.get_table('default.indexed').options.parquet_column_index_enabled()
+    assert table.options.get(py_options.PARQUET_COLUMN_INDEX_ENABLED)
+    assert catalog.get_table('default.indexed').options.get(py_options.PARQUET_COLUMN_INDEX_ENABLED)
 
 
 @pytest.fixture

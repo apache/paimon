@@ -33,6 +33,7 @@ import datetime
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 from urllib.parse import urlparse
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.time_utils import local_datetime_to_millis, local_datetime_to_system_zone_millis
 
 if TYPE_CHECKING:
@@ -307,7 +308,7 @@ def _write_table(
             latest_snapshot.id if latest_snapshot is not None else 0
         )
         input_partitions = df.num_partitions() or 1
-        max_buckets = table.options.dynamic_bucket_max_buckets()
+        max_buckets = table.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS)
         # Bucket ids are stored as Java shorts and Paimon allocates ids in
         # [0, Short.MAX_VALUE), so every assigner must own at least one id.
         num_assigners = min(max(1, input_partitions), SHORT_MAX_VALUE)

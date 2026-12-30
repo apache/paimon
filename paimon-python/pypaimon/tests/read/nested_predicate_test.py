@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 

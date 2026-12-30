@@ -32,6 +32,7 @@ from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, read_arrow_schema
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.commit_callback import CommitCallback
@@ -314,8 +315,8 @@ class PaimonDatasink(_DatasinkBase):
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            from pypaimon.table.format.format_table import FormatTable
-            if (self.table._table_type_name != FormatTable._table_type_name
+            from pypaimon.table.table import Table
+            if (self.table._table_type_name != Table.FORMAT_TABLE
                     and hasattr(table_commit, "add_commit_callback")):
                 table_commit.add_commit_callback(recorder)
             table_commit.commit(messages)
@@ -385,7 +386,7 @@ def write_paimon_dataset(
         and (
             postpone_bucket_planner is not None
             or (
-                table.options.postpone_batch_write_fixed_bucket()
+                table.options.get(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET)
                 and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF
             )
         )

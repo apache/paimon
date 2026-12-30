@@ -25,13 +25,82 @@ a table identifier + catalog options) and the legacy ``TableRead.to_ray()``
 bridge (which already has a fully resolved ``TableRead``).
 """
 
+import heapq
 from abc import ABC, abstractmethod
 from copy import copy
 from functools import partial
-from typing import Dict, List, Optional, Union
+from operator import itemgetter
+from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.read.split import Split
+from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.plan import Plan
+from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.table import Table
+from pypaimon.utils.path import to_file_io_path
+
+
+def estimate_split_size(split: Split) -> int:
+    """Estimate selected bytes using the average on-disk row size."""
+    file_size = max(0, getattr(split, "file_size", 0))
+    if not isinstance(split, IndexedSplit) or not file_size:
+        return file_size
+    selected = split.row_count
+    if not selected:
+        return 0
+    total = DataSplit.row_count_before_deletions(split.files)
+    if selected >= total:
+        return file_size
+    return (file_size * selected + total - 1) // total
+
+
+def _estimated_size(splits):
+    if hasattr(splits, "estimated_size"):
+        return splits.estimated_size()
+    return sum(estimate_split_size(split) for split in splits)
+
+
+def _chunk_metadata(splits):
+    if hasattr(splits, "estimated_size"):
+        paths = [to_file_io_path(path) for path in splits.file_paths()]
+        return splits.merged_row_count(), splits.estimated_size(), paths
+
+    # Compatibility for callers supplying their own split list.
+    total_rows = 0
+    for split in splits:
+        count = getattr(split, "merged_row_count", None)
+        rows = count() if count is not None else None
+        if rows is None:
+            total_rows = None
+            break
+        total_rows += rows
+    return (total_rows, _estimated_size(splits),
+            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
+
+
+def _split_by_size(
+        splits: Iterable[Split], n_chunks: int
+) -> List[List[Split]]:
+    """
+    Implement a greedy knapsack algorithm to distribute the splits across tasks,
+    based on their file size, as evenly as possible.
+    """
+    if hasattr(splits, "split_by_size"):
+        return splits.split_by_size(n_chunks)
+    chunks = [list() for _ in range(n_chunks)]
+    chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
+    heapq.heapify(chunk_sizes)
+
+    # From largest to smallest, add the splits to the smallest chunk one at a time
+    sized_splits = ((estimate_split_size(split), split) for split in splits)
+    for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
+        smallest_chunk = heapq.heappop(chunk_sizes)
+        chunks[smallest_chunk[1]].append(split)
+        heapq.heappush(
+            chunk_sizes,
+            (smallest_chunk[0] + split_size, smallest_chunk[1]),
+        )
+
+    return chunks
 
 
 class SplitProvider(ABC):
@@ -198,7 +267,7 @@ class CatalogSplitProvider(SplitProvider):
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
         plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
-        self._splits_cached = plan.splits()
+        self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
 
     @property
     def table_identifier(self) -> str:
@@ -209,7 +278,13 @@ class CatalogSplitProvider(SplitProvider):
 
     def splits(self) -> List[Split]:
         self._ensure_planned()
-        return self._splits_cached
+        splits = self._splits_cached
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        self._ensure_planned()
+        splits = self._splits_cached
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         self._ensure_planned()
@@ -264,7 +339,12 @@ class PreResolvedSplitProvider(SplitProvider):
         return self._table
 
     def splits(self) -> List[Split]:
-        return self._splits
+        splits = self._splits
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        splits = self._splits
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         return self._read_type

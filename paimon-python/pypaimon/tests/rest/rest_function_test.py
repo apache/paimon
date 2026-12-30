@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import (
     DefinitionNotExistException,
 )
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.function.function import FunctionImpl

@@ -59,6 +59,7 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockPythonExecution())
 from pypaimon import CatalogFactory
+from pypaimon.common.options import CoreOptions
 from pypaimon.index import dynamic_bucket as shared
 from pypaimon.write.input_adapter import (
     create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router,
@@ -77,7 +78,7 @@ snapshot = shared.resolve_bucket_snapshot(table)
 assert snapshot is not None and snapshot.index_manifest is not None
 assert shared.resolve_bucket_snapshot(table, 0) is None
 read_builder = shared.bucket_read_builder(table, ('p',), snapshot)
-assert read_builder.table.options.scan_snapshot_id() == snapshot.id
+assert read_builder.table.options.get(CoreOptions.SCAN_SNAPSHOT_ID) == snapshot.id
 
 # Native adapters pass the captured baseline and Arrow inputs to the SDK;
 # neither constructor nor execution may import the Python HASH implementation.
@@ -92,7 +93,7 @@ sdk.DynamicBucketAssigner.return_value.restore_snapshot_id = snapshot.id
 sdk.DynamicBucketAssigner.return_value.assign.return_value = buckets
 native_table = Mock()
 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-        patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=native_table):
+        patch('pypaimon.execution.native.write.input_routing._native_table', return_value=native_table):
     router = create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(rows).equals(routing)
     assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)

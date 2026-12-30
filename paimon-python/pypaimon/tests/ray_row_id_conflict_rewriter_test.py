@@ -126,7 +126,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         table.copy_without_time_travel.return_value = commit_table
         table.latest_snapshot.side_effect = snapshots
         table.options.commit_timeout.return_value = 60_000
-        table.options.commit_max_retries.return_value = max_retries
+        table.options.get.return_value = max_retries
         table.options.data_evolution_row_id_conflict_rewrite_max_size.return_value = 256 * 1024 * 1024
         return table
 

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.multimodal.lerobot.dataset import (
     _read_arrow, _resolve_group_tables, _select_source, _selected_episodes,
@@ -31,9 +31,11 @@ from pypaimon.multimodal.lerobot.episode_clips import (
     _CLIP, append_video_columns, plan_episode_spans,
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
-from pypaimon.read.read_support import _ClosableArrowBatchReader
+from pypaimon.read.query_auth_split import column_masking
+from pypaimon.read.read_type import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.utils.arrow_utils import reader_from_generator
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 if TYPE_CHECKING:
@@ -86,9 +88,7 @@ class LeRobotEpisodeScan:
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be positive.")
         plan = self._plan()
-        batches = plan.batches(batch_size)
-        reader = pa.RecordBatchReader.from_batches(plan.output_schema, batches)
-        return _ClosableArrowBatchReader(reader, batches)
+        return reader_from_generator(plan.output_schema, plan.batches(batch_size))
 
     def to_arrow(self) -> pa.Table:
         """Collect all selected Episodes as a single Arrow table."""
@@ -143,8 +143,13 @@ class _EpisodePlan:
                 raise ValueError("Duplicate or unexpected Episode key.")
         self.read = builder.new_read()
         # Keep declared nullability except where query authorization can produce nulls.
-        self.schema = self.read._output_arrow_schema(
-            self.splits, schema=PyarrowFieldParser.from_paimon_schema(self.read.read_type))
+        schema = PyarrowFieldParser.from_paimon_schema(self.read.read_type)
+        masks = {name for split in self.splits for name in column_masking(split)}
+        if not self.splits and table.options.query_auth_enabled:
+            masks.update(schema.names)
+        self.schema = output_schema(pa.schema([
+            field.with_nullable(True) if field.name in masks else field for field in schema
+        ]), self.read.output_projection)
         self.output_schema = pa.schema([self.schema.field(name) for name in self.columns] +
                                        [pa.field(name, _CLIP) for name in video_columns])
         if video_columns:
@@ -201,7 +206,7 @@ class EpisodeVideos:
         self.names = names
         self.columns = columns
         # A scan must not reapply a stale or partially covered source index.
-        if (frames.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE
+        if (frames.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == GlobalIndexColumnUpdateAction.IGNORE
                 or frames.options.scalar_scan_search_mode() == GlobalIndexSearchMode.FAST):
             self.frames = frames.copy_without_time_travel({"global-index.enabled": "false"})
 

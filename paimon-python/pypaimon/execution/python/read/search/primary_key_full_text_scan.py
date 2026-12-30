@@ -18,17 +18,18 @@
 
 from copy import copy
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.index.pk.primary_key_index_source_meta import (
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import (
     PrimaryKeyIndexSourceMeta)
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import DataSplit
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScan
 
@@ -72,7 +73,7 @@ def _matches(entry, field_id, index_type, partition_filter):
             and meta is not None and meta.source_meta is not None
             and meta.index_field_id == field_id
             and (partition_filter is None
-                 or partition_filter.test(entry.partition)))
+                 or evaluate(partition_filter, entry.partition)))
 
 
 def _partition_key(partition):

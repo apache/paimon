@@ -44,7 +44,7 @@ class TableUpsertByKey:
     def _upsert(self, data, upsert_keys, update_cols):
         if not isinstance(data, pa.Table):
             from pypaimon.table.row.internal_row import InternalRow
-            data = [data] if isinstance(data, InternalRow) else list(data)
+            data = [data] if isinstance(data, (InternalRow, pa.RecordBatch, dict)) else list(data)
             if not data:
                 raise ValueError('rows must not be empty.')
             if update_cols == []:

@@ -134,14 +134,16 @@ Install the wheel with `python -m pip install dist/*.whl`.
 
 ## Optional OSS C++ backend
 
-Native OSS reads require a `pypaimon-rust` build with `storage-oss-cpp` and
-bridge discovery, plus `pypaimon_oss_cpp` on each worker. The library path is
-detected automatically; set `fs.oss.cpp.library.path` only for a manually
-installed bridge.
+Native reads, writes and commits share the same OSS backend and credentials.
+OpenDAL's built-in OSS service is the default (`fs.oss.impl=legacy`).
+Set `fs.oss.impl=jindo` or `fs.oss.impl=cpp` to select an SDK.
 
-Set `fs.oss.impl=cpp` and `native.enabled=true` in the catalog. Python I/O uses Jindo by default, or set
-`fs.oss.python.impl=legacy`. The C++ backend is read-only; use `spawn`, not
-`fork`, for workers.
+The C++ backend requires a `pypaimon-rust` build with `storage-oss-cpp`
+and bridge discovery, plus `pypaimon_oss_cpp` on each worker. Writes need
+the ABI v3 bridge. ABI v2 supports reads only. Set
+`fs.oss.cpp.library.path` only for a manually installed bridge. Use `spawn`
+for workers. With `native.enabled=false` and `fs.oss.impl=cpp`, Python I/O
+uses Jindo by default. Set `fs.oss.python.impl=legacy` to use PyArrow instead.
 
 ## Verify the installation
 

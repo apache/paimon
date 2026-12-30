@@ -19,7 +19,7 @@
 
 import pyarrow as pa
 
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 
 
 class NativeInputRouter:
@@ -32,7 +32,7 @@ class NativeInputRouter:
 
     def _prepare(self):
         from pypaimon_rust.datafusion import BucketRouter
-        native_table = create_native_write_table(self.table)
+        native_table = _native_table(self.table)
         router = BucketRouter(native_table.schema())
         if self._bucket_plan is not None:
             router = router.with_bucket_plan(self._bucket_plan.to_arrow(self.table))
@@ -60,7 +60,7 @@ class NativeDynamicBucketAssignerRouter:
 
     def _prepare(self):
         from pypaimon_rust.datafusion import DynamicBucketAssignerRouter
-        native_table = create_native_write_table(self.table)
+        native_table = _native_table(self.table)
         self._router = DynamicBucketAssignerRouter(native_table.schema(), self._num_channels, self._num_assigners)
 
     def route(self, data) -> pa.RecordBatch:
@@ -88,7 +88,7 @@ class NativeDynamicBucketAssigner:
 
     def _prepare(self):
         from pypaimon_rust.datafusion import DynamicBucketAssigner
-        native_table = create_native_write_table(self.table)
+        native_table = _native_table(self.table)
         self._assigner = DynamicBucketAssigner(
             native_table, self._num_channels, self._num_assigners, self._assign_id,
             restore_snapshot_id=self._base_snapshot_id, overwrite=self._ignore_existing)

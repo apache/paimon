@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 
 

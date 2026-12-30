@@ -29,7 +29,7 @@ import pyarrow as pa
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.execution.python.write.format_file_writer import write_vortex_file
-from pypaimon.filesystem import vortex_utils
+from pypaimon.execution.python.filesystem import vortex_utils
 
 
 class _FailingVortexOutput(io.BytesIO):
@@ -105,8 +105,8 @@ class VortexUtilsTest(unittest.TestCase):
 
     def test_schemeless_hdfs_paths_use_streams_and_isolate_footer_cache(self):
         from pypaimon.common.options import Options
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
 
         path = os.path.join(self.temp_dir, 'same-path.vortex')
         local_table = pa.table({'local': [99]})

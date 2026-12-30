@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Set, Tuple
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.index.dynamic_bucket import (
     HASH_INDEX, MAX_DYNAMIC_BUCKETS, to_signed_int32, validate_bucket_id, validate_max_buckets,
 )
@@ -389,7 +390,7 @@ class DynamicBucketIndexMaintainer:
             Tuple[Tuple, int], Tuple[Set[int], bool]
         ] = {}
         self._new_paths: List[str] = []
-        self._path_factory = None
+        self._index_paths = None
 
     def notify_new_record(
         self, partition: Tuple, bucket: int, key_hash: int
@@ -465,9 +466,9 @@ class DynamicBucketIndexMaintainer:
         self, partition: Tuple, bucket: int, hashes: Set[int]
     ) -> IndexManifestEntry:
         file_name = f"index-{uuid.uuid4()}-0"
-        if self._path_factory is None:
-            self._path_factory = self.table.path_factory()
-        path, external = self._path_factory.new_bucket_index_path(
+        if self._index_paths is None:
+            self._index_paths = IndexPathProvider(self.table)
+        path, external = self._index_paths.new_bucket_index_path(
             partition, bucket, file_name
         )
         self.table.file_io.check_or_mkdirs(path.rsplit("/", 1)[0])

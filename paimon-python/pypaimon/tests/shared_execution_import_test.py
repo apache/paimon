@@ -29,7 +29,7 @@ def test_table_preparation_does_not_load_python_write_implementations():
     source = """
 import importlib.abc
 import sys
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 class RejectPythonWriters(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -37,15 +37,18 @@ class RejectPythonWriters(importlib.abc.MetaPathFinder):
             raise AssertionError('Native preparation loaded a Python writer: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonWriters())
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
-from pypaimon.table.rust_table import RustTable
-from pypaimon.execution.native.table import _resolved_schema_file_io_options
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
+from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.execution.native.rust_table import RustTable
 
-file_io = LocalFileIO()
-table = SimpleNamespace(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
-assert _resolved_schema_file_io_options(table) == {}
+handle = Mock()
+handle.branch.return_value = 'main'
+table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
+assert not hasattr(table, 'catalog_environment')
+assert table._native_table() is handle
+handle._with_catalog.assert_not_called()
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -55,7 +58,7 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     class ForkSafetyError(RuntimeError):
         pass
@@ -75,7 +78,7 @@ def test_loaded_fork_error_is_propagated_without_loading_native(link):
 
 
 def test_loaded_fork_error_check_terminates_on_cyclic_exception_chain():
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     sdk = ModuleType('pypaimon_rust')
     sdk.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
@@ -149,9 +152,7 @@ assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type)
     {'values': [1, None]}, None]
 
 factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['file:///external/a', 'file:///external/b'],
-    external_path_strategy='entropy-inject', index_file_in_data_file_dir=True,
+    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', False, index_file_in_data_file_dir=True,
     partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
 table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))

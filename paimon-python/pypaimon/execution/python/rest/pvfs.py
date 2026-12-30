@@ -34,11 +34,11 @@ from readerwriterlock import rwlock
 from pypaimon.execution.python.rest.api_response import GetTableResponse, GetTableTokenResponse
 from pypaimon.execution.python.rest.client import AlreadyExistsException, NoSuchResourceException
 from pypaimon.execution.python.rest.rest_api import RESTApi
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions, PVFSOptions
+from pypaimon.execution.python.common.options import CatalogOptions, OssOptions, PVFSOptions
 from pypaimon.common.identifier import Identifier
-from pypaimon.filesystem.jindo_file_system_handler import (
+from pypaimon.execution.python.filesystem.jindo_file_system_handler import (
     JINDO_AVAILABLE,
     _load_jindo_ossfs,
     create_jindo_oss_filesystem,

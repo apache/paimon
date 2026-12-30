@@ -36,7 +36,7 @@ def main():
         sys.argv[2],
         sys.argv[3],
     )
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions

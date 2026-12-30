@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
 pytestmark = pytest.mark.python_only
@@ -51,6 +51,21 @@ def _append(table, ids):
     writer.close()
 
 
+def test_single_group_uses_the_captured_index(table):
+    _append(table, [1, 2])
+    _append(table, [3])
+    captured = capture_row_id_plan(table)
+    group = captured.groups[1]
+    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
+               side_effect=AssertionError('rebuilt the captured plan')), \
+            patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+        for worker in (captured.for_group(1), captured.for_group(group), captured.for_split(group[2])):
+            assert worker.snapshot_id == captured.snapshot_id
+            assert worker.first_row_ids == [2]
+            assert worker.route_by_bucket(pa.array([2])).to_pylist() == [2]
+            assert [f.file_name for f in worker.plan.splits()[0].files] == [f.file_name for f in group[2].files]
+
+
 @pytest.mark.execution_defaults
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
@@ -60,7 +75,14 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id == 2
         assert plan.stats() is not None
+        with patch('pypaimon.execution.native.read.plan.NativeTableScan.plan_all',
+                   side_effect=AssertionError('built a split plan for file metadata')):
+            ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
+        assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
         routing = capture_row_id_plan(table, plan)
+        workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))
+        assert [table.new_read_builder().new_read().to_arrow(worker.plan)['id'].to_pylist()
+                for worker in workers] == [[1, 2], [3]]
         assert routing.route(pa.array([0, 2])).to_pylist() == [0, 2]
         restored = pickle.loads(pickle.dumps(routing))
         assert len(restored) == len(routing)
@@ -101,6 +123,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
 def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
+    from pypaimon.write.merge_types import TargetColumnRef, _NormalizedClause
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -109,10 +132,12 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     messages = TableUpdateByRowId(table, 'partial', 1).update_columns(
         pa.table({'_ROW_ID': [0], 'v': [9]}), ['v'])
     table.new_batch_write_builder().new_commit().commit(messages)
-    plan = build_self_merge_update_plan(
-        table=table, clauses=[], target_field_names=table.field_names,
-        target_pa_schema=pa.schema([('id', pa.int32()), ('v', pa.int32())]),
-        update_cols=['v'], resolve_target_projection=lambda *args, **kwargs: ['v'])
+
+    clauses = [_NormalizedClause({'v': TargetColumnRef('v')})]
+    schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
+    projection = table._write.merge_transforms().plan_merge(
+        schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, []).updates
+    plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups}
@@ -125,7 +150,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
         assert isinstance(captured, CapturedRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
         assert len(captured.groups) == len(captured.plan.splits()) == 1
-        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.snapshot_id
+        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.row_id_plan.snapshot_id
         start, _, split = captured.groups[0]
         assert {file.file_name for file in split.files} == expected[start]
         assert captured.plan.splits() == [split]
@@ -194,7 +219,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     core = Mock()
     update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     wire = object()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=core), \
+    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core), \
             patch('pypaimon.execution.native.write.row_id_plan.native_plan', return_value=wire):
         operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once_with(wire)

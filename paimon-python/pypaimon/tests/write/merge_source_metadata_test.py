@@ -27,7 +27,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.tests.merge_sdk_test_support import merge_sdk_module
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 
@@ -101,7 +101,7 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
                                       side_effect=AssertionError('Python MERGE matching')))
-            stack.enter_context(patch('pypaimon.write.merge_condition._load_datafusion',
+            stack.enter_context(patch('pypaimon.execution.python.write.merge_condition._load_datafusion',
                                       side_effect=AssertionError('Native conditions loaded Python DataFusion')))
         messages = builder.new_update().merge_into(
             source, on={'key': metadata}, when_matched=matched, when_not_matched=not_matched,
@@ -132,12 +132,12 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     native_table, native_source = Mock(), Mock()
     core = native_table.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     core.merge_into.return_value = []
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_write_table',
+    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
                return_value=native_table), \
             patch(
                 'pypaimon.execution.native.write.native_merge_into._native_read_builder',
                 return_value=native_source), \
-            patch('pypaimon.write.merge_condition._load_datafusion',
+            patch('pypaimon.execution.python.write.merge_condition._load_datafusion',
                   side_effect=AssertionError('Loaded optional Python execution engine')) as python_engine:
         messages = target.new_batch_write_builder().new_update().merge_into(
             source, on={'key': source_key}, when_matched=[WhenMatched.update(
@@ -147,14 +147,14 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     core.merge_into.assert_called_once()
     args, kwargs = core.merge_into.call_args
     assert args[0] is (native_source if table_source else source)
-    assert kwargs['when_matched'][0].condition == '"s.{}" = 0'.format(source_key)
+    assert kwargs['when_matched'][0].condition == 's.{} = 0'.format(source_key)
 
 
 @pytest.mark.python_only
 def test_python_merge_conditions_still_require_the_python_execution_engine(rest_client):
     target = _new_table(rest_client, 'default.python_engine_required')
     source = pa.table({'key': [0], 'value': [91]}, schema=_SCHEMA)
-    with patch('pypaimon.write.merge_condition._load_datafusion',
+    with patch('pypaimon.execution.python.write.merge_condition._load_datafusion',
                side_effect=ImportError('Install pypaimon[datafusion]')) as python_engine, \
             patch('pypaimon.execution.python.write.merge_into._build_tables') as matching:
         with pytest.raises(ImportError, match=r'pypaimon\[datafusion\]'):
@@ -163,3 +163,28 @@ def test_python_merge_conditions_still_require_the_python_execution_engine(rest_
                     {'value': source_col('value')}, condition='s.key = 0')])
     python_engine.assert_called_once()
     matching.assert_not_called()
+
+
+@pytest.mark.parametrize('condition', [
+    's.value > 0 /* t.renamed */',
+    '"s.value" > 0',
+    """s.value > 0 AND 's.value' <> 't.renamed' -- t.unknown""",
+])
+def test_merge_condition_binds_only_column_references(tmp_path, condition):
+    from pypaimon import CatalogFactory
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    if not isinstance(catalog, RustCatalog) and not _HAS_PYTHON_DATAFUSION:
+        pytest.skip('Python condition evaluation requires DataFusion')
+    catalog.create_database('default', True)
+    target = _new_table(catalog, 'default.conditions')
+    _append(target, 1, 10)
+    builder = target.new_batch_write_builder()
+    messages = builder.new_update().merge_into(
+        pa.table({'key': [1], 'value': [20]}, schema=_SCHEMA), on=['key'],
+        when_matched=[WhenMatched.update({'value': source_col('value')}, condition=condition)])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(target) == [{'key': 1, 'value': 20}]

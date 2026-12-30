@@ -145,7 +145,7 @@ def update_by_row_id(
         return {"num_updated": 0}
     try:
         msgs, num_updated, _ = distributed_update_apply(
-            update_ds, table, update_cols,
+            update_ds, table, update_schema,
             num_partitions=num_partitions,
             ray_remote_args=ray_remote_args,
             base_snapshot_id=base.id,

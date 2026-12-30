@@ -30,6 +30,10 @@ class PythonTableCommit:
         if self.overwrite_partition is not None:
             return self.file_store_commit.overwrite(
                 overwrite_partition=self.overwrite_partition, **kwargs)
+        # The public committer already skipped ignored empty batches. An
+        # empty stream checkpoint must be published even after unpickling.
+        if not messages:
+            kwargs['allow_empty_commit'] = True
         return self.file_store_commit.commit(**kwargs)
 
     def abort(self, messages):
@@ -47,9 +51,9 @@ class PythonTableCommit:
 
 def snapshot_commit(environment, manager):
     if environment.catalog_loader is not None and environment.supports_version_management:
-        from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+        from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
         return CatalogSnapshotCommit(environment.catalog_loader.load(), environment.identifier, environment.uuid)
-    from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+    from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
     return RenamingSnapshotCommit(manager)
 
 

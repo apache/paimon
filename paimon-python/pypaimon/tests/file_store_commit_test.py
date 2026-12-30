@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -134,12 +135,11 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         self.mock_table = Mock()
         self.mock_table.partition_keys = ['dt', 'region']
         self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', 'parquet',
-            'data-', 'changelog-', False, False, 'zstd')
+            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
+        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
         self.mock_snapshot_commit = Mock()
 
     def _create_file_store_commit(self):
@@ -235,13 +235,9 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         )
 
     def test_partition_group_on_commit_option_defaults_to_true(self):
-        options = CoreOptions(Options({}))
-
-        self.assertTrue(options.row_tracking_partition_group_on_commit())
-        self.assertFalse(
-            CoreOptions(Options({
-                "row-tracking.partition-group-on-commit": "false",
-            })).row_tracking_partition_group_on_commit())
+        option = py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT
+        self.assertTrue(Options({}).get(option))
+        self.assertFalse(Options({'row-tracking.partition-group-on-commit': 'false'}).get(option))
 
     def test_keeps_order_when_partition_grouping_disabled(self):
         file_store_commit = self._create_file_store_commit()
@@ -360,12 +356,11 @@ class TestFileStoreCommit(unittest.TestCase):
             DataField(1, 'region', AtomicType('STRING')),
         ]
         self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', 'parquet',
-            'data-', 'changelog-', False, False, 'zstd')
+            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.manifest_target_size.return_value = 8 * 1024 * 1024
+        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
 
         # Mock snapshot commit
         self.mock_snapshot_commit = Mock()

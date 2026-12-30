@@ -23,7 +23,7 @@ from pypaimon.execution.python.rest.rest_exception import (
 from pypaimon.catalog.catalog_exception import (IllegalArgumentError, IllegalStateError,
                                                 TableNoPermissionException,
                                                 TableNotExistException)
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 
 

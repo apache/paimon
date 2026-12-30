@@ -25,9 +25,44 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch. The existing
-manager imports and direct constructors remain available for compatibility.
-Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+and `table.branch_manager()` to share the table's backend and branch.
+`ChangelogManager` is the shared interface. To open changelogs directly with a
+Python `FileIO`, import `PythonChangelogManager` from
+`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
+and optional branch.
+
+Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
+The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
+import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
+`FileIO.get()` still creates a Python filesystem. Custom Python filesystems can
+extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
+and BLOB reads, location parsing, atomic writes, file copies and format writers.
+
+Pass table and catalog options as dictionaries as before. Declare custom
+options with `ConfigOption` or `ConfigOptions.key()` from `pypaimon.common.options`.
+Use a string or `Description(text)` for descriptions. Python catalog, FUSE,
+filesystem and JDBC option classes live in `pypaimon.execution.python.common.options`.
+For typed access to Python table settings, import `table_options` from
+`pypaimon.execution.python.common` and use, for example,
+`table.options.get(table_options.READ_BATCH_SIZE)`. Native execution passes
+the original settings to Rust without loading those Python modules.
+
+Python writers select new file locations in
+`pypaimon.execution.python.common.external_path_provider`. For direct use,
+call `ExternalPathProvider.for_bucket(table, partition, bucket)` for data files
+and `IndexPathProvider(table)` for indexes. The shared path factories resolve
+existing files.
+
+Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
+For direct Python evaluation, import `evaluate`, `matches_stats` and
+`predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.
+These functions take the predicate as their first argument and replace
+`Predicate.test()`, `Predicate.test_by_simple_stats()` and `Predicate.to_arrow()`,
+respectively.
+
+Use `CatalogFactory` and table builders to select a backend. Code that needs
+a concrete implementation can import it from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Internal module paths can change between releases.
 
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
@@ -452,9 +487,10 @@ finally:
 ```
 
 The native writer and committer exchange standard commit messages using the
-Java v14 wire format. Batch and stream append commits retain the
-builder's commit user, identifier, empty-commit option, and batch one-shot
-lifecycle. Explicit abort also supports native cleanup of uncommitted files.
+Java v14 wire format. Batch append commits honor `snapshot.ignore-empty-commit`.
+Stream commits publish empty checkpoints with their identifier and snapshot
+properties so recovery can track progress even when no records arrive.
+Explicit abort also supports native cleanup of uncommitted files.
 
 For batch overwrite, configure the Python builder as usual:
 
@@ -578,7 +614,8 @@ Native planning, reading, writing, updating and committing use the matching
 older extensions. Install the companion release when upgrading PyPaimon.
 Filesystem tables and tables opened with `Table.from_path()` keep their resolved
 schema, FileIO and read options across copies. Use `copy()` for table read options.
-Opening a JDBC catalog or calling `FileStoreTable.from_path()` selects Python.
+Set `native.enabled=false` to open a JDBC catalog. Calling
+`FileStoreTable.from_path()` selects Python directly.
 REST tables use `Table.copy_with_resolved_schema()` to preserve the same schema
 and option semantics, including branches whose schemas are catalog-managed.
 Matching REST tables retain the native environment across scans and read-option
@@ -931,7 +968,7 @@ groups, and `viewfs` mount tables. Three options:
 
    ```python
    CatalogFactory.create({
-       "warehouse": "viewfs://cluster/warehouse",
+       "warehouse": "viewfs://cluster/prod/warehouse",
        "dfs.nameservices": "ns1",
        "dfs.ha.namenodes.ns1": "nn1,nn2",
        "dfs.namenode.rpc-address.ns1.nn1": "host-1:8020",
@@ -1003,6 +1040,9 @@ result = (table.new_full_text_search_builder()
           .with_limit(10)
           .execute_local())
 ```
+
+Primary-key full-text indexes accept partition filters only, as in Java.
+Both local and staged searches reject a filter on a non-partition field.
 
 Rust selects one snapshot, prunes partitions, evaluates scalar filters before
 ranking, and searches indexed and uncovered rows. Full-text and scalar

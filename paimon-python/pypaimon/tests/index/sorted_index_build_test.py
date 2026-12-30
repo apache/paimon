@@ -32,7 +32,7 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -71,7 +71,7 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 def _python_table(table):
     from pypaimon import CatalogFactory
-    context = table.catalog_environment.catalog_loader.context()
+    context = table.catalog_loader.context()
     python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
     return python.get_table(table.identifier)
 

@@ -103,6 +103,23 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
                              splits=None if plan is None else plan.splits())
 
 
+def update_columns_by_row_id(operation, table, source, columns):
+    import pyarrow.compute as pc
+    from pypaimon.multimodal.columns import _validate_row_ids
+    from pypaimon.table.special_fields import SpecialFields
+
+    row_id = SpecialFields.ROW_ID.name
+    row_ids = source[row_id]
+    _validate_row_ids(row_ids)
+    read = table.new_read_builder().with_projection([row_id])
+    plan = read.new_scan().with_row_ranges(row_ids).plan_all()
+    visible = read.new_read().to_arrow(plan)[row_id]
+    missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
+    if pc.any(missing).as_py():
+        raise ValueError("Row IDs not found or deleted: %s" % row_ids.filter(missing).to_pylist())
+    return operation.write_columns(table, source, columns)
+
+
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
@@ -123,8 +140,18 @@ def upsert(request, data, upsert_keys, update_cols):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
     import pyarrow as pa
+    if not isinstance(data, pa.Table) and isinstance(data[0], pa.RecordBatch):
+        data = pa.Table.from_batches(data)
     rows = not isinstance(data, pa.Table)
     if rows:
+        if isinstance(data[0], dict):
+            from pypaimon.table.row.generic_row import GenericRow
+            for row in data:
+                unknown = row.keys() - request.table.field_dict.keys()
+                if unknown:
+                    raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
+            data = [GenericRow(list(row.values()), [request.table.field_dict[name] for name in row])
+                    for row in data]
         from pypaimon.write.row_utils import row_to_named_values
         data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
         for _, values in data:

@@ -15,15 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 """Vector search scan to scan index files."""
 
 from collections import defaultdict
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
     is_supported_scalar_index,
@@ -56,7 +57,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
     def scan(self, *, partition_entries=None):
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.read.push_down_utils import _get_all_fields
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         vector_column = self._vector_column
 
@@ -86,7 +87,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
         def index_file_filter(entry):
             if partition_entries is None and partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             global_index_meta = entry.index_file.global_index_meta
             if global_index_meta is None:
@@ -152,7 +153,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         effective_options = dict(self._table.options.options.to_map())
         effective_options.update(self._options)
         effective_core = CoreOptions(Options(effective_options))
-        vector_search_mode = effective_core.vector_index_search_mode()
+        vector_search_mode = py_options.vector_index_search_mode(effective_core)
         raw_row_ranges = DataEvolutionGlobalIndexCoverage(
             self._table,
             snapshot,
@@ -177,7 +178,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
             ).unindexed_ranges(
                 self._table.fields,
                 self._filter,
-                search_mode=effective_core.scalar_prefilter_search_mode(),
+                search_mode=py_options.scalar_prefilter_search_mode(effective_core),
             )
             if vector_search_mode == GlobalIndexSearchMode.FAST:
                 scalar_unindexed_ranges = Range.and_(

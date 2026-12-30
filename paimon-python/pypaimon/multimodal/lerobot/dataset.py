@@ -43,6 +43,7 @@ if sys.version_info >= (3, 7):
 
     _TEMPORAL_READER = ContextVar("paimon_temporal_reader", default=(None, None))
 
+from pypaimon.multimodal import video_options
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal._video_decoder import iter_indexed_frames
 from pypaimon.multimodal.lerobot.aggregate import (
@@ -312,31 +313,15 @@ class PaimonDatasetReader(ABC):
             raise ValueError(
                 "A video-backed PaimonDatasetReader must expose file_io.")
         table_options = getattr(self._read_table, "options", None)
-        cache_size = (
-            table_options.read_video_max_open_decoders()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS.default_value()
-        )
-        self._video_decode_parallelism = (
-            table_options.read_video_decode_parallelism()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()
-        )
-        self._video_decoders_per_payload = (
-            table_options.read_video_decoders_per_payload()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()
-        )
-        codec_threads = (
-            table_options.read_video_codec_threads()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_CODEC_THREADS.default_value()
-        )
-        prefetch_max_bytes = (
-            table_options.read_video_prefetch_max_bytes()
-            if isinstance(table_options, CoreOptions)
-            else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
-        )
+        self._descriptor_fields = (
+            table_options.blob_descriptor_fields() if isinstance(table_options, CoreOptions) else ())
+        cache_size = video_options.decoder_limit(table_options, video_options.READ_VIDEO_MAX_OPEN_DECODERS)
+        self._video_decode_parallelism = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODE_PARALLELISM)
+        self._video_decoders_per_payload = video_options.decoder_limit(
+            table_options, video_options.READ_VIDEO_DECODERS_PER_PAYLOAD)
+        codec_threads = video_options.decoder_limit(table_options, video_options.READ_VIDEO_CODEC_THREADS)
+        prefetch_max_bytes = video_options.decoder_limit(table_options, video_options.READ_VIDEO_PREFETCH_MAX_BYTES)
         video_source = SimpleNamespace(
             file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
@@ -515,6 +500,7 @@ class PaimonDatasetReader(ABC):
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,
+                        self._descriptor_fields,
                     )
                     _decode_image_rows(
                         row_groups,
@@ -541,11 +527,11 @@ class PaimonDatasetReader(ABC):
             return_batch=return_batch, share_memory=share_memory,
             decoders_per_payload=getattr(
                 self, "_video_decoders_per_payload",
-                CoreOptions.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
+                video_options.READ_VIDEO_DECODERS_PER_PAYLOAD.default_value()),
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         for group in row_groups:
             for row in group.values():
                 for key in video_windows:
@@ -555,7 +541,7 @@ class PaimonDatasetReader(ABC):
             decode_pool=getattr(self, "_video_decode_pool", None),
             decode_parallelism=getattr(
                 self, "_video_decode_parallelism",
-                CoreOptions.READ_VIDEO_DECODE_PARALLELISM.default_value()))
+                video_options.READ_VIDEO_DECODE_PARALLELISM.default_value()))
         converted = {
             position: _torch_row(
                 row, self._features, self.return_uint8)
@@ -2403,7 +2389,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        source, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism, descriptor_cols=()):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2418,7 +2404,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        source, values, used, parallelism)
+        source, values, used, parallelism, descriptor_cols=descriptor_cols)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body

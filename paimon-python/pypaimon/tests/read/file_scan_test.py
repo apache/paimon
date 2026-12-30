@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.read.plan import NativeTableScan
@@ -75,7 +75,7 @@ def test_public_file_scanner_does_not_initialize_python(table, method):
         result = getattr(facade, method)()
     if method == 'plan_files':
         assert result == ['file'] and facade._scanned_snapshot_id == 7
-        files.assert_called_once_with(False, False)
+        files.assert_called_once_with()
         native.assert_not_called()
     else:
         assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 7
@@ -106,7 +106,8 @@ def test_python_file_scanner_does_not_probe_rust(table, method):
 def test_raw_file_planning_ignores_query_result_transforms(table, skip_level0, only_real):
     scan = table.new_read_builder().with_projection(['id']).with_limit(1).new_scan()
     scan.with_shard(0, 3)
-    scan.file_scanner.with_all_buckets()
+    scan.file_scanner.skip_level0 = skip_level0
+    scan.file_scanner.only_read_real_buckets = only_real
     native = Mock()
     raw = native.new_scan.return_value
     raw.with_file_filters.return_value = raw
@@ -114,7 +115,7 @@ def test_raw_file_planning_ignores_query_result_transforms(table, skip_level0, o
     plan.files.return_value = []
     plan.snapshot_id.return_value = 9
     with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=native):
-        assert NativeTableScan(scan).plan_files(skip_level0, only_real) == ([], 9)
+        assert NativeTableScan(scan).plan_files() == ([], 9)
     raw.with_file_filters.assert_called_once_with(skip_level0, only_real)
     raw.plan_files.assert_called_once_with()
     native.with_projection.assert_not_called()
@@ -140,11 +141,13 @@ def test_file_filters_are_forwarded_only_after_explicit_configuration(table):
     facade = scan.file_scanner
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         NativeTableScan(scan).plan()
-        assert native.call_args[0][1].file_filters is None
+        request = native.call_args[0][1]
+        assert request.skip_level0 is None and request.only_read_real_buckets is None
         facade.skip_level0 = True
         facade.with_all_buckets()
         NativeTableScan(scan).plan()
-        assert native.call_args[0][1].file_filters == (True, False)
+        request = native.call_args[0][1]
+        assert request.skip_level0 is True and request.only_read_real_buckets is False
 
 
 @pytest.mark.parametrize('assign_directly', [False, True])
@@ -261,7 +264,7 @@ def test_raw_file_partition_selection_overrides_the_derived_filter(
     raw.with_file_filters.return_value = raw
     with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=native), \
             patch('pypaimon.execution.native.read.file_scan.from_native_file_plan', return_value=([], 1)):
-        assert NativeTableScan(scan).plan_files(False, False) == ([], 1)
+        assert NativeTableScan(scan).plan_files() == ([], 1)
     native.with_filter.assert_called_once_with({
         'method': 'and', 'children': [
             {'method': 'greaterThan', 'field': 'id', 'literals': [0]},
@@ -313,7 +316,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     _append(table, [{'id': 1, 'pt': 'a'}])
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
-    assert scan.file_scanner.skip_level0 is False
+    assert [entry.file.level for entry in scan.file_scanner.plan_files()] == [0]
     if isinstance(table, RustTable):
         with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):

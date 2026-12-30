@@ -118,8 +118,8 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
     from pypaimon.schema.data_types import PyarrowFieldParser
     table = get_table(table_id, catalog_options, None, "range_join")
     schema_id = table.schema().id
-    snapshot_id = pin_latest_snapshot(table)
-    if snapshot_id is None:
+    table = pin_latest_snapshot(table)
+    if table is None:
         return [], schema_id
     key_type = PyarrowFieldParser.from_paimon_schema(
         table.fields).field(range_col).type
@@ -136,11 +136,12 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    splits = list(rb.new_scan().plan().splits())
+    plan = rb.new_scan().plan()
+    splits = list(plan.splits())
     # Merges or masking can move values beyond stored bounds.
     if not _range_stats_trusted(table, splits, range_col):
         return [(s, None, None) for s in splits], schema_id
-    files = table.metadata_reader().bind_split_stats(splits, snapshot_id)
+    files = table.metadata_reader().bind_split_stats(splits, plan.snapshot_id)
     manifest_stats = _manifest_stats_by_file(files, key_field_id, key_type)
     return [(split, *_split_key_range(split, key_field_id, key_type, manifest_stats))
             for split in splits], schema_id

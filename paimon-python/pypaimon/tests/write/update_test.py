@@ -17,7 +17,7 @@
 
 """End-to-end coverage of the optional native batch row-ID update bridge."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
 
@@ -917,7 +917,7 @@ def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, dupli
                              mask=pa.array([True, False])), pa.map_(pa.string(), pa.int32())),
 ])
 def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path, values, target):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', target)])
@@ -931,7 +931,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
     # Exercise core nested conversion directly even when dispatch would fall back.
-    builder = (create_native_write_table(table) if isinstance(table, RustTable) else table).new_batch_write_builder()
+    builder = (_native_table(table) if isinstance(table, RustTable) else table).new_batch_write_builder()
     data = pa.table({'_ROW_ID': list(range(len(values))), 'value': values})
     before = set(tmp_path.rglob('*.parquet'))
     try:
@@ -954,7 +954,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
 ])
 @pytest.mark.parametrize('operation', ['row', 'predicate'])
 def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, operation):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate, NativePredicateTableUpdate
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
@@ -972,7 +972,7 @@ def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, op
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['part'], options=options), False)
     table = catalog.get_table('default.t')
-    seed_table = create_native_write_table(table) if layout == 'canonical' else table
+    seed_table = _native_table(table) if layout == 'canonical' else table
     builder = seed_table.new_batch_write_builder()
     writer = builder.new_write()
     parts = ['east', 'west'] if layout == 'ordinary' else ['a/b', 'a%b']

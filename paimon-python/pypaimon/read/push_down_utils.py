@@ -210,11 +210,11 @@ def has_array_predicate(predicate):
 
 
 def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
-    """Whether ``predicate.to_arrow()`` is safe for batch filtering.
+    """Whether the Arrow expression is safe for batch filtering.
 
     PyArrow 6 accepts dataset expressions for comparisons, null checks, and
     isin, but string match compute functions do not accept dataset expressions.
-    Predicate.to_arrow() currently falls back to a truthy expression or None for
+    The Python converter can return a truthy expression or None for
     those methods, which is safe for file pruning but not for final row filters.
     NOT LIKE and IS_NAN are evaluated by the row reader.
     """

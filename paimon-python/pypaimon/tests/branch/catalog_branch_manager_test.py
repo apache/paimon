@@ -18,7 +18,7 @@
 import unittest
 from unittest.mock import MagicMock
 
-from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.catalog.catalog_exception import (
     BranchAlreadyExistException,
     BranchNotExistException,

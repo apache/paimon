@@ -20,8 +20,8 @@
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
-from pypaimon.execution.native.write.native_commit import create_native_write_table
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
 
@@ -31,17 +31,15 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
 
     target_keys, source_keys = _normalize_on(on)
     self_merge = _is_self_merge(table, source, target_keys, source_keys)
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     source_names = None
     native_source = None
     if _is_table_like(source) and not self_merge:
         # The source can be an append or PK table; only the target requires DE.
-        from pypaimon.execution.native.table import validate_native_blob_view
         from pypaimon.table.table_factory import is_rust_table
         if (not is_rust_table(source)
                 or (source.is_primary_key_table and not source.trimmed_primary_keys)):
             unsupported_native("MERGE source")
-        validate_native_blob_view(source, source.field_names)
         projection = list(dict.fromkeys(list(source.field_names) + source_keys))
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_names = [field.name for field in source_fields]

@@ -81,7 +81,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             GlobalIndexColumnUpdateAction.DROP_PARTITION_INDEX,
-            options.global_index_column_update_action(),
+            options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION),
         )
 
     def test_column_update_action_round_trips_python_enum(self):
@@ -99,7 +99,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
         )
         self.assertEqual(
             GlobalIndexColumnUpdateAction.DROP_PARTITION_INDEX,
-            options.global_index_column_update_action(),
+            options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION),
         )
 
     def test_default_action_rejects_updates_to_global_index_columns(self):

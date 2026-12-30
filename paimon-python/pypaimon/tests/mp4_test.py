@@ -199,7 +199,7 @@ def test_pyav_timestamp_mismatch_falls_back_to_scan(mp4):
 
 
 def test_stored_moov_skips_top_level_walk(mp4):
-    from pypaimon.common.mp4_moov import MoovLocator
+    from pypaimon.execution.python.common.mp4_moov import MoovLocator
     locator = MoovLocator()
     for offset in range(0, len(mp4), 7):
         locator.feed(mp4[offset:offset + 7])
@@ -259,7 +259,7 @@ def test_writer_retains_moov_on_rewrite(mp4, tmp_path):
 @pytest.mark.parametrize('data', [b'abc', struct.pack('>I4s', 99, b'moov'),
                                   struct.pack('>I4s', 8, b'moov') * 2])
 def test_moov_locator_rejects_malformed_or_duplicate_boxes(data):
-    from pypaimon.common.mp4_moov import MoovLocator
+    from pypaimon.execution.python.common.mp4_moov import MoovLocator
     locator = MoovLocator()
     locator.feed(data)
     assert locator.finish() == (0, 0)

@@ -426,8 +426,8 @@ def test_pk_native_search_uses_one_metric(pk_vector_table):
 def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         pk_vector_table, mode, monkeypatch):
     import sys
-    from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.table.source.search_types import (
         PrimaryKeyVectorScanPlan,
         PrimaryKeyVectorSearchSplit,

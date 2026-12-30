@@ -28,7 +28,7 @@ from pypaimon.common.identifier import Identifier
 
 
 @dataclass
-class CreateModelRequest(RESTRequest):
+class _ModelPayload:
     name: str
     definition: Union[ModelDefinition, Dict[str, Any]]
     comment: Optional[str] = None
@@ -38,58 +38,41 @@ class CreateModelRequest(RESTRequest):
         self.definition = model_definition_from_dict(self.definition)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "CreateModelRequest":
-        return cls(
-            name=data.get("name"),
-            comment=data.get("comment"),
-            definition=model_definition_from_dict(
-                data.get("definition"), wire=True),
-        )
+    def from_dict(cls, data: Dict[str, Any]):
+        definition = data.get("definition")
+        if isinstance(definition, dict):
+            definition = dict(definition, provider_model=definition.get("providerModel"))
+            for key in ("inputs", "outputs"):
+                if definition.get(key) is not None:
+                    definition[key] = [
+                        dict(item, data_type=item.get("dataType")) if isinstance(item, dict) else item
+                        for item in definition[key]
+                    ]
+        return cls(name=data.get("name"), comment=data.get("comment"), definition=definition)
 
     def to_dict(self) -> Dict[str, Any]:
-        result = {
-            "name": self.name,
-            "definition": self.definition.to_wire(),
-        }
+        definition = self.definition.to_dict()
+        definition["providerModel"] = definition.pop("provider_model")
+        for key in ("inputs", "outputs"):
+            for item in definition.get(key, []):
+                item["dataType"] = item.pop("data_type")
+        result = {"name": self.name, "definition": definition}
         if self.comment is not None:
             result["comment"] = self.comment
         return result
 
 
-@dataclass
-class GetModelResponse(RESTResponse):
-    name: str
-    definition: Union[ModelDefinition, Dict[str, Any]]
-    comment: Optional[str] = None
+class CreateModelRequest(_ModelPayload, RESTRequest):
+    pass
 
-    def __post_init__(self):
-        _validate_name_and_comment(self.name, self.comment)
-        self.definition = model_definition_from_dict(self.definition)
 
+class GetModelResponse(_ModelPayload, RESTResponse):
     def to_model(self, database_name: str) -> Model:
         return Model(
             identifier=Identifier.create(database_name, self.name),
             comment=self.comment,
             definition=self.definition,
         )
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "GetModelResponse":
-        return cls(
-            name=data.get("name"),
-            comment=data.get("comment"),
-            definition=model_definition_from_dict(
-                data.get("definition"), wire=True),
-        )
-
-    def to_dict(self) -> Dict[str, Any]:
-        result = {
-            "name": self.name,
-            "definition": self.definition.to_wire(),
-        }
-        if self.comment is not None:
-            result["comment"] = self.comment
-        return result
 
 
 @dataclass

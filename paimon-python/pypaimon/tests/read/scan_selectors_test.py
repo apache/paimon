@@ -24,8 +24,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
@@ -144,7 +145,8 @@ def test_postpone_reads_only_real_buckets(catalog):
                 plan, actual = read(table, predicate, shard, limit)
                 expected = [row for row, bucket in zip(rows, (0, -1, 1, -1))
                             if bucket >= 0 and (shard is None or bucket % shard[1] == shard[0])
-                            and (predicate is None or predicate.test(GenericRow(list(row.values()), table.fields)))]
+                            and (predicate is None or evaluate(
+                                predicate, GenericRow(list(row.values()), table.fields)))]
                 assert all(split.bucket >= 0 for split in plan.splits())
                 assert plan.snapshot_id == 1
                 expected_count = min(len(expected), limit) if limit is not None else len(expected)
@@ -201,8 +203,8 @@ def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, cov
     from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
-    from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.tests.primary_key_sorted_index_scan_test import _Reader
 

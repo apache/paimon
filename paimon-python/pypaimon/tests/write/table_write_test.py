@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import datetime
 import glob
@@ -2210,8 +2211,8 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions.copy(table.options)
-        options.set(CoreOptions.TARGET_FILE_SIZE, str(target))
+        options = CoreOptions(table.options.options.copy())
+        options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,
             max_seq_number=0, options=options,

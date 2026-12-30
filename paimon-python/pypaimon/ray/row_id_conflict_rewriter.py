@@ -139,7 +139,7 @@ def commit_updates_with_compaction_retry(
 
         if (
                 time.monotonic() > deadline
-                or retry_count >= table.options.commit_max_retries()
+                or retry_count >= table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
         ):
             raise conflict
 
@@ -239,7 +239,8 @@ def _rewrite_group(
         PreResolvedSplitProvider,
     )
 
-    # Match the column order of the shuffle sentinel in distributed_update_apply.
+    from pypaimon.schema.data_types import PyarrowFieldParser
+
     splits = group.staged.splits()
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
     provider = PreResolvedSplitProvider(
@@ -260,7 +261,7 @@ def _rewrite_group(
     messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        group.columns,
+        PyarrowFieldParser.from_paimon_schema(read_type),
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
         base_snapshot_id=group.current.snapshot_id,

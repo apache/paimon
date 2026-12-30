@@ -17,13 +17,10 @@
 
 """Batch index lookups driven by a Ray Dataset at one Paimon snapshot."""
 
-from contextlib import closing
-
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
@@ -71,7 +68,6 @@ class _LookupBatch:
         self.lookup_filter = lookup_filter
         self.output_batch_size = output_batch_size
         self.output_schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
-        self.predicates = table.new_read_builder().new_predicate_builder()
         self.scanner = table._read_builder_type.indexed_lookup().LookupIndex(table, lookup_on)
 
     def __call__(self, batch):
@@ -87,18 +83,17 @@ class _LookupBatch:
             if compatible != self.source_schema:
                 raise ValueError("Source schema or key type changed during indexed_lookup_join")
             batch = batch.cast(self.source_schema)
-        keys = pc.unique(pc.drop_null(batch[self.source_on])).to_pylist()
+        keys = pc.unique(pc.drop_null(batch[self.source_on]))
         if not keys:
             yield self.output_schema.empty_table()
             return
-        key_filter = self.predicates.is_in(self.lookup_on, keys)
-        predicate = (key_filter if self.lookup_filter is None else
-                     PredicateBuilder.and_predicates([key_filter, self.lookup_filter]))
-        builder = self.table.new_read_builder().with_filter(predicate).with_projection(self.projection)
-        # Only the proven key index selects candidates; other filters are checked on data.
-        splits = self.scanner.plan(builder, key_filter).splits()
+        builder = self.table.new_read_builder().with_projection(self.projection)
+        if self.lookup_filter is not None:
+            builder.with_filter(self.lookup_filter)
+        # Only the exact key index selects candidates. Check the residual on data.
+        plan = self.scanner.plan(builder, keys)
         left = pa.table({"key": batch[self.source_on], "source_row": pa.array(range(batch.num_rows))})
-        with closing(builder.new_read().to_arrow_batch_reader(splits)) as reader:
+        with builder.new_read()._to_managed_arrow_batch_reader(plan) as reader:
             for record_batch in reader:
                 lookup = pa.Table.from_batches([record_batch])
                 right = pa.table({"key": lookup[self.lookup_on],

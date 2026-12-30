@@ -46,6 +46,19 @@ def _prepare(
     source_names=None,
     source_loader=None,
 ):
+    matched_specs, not_matched_specs = _prepare_clauses(
+        target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
+    )
+    source_table = None
+    if not is_self_merge and source_names is None:
+        source_table = (source_loader(source, source_on_cols) if source_loader is not None
+                        else _normalize_memory_source(source))
+        source_names = source_table.schema.names
+    _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs)
+    return source_table, matched_specs, not_matched_specs
+
+
+def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
     if not when_matched and not when_not_matched:
         raise ValueError(
             "At least one of when_matched or when_not_matched must be non-empty."
@@ -60,8 +73,7 @@ def _prepare(
                     "clauses unreachable.".format(label, i)
                 )
 
-    full_target_field_names = list(target_table.field_names)
-    settable_field_names = list(full_target_field_names)
+    settable_field_names = list(target_table.field_names)
     on_map = dict(zip(target_on_cols, source_on_cols))
 
     matched_specs = []
@@ -92,23 +104,6 @@ def _prepare(
                     .format(sorted(modified_partition_cols))
                 )
 
-    has_condition = any(
-        c.condition is not None
-        for c in list(when_matched) + list(when_not_matched)
-    )
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_target_columns
-        for c in when_not_matched:
-            if c.condition is not None:
-                t_refs = extract_target_columns(c.condition)
-                if t_refs:
-                    raise ValueError(
-                        "WhenNotMatched condition must not reference "
-                        "target columns (t.*), but found: {}".format(
-                            sorted(t_refs)
-                        )
-                    )
-
     not_matched_specs = []
     for c in when_not_matched:
         spec = _normalize_set_spec(
@@ -131,42 +126,16 @@ def _prepare(
             "support WHEN NOT MATCHED clauses."
         )
 
-    source_table = None
-    if is_self_merge:
-        source_col_names = set(full_target_field_names) | set(source_on_cols)
+    return matched_specs, not_matched_specs
+
+
+def _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs):
+    if source_names is None:
+        names = set(target_table.field_names) | set(source_on_cols)
     else:
-        if source_names is None:
-            source_table = (source_loader(source, source_on_cols) if source_loader is not None
-                            else _normalize_memory_source(source))
-            source_names = source_table.schema.names
-        source_col_names = set(source_names)
-        _validate_source_on_cols(source_col_names, source_on_cols)
-
-    _validate_source_has_target_cols(
-        source_col_names, matched_specs + not_matched_specs
-    )
-
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_columns
-
-        target_names = set(full_target_field_names)
-        if is_self_merge:
-            target_names |= set(target_on_cols)
-        for c in list(when_matched) + list(when_not_matched):
-            if c.condition is not None:
-                for ref in extract_columns(c.condition):
-                    prefix, col = ref.split(".", 1)
-                    if prefix == "s" and col not in source_col_names:
-                        raise ValueError(
-                            "condition references unknown source column '{}'"
-                            .format(col)
-                        )
-                    if prefix == "t" and col not in target_names:
-                        raise ValueError(
-                            "condition references unknown target column '{}'"
-                            .format(col)
-                        )
-    return source_table, matched_specs, not_matched_specs
+        names = set(source_names)
+        _validate_source_on_cols(names, source_on_cols)
+    _validate_source_has_target_cols(names, matched_specs + not_matched_specs)
 
 
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
