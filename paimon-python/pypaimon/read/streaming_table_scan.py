@@ -25,7 +25,56 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 
 
-class _StreamingScan:
+class _StreamPolling:
+    """Acknowledge a yielded frame only when its iterator resumes."""
+
+    def _flush_pending_consumer(self):
+        if self._pending_consumer_snapshot is not None:
+            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
+            self._pending_consumer_snapshot = None
+            self._pending_consumer_owner = None
+
+    async def stream(self) -> AsyncGenerator[Plan, None]:
+        """Poll public controls and acknowledge a yielded frame on resume."""
+        owner = object()
+        try:
+            while True:
+                self._flush_pending_consumer()
+                checkpoint = self.checkpoint()
+                plan = self.plan()
+                if plan is None:
+                    next_snapshot = self.checkpoint()
+                    if next_snapshot is not None and next_snapshot != checkpoint:
+                        self._pending_consumer_snapshot = next_snapshot
+                        self._pending_consumer_owner = owner
+                        self._flush_pending_consumer()
+                    await asyncio.sleep(self.poll_interval)
+                    continue
+                self._pending_consumer_snapshot = self.checkpoint()
+                self._pending_consumer_owner = owner
+                yield plan
+        except (GeneratorExit, asyncio.CancelledError):
+            if self._pending_consumer_owner is owner:
+                self._pending_consumer_snapshot = None
+                self._pending_consumer_owner = None
+                self.cancel_prefetch()
+            raise
+
+    def stream_sync(self) -> Iterator[Plan]:
+        """Synchronously poll this scan and close its asynchronous iterator."""
+        loop = asyncio.new_event_loop()
+        iterator = self.stream()
+        try:
+            while True:
+                yield loop.run_until_complete(iterator.__anext__())
+        finally:
+            try:
+                loop.run_until_complete(iterator.aclose())
+            finally:
+                loop.close()
+
+
+class _StreamingScan(_StreamPolling):
     """Public lifecycle and polling over one prepared streaming executor."""
 
     def _initialize(self, table, predicate, read_type, poll_interval_ms,
@@ -88,50 +137,8 @@ class _StreamingScan:
             raise RuntimeError("stream scan was restored during planning")
         return plan
 
-    def _flush_pending_consumer(self):
-        if self._pending_consumer_snapshot is not None:
-            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._pending_consumer_snapshot = None
-            self._pending_consumer_owner = None
-
-    async def stream(self) -> AsyncGenerator[Plan, None]:
-        """Poll public controls and acknowledge a yielded frame on resume."""
-        owner = object()
-        try:
-            while True:
-                self._flush_pending_consumer()
-                checkpoint = self.checkpoint()
-                plan = self.plan()
-                if plan is None:
-                    next_snapshot = self.checkpoint()
-                    if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._pending_consumer_snapshot = next_snapshot
-                        self._pending_consumer_owner = owner
-                        self._flush_pending_consumer()
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                self._pending_consumer_snapshot = self.checkpoint()
-                self._pending_consumer_owner = owner
-                yield plan
-        except (GeneratorExit, asyncio.CancelledError):
-            if self._pending_consumer_owner is owner:
-                self._pending_consumer_snapshot = None
-                self._pending_consumer_owner = None
-                self._execution.cancel_prefetch()
-            raise
-
-    def stream_sync(self) -> Iterator[Plan]:
-        """Synchronously poll this scan and close its asynchronous iterator."""
-        loop = asyncio.new_event_loop()
-        iterator = self.stream()
-        try:
-            while True:
-                yield loop.run_until_complete(iterator.__anext__())
-        finally:
-            try:
-                loop.run_until_complete(iterator.aclose())
-            finally:
-                loop.close()
+    def cancel_prefetch(self):
+        self._execution.cancel_prefetch()
 
     def _require_open(self):
         if self._closed:
