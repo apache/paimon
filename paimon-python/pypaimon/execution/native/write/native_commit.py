@@ -47,10 +47,7 @@ def _validate_file_paths(message, bucket_path):
 
 
 def validate_file_store_messages(table, messages):
-    from pypaimon_rust import CommitMessage as NativeCommitMessage
     for message in messages:
-        if isinstance(message, NativeCommitMessage):
-            continue
         _check_compaction(message)
         _validate_file_paths(message, lambda: table.path_factory().bucket_path(
             message.partition, message.bucket, canonical_partition=True))

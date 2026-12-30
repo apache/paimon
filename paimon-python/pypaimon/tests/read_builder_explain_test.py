@@ -134,7 +134,8 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertIsNone(result.predicate)
 
         read = rb.with_projection(['val', 'id']).new_read()
-        self.assertIsNone(read.output_projection)
+        self.assertIsNone(read._execution.output_projection)
+        self.assertEqual(['val', 'id'], read._output_arrow_schema().names)
         self.assertEqual(['val', 'id'], rb.explain().projection)
 
     # ---- 2. PK + partition + bucket pruning ----------------------------

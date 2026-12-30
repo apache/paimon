@@ -253,8 +253,8 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
     assert underlying.write_arrow.call_args[0][0].schema.names == SCHEMA.names
-    underlying.with_write_type.assert_not_called()
-    assert writer._native_writer is not None
+    underlying.with_write_type.assert_called_once_with(list(names))
+    assert writer._native_writer is underlying
 
 
 @pytest.mark.parametrize('full_input', [False, True])
