@@ -311,7 +311,7 @@ def cmd_table_full_text_search(args):
     limit = args.limit
 
     try:
-        table = table.copy_with_snapshot(table.resolve_snapshot())
+        table = table.pin_read_view()
         builder = table.new_full_text_search_builder()
         builder.with_query(args.column, args.query)
         builder.with_limit(limit)

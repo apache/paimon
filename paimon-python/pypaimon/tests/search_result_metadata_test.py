@@ -329,6 +329,17 @@ def test_inspecting_and_combining_hits_keeps_original_snapshot(docs):
     assert row_id not in to_native_scored_result(merged).row_ids()
 
 
+def test_search_keeps_snapshot_in_native_plan_until_inspected(docs):
+    if not is_rust_table(docs.raw_table):
+        return
+    with patch("pypaimon.execution.native.rust_table._snapshot",
+               side_effect=AssertionError("Converted the captured snapshot to Python")):
+        execution = query(docs).select(["id"])._for_execution()
+        assert execution._table.pin_read_view() is execution._table
+        assert execution.to_list()
+    assert execution._table.resolve_snapshot().id == docs.raw_table.latest_snapshot().id
+
+
 def test_batch_scan_does_not_capture_queries(docs):
     if not is_rust_table(docs.raw_table):
         return

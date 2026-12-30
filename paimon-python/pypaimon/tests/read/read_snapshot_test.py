@@ -151,7 +151,7 @@ def test_search_and_lookup_use_one_view_across_commit(rest_catalog, family, chan
             assert query.to_list() == expected
     finally:
         commit.close()
-    assert all(view._read_snapshot.id == views[0]._read_snapshot.id for view in views)
+    assert all(view.resolve_snapshot().id == views[0].resolve_snapshot().id for view in views)
     with _native_only(), hybrid._core_only():
         latest = query.to_list()
     assert latest != expected

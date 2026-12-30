@@ -158,7 +158,7 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
     def update_before_lookup(execution, result):
         table.update("id = 1", {"category": "blocked"})
         if selector in ("tag", "version"):
-            assert execution._table._read_snapshot.id == source.id
+            assert execution._table.resolve_snapshot().id == source.id
         # Read-option copies must retain the captured snapshot too.
         execution._table = execution._table.copy({"read.batch-size": "2"})
         return lookup(execution, result)
@@ -214,6 +214,7 @@ def test_read_view_copy_retains_snapshot_unless_selector_changes(table):
 
 def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
     pytest.importorskip("paimon_vindex")
+    from pypaimon.read.plan import plan_snapshot_id
     from pypaimon.read.table_scan import TableScan
 
     table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
@@ -231,7 +232,7 @@ def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
 
     def record_plan(scan):
         result = plan(scan)
-        lookup_snapshots.append(result.snapshot_id)
+        lookup_snapshots.append(plan_snapshot_id(result))
         return result
 
     def append_before_lookup(execution, result):

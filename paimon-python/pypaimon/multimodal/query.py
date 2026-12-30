@@ -450,7 +450,7 @@ class _PreFilterQuery(ScanQuery):
 
     def _for_execution(self):
         query = copy(self)
-        query._table = self._table.copy_with_snapshot(self._table.resolve_snapshot())
+        query._table = self._table.pin_read_view()
         return query
 
     def to_arrow(self):
