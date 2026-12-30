@@ -91,6 +91,9 @@ class IndexedSplit(Split):
         return sum(r.count() for r in self._row_ranges)
 
     def merged_row_count(self):
+        # The selected ranges can overlap deletions. Their intersection is unknown.
+        if any(file is not None for file in self.data_deletion_files or ()):
+            return None
         return self.row_count
 
     # Delegate other properties to data_split

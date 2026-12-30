@@ -20,7 +20,7 @@ import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import IllegalStateError, TableNotExistException
 from pypaimon.common.identifier import Identifier
-from pypaimon.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -119,7 +119,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.rest_catalog.create_partitions(table_name, [old])
 
         # Only the REST wire API returns the created and existing specs.
-        from pypaimon.api.rest_api import RESTApi
+        from pypaimon.execution.python.rest.rest_api import RESTApi
         api = RESTApi(self.rest_catalog.context.options, config_required=False)
         response = api.create_partitions(
             Identifier.from_string(table_name), [old, new], True)

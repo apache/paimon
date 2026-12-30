@@ -105,7 +105,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
             "db.t_native", {"data-file.path-directory": "data"})
         scan = table.new_read_builder().new_scan()
         with mock.patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=True):
-            self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
+            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
 
     @pytest.mark.execution_defaults
     def test_write_dispatches_with_configured_directory(self):

@@ -33,7 +33,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import require_columns
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.execution.python.read.auth_support import _authorize_update
 from pypaimon.execution.python.write.builder import new_writer
 
 # Composite key is represented as a tuple of values
@@ -361,7 +361,7 @@ class PythonTableUpsert:
                 for k, v in partition_spec.items()
             ])
         if scan_table.options.global_index_enabled():
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+            from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
             snapshot = TimeTravelUtil.resolve_snapshot(scan_table)
             scan_table = scan_table._copy_with_snapshot(snapshot)

@@ -19,10 +19,10 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
-from functools import cached_property
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
+from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -36,6 +36,25 @@ class NativeReadBuilder(ReadBuilder):
     def row_id_index(splits):
         from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
         return NativeRowIdReadIndex(splits)
+
+    @staticmethod
+    def prepare_blob_read(query, names, parallelism):
+        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=False)
+
+        videos = builder.table.options.video_frame_fields().intersection(blobs)
+
+        def materialize(batch):
+            # Video columns retain frame descriptors even on a payload scan.
+            bodies = {name: batch.column(index).to_pylist()
+                      for name, index in blobs.items() if name not in videos}
+            if videos:
+                from pypaimon.multimodal.blob_read import read_payloads
+                from pypaimon.utils.arrow_utils import as_array
+                frames = {name: as_array(batch.column(blobs[name])) for name in videos}
+                bodies.update(read_payloads(builder.table.file_io, frames, parallelism))
+            return batch.select(scalar), bodies
+
+        return builder, materialize, parallelism
 
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
@@ -52,6 +71,11 @@ class NativeReadBuilder(ReadBuilder):
         return indexed_lookup
 
     @staticmethod
+    def system_table_type(table):
+        from pypaimon.execution.native.read.system_table import system_table_type
+        return system_table_type(table)
+
+    @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
         return read_system_table(read, splits[0]) if splits else read._empty_table()
@@ -62,9 +86,9 @@ class NativeReadBuilder(ReadBuilder):
         return None
 
     @staticmethod
-    def video_indexes(table, split, names):
-        # Core reads video descriptors with the projected control columns.
-        return None
+    def episode_reader():
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     @staticmethod
     def reader_type(read):
@@ -78,7 +102,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def configure_scan(scan):
         from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan.prepare
+        return NativeTableScan
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
@@ -97,18 +121,19 @@ class NativeReadBuilder(ReadBuilder):
 class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *,
-                 table_type=None, native=None):
+    def __init__(self, file_io, identifier, table_path, table_schema, *,
+                 catalog_loader=None, table_type=None, native=None):
         from pypaimon_rust import TableType
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
 
+        self.catalog_loader = catalog_loader
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
-        self._native_handle = _ProcessLocalHandles()
+        if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
+            # Keep the original Python spelling while enforcing the same policy in Rust.
+            native = native._with_catalog(None)
         self._native = native
         self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
-        self._file_io_identifier = identifier
         self._applied_dynamic_options = {}
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
+        self._init_from_schema(file_io, identifier, table_path, table_schema)
         if self.table_type is TableType.OBJECT_TABLE and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(TableSchema.from_json(self._native_table().schema_json()))
@@ -139,7 +164,7 @@ class RustTable(Table):
             raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
 
     def format(self):
-        from pypaimon.table.format.format_table import Format
+        from pypaimon.table.format.format import Format
         return Format.parse(self.options.file_format())
 
     def copy(self, options=None, *, dynamic_options=None):
@@ -152,7 +177,7 @@ class RustTable(Table):
 
     def _copy(self, options, *, resolve_time_travel):
         from pypaimon_rust import TableType
-        from pypaimon.execution.native.table import copy_native_table
+        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
         from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
@@ -163,28 +188,38 @@ class RustTable(Table):
         applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
+        resolve = resolve_time_travel and not pinned
+        # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
+        schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
+        if schema_only and resolve:
+            selectors = self.table_schema.options.keys() | options.keys()
+            schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
+
         native = None
         if not options or self.table_type is TableType.ICEBERG_TABLE:
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
+        elif schema_only:
+            from pypaimon_rust import TableSchema as NativeSchema
+            changes = _options_to_native(options, overrides=True)
+            updated = NativeSchema.copy_with_options(schema_json(self.table_schema), changes)
+            schema = TableSchema.from_json(updated.to_json())
         else:
-            schema, native = copy_native_table(self, options, applied, resolve=resolve_time_travel and not pinned)
-        identifier, env = self.identifier, self.catalog_environment
+            changes = _options_to_native(applied if self._native is None else options, overrides=True)
+            base = self._native_table()
+            native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
+            schema = TableSchema.from_json(native.schema_json())
+        identifier = self.identifier
         if 'branch' in options:
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
                                            branch=options['branch'] or DEFAULT_MAIN_BRANCH)
-            if env.identifier is not None:
-                env = env.copy(identifier)
-        view = RustTable(self.file_io, identifier, self.table_path, schema, env,
-                         table_type=self.table_type, native=native)
+        view = RustTable(self.file_io, identifier, self.table_path, schema,
+                         catalog_loader=self.catalog_loader, table_type=self.table_type, native=native)
         if native is None:
             view._native = self._native
             view._native_schema = self._native_schema
-        view._file_io_identifier = self._file_io_identifier
         view._applied_dynamic_options = applied
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
-        if not options:
-            view._native_handle = self._native_handle
         if pinned:
             self._copy_read_state(view)
         return view
@@ -225,57 +260,37 @@ class RustTable(Table):
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
-        import os
         from pypaimon_rust.datafusion import Table
-        from pypaimon.execution.native.catalog.rust_catalog import (
-            _options_to_native, native_filesystem_path, relative_local_path)
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
-        path = native_filesystem_path(str(table_path).rstrip('/'))
-        if relative_local_path(path):
-            path = os.path.abspath(path)
-        file_io = FileIO.get(path, Options(file_io_options or {}))
-        options = _options_to_native(file_io.properties.to_map())
-        native = Table.from_path(path, options=options)
+        properties = Options(file_io_options or {})
+        native = Table.from_path(str(table_path).rstrip('/'), options=_options_to_native(properties.to_map()))
+        file_io = RustFileIO(native, properties)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
-        return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
+        return cls(file_io, identifier, native.location(), TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
 
-    @cached_property
+    @property
     def schema_manager(self):
-        from pypaimon.schema.schema_manager import SchemaManager
-        return SchemaManager(self.file_io, self.table_path, branch=self.current_branch())
+        from pypaimon.execution.native.metadata import RustSchemaManager
+        return RustSchemaManager(self)
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
 
-    def _open_blob(self, descriptor):
-        return self._native_table().open_blob(descriptor.serialize())
+    def _blob_ref(self, descriptor, ref=None):
+        from pypaimon.execution.native.read.row_iterator import native_blob_ref
+        return native_blob_ref(self, descriptor, ref)
 
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        from contextlib import closing
-        result = [None] * len(descriptors)
-        with closing(self._native_table().stream_blobs(descriptors, parallelism=parallelism)) as batches:
-            for indices, values in batches:
-                for index, value in zip(indices, values):
-                    result[index] = value
-        return result
-
-    def _read_blob_ranges(self, ranges, parallelism):
-        from pypaimon.table.row.blob import BlobDescriptor
-        positions = [i for i, r in enumerate(ranges) if r is not None and None not in r]
-        result = [None] * len(ranges)
-        if positions:
-            descriptors = [BlobDescriptor(*ranges[i]).serialize() for i in positions]
-            for i, value in zip(positions, self._read_blob_descriptors(descriptors, parallelism)):
-                result[i] = value
-        return result
+    def catalog_context(self):
+        return self.catalog_loader.context() if self.catalog_loader else None
 
     def uuid(self):
-        return self.catalog_environment.uuid or self._native_table().uuid()
+        return self._native_table().uuid()
 
     def manifest_list_reader(self):
         from pypaimon.execution.native.manifest import ManifestLists
@@ -312,7 +327,6 @@ class RustTable(Table):
         return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
 
     def copy_with_latest_schema(self):
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
         self._require_file_store("schema refresh")
         native = self._native_table().copy_with_latest_schema()
         schema = TableSchema.from_json(native.schema_json())
@@ -321,7 +335,6 @@ class RustTable(Table):
             return self
         view = copy(self)
         view._native = native
-        view._native_handle = _ProcessLocalHandles()
         view._set_schema(schema)
         # A refresh can supply a new default for a previously removed option.
         view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
@@ -380,9 +393,10 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        if self.catalog_environment.supports_version_management and self.catalog_environment.catalog_loader:
-            from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-            return CatalogBranchManager(self.catalog_environment.catalog_loader, self.identifier)
+        loader = self.catalog_loader
+        if (loader is not None and loader.native_catalog().supports_version_management()
+                and not self._native_table().is_external()):
+            return CatalogBranchManager(loader, self.identifier)
         return _RustFileSystemBranchManager(self)
 
     def rollback_to(self, target):

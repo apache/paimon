@@ -15,165 +15,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared Arrow output adaptation, stream ownership and offset accounting."""
+"""Shared reader ownership, row selection and read options."""
 
 import os
-import struct
-import threading
 from typing import List, Optional
 
 import pyarrow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN
-from pypaimon.read.split import Split
-from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
-
-_RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
-
-
-class _ParquetRowGroupCacheRequest:
-    """Share cache configuration until a Python reader needs decoded rows."""
-
-    def __init__(self, max_size):
-        self.max_size = max_size
-        self._cache = None
-        self._lock = threading.Lock()
-
-    def __getstate__(self):
-        # Decoded batches and locks belong to the process that reads them.
-        return {'max_size': self.max_size}
-
-    def __setstate__(self, state):
-        self.__init__(state['max_size'])
-
-
-class _ClosableArrowBatchReader:
-
-    def __init__(self, reader, batch_iterator):
-        self._reader = reader
-        self._batch_iterator = batch_iterator
-
-    def __getattr__(self, name):
-        return getattr(self._reader, name)
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        return self._reader.read_next_batch()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-
-    def close(self):
-        try:
-            close = getattr(self._batch_iterator, "close", None)
-            if close is not None:
-                close()
-        finally:
-            close = getattr(self._reader, "close", None)
-            if close is not None:
-                close()
-
-
-def to_arrow_batch_reader(
-        self,
-        splits: List[Split],
-        blob_parallelism: Optional[int] = None,
-        parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
-    """Lazily read batches using bounded native split concurrency.
-
-    ``parallelism`` follows :meth:`to_arrow`: an explicit value overrides
-    ``read.parallelism``. When neither is set, the CPU count is the native
-    budget; Core bounds actual workers by independent file groups, which
-    can include multiple groups within one split. Native workers buffer
-    at most one batch each; batches from different split groups are emitted
-    as they become ready because
-    table reads do not guarantee row order. Python fallback reads remain
-    serial.
-    """
-    # PyArrow does not close a suspended Python batch iterator. Keep its
-    # cleanup even when LIMIT or BLOB pruning serializes native reads.
-    effective = self._resolve_parallelism(parallelism, len(splits))
-    reader, batch_iterator = self._new_arrow_batch_reader(
-        splits, blob_parallelism, parallelism)
-    if self._reader_type.requires_batch_iterator_cleanup(self, splits, effective):
-        return _ClosableArrowBatchReader(reader, batch_iterator)
-    return reader
-
-
-def _to_managed_arrow_batch_reader(
-        self,
-        splits: List[Split],
-        blob_parallelism: Optional[int] = None,
-        parallelism: Optional[int] = None):
-    """Return a closeable batch reader supporting context management.
-
-    PyArrow readers do not close the Python iterator passed to
-    ``from_batches``. Retain it explicitly so native reads release their
-    resources when a caller ends the read early, including serial reads.
-    """
-    # Keep the explicit iterator cleanup chain even when LIMIT caps the
-    # native worker count inside _new_arrow_batch_reader to one.
-    effective = self._resolve_parallelism(parallelism, len(splits))
-    reader, batch_iterator = self._new_arrow_batch_reader(
-        splits, blob_parallelism, parallelism)
-    if self._reader_type.requires_batch_iterator_cleanup(self, splits, effective):
-        return _ClosableArrowBatchReader(reader, batch_iterator)
-    if (_RECORD_BATCH_READER_FROM_STREAM is not None
-            and hasattr(reader, "close")):
-        return _RECORD_BATCH_READER_FROM_STREAM(reader)
-    return _ClosableArrowBatchReader(reader, batch_iterator)
 
 
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
     """Prepend the row-kind transport column, normally named _row_kind."""
     row_kind_field = pyarrow.field(column_name, pyarrow.string())
     return pyarrow.schema([row_kind_field] + list(schema))
-
-
-def _try_to_pad_batch_by_schema(
-        batch: pyarrow.RecordBatch,
-        target_schema,
-        allow_type_cast: bool = False):
-    """Align a batch with the requested schema.
-
-    Native batches stay strict so an outdated Rust BLOB representation
-    cannot be silently converted. Python query-auth masking is allowed
-    to cast internal dependency columns because masking intentionally may
-    change their logical type.
-    """
-    if batch.schema.equals(target_schema, check_metadata=True):
-        return batch
-    if not target_schema and batch.num_rows:
-        return pyarrow.Table.from_batches(
-            [zero_column_batch(batch.num_rows)], schema=target_schema).to_batches()[0]
-
-    columns = []
-    num_rows = batch.num_rows
-    names = batch.schema.names
-    same_order = names == target_schema.names
-    available_names = set(names)
-
-    for index, field in enumerate(target_schema):
-        if field.name in available_names:
-            # Result projections may repeat a column. A name lookup is
-            # ambiguous even when the batch already has the correct order.
-            col = batch.column(index if same_order else field.name)
-            if col.type != field.type:
-                if not allow_type_cast:
-                    raise TypeError(
-                        "Batch field '%s' has type %s, expected %s" % (
-                            field.name, col.type, field.type))
-                col = cast_arrow(col, field.type)
-        else:
-            col = pyarrow.nulls(num_rows, type=field.type)
-        columns.append(col)
-
-    return pyarrow.RecordBatch.from_arrays(columns, schema=target_schema)
 
 
 def close_read_source(source, primary_error=None):
@@ -189,24 +44,12 @@ def close_read_source(source, primary_error=None):
             raise
 
 
-def _batches_to_arrow(batches, schema):
-    """Both readers yield aligned batches. Retain the schema for empty streams."""
-    failure = None
-    try:
-        return pyarrow.Table.from_batches(batches, schema=schema)
-    except BaseException as error:
-        failure = error
-        raise
-    finally:
-        close_read_source(batches, failure)
-
-
-def _resolve_parallelism(self, runtime: Optional[int], num_splits: int) -> int:
+def _resolve_parallelism(self, runtime: Optional[int], num_splits: Optional[int] = None) -> int:
     """Pick the effective parallelism and reject illegal values.
 
     Priority: explicit ``parallelism`` argument > ``read.parallelism``
     table option > auto. When neither the argument nor the option is set
-    the read auto-scales to ``min(num_splits, CPU count)``. A value >= 1
+    Native sizes the worker pool by file groups. Python caps it by split count. A value >= 1
     caps the thread pool; ``1`` forces serial reads. The validation
     message names whichever source produced the offending value.
     """
@@ -215,21 +58,11 @@ def _resolve_parallelism(self, runtime: Optional[int], num_splits: int) -> int:
     elif self._read_parallelism is not None:
         value, source = self._read_parallelism, "read.parallelism"
     else:
-        # os.cpu_count() may return None on exotic platforms; fall back
-        # to 1. min() with num_splits avoids more workers than work.
-        return max(1, min(num_splits, os.cpu_count() or 1))
+        cpus = os.cpu_count() or 1
+        return cpus if num_splits is None else max(1, min(num_splits, cpus))
     if value < 1:
         raise ValueError(f"{source} must be >= 1, got {value}")
     return value
-
-
-def _effective_parallelism(
-        self, runtime: Optional[int], num_splits: int) -> int:
-    """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
-    effective = self._resolve_parallelism(runtime, num_splits)
-    if self.limit is None or (self.limit > 0 and self.predicate is not None):
-        return effective
-    return min(effective, max(1, self.limit))
 
 
 def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
@@ -247,80 +80,7 @@ def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
     return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)
 
 
-def _add_row_kind_column_to_batch(
-    self,
-    batch: pyarrow.RecordBatch,
-    default_row_kind: str = "+I"
-) -> pyarrow.RecordBatch:
-    """Add a _row_kind column to an existing batch."""
-    row_kind_array = pyarrow.array([default_row_kind] * batch.num_rows, type=pyarrow.string())
-    new_schema = self._add_row_kind_to_schema(batch.schema)
-    columns = [row_kind_array] + [batch.column(i) for i in range(batch.num_columns)]
-    return pyarrow.RecordBatch.from_arrays(columns, schema=new_schema)
-
-
 def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
     columns_data = zip(*row_tuples)
     pydict = {name: list(column) for name, column in zip(schema.names, columns_data)}
     return pyarrow.RecordBatch.from_pydict(pydict, schema=schema)
-
-
-_MAX_ARROW_OFFSET = (1 << 31) - 1
-
-
-def _offset_bounds(array, width=4):
-    offsets = array.buffers()[1]
-    if offsets is None:
-        return 0, 0
-    value_format = "=i" if width == 4 else "=q"
-    start = struct.unpack_from(
-        value_format, offsets, array.offset * width)[0]
-    end = struct.unpack_from(
-        value_format, offsets, (array.offset + len(array)) * width)[0]
-    return start, end
-
-
-def _collect_offset_usage(array, path, usage):
-    data_type = array.type
-    if pyarrow.types.is_string(data_type) or pyarrow.types.is_binary(data_type):
-        start, end = _offset_bounds(array)
-        usage[path] = end - start
-        return
-
-    if pyarrow.types.is_list(data_type) or pyarrow.types.is_map(data_type):
-        start, end = _offset_bounds(array)
-        usage[path] = end - start
-        if pyarrow.types.is_map(data_type):
-            _collect_offset_usage(
-                array.keys.slice(start, end - start), path + ("key",), usage)
-            _collect_offset_usage(
-                array.items.slice(start, end - start), path + ("item",), usage)
-        else:
-            _collect_offset_usage(
-                array.values.slice(start, end - start), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_large_list(data_type):
-        start, end = _offset_bounds(array, 8)
-        _collect_offset_usage(
-            array.values.slice(start, end - start), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_fixed_size_list(data_type):
-        size = data_type.list_size
-        start = array.offset * size
-        _collect_offset_usage(
-            array.values.slice(start, len(array) * size), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_struct(data_type):
-        for index in range(data_type.num_fields):
-            _collect_offset_usage(
-                array.field(index), path + ("field", index), usage)
-
-
-def _batch_offset_usage(batch):
-    usage = {}
-    for index in range(batch.num_columns):
-        _collect_offset_usage(batch.column(index), (index,), usage)
-    return usage

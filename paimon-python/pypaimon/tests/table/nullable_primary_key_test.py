@@ -28,8 +28,8 @@ import pytest
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativeTableWrite

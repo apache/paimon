@@ -96,7 +96,8 @@ def _read(catalog, options):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        assert scan._execution._is_native
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
         files = scan._execution.plan_files(False, False)
         assert files is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
@@ -176,7 +177,7 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
 
 @pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
 def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_plan, key, monkeypatch):
-    from pypaimon.utils.data_evolution_utils import is_dedicated
+    from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)
@@ -215,7 +216,8 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
     assert all(is_dedicated(f) for split in splits for f in split.files)
     if native_plan:
         from pypaimon.execution.python.read import table_read
-        assert scan._execution._is_native
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
         monkeypatch.setattr(table_read, 'PythonTableRead', lambda *_: pytest.fail('Python reader ran'))
     assert reader.new_read().to_arrow(splits).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
@@ -265,7 +267,8 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
         reader.with_filter(reader.new_predicate_builder().is_null('id'))
         scan = reader.new_scan()
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == rows
-        assert scan._execution._is_native
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

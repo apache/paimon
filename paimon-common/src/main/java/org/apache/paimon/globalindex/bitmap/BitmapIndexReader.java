@@ -152,21 +152,21 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     RoaringNavigableMap64 like(Predicate<Object> keyPredicate) {
-        return scanDictionary(keyPredicate);
+        return scanDictionary(keyPredicate, null, null, false);
     }
 
     RoaringNavigableMap64 lessThan(Object literal) {
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-        return scanDictionary(key -> comparator.compare(key, literal) < 0, null, literal);
+        return scanDictionary(key -> comparator.compare(key, literal) < 0, null, literal, true);
     }
 
     RoaringNavigableMap64 greaterThan(Object literal) {
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-        return scanDictionary(key -> comparator.compare(key, literal) > 0, literal, null);
+        return scanDictionary(key -> comparator.compare(key, literal) > 0, literal, null, true);
     }
 
     @Override
@@ -268,6 +268,9 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     private RoaringNavigableMap64 startsWith(Object literal) {
+        if (literal == null) {
+            return new RoaringNavigableMap64();
+        }
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         BitmapGlobalIndexFormat.SerializedKey prefix =
                 BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal);
@@ -319,6 +322,9 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     private RoaringNavigableMap64 endsWith(Object literal) {
+        if (literal == null) {
+            return new RoaringNavigableMap64();
+        }
         BitmapGlobalIndexFormat.SerializedKey suffix =
                 BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal);
         if (suffix.bytes().length == 0) {
@@ -328,6 +334,9 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
     }
 
     private RoaringNavigableMap64 contains(Object literal) {
+        if (literal == null) {
+            return new RoaringNavigableMap64();
+        }
         BitmapGlobalIndexFormat.SerializedKey infix =
                 BitmapGlobalIndexFormat.SerializedKey.fromObject(keySerializer, literal);
         if (infix.bytes().length == 0) {
@@ -340,14 +349,14 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-        return scanDictionary(key -> comparator.compare(key, literal) >= 0, literal, null);
+        return scanDictionary(key -> comparator.compare(key, literal) >= 0, literal, null, true);
     }
 
     private RoaringNavigableMap64 lessOrEqual(Object literal) {
         if (literal == null) {
             return new RoaringNavigableMap64();
         }
-        return scanDictionary(key -> comparator.compare(key, literal) <= 0, null, literal);
+        return scanDictionary(key -> comparator.compare(key, literal) <= 0, null, literal, true);
     }
 
     private RoaringNavigableMap64 rangeQuery(
@@ -369,7 +378,8 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
                     return upper < 0 || (toInclusive && upper == 0);
                 },
                 from,
-                to);
+                to,
+                true);
     }
 
     private RoaringNavigableMap64 notEqual(Object literal) {
@@ -394,25 +404,33 @@ class BitmapIndexReader implements BitmapGlobalIndexFormat.SeekableReader, Close
         return result;
     }
 
-    private RoaringNavigableMap64 scanDictionary(Predicate<Object> keyPredicate) {
-        return scanDictionary(keyPredicate, null, null);
-    }
-
     private RoaringNavigableMap64 scanDictionary(
-            Predicate<Object> keyPredicate, @Nullable Object lower, @Nullable Object upper) {
+            Predicate<Object> keyPredicate,
+            @Nullable Object lower,
+            @Nullable Object upper,
+            boolean rangeBounds) {
         RoaringNavigableMap64 result = new RoaringNavigableMap64();
         List<BitmapGlobalIndexFormat.DictionaryBlockMeta> blocks = dictionaryBlocks.get();
-        int firstBlock =
-                lower == null ? 0 : Math.max(0, findLogicalDictionaryBlockIndex(blocks, lower));
-        int endBlock =
-                upper == null ? blocks.size() : findLogicalDictionaryBlockIndex(blocks, upper) + 1;
+        int rawLowerBlock = lower == null ? -1 : findLogicalDictionaryBlockIndex(blocks, lower);
+        int firstBlock = Math.max(0, rawLowerBlock);
+        int upperBlock =
+                upper == null ? blocks.size() : findLogicalDictionaryBlockIndex(blocks, upper);
+        int endBlock = upper == null ? blocks.size() : upperBlock + 1;
         for (int i = firstBlock; i < endBlock; i++) {
             BitmapGlobalIndexFormat.DictionaryBlock dictionaryBlock =
                     dictionaryBlock(blocks.get(i));
+            boolean interior =
+                    rangeBounds
+                            && (lower == null || i > rawLowerBlock)
+                            && (upper == null || i < upperBlock);
             for (BitmapGlobalIndexFormat.DictionaryEntry entry : dictionaryBlock.entries) {
-                Object key = keySerializer.deserialize(MemorySlice.wrap(entry.key.bytes()));
-                if (keyPredicate.test(key)) {
+                if (interior) {
                     result.or(readBitmap(entry.bitmapBlock));
+                } else {
+                    Object key = keySerializer.deserialize(MemorySlice.wrap(entry.key.bytes()));
+                    if (keyPredicate.test(key)) {
+                        result.or(readBitmap(entry.bitmapBlock));
+                    }
                 }
             }
         }

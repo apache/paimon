@@ -155,7 +155,7 @@ class MultimodalTable:
             from pypaimon.multimodal.blob_read import open_blob
             from pypaimon.table.row.blob import BlobDescriptor
             from pypaimon.common.file_io import _is_local_path
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.common.uri_utils import local_path
             from pypaimon.multimodal.video import (
                 _inspect_video_frames, _require_video_av, _raw_video_time_base, _remux_raw_hevc,
             )
@@ -192,12 +192,12 @@ class MultimodalTable:
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
             _require_video_av()
-            local_path = LocalFileIO._to_file(video.uri) if _is_local_path(video.uri) else None
+            source_path = local_path(video.uri) if _is_local_path(video.uri) else None
 
             def source_state():
-                if local_path is None:
+                if source_path is None:
                     return None
-                info = os.stat(local_path)
+                info = os.stat(source_path)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Automatic video import requires a regular local file.")
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -646,8 +646,9 @@ class MultimodalTable:
             dataset,
             columns,
             fn,
-            file_io=self.raw_table,
+            file_io=self.raw_table.file_io,
             all_blob_columns=_blob_columns(self.raw_table),
+            descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
             map_blob_columns=[field.name for field in self.raw_table.fields
                               if is_map_blob_type(field.type)],
             array_blob_columns=[field.name for field in self.raw_table.fields
@@ -663,6 +664,13 @@ class MultimodalTable:
         return ScanQuery(_time_travel_table(
             self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name))
 
+    def _row_id_table(self, snapshot_id, tag_name):
+        read_table = _time_travel_table(
+            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
+        if not read_table.options.row_tracking_enabled():
+            raise ValueError("Row ID reads require row-tracking.enabled=true.")
+        return read_table
+
     def take_row_ids(
             self,
             row_ids,
@@ -676,10 +684,7 @@ class MultimodalTable:
         sampling with replacement.
         """
         row_ids = _coerce_row_ids(row_ids)
-        read_table = _time_travel_table(
-            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
-        if not read_table.options.row_tracking_enabled():
-            raise ValueError("Row ID reads require row-tracking.enabled=true.")
+        read_table = self._row_id_table(snapshot_id, tag_name)
         read_builder = read_table.new_read_builder().with_projection(
             [field.name for field in read_table.fields]
             + [SpecialFields.ROW_ID.name]
@@ -710,19 +715,30 @@ class MultimodalTable:
         indices. Pass the source snapshot or tag when sampling a saved manifest.
         BLOB columns follow the table's read options, as in ``scan()``.
         """
-        row_ids = _coerce_row_ids(row_ids)
-        query = self.take_row_ids(
-            row_ids, snapshot_id=snapshot_id, tag_name=tag_name)
+        if (isinstance(row_ids, (pa.Array, pa.ChunkedArray))
+                and pa.types.is_integer(row_ids.type) and not row_ids.null_count):
+            requested = row_ids.cast(pa.int64())
+        else:
+            requested = pa.array(_coerce_row_ids(row_ids), type=pa.int64())
+        table = self._row_id_table(snapshot_id, tag_name)
         if columns is None:
-            columns = [field.name for field in query._table.fields]
+            columns = [field.name for field in table.fields]
         elif isinstance(columns, str):
             columns = [columns]
         else:
             columns = list(columns)
 
         row_id_name = SpecialFields.ROW_ID.name
-        read_columns = list(dict.fromkeys(columns + [row_id_name]))
-        batch = query.select(read_columns).to_arrow()
+        # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
+        read_columns = list(dict.fromkeys([row_id_name, *columns]))
+        builder = table.new_read_builder().with_projection(read_columns)
+        if table.options.data_evolution_enabled():
+            plan = builder.new_scan().with_row_ranges(requested).plan()
+        else:
+            # A row-tracked append table supports _ROW_ID predicates but not range scans.
+            predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
+            plan = builder.with_filter(predicate).new_scan().plan()
+        batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
         # names by position before looking up _ROW_ID or repeating columns.
@@ -731,7 +747,6 @@ class MultimodalTable:
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
 
-        requested = pa.array(row_ids, type=pa.int64())
         positions = pc.index_in(requested, value_set=batch.column(row_id_name))
         if positions.null_count:
             missing = requested.filter(pc.is_null(positions)).to_pylist()

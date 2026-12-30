@@ -28,8 +28,8 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
 TABLE_PATH = "oss://test-bucket/db-uuid.db/tbl-uuid"
 
@@ -55,7 +55,7 @@ class OssLegacyModeTest(unittest.TestCase):
                 if explicit is not None:
                     options.set(OssOptions.OSS_PYTHON_IMPL, explicit)
                 expected = 'legacy' if explicit == 'legacy' else backend
-                with mock.patch('pypaimon.filesystem.pyarrow_file_io.JINDO_AVAILABLE', available), \
+                with mock.patch('pypaimon.execution.python.filesystem.pyarrow_file_io.JINDO_AVAILABLE', available), \
                         mock.patch.object(OssFileIO, '_initialize_oss_fs') as legacy, \
                         mock.patch.object(OssFileIO, '_initialize_jindo_fs') as jindo:
                     file_io = OssFileIO(TABLE_PATH, options)

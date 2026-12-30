@@ -93,6 +93,20 @@ class NativeBlobRows:
     def column(self, table, name, value):
         return _BlobColumn(self, table, name, value)
 
+    def encode_rows(self, table, rows, fields):
+        """Register live streams without consuming them. Rust builds columns in batches."""
+        descriptors = table.options.blob_descriptor_fields()
+        views = table.options.blob_view_fields()
+        for field in fields:
+            name = field.name
+            for row in rows:
+                if name not in row or row[name] is None:
+                    continue
+                if name in descriptors or name in views:
+                    row[name] = inline_blob_value(row[name], name in descriptors, name in views)
+                elif not isinstance(row[name], bytes):
+                    row[name] = self.encode(row[name], field.type)
+
     def to_batch(self, table, rows, names):
         """Transport existing row values; core owns physical input validation."""
         descriptor_fields = table.options.blob_descriptor_fields()

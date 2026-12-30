@@ -18,7 +18,7 @@
 """Native updates share the Java Blob placeholder and row-id layout."""
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
@@ -156,8 +156,8 @@ def test_upsert_updates_normal_columns_and_appends_blob_rows(tmp_path, stream, r
             messages = (update.upsert_by_key(rows, ['id'], 7) if stream
                         else update.upsert_by_key(rows, ['id']))
         else:
-            messages = (update.upsert_by_arrow_with_key(source, ['id'], 7) if stream
-                        else update.upsert_by_arrow_with_key(source, ['id']))
+            messages = (update.upsert_by_key(source, ['id'], 7) if stream
+                        else update.upsert_by_key(source, ['id']))
     _commit(builder, messages, stream)
     rows = _read(table)
     assert [row['value'] for row in rows] == [100, 11, 12, 13, 400]
@@ -269,8 +269,8 @@ def test_inline_blob_updates_preserve_references(
         else:
             source = pa.table({'id': [1, 2], 'pt': ['a', 'b'], 'value': [999, 999],
                                'payload': [replacement, None]}, schema=schema)
-            messages = (update.upsert_by_arrow_with_key(source, ['id'], 7) if stream
-                        else update.upsert_by_arrow_with_key(source, ['id']))
+            messages = (update.upsert_by_key(source, ['id'], 7) if stream
+                        else update.upsert_by_key(source, ['id']))
     assert all(file.file_name.endswith('.parquet') and file.write_cols == ['payload']
                for message in messages for file in message.new_files)
     _commit(builder, messages, stream)
@@ -409,8 +409,8 @@ def test_raw_blob_matched_updates_and_unmatched_inserts(tmp_path, kind, stream, 
             messages = (update.upsert_by_key(source_rows, ['id'], 7) if stream
                         else update.upsert_by_key(source_rows, ['id']))
         else:
-            messages = (update.upsert_by_arrow_with_key(source, ['id'], 7) if stream
-                        else update.upsert_by_arrow_with_key(source, ['id']))
+            messages = (update.upsert_by_key(source, ['id'], 7) if stream
+                        else update.upsert_by_key(source, ['id']))
     _commit(builder, messages, stream)
     rows = _read(table)
     assert [row['payload'] for row in rows] == [replacement, None, original[2], original[3], None]
@@ -617,6 +617,17 @@ def test_row_blob_map_rejects_duplicate_null_keys_before_record_write(tmp_path):
             GenericRow([1, 'a', 11, [(None, b'first'), (None, b'second')]], table.fields),
             [row_id], ['payload'])
     assert set(tmp_path.rglob('*.blob')) == paths
+
+
+def test_blob_row_upsert_batches_raw_values(tmp_path):
+    table, _ = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    rows = [GenericRow([i, 'a', i, b'bytes'], table.fields) for i in range(50)]
+    with patch('pypaimon.execution.native.write.native_blob_rows.NativeBlobRows.to_batch',
+               side_effect=AssertionError('per-cell conversion')):
+        messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
+    _commit(builder, messages, False)
+    assert all(row['payload'] == b'bytes' for row in _read(table) if row['pt'] == 'a')
 
 
 def test_raw_blob_row_upsert_keeps_streams_lazy_in_core(tmp_path):

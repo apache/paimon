@@ -2200,7 +2200,8 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        table = self.catalog.get_table('default.test_rolling_recursion')
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100
         sample = pa.Table.from_batches([

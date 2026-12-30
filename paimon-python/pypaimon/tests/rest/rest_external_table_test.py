@@ -24,19 +24,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.execution.native.write.native_commit import create_native_write_table
-from pypaimon.schema.schema_manager import SchemaManager
-from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
-from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.python.schema_manager import SchemaManager
+from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -178,12 +178,12 @@ def test_external_writer_reuses_pickled_table(external_table):
     catalog, filesystem, server = external_table
     catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
     table = catalog.get_table('default.external')
-    handle = create_native_write_table(table)
-    assert handle.uuid() == table.catalog_environment.uuid
-    assert create_native_write_table(table) is handle
+    handle = _native_table(table)
+    assert handle.uuid() == table.uuid()
+    assert _native_table(table) is handle
     with patch.object(server, '_table_handle', wraps=server._table_handle) as lookup:
         worker = pickle.loads(pickle.dumps(table))
-        restored = create_native_write_table(worker)
+        restored = _native_table(worker)
         assert restored is worker._native
         assert restored.uuid() == handle.uuid()
         assert restored.identifier_parts() == ('default', 'external')

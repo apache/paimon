@@ -41,10 +41,10 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import DataField
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -208,7 +208,8 @@ class CliTableTest(unittest.TestCase):
                                         for meta in metas])
 
     def _use_python_metadata(self):
-        # Fault injection into Python storage managers needs a Python catalog.
+        # Use the same backend for fault injection and the CLI under test.
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
         with open(self.config_file, 'w') as f:
             f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")
@@ -1312,6 +1313,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_list_indexes(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+        from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -1328,7 +1330,8 @@ class CliTableTest(unittest.TestCase):
         global_index = IndexManifestEntry(0, GenericRow([], []), 0, IndexFileMeta(
             'btree', 'btree-1', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 0)))
         multi_field_index = replace(global_index, index_file=IndexFileMeta(
-            'btree', 'btree-2', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 1, extra_field_ids=[0])))
+            'btree', 'btree-2', 25, 2, global_index_meta=GlobalIndexMeta(
+                start, start + 1, 1, extra_field_ids=[0], source_meta=DataEvolutionIndexSourceMeta(1).serialize())))
         hash_index = replace(global_index, index_file=IndexFileMeta('HASH', 'hash-1', 12, 3))
         dv_index = replace(global_index, index_file=IndexFileMeta(
             'DELETION_VECTORS', 'dv-1', 28, 2,
@@ -1348,7 +1351,8 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual((1, 'region,id'), (global_row['index_field_id'], global_row['index_field_name']))
         self.assertEqual(dict(snapshot_id=2, partition='{}', bucket=0, index_type='HASH', file_name='hash-1',
                               file_size=12, row_count=3, dv_ranges=None, row_range_start=None, row_range_end=None,
-                              index_field_id=None, index_field_name=None), hash_row)
+                              index_field_id=None, index_field_name=None, scan_snapshot_id=None), hash_row)
+        self.assertEqual(1, global_row['scan_snapshot_id'])
         self.assertCountEqual([{'f0': 'data.parquet', 'f1': 4, 'f2': 12, '_CARDINALITY': None},
                                {'f0': 'other.parquet', 'f1': 16, 'f2': 12, '_CARDINALITY': 3}], dv_row['dv_ranges'])
         limited = json.loads(self._run_table_command_success('list-indexes', identifier, '-l', '1', '-f', 'json'))
@@ -1557,6 +1561,10 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_index_inspection_metadata_errors(self):
         snapshots = [self._snapshot(1), self._snapshot(2, index_manifest='missing-index-manifest')]
         identifier, table = self._create_snapshot_table(snapshots=snapshots)
+        # Base and delta can be read concurrently. Only the base should be missing.
+        manifests = ManifestListManager(table)
+        table.file_io.mkdirs(manifests.manifest_path)
+        manifests.write('delta-2', [])
         history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
                                                              '-f', 'json'))
         self.assertEqual(dict(table=identifier, snapshot_id=1, indexes=[]), history)
@@ -2964,7 +2972,8 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_format_json_values(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.table.format import Format, FormatTable
+        from pypaimon.table.format import Format
+        from pypaimon.execution.python.table.format.format_table import FormatTable
 
         schema = Schema.from_pyarrow_schema(pa.schema([
             ('id', pa.int64()), ('tags', pa.list_(pa.int32())), ('price', pa.decimal128(18, 2)),
@@ -2995,7 +3004,9 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_format_split_limit(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.table.format import Format, FormatTable, FormatTableScan
+        from pypaimon.table.format import Format
+        from pypaimon.execution.python.table.format.format_table import FormatTable
+        from pypaimon.execution.python.table.format.format_table_scan import FormatTableScan
 
         schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.float64())]))
         location = Path(self.tempdir) / 'format_csv'
@@ -3422,7 +3433,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_quoted_identifiers(self):
         """Quoted blank/empty names fail before catalog lookup, while valid quoted names work."""
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
         with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
             for command, ident in (('get', 'test_db.` `'), ('get', 'test_db.``'),

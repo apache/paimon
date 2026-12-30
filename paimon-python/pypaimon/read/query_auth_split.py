@@ -16,7 +16,16 @@
 # limitations under the License.
 ################################################################################
 
+from dataclasses import replace
+
 from pypaimon.read.split import Split
+
+
+def column_masking(split):
+    """Return the rules on a materialized split without expanding a native plan."""
+    if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
+        return split.auth_result.column_masking or {}
+    return {}
 
 
 class QueryAuthSplit(Split):
@@ -94,6 +103,7 @@ def resolve_auth_result(query_auth_fn, read_type, predicate=None, partition_pred
 
 
 def wrap_plan_with_auth(auth_result, plan):
-    if auth_result is not None:
-        return auth_result.convert_plan(plan)
-    return plan
+    if auth_result is None or not auth_result.has_restrictions:
+        return plan
+    splits = [QueryAuthSplit(split, auth_result) for split in plan.splits()]
+    return replace(plan, _splits=splits)

@@ -65,10 +65,9 @@ def _append(table, rows):
 
 def _system(table, name, native):
     if not native:
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.tests.table_utils import python_table
         original = table
-        table = FileStoreTable(original.file_io, original.identifier, original.table_path,
-                               original.table_schema, original.catalog_environment)
+        table = python_table(original)
         if '_read_snapshot' in vars(original):
             table = table._copy_with_snapshot(original._read_snapshot)
     return load(name, table)
@@ -224,16 +223,19 @@ def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
         native.new_system_read('unknown')
 
 
-def test_writer_version_is_loaded_from_snapshot_metadata(source):
+def test_operation_and_writer_version_are_loaded_from_snapshot_metadata(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     path = table.snapshot_manager().snapshot_dir + '/snapshot-1'
     with table.file_io.new_input_stream(path) as stream:
         snapshot = json.loads(stream.read())
+    snapshot['operation'] = 'WRITE'
     snapshot['writerVersion'] = 'Java test writer'
     table.file_io.overwrite_file_utf8(path, json.dumps(snapshot))
-    assert _read(_system(table, 'snapshots', True), ['writer_version']).to_pylist() == [
-        {'writer_version': 'Java test writer'}]
+    for native in (False, True):
+        system = _system(table, 'snapshots', native)
+        assert _read(system, ['writer_version', 'operation']).to_pylist() == [
+            {'writer_version': 'Java test writer', 'operation': 'WRITE'}]
 
 
 @pytest.mark.parametrize('name', ['files', 'file_key_ranges', 'buckets', 'snapshots', 'schemas', 'consumers'])
@@ -308,6 +310,7 @@ def test_nonempty_table_indexes(rest_catalog):
     assert _canonical(actual, 'table_indexes') == _canonical(expected, 'table_indexes')
     rows = actual.to_pylist()
     assert rows and rows[0]['index_field_name'] == 'name'
+    assert rows[0]['scan_snapshot_id'] == 1
     # Populate an index before fixing the view to empty: otherwise both paths
     # return no indexes even if the Python reader incorrectly reloads latest.
     empty = table._copy_with_snapshot(None)
@@ -429,3 +432,16 @@ def test_system_read_repeated_and_empty_projections(source):
     assert empty.num_columns == 0
     assert empty.num_rows == result.num_rows
     assert read.read_type() == []
+
+
+@pytest.mark.parametrize('name', ['audit_log', 'binlog', 'physical_files_size'])
+def test_system_tables_use_core_schema_and_projection(source, name):
+    catalog, table, _ = source
+    _append(table, [{'id': 1, 'value': 'a', 'pt': 'first'}])
+    system = catalog.get_table('default.metadata$' + name)
+    native = _native_table(table).new_system_read(name)
+    assert not system.primary_keys()
+    assert system.field_names == [f.name() for f in native.read_type()]
+    assert _read(system).to_pylist() == native.read().to_pylist()
+    projection = [system.field_names[-1]]
+    assert _read(system.copy({}), projection, limit=1).column_names == projection

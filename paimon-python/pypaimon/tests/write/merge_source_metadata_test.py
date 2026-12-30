@@ -27,7 +27,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.tests.merge_sdk_test_support import merge_sdk_module
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 
@@ -132,7 +132,8 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     native_table, native_source = Mock(), Mock()
     core = native_table.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     core.merge_into.return_value = []
-    with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=native_table), \
+    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
+               return_value=native_table), \
             patch(
                 'pypaimon.execution.native.write.native_merge_into._native_read_builder',
                 return_value=native_source), \

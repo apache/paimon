@@ -19,7 +19,29 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.multimodal.temporal import _time_search_keys
+from pypaimon.multimodal.temporal import _ROW_ID, _checked_plan, _time_search_keys as time_keys
+
+
+def payload_reader():
+    from pypaimon.read.read_builder import ReadBuilder
+    return ReadBuilder.new_read
+
+
+def _plan(query, builder):
+    if getattr(query, "_temporal_empty", False):
+        return []
+    return _checked_plan(builder.new_scan(), query._temporal_snapshot_id)
+
+
+def metadata_read(query, plan_builder, key_columns, output_columns):
+    plan = _plan(query, plan_builder)
+    return plan_builder.with_projection(output_columns), plan
+
+
+def payload_read(query, plan_builder, read_projection, new_read, schema, visible_paths):
+    plan = _plan(query, plan_builder)
+    builder = plan_builder.with_projection(list(dict.fromkeys([*read_projection, _ROW_ID])))
+    return new_read(builder), plan, schema
 
 
 def _groups(metadata, by):
@@ -32,7 +54,7 @@ def build_index(source, metadata):
 
 
 def anchor_keys(metadata, on, by, time_type):
-    return pa.array(_time_search_keys(metadata[on].combine_chunks(), time_type)), _groups(metadata, by)
+    return time_keys(metadata[on].combine_chunks(), time_type), _groups(metadata, by)
 
 
 def native_matches(source, keys, mode):
@@ -41,7 +63,7 @@ def native_matches(source, keys, mode):
     bounds = source._index.bounds(groups)
     closed = getattr(source, "closed", "both")
     result = temporal_match(
-        pa.array(source._time_keys), targets, *bounds.columns, mode,
+        source._time_keys, targets, *bounds.columns, mode,
         exact=source.allow_exact_matches, tolerance=source._tolerance_key,
         preceding=getattr(source, "_preceding_key", 0),
         following=getattr(source, "_following_key", 0),
@@ -50,35 +72,24 @@ def native_matches(source, keys, mode):
 
 
 def _gather(source, fetcher, positions):
-    # Fetch shared endpoints only once, then restore their anchor order.
-    indices = [pc.if_else(pc.less(pos, 0), None, pos) for pos in positions]
-    ids = [pc.take(source._row_ids, index) for index in indices]
-    unique = pc.unique(pc.drop_null(pa.concat_arrays(ids)))
-    values = fetcher.fetch(unique.to_numpy())
-    return values, indices, [pc.index_in(array, value_set=unique) for array in ids]
+    from pypaimon_rust import TemporalGather
+    gather = TemporalGather(source._row_ids, positions)
+    return gather, fetcher.fetch(gather.row_ids())
 
 
 def asof(source, keys, fetcher):
     first, _ = native_matches(source, keys, source.direction)
-    values, _, (take,) = _gather(source, fetcher, [first])
-    return [pc.take(values[field.name], take) for field in source.payload_schema]
+    gather, values = _gather(source, fetcher, [first])
+    return gather.take(values).columns
 
 
 def interpolate(source, keys, fetcher):
-    from pypaimon_rust import temporal_interpolate
-    matches = native_matches(source, keys, "interpolate")
-    values, indices, (left, right) = _gather(source, fetcher, matches)
-    times = pa.array(source._time_keys)
-    before, after = (pc.take(times, index) for index in indices)
-    return [temporal_interpolate(before, after, keys[0],
-                                 pc.take(values[field.name], left).combine_chunks(),
-                                 pc.take(values[field.name], right).combine_chunks())
-            for field in source.payload_schema]
+    gather, values = _gather(source, fetcher, native_matches(source, keys, "interpolate"))
+    return gather.interpolate(values, source._time_keys, keys[0]).columns
 
 
 def window(source, keys, fetcher):
     from pypaimon_rust import TemporalWindows
     windows = TemporalWindows(*native_matches(source, keys, "window"), len(source._row_ids))
-    values = fetcher.fetch(pc.take(source._row_ids, windows.indices()).to_numpy())
-    columns = {field.name: values[field.name].combine_chunks() for field in source.payload_schema}
-    return [windows.aggregate(columns[name], op) for _, name, op in source.aggregations]
+    values = fetcher.fetch(pc.take(source._row_ids, windows.indices()))
+    return windows.aggregate_batch(values, source.aggregations).columns

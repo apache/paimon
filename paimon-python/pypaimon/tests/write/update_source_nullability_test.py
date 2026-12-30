@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -88,7 +88,7 @@ def _messages(table, source, stream, operation):
             rows = [GenericRow([row[name] for name in table.field_names], table.fields) for row in source]
             messages = update.with_update_type(['value']).upsert_by_key(rows, ['id'], **kwargs)
         else:
-            messages = update.with_update_type(['value']).upsert_by_arrow_with_key(source, ['id'], **kwargs)
+            messages = update.with_update_type(['value']).upsert_by_key(source, ['id'], **kwargs)
     return builder, messages
 
 

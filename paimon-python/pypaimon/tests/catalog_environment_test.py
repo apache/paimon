@@ -18,13 +18,15 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_util import RESTUtil
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.read.blob_view_lookup import dependency_read_context
+from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_factory import CatalogFactory
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
-from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
+from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
@@ -104,16 +106,27 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertEqual(environment.copy(main).snapshot_commit(None).uuid, "loaded-uuid")
         self.assertIsNone(environment.copy(dev).snapshot_commit(None).uuid)
 
+    def test_restored_python_context_shares_an_empty_worker_cache(self):
+        import pickle
+        context = PythonCatalogContext({"cache.blob-index.max-size": "2 mb"})
+        context.blob_index_cache.put("file", (4,), (0,))
+        dependency = PythonCatalogContext(context.options.copy(), context)
+        restored, copied = pickle.loads(pickle.dumps((context, dependency)))
+        self.assertEqual(restored.blob_index_cache.max_size_bytes, 2 * 1024 * 1024)
+        self.assertIs(restored.blob_index_cache, copied.blob_index_cache)
+        self.assertEqual(len(restored.blob_index_cache), 0)
+        self.assertEqual(len(context.blob_index_cache), 1)
+
     def test_dependency_read_context_for_rest_catalog(self):
         root = Identifier.create("db", "root", branch="dev")
         options = Options({"other-option": "value"})
-        context = CatalogContext.create_from_options(options)
+        context = PythonCatalogContext(options)
         environment = CatalogEnvironment(
             identifier=root,
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        dependency_context = environment.dependency_read_context()
+        dependency_context = dependency_read_context(environment)
 
         self.assertIsNot(dependency_context, context)
         self.assertIs(
@@ -145,7 +158,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        self.assertIs(environment.dependency_read_context(), context)
+        self.assertIs(dependency_read_context(environment), context)
         self.assertEqual(
             context.options.to_map()[self._READ_VIA_OPTION], read_via)
 
@@ -156,13 +169,13 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=FileSystemCatalogLoader(context),
         )
 
-        self.assertIs(environment.dependency_read_context(), context)
+        self.assertIs(dependency_read_context(environment), context)
         self.assertFalse(context.options.contains_key(self._READ_VIA_OPTION))
 
     def test_dependency_read_context_for_external_rest_table(self):
         # Direct RESTCatalog construction is allowed without `metastore=rest` in
         # CatalogContext; URI and warehouse are the options RESTCatalog itself requires.
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext(Options({
             CatalogOptions.URI.key(): "http://127.0.0.1:1",
             CatalogOptions.WAREHOUSE.key(): "warehouse",
         }))
@@ -176,7 +189,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertIsNone(copied.catalog_loader)
         self.assertIs(copied.catalog_context(), context)
         self.assertIs(copied.blob_index_cache(), context.blob_index_cache)
-        dependency_context = copied.dependency_read_context()
+        dependency_context = dependency_read_context(copied)
         self.assertIsNot(dependency_context, context)
         self.assertIs(dependency_context.blob_index_cache, context.blob_index_cache)
         self.assertEqual(dependency_context.options.get(CatalogOptions.METASTORE), "rest")
@@ -191,7 +204,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         )
 
     def test_filesystem_catalog_loader_preserves_context_cache(self):
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext(Options({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
         }))
 
@@ -203,23 +216,25 @@ class CatalogEnvironmentTest(unittest.TestCase):
             context.blob_index_cache,
         )
 
-    def test_rest_catalog_preserves_context_cache(self):
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+    def test_rest_catalog_shares_cache_only_for_the_same_effective_size(self):
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
             CatalogOptions.METASTORE.key(): "rest",
-        }))
+            "cache.blob-index.max-size": "2 mb",
+        })
         with mock.patch(
                 "pypaimon.execution.python.catalog.rest_catalog.RESTApi") as rest_api:
-            rest_api.return_value.options = context.options
-
+            rest_api.return_value.options = context.options.copy()
             catalog = RESTCatalog(context)
+            rest_api.return_value.options = context.options.copy()
+            rest_api.return_value.options.set(CatalogOptions.CACHE_BLOB_INDEX_MAX_SIZE, "1 mb")
+            smaller = RESTCatalog(context)
 
-        self.assertIs(
-            catalog.context.blob_index_cache,
-            context.blob_index_cache,
-        )
+        self.assertIs(catalog.context.blob_index_cache, context.blob_index_cache)
+        self.assertIsNot(smaller.context.blob_index_cache, context.blob_index_cache)
+        self.assertEqual(smaller.context.blob_index_cache.max_size_bytes, 1024 * 1024)
 
     def test_dependency_read_context_preserves_custom_rest_metastore(self):
         context = CatalogContext.create_from_options(Options({
@@ -230,7 +245,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        dependency_context = environment.dependency_read_context()
+        dependency_context = dependency_read_context(environment)
 
         self.assertIsNot(dependency_context, context)
         self.assertEqual(
@@ -351,7 +366,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (
             BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
         class ExternalEnvironment:
             catalog_loader = None
@@ -423,14 +438,15 @@ with tempfile.TemporaryDirectory() as path:
     catalog.list_databases()
 assert 'rest' in CatalogFactory.CATALOG_REGISTRY
 assert 'jdbc' in CatalogFactory.CATALOG_REGISTRY
-for module in ('api.api_response', 'catalog.rest.rest_catalog', 'catalog.jdbc_catalog', 'api.rest_api'):
+for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog',
+               'catalog.jdbc_catalog', 'execution.python.rest.rest_api'):
     assert 'pypaimon.' + module not in sys.modules, module
 """], cwd=str(Path(__file__).resolve().parents[2]), check=True)
 
     def test_catalog_registry_exposes_classes_and_respects_overrides(self):
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-        from pypaimon.catalog.jdbc_catalog import JdbcCatalog
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
         registry = CatalogFactory.CATALOG_REGISTRY
         self.assertIs(registry["filesystem"], FileSystemCatalog)
@@ -458,10 +474,10 @@ for module in ('api.api_response', 'catalog.rest.rest_catalog', 'catalog.jdbc_ca
     def test_catalog_response_type_hints(self):
         from typing import get_type_hints
 
-        from pypaimon.api.api_response import GetTagResponse, PagedList, Partition
+        from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
         from pypaimon.catalog.catalog import Catalog
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
         for cls in (Catalog, FileSystemCatalog):
             self.assertIs(get_type_hints(cls.get_tag)["return"], GetTagResponse)

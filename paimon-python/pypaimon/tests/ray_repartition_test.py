@@ -40,6 +40,7 @@ explicitly selected. These tests cover:
     default and retain the legacy path through explicit ``off`` mode.
 """
 
+import datetime
 import glob
 import os
 import shutil
@@ -735,6 +736,37 @@ class RayShuffleTest(unittest.TestCase):
         result = read_paimon(identifier, self.catalog_options).to_pandas()
         self.assertEqual(len(result), 10)
         self.assertEqual(set(result['id']), set(range(10)))
+
+    def test_grouped_writes_route_by_table_types(self):
+        from pypaimon.ray import write_paimon
+
+        pa_schema = pa.schema([
+            pa.field('day', pa.date32(), nullable=False),
+            pa.field('id', pa.int32(), nullable=False),
+            ('value', pa.float32()),
+        ])
+        # The first day only occurs in the NumPy blocks.
+        rows = [{'day': datetime.date(2024, 1, 5 + i // 20 + i % 2), 'id': i, 'value': i / 2} for i in range(40)]
+        # NumPy batches turn DATE into a timestamp.
+        source = ray.data.from_arrow(pa.Table.from_pylist(rows, schema=pa_schema))
+        dataset = source.limit(20).repartition(2).map_batches(lambda batch: batch).union(
+            ray.data.from_arrow(pa.Table.from_pylist(rows[20:], schema=pa_schema)))
+
+        for name, options, mode in (
+                ('fixed', {'bucket': '2'}, 'map_groups'),
+                ('postpone', {'bucket': '-2', 'postpone.default-bucket-num': '2'}, 'auto'),
+                ('inferred', {'bucket': '-2'}, 'auto')):
+            with self.subTest(name):
+                table_name = 'test_route_types_' + name
+                identifier = self._make_table(
+                    table_name, pa_schema, primary_keys=['day', 'id'],
+                    partition_keys=['day'], options=options)
+                write_paimon(dataset, identifier, self.catalog_options, hash_fixed_precluster=mode)
+
+                result = self._read_table(identifier).sort_values('id')
+                self.assertEqual(result.to_dict('records'), rows)
+                files = self._count_data_files(table_name)
+                self.assertEqual(len({os.path.dirname(path) for path in files}), len(files))
 
 
 if __name__ == '__main__':

@@ -23,7 +23,6 @@ from contextlib import ExitStack
 from typing import Dict, List, Optional
 
 from pypaimon.build_info import full_version as build_full_version
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -50,8 +49,8 @@ from pypaimon.execution.python.write.commit.overwrite_changes_provider import Ov
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import validate_row_id_update_fields
-from pypaimon.execution.python.write.partition_spec import _UNREPRESENTABLE_PARTITION_VALUE, _partition_spec_value
+from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
+from pypaimon.execution.python.partition_spec import partition_spec_filter
 
 logger = logging.getLogger(__name__)
 
@@ -187,9 +186,10 @@ class FileStoreCommit:
             self,
             commit_messages: List[CommitMessage],
             commit_identifier: int,
-            snapshot_properties: Optional[Dict[str, str]] = None):
+            snapshot_properties: Optional[Dict[str, str]] = None,
+            *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
-        ignore_empty_commit = self.table.options.snapshot_ignore_empty_commit()
+        ignore_empty_commit = not allow_empty_commit and self.table.options.snapshot_ignore_empty_commit()
         if not commit_messages and ignore_empty_commit:
             return
 
@@ -357,8 +357,8 @@ class FileStoreCommit:
         if acquire_on_retry:
             if not self.table.options.rest_commit_lock_enabled():
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
-            from pypaimon.catalog.rest.commit_lease import RESTCommitLease
-            from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+            from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
+            from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
             if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")
 
@@ -919,34 +919,7 @@ class FileStoreCommit:
         return partition_filter
 
     def _create_partition_spec_filter(self, partition_spec):
-        """Convert textual spec values before matching manifest rows or stats."""
-        if not partition_spec:
-            return None
-        predicate_builder = PredicateBuilder(self.table.partition_keys_fields)
-        fields = {field.name: field for field in self.table.partition_keys_fields}
-        default_part_value = self.table.options.options.get(
-            CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__")
-        equalities = []
-        for key, value in partition_spec.items():
-            if key not in fields:
-                raise ValueError(f"Partition spec key '{key}' is not a partition column. "
-                                 f"Partition keys are: {list(self.table.partition_keys)}.")
-            if value is None or (isinstance(value, str) and value == default_part_value):
-                equalities.append(predicate_builder.is_null(key))
-            else:
-                try:
-                    value = _partition_spec_value(value, fields[key].type)
-                except (ValueError, TypeError, OverflowError) as error:
-                    raise ValueError("Invalid partition value for '%s': %r" % (key, value)) from error
-                if value is _UNREPRESENTABLE_PARTITION_VALUE:
-                    # Keep valid Java values outside Python's partition range
-                    # unmatched, without wrapping a TIME into another day.
-                    equalities.append(predicate_builder.and_predicates([
-                        predicate_builder.is_null(key), predicate_builder.is_not_null(key)]))
-                else:
-                    equalities.append(predicate_builder.is_null(key) if value is None
-                                      else predicate_builder.equal(key, value))
-        return predicate_builder.and_predicates(equalities)
+        return partition_spec_filter(self.table, partition_spec)
 
     def _overwrite_changes_provider(self, partition_filter, commit_messages):
         """Build a stateful provider of OVERWRITE commit entries that caches the

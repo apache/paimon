@@ -29,9 +29,9 @@ pytest.importorskip('torch')
 
 from torch.utils.data import DataLoader
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -45,7 +45,7 @@ from pypaimon.utils.range import Range
 def _check_reader(table):
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            for method in ('_materialize', 'read_batches', 'read_rows'):
+            for method in ('_materialize', 'to_arrow_batch_reader', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
         yield table
@@ -145,15 +145,13 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
     assert dataset._data is None
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
-    fetch.assert_called_once()
-    selected = fetch.call_args[0][1]
     if read._reader_type is PythonTableRead:
+        fetch.assert_called_once()
+        selected = fetch.call_args[0][1]
         assert all(isinstance(split, IndexedSplit) for split in selected)
         assert sum(r.count() for split in selected for r in split.row_ranges()) == 2
     else:
-        from pypaimon_rust import Split
-        assert all(isinstance(split, Split) for split in selected)
-        assert sum(end - start + 1 for split in selected for start, end in split.row_ranges()) == 2
+        fetch.assert_not_called()
 
 
 @pytest.mark.parametrize('projection', [

@@ -22,16 +22,16 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_request import CreateTableRequest
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_request import CreateTableRequest
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_exception import TableAlreadyExistException
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, RowType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.schema_manager import SchemaManager
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
@@ -107,8 +107,19 @@ def test_registers_latest_schema_without_changing_files(catalog, existing_table,
     assert _schema_files(path) == before
     loaded = rest.get_table('default.registered')
     assert loaded.schema().id == latest.id
-    assert loaded.catalog_environment.catalog_loader is None
+    if isinstance(loaded, FileStoreTable):
+        assert loaded.catalog_loader is None
+    else:
+        assert loaded._native_table().is_external()
     assert loaded.table_path == path.as_uri()
+
+
+def test_external_branches_are_visible_on_the_filesystem(catalog, existing_table):
+    rest, _ = catalog
+    path, _ = existing_table
+    rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
+    rest.get_table('default.registered').branch_manager().create_branch('dev')
+    assert 'dev' in FileStoreTable.from_path(path.as_uri()).branch_manager().branches()
 
 
 def test_registered_table_reads_existing_data(catalog, existing_table):
@@ -224,7 +235,7 @@ def test_other_tables_do_not_read_filesystem_schema(catalog, table_type):
     rest, server = catalog
     options = {} if table_type is None else {'type': table_type, 'path': 's3://unused/table'}
     provided = Schema(fields=[DataField(0, 'id', AtomicType('INT'))], options=options)
-    with patch.object(rest, 'file_io_from_options', side_effect=AssertionError('Unexpected filesystem lookup')), \
+    with patch('pypaimon.common.file_io.FileIO.get', side_effect=AssertionError('Unexpected filesystem lookup')), \
             patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
         rest.create_table('default.other', provided, False)
         sent = JSON.from_json(create.call_args[0][1], CreateTableRequest).schema

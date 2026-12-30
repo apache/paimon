@@ -261,8 +261,7 @@ def test_commit_binary_partition_capability_precedes_execution(tmp_path, legacy)
 
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
-    with patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
-            patch('pypaimon.execution.native.write.native_commit.create_native_write_table') as native:
+    with patch('pypaimon.execution.native.write.native_commit._native_table') as native:
         committer = create_native_commit(table, 'user')
         assert committer is not None
         native.assert_called_once_with(table)

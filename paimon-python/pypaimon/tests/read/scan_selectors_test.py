@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
@@ -122,7 +122,7 @@ def test_postpone_reads_only_real_buckets(catalog):
     schema = pa.schema([('id', pa.int64()), ('p', pa.string()), ('v', pa.string())])
     table = create(catalog, schema, primary_keys=['id', 'p'], partition_keys=['p'], options={
         'bucket': '-2', 'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'})
-    writer = FileStoreWrite(table, 'postpone')
+    writer = FileStoreWrite(python_table(table), 'postpone')
     rows = [{'id': 1, 'p': 'a', 'v': 'real'}, {'id': 2, 'p': 'a', 'v': 'pending'},
             {'id': 3, 'p': 'b', 'v': 'real'}, {'id': 4, 'p': 'b', 'v': 'pending'}]
     try:
@@ -201,8 +201,8 @@ def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, cov
     from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
-    from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.tests.primary_key_sorted_index_scan_test import _Reader
 

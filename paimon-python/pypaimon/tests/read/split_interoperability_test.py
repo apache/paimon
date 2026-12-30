@@ -91,7 +91,8 @@ class PlanIntegrationTest(unittest.TestCase):
         scan = rb.new_scan()
         plan = scan.plan()
         if not native:
-            self.assertFalse(scan._execution._is_native)
+            from pypaimon.execution.native.read.plan import NativeTableScan
+            self.assertFalse(isinstance(scan._execution, NativeTableScan))
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
         return plan.snapshot_id, sorted(rows, key=lambda r: r['k'])
 
@@ -314,10 +315,7 @@ class PlanIntegrationTest(unittest.TestCase):
         })
         auth = TableQueryAuthResult(
             [auth_filter], {'k': json.dumps({'name': 'NULL'})})
-        table.catalog_environment.table_query_auth = (
-            lambda options, identifier: lambda select: auth)
-        with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-            table.new_read_builder().with_projection(['k']).with_limit(1).new_scan().plan()
+        self.assertFalse(hasattr(table, 'catalog_environment'))
         table = Table.from_path(table.location(), {'native.enabled': False})
         table.catalog_environment.table_query_auth = (
             lambda options, identifier: lambda select: auth)
@@ -1312,7 +1310,7 @@ class PlanIntegrationTest(unittest.TestCase):
         scan = builder.new_scan().with_global_index_result(
             GlobalIndexResult.from_range(Range(1, 1)))
 
-        self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
+        self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
         with patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError("fallback")):

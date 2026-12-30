@@ -108,6 +108,8 @@ def new_full_text_read(request):
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
             definition=definition, partition_filter=request._partition_filter)
+    if request._filter is not None and not request._table.options.data_evolution_enabled():
+        raise NotImplementedError("Full-text row filters require a data-evolution table")
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
     return DataEvolutionFullTextRead(
         request._table,

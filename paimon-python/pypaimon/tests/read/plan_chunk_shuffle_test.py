@@ -158,7 +158,13 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
         else:
             rows = read_builder.new_read().to_arrow([split]).to_pylist()
         assert 0 < len(rows) <= chunk_size
-        assert split.merged_row_count() == len(rows)
+        # Chunk planning selects live positions. IndexedSplit, like Java,
+        # cannot infer the overlap of arbitrary ranges with an attached DV.
+        if any(file is not None for file in split.data_deletion_files or ()):
+            assert split.row_count == len(rows)
+            assert split.merged_row_count() is None
+        else:
+            assert split.merged_row_count() == len(rows)
         if rows and 'p' in rows[0]:
             assert len({row['p'] for row in rows}) == 1
         chunks.append(sorted(rows, key=lambda row: row['id']))

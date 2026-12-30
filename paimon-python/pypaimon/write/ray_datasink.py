@@ -30,7 +30,10 @@ from ray.util.annotations import DeveloperAPI
 from ray.data.block import BlockAccessor, Block
 from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
+import pyarrow.compute as pc
 
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, read_arrow_schema
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.commit_callback import CommitCallback
 
 if TYPE_CHECKING:
@@ -65,29 +68,91 @@ class _TaskCommitMessages(list):
         self.row_count = row_count
 
 
-def _cast_binary_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
-    """Restore binary layouts using the table's BYTES/BLOB contract.
+def _is_list_like(data_type):
+    return (pa.types.is_list(data_type) or pa.types.is_large_list(data_type)
+            or pa.types.is_fixed_size_list(data_type))
 
-    Python dict inference loses BLOB's large_binary layout, while Ray block
-    promotion may widen BYTES. Neither transformation changes the table type.
+
+def _is_convertible(source, target) -> bool:
+    """Whether the types can hold the same value, leaving lossy values to the cast."""
+    types = pa.types
+    if source == target or types.is_null(source):
+        return True
+    if _is_list_like(source) and _is_list_like(target):
+        return _is_convertible(source.value_type, target.value_type)
+    if types.is_struct(source) and types.is_struct(target):
+        return ([field.name for field in source] == [field.name for field in target]
+                and all(_is_convertible(s.type, t.type) for s, t in zip(source, target)))
+    if types.is_timestamp(source):
+        if types.is_timestamp(target):
+            return (source.tz is None) == (target.tz is None)
+        return source.tz is None and types.is_date32(target)
+    return any(all(any(check(t) for check in family) for t in (source, target)) for family in (
+        (types.is_integer, types.is_floating),
+        (types.is_decimal,),
+        (types.is_time,),
+        (types.is_string, types.is_large_string),
+        (types.is_binary, types.is_large_binary),
+    ))
+
+
+def _is_exact(source, result) -> bool:
+    """Detect the rounding that Arrow's safe cast allows, e.g. DOUBLE to FLOAT."""
+    if source.type == result.type or pa.types.is_null(source.type):
+        return True
+    if _is_list_like(source.type):
+        return _is_exact(pc.list_flatten(source), pc.list_flatten(result))
+    if pa.types.is_struct(source.type):
+        return all(_is_exact(pc.struct_field(source, [i]), pc.struct_field(result, [i]))
+                   for i in range(source.type.num_fields))
+    if not (pa.types.is_floating(source.type) or pa.types.is_date32(result.type)):
+        return True
+    same = pc.equal(cast_arrow(result, source.type), source)
+    if pa.types.is_floating(source.type):
+        same = pc.or_(same, pc.is_nan(source))
+    return pc.all(same).as_py() is not False
+
+
+def _tensor_to_list(column: pa.ChunkedArray) -> pa.ChunkedArray:
+    """Expose the list storage of Ray's one-dimensional tensor columns."""
+    data_type = column.type
+    if not isinstance(data_type, pa.BaseExtensionType):
+        return column
+    # Variable-shaped tensor types report the rank as ndim, fixed-shape ones as shape.
+    if getattr(data_type, 'ndim', None) != 1 and len(getattr(data_type, 'shape', ())) != 1:
+        return column
+    storage = pa.chunked_array([chunk.storage for chunk in column.chunks], type=data_type.storage_type)
+    return pc.struct_field(storage, 'data') if pa.types.is_struct(storage.type) else storage
+
+
+def _cast_to_table_schema(table: pa.Table, target_schema: pa.Schema) -> pa.Table:
+    """Restore the table's column types, which Ray re-infers from Python and NumPy values.
+
+    Only exact conversions apply. Any other column stays as it is, so that the
+    writer's schema check still rejects it.
     """
-    cast_indices = []
     for i, field in enumerate(table.schema):
-        target_field = target_schema.field(field.name) if field.name in target_schema.names else None
-        if (target_field and field.type != target_field.type
-                and all(pa.types.is_binary(t) or pa.types.is_large_binary(t)
-                        for t in (field.type, target_field.type))):
-            cast_indices.append(i)
-
-    if not cast_indices:
-        return table
-
-    columns = table.columns
-    for i in cast_indices:
-        columns[i] = columns[i].cast(target_schema.field(table.schema[i].name).type, safe=True)
-    fields = [target_schema.field(f.name) if i in cast_indices else f
-              for i, f in enumerate(table.schema)]
-    return pa.table(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
+        if field.name not in target_schema.names:
+            continue
+        target = target_schema.field(field.name).with_nullable(field.nullable)
+        if arrow_schemas_compatible(pa.schema([field]), pa.schema([target]), check_nested_nullability=False):
+            continue
+        source = _tensor_to_list(table.column(i))
+        if not _is_convertible(source.type, target.type):
+            continue
+        try:
+            result = cast_arrow(source, target.type)
+            exact = _is_exact(source, result)
+        except pa.ArrowException as error:
+            exact, reason = False, error
+        else:
+            reason = "values would be rounded"
+        if exact:
+            table = table.set_column(i, field.with_type(target.type), result)
+        else:
+            logger.warning("Column '%s' cannot be converted exactly from %s to %s: %s",
+                           field.name, field.type, target.type, reason)
+    return table
 
 
 # Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
@@ -165,8 +230,7 @@ class PaimonDatasink(_DatasinkBase):
             table_write = writer_builder.new_write()
             table_write.prepare_for_task()
 
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            target_pa_schema = PyarrowFieldParser.from_paimon_schema(self.table.fields)
+            target_pa_schema = read_arrow_schema(self.table.fields)
 
             for block in blocks:
                 block_arrow: pa.Table = BlockAccessor.for_block(block).to_arrow()
@@ -177,7 +241,7 @@ class PaimonDatasink(_DatasinkBase):
                     continue
                 row_count += block_arrow.num_rows
 
-                block_arrow = _cast_binary_to_table_schema(block_arrow, target_pa_schema)
+                block_arrow = _cast_to_table_schema(block_arrow, target_pa_schema)
 
                 table_write.write_arrow(block_arrow)
 
@@ -250,8 +314,8 @@ class PaimonDatasink(_DatasinkBase):
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            from pypaimon.table.format.format_table import FormatTable
-            if (self.table._table_type_name != FormatTable._table_type_name
+            from pypaimon.table.table import Table
+            if (self.table._table_type_name != Table.FORMAT_TABLE
                     and hasattr(table_commit, "add_commit_callback")):
                 table_commit.add_commit_callback(recorder)
             table_commit.commit(messages)
@@ -338,7 +402,7 @@ def write_paimon_dataset(
         plan = planner.current_plan()
         if table.partition_keys or not plan.contains(()):
             dataset, partition_stats = _collect_partition_stats(
-                dataset, planner
+                dataset, planner, table
             )
             plan = planner.plan(
                 partition_stats,
@@ -443,10 +507,12 @@ def _consume_write_results(
         raise
 
 
-def _collect_partition_stats(dataset, planner):
+def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
+    schema = read_arrow_schema(table.fields)
     partials = materialized.map_batches(
-        planner.partition_statistics, batch_format="pyarrow", zero_copy_batch=True)
+        lambda batch: planner.partition_statistics(_cast_to_table_schema(batch, schema)),
+        batch_format="pyarrow", zero_copy_batch=True)
     return materialized, planner.combine_statistics(partials.iter_batches(batch_format="pyarrow"))
 
 

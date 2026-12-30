@@ -23,13 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
@@ -128,7 +127,11 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
 
     message = pickle.loads(pickle.dumps(messages[0]))
     assert message.partition == messages[0].partition
+    assert message.new_files[0].row_count == 1
+    assert message._native is None
     message.new_files[0].file_path = '/wrong/path'
+    message = pickle.loads(pickle.dumps(message))
+    assert message.new_files[0].file_path == '/wrong/path'
     with pytest.raises(NotImplementedError, match='non-canonical'):
         native_commit.to_native_commit_messages(table, [message])
 
@@ -226,11 +229,21 @@ def test_batch_roundtrip_preserves_identity(tmp_path, rest_client, mode):
 
 
 @requires_native
-def test_replaced_rest_table_rejects_stale_commit(tmp_path, rest_client):
-    table = _table(tmp_path, catalog=rest_client)
-    table.catalog_environment.uuid = 'stale-table-id'
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        create_native_commit(table, 'job')
+def test_native_commit_sends_captured_uuid(tmp_path, rest_catalog):
+    import json
+
+    catalog, server = rest_catalog
+    table = _table(tmp_path, catalog=catalog)
+    expected = table.uuid()
+    builder = table.new_batch_write_builder()
+    messages = _prepare(builder, [{'id': 1, 'pt': 'a'}])
+    commit = builder.new_commit()
+    try:
+        with patch.object(server, '_table_commit_handle', wraps=server._table_commit_handle) as publish:
+            commit.commit(messages)
+        assert json.loads(publish.call_args.args[1])['tableId'] == expected
+    finally:
+        commit.close()
 
 
 @requires_native
@@ -364,7 +377,7 @@ def test_empty_overwrite_records_java_snapshot(tmp_path, rest_client, case):
 @requires_native
 @pytest.mark.parametrize('mode', ['batch', 'stream'])
 @pytest.mark.parametrize('ignore', [True, False])
-def test_empty_commit_preserves_python_option(
+def test_only_batch_commits_honor_ignore_empty(
         tmp_path, rest_client, mode, ignore):
     table = _table(tmp_path, catalog=rest_client).copy({
         'snapshot.ignore-empty-commit': str(ignore).lower()})
@@ -376,7 +389,7 @@ def test_empty_commit_preserves_python_option(
             else:
                 commit.commit([], 7)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        if ignore:
+        if mode == 'batch' and ignore:
             assert snapshot is None
         else:
             assert snapshot.commit_identifier == (BATCH_COMMIT_IDENTIFIER if mode == 'batch' else 7)
@@ -576,7 +589,8 @@ def test_callbacks_added_after_construction_use_native(
 def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     table = _table(tmp_path)
     _seed(table)
-    with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=None) as create:
+    with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
+               side_effect=NotImplementedError) as create:
         for method, args in [('truncate_partitions', ([{'pt': 'a'}],)), ('truncate_table', ())]:
             commit = table.new_batch_write_builder().new_commit()
             try:
@@ -642,32 +656,15 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('kind', ['custom-env', 'custom-io'])
-def test_incompatible_publication_environment_is_not_reconstructed(
-        tmp_path, rest_client, kind):
+@requires_native
+def test_native_commit_does_not_load_catalog_context(tmp_path, rest_client):
     table = _table(tmp_path, catalog=rest_client)
-    if kind == 'custom-env':
-        class CustomEnvironment(CatalogEnvironment):
-            pass
-        table.catalog_environment = CustomEnvironment()
-    else:
-        table.file_io = Mock()
-    with patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            create_native_commit(table, 'job')
-        resolve.assert_not_called()
-
-
-@pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
-def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-    table = _table(tmp_path, catalog=rest_client)
-    unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
-    setattr(table.catalog_environment.catalog_loader.context(), option, unused)
-    from pypaimon.table.rust_table import RustTable
-    assert _rest_catalog_supported(table) == isinstance(table, RustTable)
-    unused.assert_not_called()
+    with patch.object(table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
+        builder = table.new_batch_write_builder()
+        commit = builder.new_commit()
+        with _must_not_fallback(commit):
+            commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
+        commit.close()
 
 
 @pytest.mark.parametrize('write_cols', [None, ['id']])

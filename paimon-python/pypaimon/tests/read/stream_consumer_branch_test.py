@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.identifier import Identifier
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.read.streaming_table_scan import StreamTableScan

@@ -41,7 +41,7 @@ def search_table(tmp_path):
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     table = catalog.get_table('default.search')
     return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
 

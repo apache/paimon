@@ -17,7 +17,7 @@
 
 """End-to-end coverage of the optional native batch row-ID update bridge."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
 
@@ -111,8 +111,8 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     input_rows = pa.table({'p': ['a', 'c', None], 'id': [1, 1, 1], 'v': [11, 40, 31]}, schema=schema)
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python partition upsert selected')):
-        messages = (update.upsert_by_arrow_with_key(input_rows, ['id'], 1) if stream
-                    else update.upsert_by_arrow_with_key(input_rows, ['id']))
+        messages = (update.upsert_by_key(input_rows, ['id'], 1) if stream
+                    else update.upsert_by_key(input_rows, ['id']))
     commit = builder.new_commit()
     commit.commit(messages, 1) if stream else commit.commit(messages)
     commit.close()
@@ -447,7 +447,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     builder = table.new_batch_write_builder()
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python upsert selected')):
-        messages = builder.new_update().upsert_by_arrow_with_key(updates, ['id'])
+        messages = builder.new_update().upsert_by_key(updates, ['id'])
     builder.new_commit().commit(messages)
     builder = table.new_batch_write_builder()
     with patch.object(PythonTableUpsert, '_upsert_row_partition',
@@ -471,7 +471,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     }, schema=schema)
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python stream selected')):
-        messages = stream.new_update().upsert_by_arrow_with_key(
+        messages = stream.new_update().upsert_by_key(
             stream_updates, ['id'], 77)
     stream.new_commit().commit(messages, 77)
     read_builder = table.new_read_builder()
@@ -490,12 +490,13 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', return_value=None), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update', return_value=None):
+    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
+            patch('pypaimon.execution.native.write.native_update.create_native_update',
+                  side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+            builder.new_update().upsert_by_key(more_updates, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot.id
-    messages = builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+    messages = builder.new_update().upsert_by_key(more_updates, ['id'])
     builder.new_commit().commit(messages)
     read_builder = table.new_read_builder()
     actual = read_builder.new_read().to_arrow(
@@ -515,7 +516,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
             patch.object(PythonTableUpsert, '_upsert_row_partition',
                          side_effect=AssertionError('retried as Python row upsert')):
         with pytest.raises(RuntimeError, match='core upsert failed'):
-            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+            builder.new_update().upsert_by_key(more_updates, ['id'])
         with pytest.raises(RuntimeError, match='core upsert failed'):
             builder.new_update().upsert_by_key([GenericRow([2, 27], table.fields)], ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id
@@ -916,7 +917,7 @@ def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, dupli
                              mask=pa.array([True, False])), pa.map_(pa.string(), pa.int32())),
 ])
 def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path, values, target):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', target)])
@@ -930,7 +931,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
     # Exercise core nested conversion directly even when dispatch would fall back.
-    builder = (create_native_write_table(table) if isinstance(table, RustTable) else table).new_batch_write_builder()
+    builder = (_native_table(table) if isinstance(table, RustTable) else table).new_batch_write_builder()
     data = pa.table({'_ROW_ID': list(range(len(values))), 'value': values})
     before = set(tmp_path.rglob('*.parquet'))
     try:
@@ -953,7 +954,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
 ])
 @pytest.mark.parametrize('operation', ['row', 'predicate'])
 def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, operation):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate, NativePredicateTableUpdate
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
@@ -971,7 +972,7 @@ def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, op
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['part'], options=options), False)
     table = catalog.get_table('default.t')
-    seed_table = create_native_write_table(table) if layout == 'canonical' else table
+    seed_table = _native_table(table) if layout == 'canonical' else table
     builder = seed_table.new_batch_write_builder()
     writer = builder.new_write()
     parts = ['east', 'west'] if layout == 'ordinary' else ['a/b', 'a%b']

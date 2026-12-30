@@ -26,13 +26,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -71,7 +71,7 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 def _python_table(table):
     from pypaimon import CatalogFactory
-    context = table.catalog_environment.catalog_loader.context()
+    context = table.catalog_loader.context()
     python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
     return python.get_table(table.identifier)
 
@@ -425,7 +425,10 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
                for file in files)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'a')
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    assert any(isinstance(split, IndexedSplit) for split in plan.splits())
+    # Ordered bitmap probes need the build schema to verify the dictionary
+    # ordering. With an unknown schema Core scans the original rows instead.
+    assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == (
+        kind != 'bitmap' or source_schema_id >= 0)
     assert _ids(table, predicate) == [1, 5]
 
 
@@ -591,7 +594,7 @@ def test_index_maintenance_authorizes_build_and_drop(rest_catalog, kind, restric
 @pytest.mark.parametrize('restricted', [False, True])
 @pytest.mark.execution_defaults
 def test_build_error_does_not_retry_python_authorization(rest_catalog, restricted):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     catalog, server = rest_catalog

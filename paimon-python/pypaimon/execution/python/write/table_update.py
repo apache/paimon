@@ -40,11 +40,12 @@ from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
-from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
@@ -53,7 +54,7 @@ from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.execution.python.read.auth_support import _authorize_update
 
 logger = logging.getLogger(__name__)
 
@@ -619,8 +620,7 @@ class ShardTableUpdator:
                     raise
 
         iterator = _ShardBatchIterator(batches(), source)
-        reader = pa.ipc.RecordBatchReader.from_batches(output_schema, iterator)
-        self._reader = _ClosableArrowBatchReader(reader, iterator)
+        self._reader = _ClosableArrowBatchReader.from_batches(output_schema, iterator)
         return self._reader
 
     def prepare_commit(self) -> List[CommitMessage]:

@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
 from pypaimon.table.source.search_execution import SearchTaskExecutor
@@ -254,7 +254,8 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
     expected = Plan([], 42)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
         assert scan.plan().snapshot_id == expected.snapshot_id
-    assert scan._execution._is_native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):

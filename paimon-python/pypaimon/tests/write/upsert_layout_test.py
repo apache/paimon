@@ -17,7 +17,7 @@
 
 """Equivalent Arrow layouts must not send upsert matching back to Python."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -119,8 +119,8 @@ def test_upsert_large_strings_in_keys_partitions_and_nested_values(
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     with _native_only(table):
         update = builder.new_update().with_update_type(['value'])
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 7) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 7) if stream
+                    else update.upsert_by_key(source, ['key']))
     _commit(builder, messages, stream)
     _check(table, values, 'key')
 
@@ -133,7 +133,7 @@ def test_upsert_equivalent_binary_keys_on_rest_table(rest_client):
                        'value': pa.array(['discarded', '', None, '中文'], type=pa.large_string())})
     builder = table.new_batch_write_builder()
     with _native_only(table):
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     _commit(builder, messages)
     _check(table, ['old', '', None, '中文'], b'ab', b'cd')
 
@@ -160,7 +160,7 @@ def test_large_strings_preserve_required_nested_fields(tmp_path, visible_null, o
 
         def prepare():
             if operation == 'upsert':
-                return update.upsert_by_arrow_with_key(source, ['key'])
+                return update.upsert_by_key(source, ['key'])
             if operation == 'row_id':
                 return update.update_by_arrow_with_row_id(
                     source.select(['value']).append_column(

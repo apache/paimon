@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 
@@ -220,7 +220,7 @@ def test_nested_predicate_alias_collisions(
     if mode == 'append' and partitioned and nested_filter:
         # A nested alias may equal a partition name. Filtering after chunk
         # generation would invalidate its declared merged row count.
-        with pytest.raises(ValueError, match='chunk_shuffle predicate must reference only partition keys'):
+        with pytest.raises(ValueError, match='chunk_shuffle.*partition (keys|predicates)'):
             builder.new_scan().with_chunk_shuffle(1, 2).plan()
     scan, read = builder.new_scan(), builder.new_read()
     with ExitStack() as stack:

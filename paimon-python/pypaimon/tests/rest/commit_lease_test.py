@@ -23,16 +23,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import CommitLockResponse
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
-                                         NoSuchResourceException, NotAuthorizedException)
-from pypaimon.catalog.rest.commit_lease import (
-    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS)
+from pypaimon.execution.python.rest.api_response import CommitLockResponse
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException
+)
+from pypaimon.execution.python.rest.commit_lease import (
+    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS
+)
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 
 
 def test_commit_lock_wire_format():
@@ -132,7 +135,7 @@ def test_retry_refreshes_snapshot_under_lease(rest_client, monkeypatch):
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2
     assert latest.total_record_count == 2
-    body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
+    body = {'tableId': table.uuid(), 'commitUser': latest.commit_user}
     assert events == [('first', 1), ('POST', 'commit-lock', body), ('refresh',),
                       ('publish', 2), ('POST', 'commit-lock/release', body)]
 
@@ -164,7 +167,7 @@ def test_explicit_rejection_at_deadline_does_not_release(error):
     api = Mock()
     api.acquire_commit_lock.side_effect = error
     lease = RESTCommitLease(api, 't', 'uuid', 'writer')
-    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+    with patch('pypaimon.execution.python.rest.commit_lease.time') as timer:
         timer.monotonic.side_effect = [0.0, 1.0]
         with pytest.raises(type(error)) as caught:
             lease.acquire(deadline=1.0)
@@ -275,7 +278,7 @@ def test_grant_after_commit_timeout_is_released(table):
 
     catalog.rest_api.acquire_commit_lock.side_effect = delayed_grant
     with patch('pypaimon.execution.python.write.file_store_commit.time') as timer, \
-            patch('pypaimon.catalog.rest.commit_lease.time') as lease_timer:
+            patch('pypaimon.execution.python.rest.commit_lease.time') as lease_timer:
         lease_timer.monotonic = clock
         timer.monotonic = clock
         timer.time.return_value = 100.0
@@ -425,7 +428,7 @@ def test_renewal_rejects_string_false():
 @pytest.mark.parametrize('slow', ['acquire', 'stream', 'release', 'sign-acquire', 'sign-release'])
 def test_lease_rpc_respects_commit_timeout(table, slow):
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from pypaimon.api.client import HttpClient
+    from pypaimon.execution.python.rest.client import HttpClient
 
     requested = threading.Event()
     releasing = threading.Event()
@@ -546,7 +549,7 @@ def test_renewal_checks_new_deadline(received, valid):
         return CommitLockResponse(True, 'writer', 300)
 
     api.acquire_commit_lock.side_effect = renew
-    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+    with patch('pypaimon.execution.python.rest.commit_lease.time') as timer:
         timer.monotonic = clock
         lease._renew()
         if valid:
@@ -558,7 +561,7 @@ def test_renewal_checks_new_deadline(received, valid):
 
 
 def test_redirected_release_warns_without_retrying_commit(table, caplog):
-    from pypaimon.api.client import HttpClient
+    from pypaimon.execution.python.rest.client import HttpClient
     from pypaimon.tests.rest.client_test import flaky_server
 
     headers = {'Location': '/redirected-release', 'x-request-id': 'lease-redirect'}

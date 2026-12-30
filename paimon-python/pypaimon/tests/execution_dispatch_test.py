@@ -32,18 +32,18 @@ from pypaimon.execution.python.write import builder as table_write
 
 @pytest.mark.parametrize('result', [[], False, 0])
 def test_preparation_preserves_empty_results(result):
-    assert prepare_native('write', lambda: result) is result
+    assert prepare_native(lambda: result) is result
 
 
 def test_preparation_rejects_unsupported_writes():
     with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        prepare_native('write', lambda: None)
+        prepare_native(Mock(side_effect=NotImplementedError("unsupported")))
 
 
 def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
     with pytest.raises(ImportError, match='optional runtime unavailable'):
-        prepare_native('write', factory)
+        prepare_native(factory)
     factory.assert_called_once_with()
 
 
@@ -59,17 +59,16 @@ def test_fork_error_is_never_retried_by_python():
     with patch.dict(sys.modules, {'pypaimon_rust': runtime}), \
             patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
         with pytest.raises(ForkSafetyError) as caught:
-            prepare_native('write', Mock(side_effect=wrapped))
+            prepare_native(Mock(side_effect=wrapped))
     assert caught.value is failure
 
 
 def test_write_error_cannot_trigger_python_replay():
     failure = OSError('write may already have created a file')
-    table = SimpleNamespace(options=SimpleNamespace())
+    table = SimpleNamespace(options=SimpleNamespace(), is_primary_key_table=False)
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
-    with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
-            patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
+    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
             patch.object(table_write, 'new_writer') as python_write:
         from pypaimon.execution.native.write.builder import new_writer
         writer = new_writer(table, 'writer')
@@ -172,7 +171,7 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.write.update_validation import check_update_access
 
 request = ScanRequest().with_shard(1, 3)
 assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
@@ -182,10 +181,8 @@ except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-table = SimpleNamespace(
-    options=object(), identifier='db.table',
-    catalog_environment=SimpleNamespace(table_query_auth=lambda options, identifier: None))
-_authorize_update(table)
+table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
+assert check_update_access(table) is table
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)

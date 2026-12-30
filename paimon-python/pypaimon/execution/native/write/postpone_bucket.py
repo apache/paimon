@@ -21,8 +21,7 @@ from functools import cached_property
 
 import pyarrow as pa
 
-from pypaimon.execution.native.write.input_routing import input_batches
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
@@ -55,27 +54,36 @@ class NativePostponeBucketPlanner:
     def __init__(self, table, known_num_buckets=None):
         self.table = table
         self._planner = None
-        # Preserve the attributes exposed by the existing public planner.
-        options = table.options
-        self.default_bucket_num = options.postpone_default_bucket_num()
-        self.target_row_num_per_bucket = None
-        self.target_size_per_bucket = None
-        if self.default_bucket_num is None:
-            self.max_num_buckets = options.postpone_batch_write_fixed_bucket_max_parallelism()
-            self.target_row_num_per_bucket = options.postpone_target_row_num_per_bucket()
-            if self.target_row_num_per_bucket is None:
-                self.target_size_per_bucket = options.postpone_target_size_per_bucket()
-        native_table = create_native_write_table(table)
+        native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)
         self._plan = (known_num_buckets if isinstance(known_num_buckets, PostponeBucketPlan)
                       else PostponeBucketPlan(known_num_buckets))
         self._prepare(native_table)
 
+    # Legacy attributes are introspection only. Rust configures the planner.
+    @cached_property
+    def default_bucket_num(self):
+        return self.table.options.postpone_default_bucket_num()
+
+    @cached_property
+    def max_num_buckets(self):
+        return self.table.options.postpone_batch_write_fixed_bucket_max_parallelism()
+
+    @cached_property
+    def target_row_num_per_bucket(self):
+        if self.default_bucket_num is None:
+            return self.table.options.postpone_target_row_num_per_bucket()
+
+    @cached_property
+    def target_size_per_bucket(self):
+        if self.default_bucket_num is None and self.target_row_num_per_bucket is None:
+            return self.table.options.postpone_target_size_per_bucket()
+
     def _prepare(self, native_table=None):
         from pypaimon_rust.datafusion import PostponeBucketPlanner
         if native_table is None:
-            native_table = create_native_write_table(self.table)
+            native_table = _native_table(self.table)
         self._planner = PostponeBucketPlanner(
             native_table.schema(), self._plan.to_arrow(self.table))
 
@@ -89,29 +97,22 @@ class NativePostponeBucketPlanner:
         return self._plan
 
     def partition_statistics(self, data):
-        planner = self._ensure_planner()
-        stats = pa.Table.from_batches([planner.input_statistics(batch) for batch in input_batches(data)])
+        stats = pa.Table.from_batches([self._ensure_planner().input_statistics(data)])
         # Ray needs unique names even when a partition key is called row_count.
         return stats.rename_columns([str(i) for i in range(stats.num_columns)])
 
     def combine_statistics(self, batches):
-        tables = list(batches)
-        if not tables:
-            return {}
-        stats = pa.concat_tables(tables)
         schema = self._statistics_schema()
-        return pa.RecordBatch.from_arrays([column.combine_chunks() for column in stats.columns], schema=schema)
+        # Ray uses positional names to allow partition keys named row_count or data_size.
+        partials = (pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+                    for table in batches for batch in table.to_batches())
+        return pa.RecordBatchReader.from_batches(schema, partials)
 
     def input_partition_stats(self, data):
         # Only the standalone mapping API needs Python keys. Ray passes the
         # positional batches directly to Core, which combines worker totals.
-        stats = self.partition_statistics(data)
-        if not stats.num_rows:
-            return {}
-        keys = stats.column_names[:-2]
-        sums = [(name, 'sum') for name in stats.column_names[-2:]]
-        totals = stats.group_by(keys, use_threads=False).aggregate(sums)
-        return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in totals.columns))}
+        stats = self._ensure_planner().input_statistics(data)
+        return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in stats.columns))}
 
     def _statistics_schema(self):
         fields = [self.table.field_dict[name] for name in self.table.partition_keys]
@@ -121,7 +122,7 @@ class NativePostponeBucketPlanner:
         return schema
 
     def plan(self, partition_stats):
-        if not isinstance(partition_stats, pa.RecordBatch):
+        if not isinstance(partition_stats, (pa.RecordBatch, pa.RecordBatchReader, pa.Table)):
             partition_stats = self._statistics_batch(partition_stats)
         self._plan = _ArrowBucketPlan(self._ensure_planner().plan(partition_stats))
         return self._plan
@@ -148,7 +149,7 @@ class NativePostponeBucketPlanner:
         # Writer restoration uses the catalog's write identity. Query plans
         # would add SELECT rules and can combine different physical layouts.
         if native_table is None:
-            native_table = create_native_write_table(table)
+            native_table = _native_table(table)
         plan = native_table.new_postpone_fixed_bucket_write_builder().resolve_bucket_plan()
         # A partition key may itself be called total_buckets. Keep the
         # positional schema used by the Core plan and with_bucket_plan input.

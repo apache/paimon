@@ -133,15 +133,16 @@ def test_validate_before_empty_plan(table, kwargs, match):
         table.create_index("embedding", "ivf-flat", options=OPTIONS, **kwargs)
 
 
+@pytest.mark.python_only
 def test_reject_non_vector_ray_build(table):
-    with pytest.raises(ValueError, match="only native vector"):
+    with pytest.raises(ValueError, match="only vector"):
         table.create_index("id", "btree", execution="ray")
 
 
 @contextmanager
 def _jindo_sdk_stub():
-    from pypaimon.filesystem import jindo_file_system_handler as jindo_module
-    from pypaimon.filesystem import pyarrow_file_io as arrow_module
+    from pypaimon.execution.python.filesystem import jindo_file_system_handler as jindo_module
+    from pypaimon.execution.python.filesystem import pyarrow_file_io as arrow_module
     from pypaimon.tests.jindo_file_system_test import _RecordingConfig
 
     def connect(root, user, config):
@@ -171,7 +172,7 @@ def _inspect_jindo_context(context_refs):
 
 def test_jindo_build_context_reconstructs_on_worker(table, ray_cluster):
     from pypaimon.common.options import Options
-    from pypaimon.filesystem.oss_file_io import OssFileIO
+    from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
     from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 

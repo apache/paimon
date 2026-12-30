@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col, lit
 
 pytestmark = pytest.mark.execution_defaults
@@ -208,9 +208,8 @@ def test_merge_defers_literals_until_a_clause_is_selected(tmp_path):
     assert _rows(table) == [dict(id=1, value=10, name='a')]
 
 
-def test_merge_keeps_video_inserts_on_python_path(tmp_path):
-    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+def test_merge_inserts_video_frames(tmp_path):
+    from pypaimon.table.row.blob import VideoFrameDescriptor
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
@@ -220,9 +219,15 @@ def test_merge_keeps_video_inserts_on_python_path(tmp_path):
         'video-frame-field': 'video',
     }), False)
     table = catalog.get_table('db.t')
-    source = pa.Table.from_pylist([dict(id=1, video=None)], schema=schema)
-    assert create_native_merge_into(table, source, ['id'], [], [WhenNotMatched('*')],
-                                    'merge', BATCH_COMMIT_IDENTIFIER) is None
+    payload = tmp_path / 'payload.mp4'
+    payload.write_bytes(b'payload')
+    video = VideoFrameDescriptor(payload.as_uri(), 0, 7, 0).serialize()
+    source = pa.Table.from_pylist([dict(id=1, video=video)], schema=schema)
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().merge_into(source, on=['id'], when_not_matched=[WhenNotMatched('*')])
+    builder.new_commit().commit(messages)
+    read = table.new_read_builder().with_projection(['id'])
+    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == [{'id': 1}]
 
 
 @pytest.mark.parametrize('condition', [None, 's.id = 1', 'EXISTS (SELECT 1 WHERE s.id = 1)'])

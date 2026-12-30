@@ -51,6 +51,7 @@ import org.apache.paimon.utils.DecimalUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -836,6 +837,22 @@ public class CastExecutorTest {
                 CastExecutors.resolve(new VarBinaryType(20), new VarCharType(10)),
                 "12345678".getBytes(),
                 BinaryString.fromString("12345678"));
+    }
+
+    @Test
+    public void testBinaryToBoundedVarchar() {
+        compareCastResult(
+                CastExecutors.resolve(new VarBinaryType(8), new VarCharType(2)),
+                "a😀b".getBytes(StandardCharsets.UTF_8),
+                BinaryString.fromString("a😀"));
+    }
+
+    @Test
+    public void testBinaryToChar() {
+        compareCastResult(
+                CastExecutors.resolve(new BinaryType(3), new CharType(3)),
+                "猫".getBytes(StandardCharsets.UTF_8),
+                BinaryString.fromString("猫  "));
     }
 
     // To binary rules

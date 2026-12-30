@@ -23,6 +23,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
@@ -54,7 +55,7 @@ def stream(read, batches):
     resource.read_next_batch.side_effect = lambda: next(iterator)
     table_read = mock.Mock()
     table_read._resolve_parallelism.return_value = 1
-    table_read._new_arrow_batch_reader.return_value = resource, iterator
+    table_read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader(resource, iterator)
     table_read.to_arrow.side_effect = AssertionError("must stream candidate vectors")
     read._plan_raw_read = mock.Mock(return_value=(table_read, ["split"]))
     return resource
@@ -224,7 +225,7 @@ def test_parallel_split_streams_are_bounded_and_closed(invalid):
         def _resolve_parallelism(self, runtime, count):
             return 2
 
-        def _new_arrow_batch_reader(self, splits):
+        def _to_managed_arrow_batch_reader(self, splits):
             owner = splits[0]
             with lock:
                 active.add(owner)
@@ -250,7 +251,7 @@ def test_parallel_split_streams_are_bounded_and_closed(invalid):
             resource = mock.Mock()
             resource.read_next_batch.side_effect = lambda: next(iterator)
             resource.close.side_effect = close
-            return resource, iterator
+            return _ClosableArrowBatchReader(resource, iterator)
 
     read._plan_raw_read = mock.Mock(return_value=(TableRead(), list(range(8))))
     candidates = [scored(range(8)), scored(range(8))]

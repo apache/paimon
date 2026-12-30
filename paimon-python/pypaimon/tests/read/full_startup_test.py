@@ -24,8 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.string())])
@@ -199,7 +199,7 @@ def test_merge_keeps_captured_source_view(source, view):
 
 @pytest.mark.parametrize('empty', [False, True])
 def test_merge_unrestricted_authorized_source(source, rest_catalog, empty):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, original, _ = source
@@ -239,7 +239,7 @@ def test_merge_unrestricted_authorized_source(source, rest_catalog, empty):
 @pytest.mark.parametrize('empty', [False, True])
 def test_merge_authorized_source_failures_never_modify_target(rest_catalog, restriction, empty):
     import json
-    from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog
@@ -286,7 +286,7 @@ def test_merge_authorized_source_failures_never_modify_target(rest_catalog, rest
 @pytest.mark.parametrize('enabled', ['on', 'yes', '1', ' true '])
 def test_merge_source_preserves_enabled_authorization(rest_catalog, enabled):
     import json
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog

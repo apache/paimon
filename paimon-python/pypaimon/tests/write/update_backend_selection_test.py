@@ -119,7 +119,7 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
         elif operation == 'predicate':
             messages = update.update_by_predicate(None, {'value': 11})
         elif operation == 'upsert-arrow':
-            messages = update.upsert_by_arrow_with_key(data, ['id'])
+            messages = update.upsert_by_key(data, ['id'])
         elif operation == 'upsert-rows':
             messages = update.upsert_by_key([GenericRow([1, 11], table.fields)], ['id'])
         elif operation == 'delete-predicate':

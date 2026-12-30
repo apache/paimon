@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -317,7 +317,7 @@ def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     builder = branch.new_batch_write_builder()
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python upsert fallback')):
-        messages = builder.new_update().upsert_by_arrow_with_key(pa.Table.from_pylist([
+        messages = builder.new_update().upsert_by_key(pa.Table.from_pylist([
             {'id': 1, 'value': 12, 'p': 'a'}, {'id': 3, 'value': 30, 'p': 'c'}], schema=_SCHEMA), ['id'])
     _commit(builder, messages)
     # Partition groups may be published in either order. Match logical rows
@@ -441,7 +441,7 @@ def test_branch_lifecycle_preserves_histories(tmp_path, rest_client, rest):
 
 @pytest.mark.parametrize('name', ['main', '', ' ', '123'])
 def test_rest_branch_invalid_names_preserve_main(tmp_path, rest_client, name):
-    from pypaimon.api.rest_exception import BadRequestException
+    from pypaimon.execution.python.rest.rest_exception import BadRequestException
     from pypaimon.catalog.catalog_exception import IllegalArgumentError
 
     catalog, main = _table(tmp_path, rest_client, True)

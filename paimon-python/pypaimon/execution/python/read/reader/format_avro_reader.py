@@ -23,7 +23,7 @@ import pyarrow.dataset as ds
 from pyarrow import RecordBatch
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.utils.arrow_utils import zero_column_batch
 
@@ -37,7 +37,7 @@ class FormatAvroReader(RecordBatchReader):
     def __init__(self, file_io: FileIO, file_path: str, read_fields: List[str], full_fields: List[DataField],
                  push_down_predicate: Any, batch_size: int = 1024,
                  nested_name_paths: Optional[List[List[str]]] = None):
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
         if isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path):
             self._file = file_io.new_input_stream(file_path)
         else:

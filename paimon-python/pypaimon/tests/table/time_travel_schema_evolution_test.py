@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
@@ -376,7 +376,7 @@ class TestTimeTravelSchemaEvolution:
     @pytest.mark.parametrize('external', [False, True])
     def test_branch_copy_loads_rest_branch_metadata(self, rest_client, external):
         from pypaimon.common.file_io import FileIO
-        from pypaimon.schema.schema_manager import SchemaManager
+        from pypaimon.execution.python.schema_manager import SchemaManager
 
         catalog = rest_client
         name = 'default.branch_copy'
@@ -402,12 +402,13 @@ class TestTimeTravelSchemaEvolution:
         assert switched.fields == direct.fields
         assert switched.table_schema.options['path'] == direct.table_schema.options['path']
         assert switched.file_io is main.file_io
-        assert switched.catalog_environment.identifier == direct.identifier
-        assert switched.catalog_environment.uuid is None
+        assert switched.identifier == direct.identifier
         if isinstance(catalog, RustCatalog):
             assert switched._native.branch() == 'dev'
-            assert switched._native.uuid() == direct._native.uuid()
+            assert switched.uuid() == direct.uuid()
         else:
+            assert switched.catalog_environment.identifier == direct.identifier
+            assert switched.catalog_environment.uuid is None
             assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
     def test_branch_copy_rejects_relocated_rest_table(self, rest_client):

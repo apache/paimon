@@ -31,8 +31,8 @@ from pypaimon.write.row_id_plan import create_row_id_plan_execution
 def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema, Table
-    from pypaimon.catalog.rust_catalog import RustCatalog
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.rust_table import RustTable
 
     if enabled:
         pytest.importorskip("pypaimon_rust.datafusion")
@@ -51,11 +51,8 @@ def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
         assert "native.enabled" not in table.options()
         if not enabled:
             from pypaimon.execution.native.table import _native_table
-            from pypaimon.execution.native.write.native_commit import create_native_write_table
             with pytest.raises(TypeError, match="RustTable"):
                 _native_table(table)
-            with pytest.raises(TypeError, match='RustTable'):
-                create_native_write_table(table)
 
 
 @pytest.mark.execution_defaults

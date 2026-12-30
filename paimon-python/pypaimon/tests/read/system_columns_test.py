@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('w', pa.int32())])
 
@@ -178,11 +178,11 @@ def test_case_sensitive_user_column_does_not_shadow_metadata(tmp_path):
     ('_sequence_number', '_SEQUENCE_NUMBER'), ('_row_id', '_ROW_ID')])
 @pytest.mark.execution_defaults
 def test_insensitive_metadata_name_collision_is_ambiguous(tmp_path, user_field, metadata):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
 
     table = _create_table(tmp_path, pa.schema([(user_field, pa.int32())]), {
         'row-tracking.enabled': 'true'})
-    reader = create_native_write_table(table).new_read_builder().with_case_sensitive(False)
+    reader = _native_table(table).new_read_builder().with_case_sensitive(False)
     for name in (metadata, user_field):
         with pytest.raises(ValueError, match='Ambiguous'):
             reader.with_projection([name]).new_read().read_arrow([])

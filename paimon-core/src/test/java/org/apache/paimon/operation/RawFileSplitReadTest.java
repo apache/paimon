@@ -30,6 +30,7 @@ import org.apache.paimon.format.FlushingFileFormat;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -53,6 +54,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.IOExceptionSupplier;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -68,6 +70,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.predicate.PredicateBuilder.and;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link RawFileSplitRead}. */
 class RawFileSplitReadTest {
@@ -163,6 +166,71 @@ class RawFileSplitReadTest {
                 assertThat(dataSplits.get(0).dataFiles().get(0).schemaId())
                         .isLessThan(table.schema().id());
             }
+        }
+    }
+
+    @Test
+    void testAppendPhysicalRangeAcrossBatches() throws Exception {
+        FileStoreTable table = createTable("append-range", 20);
+        DataSplit split = singleSplit(table);
+        IndexedSplit slice =
+                new IndexedSplit(split, Collections.singletonList(new Range(6, 16)), null);
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = table.newRead().createReader(slice)) {
+            reader.forEachRemaining(row -> values.add(row.getInt(1)));
+        }
+        assertThat(values).containsExactly(48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58);
+
+        for (Range range : Arrays.asList(new Range(-1, 0), new Range(19, 20))) {
+            IndexedSplit invalid = new IndexedSplit(split, Collections.singletonList(range), null);
+            assertThatThrownBy(() -> table.newRead().createReader(invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        RawFileSplitRead read = ((AppendOnlyFileStore) table.store()).newRead();
+        read.withLimit(1);
+        assertThatThrownBy(() -> read.createReader(slice))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testAppendRangeWithBitmapAndNoPageFiltering() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.FILE_FORMAT, "parquet");
+        options.set("parquet.filter.columnindex.enabled", "false");
+        options.set("file-index.bitmap.columns", "first");
+        options.set(CoreOptions.FILE_INDEX_READ_ENABLED, true);
+        List<Integer> hits = Arrays.asList(3, 15, 23, 36, 75);
+        List<InternalRow> rows = new ArrayList<>();
+        for (int i = 0; i < 96; i++) {
+            rows.add(GenericRow.of(BinaryString.fromString(hits.contains(i) ? "hit" : "miss"), i));
+        }
+        FileStoreTable table = createTable("append-bitmap", rows, options);
+        DataSplit split = singleSplit(table);
+        RawFileSplitRead read = ((AppendOnlyFileStore) table.store()).newRead();
+        read.withFilter(
+                new PredicateBuilder(table.rowType()).equal(0, BinaryString.fromString("hit")));
+        IndexedSplit slice =
+                new IndexedSplit(split, Collections.singletonList(new Range(5, 62)), null);
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = read.createReader(slice)) {
+            // Eight rows per batch. The intersection ends at position 36 in the fifth batch.
+            for (int i = 0; i < 5; i++) {
+                RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+                assertThat(batch).isNotNull();
+                InternalRow row;
+                while ((row = batch.next()) != null) {
+                    values.add(row.getInt(1));
+                }
+                batch.releaseBatch();
+            }
+            assertThat(reader.readBatch()).isNull();
+        }
+        assertThat(values).containsExactly(15, 23, 36);
+
+        IndexedSplit empty =
+                new IndexedSplit(split, Collections.singletonList(new Range(37, 74)), null);
+        try (RecordReader<InternalRow> reader = read.createReader(empty)) {
+            assertThat(reader.readBatch()).isNull();
         }
     }
 
@@ -321,8 +389,12 @@ class RawFileSplitReadTest {
 
     private FileStoreTable createTable(String directory, List<? extends InternalRow> rows)
             throws Exception {
+        return createTable(directory, rows, new Options());
+    }
+
+    private FileStoreTable createTable(
+            String directory, List<? extends InternalRow> rows, Options options) throws Exception {
         Path tablePath = new Path(tempDir.resolve(directory).toUri());
-        Options options = new Options();
         options.set(CoreOptions.PATH, tablePath.toString());
         options.set(CoreOptions.BUCKET, 1);
         options.set(CoreOptions.BUCKET_KEY, "first");

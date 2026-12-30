@@ -17,7 +17,7 @@
 
 """An unused vector format must not disable Parquet/Blob Native mutations."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from contextlib import ExitStack, contextmanager
@@ -131,7 +131,7 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, s
             messages = invoke(update.update_by_predicate, predicate, assignments,
                               read_columns=['value'] if operation == 'callable' else None)
         elif operation == 'upsert':
-            messages = invoke(update.upsert_by_arrow_with_key, source, ['id'])
+            messages = invoke(update.upsert_by_key, source, ['id'])
         elif operation == 'row-upsert':
             rows = [GenericRow([row[field.name] for field in table.fields], table.fields) for row in source_rows]
             messages = invoke(update.upsert_by_key, rows, ['id'])

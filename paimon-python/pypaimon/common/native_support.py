@@ -51,3 +51,8 @@ def propagate_fork_safety_error(error):
         if isinstance(current, error_type):
             raise current
         current = current.__cause__ or current.__context__
+
+
+def is_local_file_io(file_io):
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+    return type(file_io) is LocalFileIO

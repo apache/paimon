@@ -278,6 +278,50 @@ def test_primary_key_vector_nullable_pre_filter(python_catalog, file_format, ten
         assert row.call_count == rows.num_rows
 
 
+@pytest.mark.parametrize("ranges,positions", [
+    ([(2, 2)], [2]),
+    ([(1, 3)], [1, 2, 3]),
+    ([(0, 0), (2, 2)], [0, 2]),
+])
+def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp_path, ranges, positions):
+    from dataclasses import replace
+    from unittest.mock import patch
+    import pyarrow.parquet as pq
+    from pypaimon.execution.python.read import split_read
+    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+
+    _require_native("paimon_vindex")
+    table = python_catalog.get_table("default.test_pk_vector_golden").copy({
+        "read.batch-size": "1", "parquet.filter.columnindex.enabled": "true"})
+    search = (table.new_vector_search_builder().with_vector_column("embedding")
+              .with_query_vector([1., 0., 0., 0.]).with_limit(4).with_option("ivf.refine_factor", "2"))
+    plan = search.new_vector_search_scan().scan()
+    split, = plan.splits()
+    source = split.data_split
+    file, = source.files
+    # Keep the indexed rows in order, but split the file into two row groups without page indexes.
+    path = tmp_path / file.file_name
+    pq.write_table(pq.read_table(file.physical_path()), path, row_group_size=2)
+    file = replace(file, file_path=str(path), file_size=path.stat().st_size)
+    selected = replace(split, data_split=DataSplit([file], source.partition, source.bucket),
+                       row_ranges_by_file={file.file_name: tuple(Range(*r) for r in ranges)})
+    plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [selected], plan.snapshot())
+    with patch.object(split_read, "FormatPyArrowReader", wraps=split_read.FormatPyArrowReader) as read:
+        result = search.new_vector_search_read().read_plan(plan)
+    assert [p.row_position for p in result.positions] == positions
+    scores = [1., 0.9, 0., 0.]
+    assert [p.score for p in result.positions] == pytest.approx([scores[i] for i in positions])
+    read.assert_called_once()
+    assert read.call_args.kwargs["row_ranges"] == ranges
+
+    # The final lookup also has a single-file IndexedSplit, but still uses the normal merge reader.
+    with patch.object(split_read, "FormatPyArrowReader", wraps=split_read.FormatPyArrowReader) as lookup:
+        assert _read_search_result(table, result).column("id").to_pylist() == [i + 1 for i in positions]
+    lookup.assert_called_once()
+    assert lookup.call_args.kwargs["row_ranges"] is None
+
+
 def test_java_primary_key_vector_refinement_uses_persisted_metric(python_catalog):
     _require_native("paimon_vindex")
     table = python_catalog.get_table("default.test_pk_vector_golden")

@@ -22,8 +22,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pypaimon.api.auth.factory import AuthProviderFactory
-from pypaimon.api.token_loader import (
+from pypaimon.execution.python.rest.auth.factory import AuthProviderFactory
+from pypaimon.execution.python.rest.token_loader import (
     DLFLocalFileTokenLoader,
     DLFToken,
     DLFTokenLoaderFactory,

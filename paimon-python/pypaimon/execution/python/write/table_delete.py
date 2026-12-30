@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import pyarrow as pa
 
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
@@ -32,7 +33,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
@@ -191,6 +192,13 @@ class PythonTableDeleteByRowId:
             bucket,
             snapshot_id,
         )
+        # Every deletion vector of the bucket is rewritten below, and only 32-bit ones can be
+        # written in Python. Fail instead of rewriting a 64-bit one in another format.
+        if any(isinstance(dv, Bitmap64DeletionVector) for dv in deletion_vectors.values()):
+            raise NotImplementedError(
+                "Deleting rows from a bucket that has 64-bit deletion vectors "
+                "('deletion-vectors.bitmap64') is not supported in Python yet."
+            )
 
         changed = False
         for file_name, positions in file_positions.items():

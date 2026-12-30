@@ -31,8 +31,8 @@ from pypaimon.catalog.catalog_exception import (
     TableAlreadyExistException,
     TableNotExistException
 )
-from pypaimon.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -140,6 +140,11 @@ class JdbcCatalogTest(unittest.TestCase):
 
         reloaded = CatalogFactory.create(self.options)
         table = reloaded.get_table("test_db.test_table")
+        cache = table.catalog_environment.blob_index_cache()
+        self.assertIs(cache, reloaded.context.blob_index_cache)
+        self.assertIsNot(cache, catalog.context.blob_index_cache)
+        with table.catalog_environment.catalog_loader.load() as loaded:
+            self.assertIs(loaded.context.blob_index_cache, cache)
         self.assertEqual(table.fields[0].name, "f0")
         self.assertTrue(isinstance(table.fields[0].type, AtomicType))
         self.assertEqual(table.fields[0].type.type, "INT")

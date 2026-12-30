@@ -21,10 +21,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException,
-                                         ForbiddenException, NoSuchResourceException)
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException
+)
 from pypaimon.catalog.catalog_exception import (IllegalArgumentError, TableNoPermissionException,
                                                 TableNotExistException)
 from pypaimon.common.identifier import Identifier
@@ -305,7 +306,7 @@ def test_a_branch_is_not_dropped_as_a_table(rest, branch):
     catalog, _ = rest
     catalog.create_branch(USERS, 'b1')
     with pytest.raises(NoSuchResourceException):
-        from pypaimon.api.rest_api import RESTApi
+        from pypaimon.execution.python.rest.rest_api import RESTApi
         api = RESTApi(catalog.context.options, config_required=False)
         api.drop_table(Identifier('default', 'users', branch=branch))
     catalog.alter_table('default.users', [SchemaChange.set_option('a', 'b')])

@@ -18,20 +18,17 @@
 """Row-to-Arrow transport must preserve the original upsert key identity."""
 
 from contextlib import ExitStack
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeTableUpsert, _upsert_row_batches, create_native_upsert
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
 def _append(table, data):
@@ -170,23 +167,19 @@ def test_large_integer_row_keys_require_explicit_python(rest_client):
         'bytes-to-string', 'bytes-to-large-string', 'string-to-binary', 'string-to-large-binary',
         'string-to-fixed-binary'])
 @pytest.mark.execution_defaults
-def test_row_transport_qualifies_keys_before_constructing_a_core_updater(
+def test_row_transport_preserves_match_keys(
         rest_client, key_type, keys, accepted):
     _, target = _tables(rest_client, key_type, None, False)
-    native_table = Mock()
-    rows = [{'key': key, 'value': 99} for key in keys]
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
-        upsert = TableUpsertByKey(target, 'row-key-identity', BATCH_COMMIT_IDENTIFIER)
-        if not accepted:
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                upsert.table._write.upsert(upsert, rows, ['key'], ['value'], False)
-            native_table.new_batch_write_builder.assert_not_called()
-            return
-        writer = upsert.table._write.upsert(upsert, rows, ['key'], ['value'], False)
-    assert isinstance(writer, NativeTableUpsert)
-    native_table.new_batch_write_builder.assert_called_once()
-    encoded = [value for batch in writer.data for value in batch.column('key').to_pylist()]
-    assert encoded == keys
+    update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+    rows = [GenericRow([key, 99], target.fields) for key in keys]
+    if not accepted:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            update.upsert_by_key(rows, ['key'])
+        return
+    messages = update.upsert_by_key(rows, ['key'])
+    target.new_batch_write_builder().new_commit().commit(messages)
+    from collections import Counter
+    assert Counter(row['key'] for row in _rows(target) if row['value'] == 99) == Counter(keys)
 
 
 @pytest.mark.parametrize('key_type,initial,source_type,key', [
@@ -223,19 +216,6 @@ def test_row_transport_checks_partition_keys_even_when_they_are_not_upsert_keys(
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         }), False)
     table = rest_client.get_table('default.partition_key_identity')
-    native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
-        writer = create_native_upsert(table, 'row-partition-identity',
-                                      [{'key': 1, 'p': 1.5, 'value': 99}], ['key'], ['value'])
-    assert writer is None
-    native_table.new_batch_write_builder.assert_not_called()
-
-
-def test_numeric_key_qualification_precedes_blob_payload_encoding_across_row_shapes():
-    schema = pa.schema([('key', pa.int32()), ('value', pa.large_binary()), ('keep', pa.int32())])
-    fields = Schema.from_pyarrow_schema(schema).fields
-    rows = [{'key': 1, 'value': b'first'}, {'key': 1.5, 'value': b'second', 'keep': None}]
-    blobs = Mock()
-    blobs.to_batch.side_effect = AssertionError('Encoded a payload before qualifying every key')
-    assert _upsert_row_batches(rows, fields, schema, blob_rows=blobs, key_names=['key']) is None
-    blobs.to_batch.assert_not_called()
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        update.upsert_by_key([GenericRow([1, 1.5, 99], table.fields)], ['key'])

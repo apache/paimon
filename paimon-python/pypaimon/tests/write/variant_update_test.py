@@ -17,7 +17,7 @@
 
 """Native preferences retain Java-compatible shredded VARIANT files."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import json
 from contextlib import ExitStack, contextmanager
@@ -168,8 +168,8 @@ def test_variant_partial_updates(tmp_path, stream, key, enabled, operation):
             source = pa.table({'id': [0, 2, 4], 'payload': _variants([replacement, None, [1, 2]]),
                                'unchanged': _variants([None, None, {'count': 14, 'name': 'untouched'}]),
                                'value': [999, 999, 14]}, schema=schema)
-            messages = (update.upsert_by_arrow_with_key(source, ['id'], 7) if stream
-                        else update.upsert_by_arrow_with_key(source, ['id']))
+            messages = (update.upsert_by_key(source, ['id'], 7) if stream
+                        else update.upsert_by_key(source, ['id']))
     assert messages
     for message in messages:
         for file in message.new_files:
@@ -210,7 +210,7 @@ def test_scalar_updates_with_unmatched_inserts_keep_variant_field_ids(tmp_path, 
     with _require_native_update():
         update = builder.new_update().with_update_type(['value'])
         if operation == 'upsert':
-            messages = update.upsert_by_arrow_with_key(source, ['id'])
+            messages = update.upsert_by_key(source, ['id'])
         else:
             messages = update.merge_into(source, on=['id'], when_matched=[
                 WhenMatched.update({'value': source_col('value')})], when_not_matched=[WhenNotMatched('*')])

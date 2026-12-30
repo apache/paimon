@@ -27,7 +27,7 @@ import struct
 import sys
 import types
 import unittest
-from typing import Iterator, List, Optional, Tuple
+from typing import List, Optional
 from unittest import mock
 
 import pytest
@@ -47,7 +47,7 @@ from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -226,10 +226,9 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
                 "_ROW_ID": pa.array(row_ids, type=pa.int64()),
             })
 
-        def _new_arrow_batch_reader(self, splits):
+        def _to_managed_arrow_batch_reader(self, splits):
             table = self.to_arrow(splits)
-            batches = (batch for batch in table.to_batches(max_chunksize=2))
-            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+            return table.to_reader(max_chunksize=2)
 
     class _Builder:
         def with_partition_filter(self, predicate):
@@ -3098,12 +3097,11 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
                 return 1
 
-            def _new_arrow_batch_reader(
+            def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]
-            ) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+            ) -> pa.RecordBatchReader:
                 table = self.to_arrow(splits)
-                batches = iter(table.to_batches())
-                return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+                return table.to_reader()
 
         class _Builder:
             def with_partition_filter(self_inner, predicate):

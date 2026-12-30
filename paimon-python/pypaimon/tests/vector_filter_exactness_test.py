@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluator
@@ -253,7 +254,8 @@ def test_candidate_verification_projects_only_row_ids_and_closes_stream(fail_rea
     source = batches()
     resource = Mock()
     resource.read_next_batch.side_effect = lambda: next(source)
-    builder.new_read.return_value._new_arrow_batch_reader.return_value = resource, source
+    reader = _ClosableArrowBatchReader(resource, source)
+    builder.new_read.return_value._to_managed_arrow_batch_reader.return_value = reader
     candidates = GlobalIndexResult.from_range(Range(0, 2)).results()
     if fail_read:
         with pytest.raises(ValueError, match="filter read failed"):

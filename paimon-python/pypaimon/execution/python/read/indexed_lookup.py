@@ -71,11 +71,12 @@ class LookupIndex:
             is_supported_scalar_index,
         )
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+        from pypaimon.execution.python.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.
+        self.key = key
         self.snapshot = table.resolve_snapshot()
         self.table = table.copy_with_snapshot(self.snapshot)
         self.table.file_io = CachingFileIO(
@@ -102,7 +103,8 @@ class LookupIndex:
                 result = result.or_(matches)
         return result
 
-    def plan(self, builder, predicate):
+    def plan(self, builder, keys):
+        predicate = builder.new_predicate_builder().is_in(self.key, keys.to_pylist())
         result = self.scan(predicate)
         if result is None or not result.is_exact():
             raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")

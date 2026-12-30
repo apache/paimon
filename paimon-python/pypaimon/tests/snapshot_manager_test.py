@@ -25,9 +25,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 
 def _create_mock_snapshot(snapshot_id: int, commit_kind: str = "APPEND"):
@@ -53,7 +53,7 @@ def _create_mock_snapshot_with_watermark(snapshot_id: int, watermark):
 
 
 def _build_manager(file_io):
-    from pypaimon.snapshot.snapshot_manager import SnapshotManager
+    from pypaimon.execution.python.snapshot_manager import SnapshotManager
     return SnapshotManager(file_io, "/tmp/test_table")
 
 
@@ -61,15 +61,15 @@ class SnapshotManagerTest(unittest.TestCase):
     """Tests for SnapshotManager batch lookahead methods."""
 
     def test_rest_snapshot_response_can_be_empty(self):
-        from pypaimon.api.api_response import GetTableSnapshotResponse
+        from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
         from pypaimon.common.json_util import JSON
         for payload in ('{}', '{"snapshot": null}'):
             self.assertIsNone(JSON.from_json(payload, GetTableSnapshotResponse).get_snapshot())
 
     def test_only_unsupported_rest_snapshot_loader_falls_back(self):
-        from pypaimon.api.rest_exception import NotImplementedException, RESTException
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.rest.rest_exception import NotImplementedException, RESTException
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         catalog_loader = Mock()
         catalog_loader.load.return_value.load_snapshot.side_effect = NotImplementedError('unsupported')
         manager = SnapshotManager(Mock(), '/table', snapshot_loader=SnapshotLoader(catalog_loader, Mock()))
@@ -379,7 +379,7 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
             _file_info(self._snap(1)), _file_info(self._snap(2))]
         manager = _build_manager(file_io)
         with patch(
-                'pypaimon.snapshot.snapshot_manager.JSON.from_json',
+                'pypaimon.execution.python.snapshot_manager.JSON.from_json',
                 side_effect=lambda content, cls: content):
             result = manager._get_latest_snapshot_from_filesystem()
         self.assertEqual(result, "content-2")
@@ -414,7 +414,7 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
         self.assertIsNone(manager._get_latest_snapshot_from_filesystem())
 
     def test_missing_directory_does_not_require_legacy_oss_listing(self):
-        from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
         file_io = Mock()
         file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)

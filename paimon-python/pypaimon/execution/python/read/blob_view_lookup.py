@@ -22,6 +22,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.uri_reader import UriReader, UriReaderFactory
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
@@ -311,7 +312,7 @@ class BlobViewLookup:
         catalog_environment = self._table.catalog_environment
         catalog_loader = catalog_environment.catalog_loader
         catalog_context = catalog_environment.catalog_context()
-        dependency_context = catalog_environment.dependency_read_context()
+        dependency_context = dependency_read_context(catalog_environment)
         if catalog_loader is not None and dependency_context is catalog_context:
             catalog = catalog_loader.load()
         else:
@@ -328,7 +329,7 @@ class BlobViewLookup:
                 dependency_options = dependency_context.options.copy()
                 if not dependency_options.contains(CatalogOptions.METASTORE):
                     dependency_options.set(CatalogOptions.METASTORE, "rest")
-                dependency_context = dependency_context.with_options(dependency_options)
+                dependency_context = PythonCatalogContext(dependency_options, dependency_context)
             catalog = CatalogFactory.create_from_context(
                 dependency_context, config_required=False)
         return catalog.get_table(identifier)
@@ -342,3 +343,38 @@ class BlobViewLookup:
             "Cannot find blob fieldId {} in upstream table {}."
             .format(field_id, table.identifier.get_full_name())
         )
+
+
+def dependency_read_context(environment):
+    from pypaimon.execution.python.rest.rest_util import RESTUtil
+    from pypaimon.common.json_util import JSON
+    from pypaimon.common.options.config import CatalogOptions
+    context = environment.catalog_context()
+    if environment.identifier is None or context is None:
+        return context
+
+    from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
+
+    # External REST tables intentionally have no snapshot loader, and a directly
+    # constructed RESTCatalog may omit `metastore=rest` from CatalogContext.
+    # For those cases, the resolved GetTable response is the remaining
+    # provenance proving that dependency reads must still use the REST transport.
+    rest_catalog = (
+        isinstance(environment.catalog_loader, RESTCatalogLoader)
+        or environment.rest_table_response is not None
+        or context.options.get(CatalogOptions.METASTORE) == "rest"
+    )
+    if not rest_catalog:
+        return context
+    from pypaimon.execution.python.rest.rest_api import RESTApi
+    read_via = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
+    if context.options.contains_key(read_via):
+        return context
+
+    dependency_options = context.options.copy()
+    if not dependency_options.contains(CatalogOptions.METASTORE):
+        dependency_options.set(CatalogOptions.METASTORE, "rest")
+    dependency_options.to_map()[read_via] = RESTUtil.encode_string(
+        JSON.to_json(environment.identifier, separators=(",", ":"))
+    )
+    return PythonCatalogContext(dependency_options, context)

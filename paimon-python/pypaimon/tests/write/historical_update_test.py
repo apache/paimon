@@ -24,8 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
@@ -186,7 +186,7 @@ def _append_mutation(table, operation, only_matched=False, stream=False):
                     'pypaimon.execution.python.write.merge_into._build_tables'):
                 stack.enter_context(patch(method, side_effect=AssertionError('Python historical mutation fallback')))
         if operation == 'upsert':
-            return update.upsert_by_arrow_with_key(data, ['id'], **kwargs)
+            return update.upsert_by_key(data, ['id'], **kwargs)
         if operation == 'row-upsert':
             return update.upsert_by_key([
                 GenericRow([row[name] for name in table.field_names], table.fields) for row in data.to_pylist()

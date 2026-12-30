@@ -39,8 +39,8 @@ from packaging.version import parse
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions, S3Options
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import (
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import (
     PyArrowFileIO,
 )
 
@@ -377,9 +377,9 @@ class OssDeleteCompatibilityTest(unittest.TestCase):
         clock = mock.Mock()
         clock.monotonic.side_effect = [0, 0, 2]
 
-        with mock.patch("pypaimon.filesystem.pyarrow_file_io.time", clock), \
+        with mock.patch("pypaimon.execution.python.filesystem.pyarrow_file_io.time", clock), \
                 mock.patch(
-                    "pypaimon.filesystem.pyarrow_file_io._S3_DELETE_TIMEOUT_SECONDS", 1):
+                    "pypaimon.execution.python.filesystem.pyarrow_file_io._S3_DELETE_TIMEOUT_SECONDS", 1):
             with self.assertRaisesRegex(TimeoutError, "deleting S3 directory"):
                 file_io.delete(TABLE_PATH, recursive=True)
 
@@ -404,9 +404,9 @@ class OssDeleteCompatibilityTest(unittest.TestCase):
         clock.monotonic.side_effect = \
             lambda: 2 if client.delete_objects.call_count >= 1 else 0
 
-        with mock.patch("pypaimon.filesystem.pyarrow_file_io.time", clock), \
+        with mock.patch("pypaimon.execution.python.filesystem.pyarrow_file_io.time", clock), \
                 mock.patch(
-                    "pypaimon.filesystem.pyarrow_file_io._S3_DELETE_TIMEOUT_SECONDS", 1):
+                    "pypaimon.execution.python.filesystem.pyarrow_file_io._S3_DELETE_TIMEOUT_SECONDS", 1):
             with self.assertRaisesRegex(TimeoutError, "deleting S3 directory"):
                 file_io.delete(TABLE_PATH, recursive=True)
 
@@ -425,7 +425,7 @@ class OssDeleteCompatibilityTest(unittest.TestCase):
         clock.monotonic.side_effect = \
             lambda: 2 if client.delete_object.called else 0
 
-        with mock.patch("pypaimon.filesystem.pyarrow_file_io.time", clock):
+        with mock.patch("pypaimon.execution.python.filesystem.pyarrow_file_io.time", clock):
             with self.assertRaisesRegex(TimeoutError, "deleting S3 directory"):
                 PyArrowFileIO._delete_s3_objects(
                     client, "test-bucket", [ordinary, special], 1,

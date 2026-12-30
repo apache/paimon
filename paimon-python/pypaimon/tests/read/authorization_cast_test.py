@@ -31,7 +31,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import DataTypeParser, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
@@ -54,7 +54,7 @@ def native_only():
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
         side_effect=AssertionError('Native read fell back')
     ), \
-            patch('pypaimon.common.arrow_predicate._apply_predicate_transform',
+            patch('pypaimon.execution.python.read.arrow_predicate._apply_predicate_transform',
                   side_effect=AssertionError('Python executed an authorization transform')), \
             patch('pypaimon.execution.python.read.reader.auth_masking_reader._apply_predicate_transform',
                   side_effect=AssertionError('Python executed an authorization mask')):

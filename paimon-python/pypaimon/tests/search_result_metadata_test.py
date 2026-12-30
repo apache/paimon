@@ -168,7 +168,7 @@ def test_post_filter_and_deleted_rows_keep_score_alignment(docs, batch):
 
 @pytest.mark.python_only
 def test_query_authorization_keeps_final_lookup(docs):
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
     from pypaimon.tests.table_query_auth_test import _simple_filter_json

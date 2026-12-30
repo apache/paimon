@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -79,7 +79,8 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     read_builder = table.new_read_builder()
     scan = read_builder.new_scan()
     splits = scan.plan().splits()
-    assert scan._execution._is_native == native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan) == native
     if native:
         def reject_python_read(*args, **kwargs):
             raise AssertionError('Default Native read fell back to Python')

@@ -226,7 +226,8 @@ def test_lookup_uses_only_rust_index_execution(lookup, kind):
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
             patch.object(lookup_module, "LookupIndex", side_effect=AssertionError("Python index scan")):
-        with closing(worker(table)) as actor:
+        with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+                   side_effect=AssertionError("Expanded the lookup plan")), closing(worker(table)) as actor:
             assert records(actor(SOURCE)) == Counter({
                 (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
             assert records(actor(SOURCE.slice(3))) == Counter()
@@ -509,7 +510,7 @@ def test_actor_keeps_nested_payload_schema_fixed(lookup):
 def test_repeated_lookup_reuses_index_blocks(lookup, kind, shards, key, expected, cache_bytes, monkeypatch):
     import importlib
     from pypaimon.common.file_io import pread
-    from pypaimon.utils.file_type import FileType
+    from pypaimon.execution.python.utils.file_type import FileType
     module = importlib.import_module("pypaimon.execution.python.read.indexed_lookup")
     monkeypatch.setattr(module, "_INDEX_CACHE_BYTES", cache_bytes)
     table, options = lookup

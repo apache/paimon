@@ -24,7 +24,7 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.globalindex.index_freshness import _FileRangeIndex, key_indexes_are_fresh
@@ -74,7 +74,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             rows = [GenericRow(list(row.values()), table.fields) for row in data.to_pylist()]
             messages = update.upsert_by_key(rows, ['id'])
         else:
-            messages = update.upsert_by_arrow_with_key(data, ['id'])
+            messages = update.upsert_by_key(data, ['id'])
         commit = builder.new_commit()
         try:
             commit.commit(messages)

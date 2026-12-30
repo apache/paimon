@@ -119,7 +119,7 @@ def test_logical_check_never_constructs_python_commit_or_replays(refuse):
     if refuse:
         core.check_row_id_conflicts.side_effect = failure
         core.close.side_effect = RuntimeError('closing failed')
-    with patch('pypaimon.write.update_validation._authorize_update') as authorize, patch(
+    with patch('pypaimon.execution.python.write.builder._authorize_update') as authorize, patch(
             'pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
             return_value=(core, ['wire-message'])) as prepare, patch(
             'pypaimon.execution.python.write.commit.row_id_conflict.check_row_id_conflicts') as pure, patch(
@@ -144,7 +144,7 @@ def test_check_preparation_errors_are_never_replayed(failure):
     from pypaimon.execution.native.write import builder
     table = Mock(_write=builder)
     message = CommitMessage((), 0, [], check_from_snapshot=1)
-    with patch('pypaimon.write.update_validation._authorize_update'), patch(
+    with patch(
             'pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
             side_effect=failure), patch(
             'pypaimon.execution.python.write.commit.row_id_conflict.check_row_id_conflicts') as pure:
@@ -155,25 +155,42 @@ def test_check_preparation_errors_are_never_replayed(failure):
 
 
 @pytest.mark.parametrize('latest,baseline', [
-    (2, 0), (1, 2), (0, 1), (2, -1), (2, 2), (2.5, 1), (True, 1), (2, False), (1 << 63, 1)])
+    (2, 0), (1, 2), (0, 1), (2, -1), (2.5, 1), (True, 1), (2, False), (1 << 63, 1)])
 def test_check_rejects_invalid_baseline_before_authorization_or_io(latest, baseline):
     table = Mock()
     message = CommitMessage((), 0, [], check_from_snapshot=1)
-    with patch('pypaimon.write.update_validation._authorize_update') as authorize:
-        with pytest.raises(ValueError):
-            check_row_id_conflicts(table, [message], latest, baseline)
-    authorize.assert_not_called()
+    with pytest.raises(ValueError):
+        check_row_id_conflicts(table, [message], latest, baseline)
+    table._write.check_row_id_conflicts.assert_not_called()
     table.snapshot_manager.assert_not_called()
 
 
-@pytest.mark.parametrize('baseline', [None, True, 1.0, '1', -1, 1 << 63])
-def test_check_rejects_invalid_message_baseline_before_io(baseline):
-    table = Mock()
+@pytest.mark.parametrize('baseline', [True, 1.0, '1', -1, 1 << 63])
+@pytest.mark.parametrize('backend', ['python', 'native'])
+def test_check_rejects_invalid_message_transport_before_io(baseline, backend):
+    from importlib import import_module
+    table = Mock(_write=import_module(f'pypaimon.execution.{backend}.write.builder'))
     message = CommitMessage((), 0, [], check_from_snapshot=baseline)
-    with patch('pypaimon.write.update_validation._authorize_update') as authorize:
-        with pytest.raises(ValueError):
-            check_row_id_conflicts(table, [message], 2, 1)
-    authorize.assert_not_called()
+    with patch.object(table._write, 'check_row_id_conflicts') as check, pytest.raises(ValueError):
+        check_row_id_conflicts(table, [message], 1, 1)
+    check.assert_not_called()
+    table.snapshot_manager.assert_not_called()
+
+
+def test_check_preserves_message_iterator_after_transport_validation():
+    table = Mock()
+    message = CommitMessage((), 0, [], check_from_snapshot=1)
+    check_row_id_conflicts(table, iter([message]), 2, 1)
+    table._write.check_row_id_conflicts.assert_called_once_with(table, [message], 2, 1)
+
+
+@pytest.mark.parametrize('baseline', [None, 2])
+def test_check_rejects_inconsistent_message_baseline_before_io(baseline):
+    from pypaimon.execution.python.write.commit import row_id_conflict
+    table = Mock(_write=row_id_conflict)
+    message = CommitMessage((), 0, [], check_from_snapshot=baseline)
+    with pytest.raises(ValueError):
+        check_row_id_conflicts(table, [message], 2, 1)
     table.snapshot_manager.assert_not_called()
 
 

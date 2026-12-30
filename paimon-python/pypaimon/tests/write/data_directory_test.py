@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -164,7 +164,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, b
         if isinstance(table, RustTable):
             stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                              side_effect=AssertionError('Python upsert fallback')))
-        messages = update.upsert_by_arrow_with_key(
+        messages = update.upsert_by_key(
             pa.table({'id': [1, 4], 'pt': ['a', 'b'], 'value': [11, 40]}, schema=_SCHEMA), ['id'])
     commit = builder.new_commit()
     try:
@@ -197,7 +197,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, b
 @pytest.mark.parametrize('directory', ['relative', 'absolute', 'uri'])
 def test_data_directory_blob_native_read(tmp_path, directory):
     table = _table(tmp_path, 'evolution', directory)
-    catalog = table.catalog_environment.catalog_loader.load()
+    catalog = table.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))]
     catalog.create_table('db.t', Schema(fields=fields, options=table.table_schema.options), False)

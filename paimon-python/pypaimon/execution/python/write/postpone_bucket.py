@@ -233,7 +233,8 @@ class PythonPostponeBucketPlanner:
         self._field_dict = dict(table.field_dict)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table)
-        self._known_num_buckets = dict(known_num_buckets)
+        self._known_num_buckets = (known_num_buckets.as_dict() if isinstance(known_num_buckets, PostponeBucketPlan)
+                                   else dict(known_num_buckets))
 
     @staticmethod
     def _load_bucket_metadata(table):

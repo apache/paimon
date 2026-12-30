@@ -19,25 +19,21 @@ from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pypaimon.api.api_response import (
-    ErrorResponse,
-    GetSemanticViewResponse,
-    GetTableResponse,
-    GetTagResponse,
-    PagedList,
-    Partition,
-    SemanticViewDefinition,
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, SemanticView, SemanticViewDefinition
+from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableResponse
+from pypaimon.execution.python.rest.model import CreateModelRequest
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    NoSuchResourceException, AlreadyExistsException, ForbiddenException, BadRequestException,
+    ServiceFailureException, NotImplementedException
 )
-from pypaimon.api.model import CreateModelRequest
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (NoSuchResourceException, AlreadyExistsException,
-                                         ForbiddenException, BadRequestException,
-                                         ServiceFailureException, NotImplementedException)
-from pypaimon.api.rest_permission_management import RESTPermissionManagement
-from pypaimon.api.rest_policy_management import RESTPolicyManagement
-from pypaimon.catalog.catalog import Catalog
+from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
+from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
     TableNotExistException, DatabaseAlreadyExistException,
@@ -52,44 +48,43 @@ from pypaimon.catalog.catalog_exception import (
 )
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, IllegalStateError
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
-from pypaimon.catalog.rest.property_change import PropertyChange
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.catalog.property_change import PropertyChange
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.function import Function, FunctionChange
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table import table_factory
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.table import Table
 
 
 ICEBERG_TABLE_TYPE = "iceberg-table"
 
 
-class RESTCatalog(Catalog):
+class RESTCatalog(PythonCatalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.rest_api = RESTApi(context.options, config_required)
-        self.context = context.with_options(self.rest_api.options)
+        self.context = PythonCatalogContext(self.rest_api.options, context)
         self.warehouse = self.context.options.get(CatalogOptions.WAREHOUSE)
         self.data_token_enabled = self.context.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
@@ -98,7 +93,7 @@ class RESTCatalog(Catalog):
         self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
         self._fuse_resolver = None
         if self.fuse_enabled:
-            from pypaimon.catalog.rest.fuse_support import FusePathResolver
+            from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
             self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
 
     def catalog_loader(self):
@@ -108,7 +103,7 @@ class RESTCatalog(Catalog):
         Returns:
             A RESTCatalogLoader instance configured with this catalog's context
         """
-        from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+        from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
         return RESTCatalogLoader(self.context)
 
     def permission_management(self) -> PermissionManagement:
@@ -190,7 +185,7 @@ class RESTCatalog(Catalog):
         try:
             response = self.rest_api.get_database(name)
             options = response.options
-            options[Catalog.DB_LOCATION_PROP] = response.location
+            options[self.DB_LOCATION_PROP] = response.location
             response.put_audit_options_to(options)
             if response is not None:
                 return Database(name, options)
@@ -415,8 +410,6 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
         except NotImplementedException:
-            from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
             table = self.get_table(identifier)
             if isinstance(table, (ObjectTable, IcebergTable)):
                 raise
@@ -606,13 +599,13 @@ class RESTCatalog(Catalog):
 
     def upsert_semantic_view(
             self, identifier: Union[str, Identifier], definition: SemanticViewDefinition,
-    ) -> GetSemanticViewResponse:
+    ) -> SemanticView:
         """Create or replace the complete definition and return the stored semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         return self.rest_api.upsert_semantic_view(identifier, definition)
 
-    def get_semantic_view(self, identifier: Union[str, Identifier]) -> GetSemanticViewResponse:
+    def get_semantic_view(self, identifier: Union[str, Identifier]) -> SemanticView:
         """Read the name and complete stored definition of a semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)

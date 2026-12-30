@@ -71,8 +71,6 @@ class WriteBuilder(ABC):
             return str(uuid.uuid4())
 
     def _new_writer(self, *args, **kwargs):
-        from pypaimon.read.merge_engine_support import check_sequence_field_supported
-        check_sequence_field_supported(self.table)
         return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 

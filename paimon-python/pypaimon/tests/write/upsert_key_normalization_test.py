@@ -30,7 +30,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import PyarrowFieldParser
 
@@ -125,8 +125,8 @@ def _upsert(table, source, stream, columns=('value',)):
         update = builder.new_update()
         if columns is not None:
             update.with_update_type(list(columns))
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 37) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 37) if stream
+                    else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 37) if stream else commit.commit(messages)

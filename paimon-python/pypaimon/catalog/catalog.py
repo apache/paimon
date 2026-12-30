@@ -16,10 +16,11 @@
 # under the License.
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema import Schema
@@ -29,18 +30,6 @@ from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.instant import Instant
 from pypaimon.table.table import Table
-
-if TYPE_CHECKING:
-    from pypaimon.api import api_response as _responses
-else:
-    # Resolve forward references for get_type_hints without importing the
-    # REST request and response models on every filesystem catalog open.
-    class _LazyResponses:
-        def __getattr__(self, name):
-            from pypaimon.api import api_response
-            return getattr(api_response, name)
-
-    _responses = _LazyResponses()
 
 
 class Catalog(ABC):
@@ -287,7 +276,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ) -> '_responses.PagedList[_responses.Partition]':
+    ) -> 'PagedList[Partition]':
         """List partitions of a table with pagination.
 
         Filesystem catalogs return all partitions in one page, ignore the page
@@ -445,7 +434,7 @@ class Catalog(ABC):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ) -> '_responses.GetTagResponse':
+    ) -> 'GetTagResponse':
         """Get a tag of a table.
 
         Args:
@@ -468,7 +457,7 @@ class Catalog(ABC):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ) -> '_responses.PagedList[str]':
+    ) -> 'PagedList[str]':
         """List tags of a table with pagination.
 
         Args:

@@ -17,7 +17,7 @@
 
 """Nested Native update dispatch and parity with the Python implementation."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -156,8 +156,8 @@ def test_nested_upsert_updates_and_appends(tmp_path, stream, data_type, values, 
         else:
             # Column order is unrelated to the schema/updated-column order.
             data = data.select(['untouched', 'value', 'id'])
-            messages = (update.upsert_by_arrow_with_key(data, ['id'], 7) if stream
-                        else update.upsert_by_arrow_with_key(data, ['id']))
+            messages = (update.upsert_by_key(data, ['id'], 7) if stream
+                        else update.upsert_by_key(data, ['id']))
     _commit(builder, messages, stream)
     _check_rows(table, values + [values[0]])
 

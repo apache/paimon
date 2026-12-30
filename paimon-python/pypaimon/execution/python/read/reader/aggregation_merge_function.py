@@ -43,7 +43,7 @@ from pypaimon.execution.python.read.reader.aggregate.aggregators import (
 )
 from pypaimon.execution.python.read.reader.aggregate.field_aggregator import FieldAggregator
 from pypaimon.schema.data_types import DataField
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 

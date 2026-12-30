@@ -70,14 +70,14 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     # Canonical catalog name, usable without importing the optional Rust SDK.
+    FORMAT_TABLE = "format-table"
+    OBJECT_TABLE = "object-table"
     _table_type_name = "table"
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
-        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
         self._set_schema(table_schema)
 

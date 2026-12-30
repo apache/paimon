@@ -18,7 +18,7 @@
 from typing import Optional, List
 import pyarrow
 
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.utils.range import Range
 from pyarrow import RecordBatch
 

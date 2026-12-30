@@ -21,8 +21,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
@@ -165,7 +165,7 @@ def test_column_grants_restrict_both_readers(clients):
     allowed = [{'id': row['id'], 'region': row['region']} for row in ROWS]
     assert _python_rows(catalog, ('id', 'region')) == allowed
     assert _sql_rows(context, ('id', 'region')) == allowed
-    from pypaimon.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
     error = ValueError if isinstance(catalog, RustCatalog) else TableNoPermissionException
     with pytest.raises(error, match='(?i)permission'):
         _python_rows(catalog)

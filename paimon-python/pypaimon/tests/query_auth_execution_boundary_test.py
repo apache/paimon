@@ -34,7 +34,8 @@ class RejectExecution(importlib.abc.MetaPathFinder):
         if fullname.startswith(('pypaimon.execution', 'pypaimon_rust')):
             raise AssertionError('Authorization metadata loaded an executor: ' + fullname)
 
-sys.meta_path.insert(0, RejectExecution())
+guard = RejectExecution()
+sys.meta_path.insert(0, guard)
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.predicate_json_parser import extract_referenced_fields
@@ -61,8 +62,20 @@ result.validate_read_type(fields, fields)
 assert result.get_extra_fields([fields[1]], fields) == [fields[0]]
 assert TableQueryAuthResult(None, None).extract_row_filter() is None
 assert TableQueryAuthResult([], None).extract_row_filter() is None
-assert 'pypaimon.common.arrow_predicate' not in sys.modules
+assert 'pypaimon.execution.python.read.arrow_predicate' not in sys.modules
 
+try:
+    TableQueryAuthResult([year_filter('missing')], None).validate_against_schema(fields)
+except ValueError as error:
+    assert "references column 'missing'" in str(error)
+else:
+    raise AssertionError('A stale date-transform field was accepted')
+
+assert not any(name.startswith(('pypaimon.execution', 'pypaimon_rust'))
+               for name in sys.modules)
+
+# Only compiling a nonempty filter for Python batches needs the Python executor.
+sys.meta_path.remove(guard)
 batch = pa.RecordBatch.from_pydict({
     'event_time': pa.array([datetime(2026, 1, 2), datetime(2025, 1, 2)], type=pa.timestamp('ms')),
     'secret': ['first', 'second'],
@@ -80,15 +93,8 @@ like = json.dumps({
 })
 assert TableQueryAuthResult([like], None).extract_row_filter()(
     pa.RecordBatch.from_pydict({'value': ['abc', 'xyz']})).to_pylist() == [True, False]
-
-try:
-    TableQueryAuthResult([year_filter('missing')], None).validate_against_schema(fields)
-except ValueError as error:
-    assert "references column 'missing'" in str(error)
-else:
-    raise AssertionError('A stale date-transform field was accepted')
-
-assert not any(name.startswith(('pypaimon.execution', 'pypaimon_rust'))
+assert "pypaimon.execution.python.read.arrow_predicate" in sys.modules
+assert not any(name.startswith(("pypaimon.execution.native", "pypaimon_rust"))
                for name in sys.modules)
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE,

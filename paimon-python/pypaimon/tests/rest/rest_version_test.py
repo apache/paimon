@@ -25,7 +25,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.rest_exception import BadRequestException, NotImplementedException, ServiceFailureException
+from pypaimon.execution.python.rest.rest_exception import (
+    BadRequestException, NotImplementedException, ServiceFailureException
+)
 from pypaimon.catalog.catalog_exception import (
     TableNotExistException, TableNoPermissionException, TagAlreadyExistException, TagNotExistException,
 )
@@ -226,7 +228,8 @@ def test_loaded_table_rollback_preserves_identity_and_never_reloads_on_rejection
     server.bodies.clear()
     if rejection == 'identity':
         server.uuid = 'incarnation-B'
-    with patch('pypaimon.table.rollback_helper.RollbackHelper', side_effect=AssertionError('local cleanup')):
+    with patch('pypaimon.execution.python.table.rollback_helper.RollbackHelper',
+               side_effect=AssertionError('local cleanup')):
         if rejection == 'identity':
             with raises_catalog_error(catalog, RuntimeError, 400, match='table UUID mismatch'):
                 table.rollback_to(7)

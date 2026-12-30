@@ -43,7 +43,7 @@ from pypaimon.read.push_down_utils import (
     trim_and_transform_predicate)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    has_non_partition_filter, validate_chunk_shuffle_compat,
+    has_non_partition_filter,
     normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -439,7 +439,7 @@ class FileScanner:
 
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-        from pypaimon.table.source.primary_key_sorted_index_result import (
+        from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
@@ -744,7 +744,9 @@ class FileScanner:
         return self
 
     def with_row_ranges(self, row_ranges) -> 'FileScanner':
-        self._row_ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        self._row_ranges = (Range.sort_and_merge_overlap(ranges, True)
+                            if isinstance(ranges, list) else Range.to_ranges(ranges.to_pylist()))
         return self
 
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
@@ -1077,3 +1079,33 @@ def apply_push_down_limit(
         if scanned_row_count >= limit:
             return limited_splits
     return splits
+
+
+def validate_chunk_shuffle_compat(
+        *, is_primary_key_table, start_pos_of_this_subtask, limit,
+        global_index_result, row_ranges, auth_has_non_partition_filter,
+        user_predicate, partition_keys) -> None:
+    from pypaimon.read.push_down_utils import _get_all_fields, predicate_matches_physical_names
+    if is_primary_key_table:
+        raise ValueError("chunk_shuffle only supports append tables")
+    if start_pos_of_this_subtask is not None:
+        raise ValueError("chunk_shuffle cannot combine with with_slice")
+    if limit is not None:
+        raise ValueError("chunk_shuffle cannot combine with limit")
+    if global_index_result is not None:
+        raise ValueError("chunk_shuffle cannot combine with global index")
+    if row_ranges is not None:
+        raise ValueError("chunk_shuffle cannot combine with row ranges")
+    if auth_has_non_partition_filter:
+        raise ValueError("chunk_shuffle cannot combine with authorization filters evaluated during reading")
+    # Row predicates would shrink each chunk's effective row count, breaking
+    # the chunk_size contract expected by DataLoader callers.
+    if user_predicate is not None:
+        partition_keys = set(partition_keys or [])
+        non_partition_fields = _get_all_fields(user_predicate) - partition_keys
+        if non_partition_fields or not predicate_matches_physical_names(user_predicate):
+            raise ValueError(
+                "chunk_shuffle predicate must reference only partition keys; "
+                "got non-partition fields: "
+                f"{sorted(non_partition_fields)}"
+            )

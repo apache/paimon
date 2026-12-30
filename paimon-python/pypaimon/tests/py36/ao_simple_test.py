@@ -26,7 +26,7 @@ from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 TableNotExistException)
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.py36.pyarrow_compat import table_sort_by
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
@@ -373,7 +373,7 @@ class AOSimpleTest(RESTBaseTest):
             OssOptions.OSS_ENDPOINT.key(): "oss-cn-hangzhou.aliyuncs.com",
         }
 
-        with patch("pypaimon.common.file_io.pyarrow.__version__", "6.0.0"), \
+        with patch("pyarrow.__version__", "6.0.0"), \
                 patch("pyarrow.fs.S3FileSystem") as mock_s3fs:
             OssFileIO("oss://oss-bucket/paimon-database/paimon-table", Options(props))
             mock_s3fs.assert_called_once_with(access_key="AKID",

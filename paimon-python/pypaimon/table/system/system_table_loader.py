@@ -21,7 +21,7 @@ Implementation classes are referenced by dotted path and imported
 lazily, so adding a new table is a single registry entry plus the
 new module.
 
-The following short names are intentionally not registered here yet:
+These names have no standalone Python implementation:
 
   audit_log, binlog, read_optimized, statistics,
   aggregation_fields, row_tracking, all_tables, all_partitions, all_table_options,
@@ -85,6 +85,8 @@ def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
             "System table '{}' is not supported on a query-auth table: it reports "
             "raw file statistics, which column masking cannot be applied to.".format(name))
     factory = SYSTEM_TABLE_LOADERS.get(name)
-    if factory is None:
-        return None
-    return factory(base_table)
+    if factory is not None:
+        return factory(base_table)
+    if base_table is not None and name in ('audit_log', 'binlog', 'physical_files_size'):
+        return base_table.metadata_reader().load_system_table(name)
+    return None

@@ -20,9 +20,12 @@
 import bisect
 from typing import List
 
+import pyarrow as pa
+
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
 
@@ -116,9 +119,16 @@ class PythonRowIdReadIndex:
         if sum(r.count() for r in ranges) == sum(r.count() for r in merged):
             return _RowIdRangeIndex(ranges)
 
+    def read(self, read, row_ids, *, blob_parallelism=None):
+        requested = pa.array(row_ids, type=pa.int64())
+        data = read.to_arrow(self.select(requested), blob_parallelism=blob_parallelism)
+        id_column = SpecialFields.ROW_ID.name
+        if read.output_projection is not None:
+            id_column = next(name for name, path in read.output_projection.columns if path == [id_column])
+        return data.take(self.take_indices(data.column(id_column), requested))
+
     @staticmethod
     def take_indices(found, requested):
-        import pyarrow as pa
         import pyarrow.compute as pc
         if found.null_count:
             raise RuntimeError("Null row id in row selection")
@@ -131,8 +141,14 @@ class PythonRowIdReadIndex:
             raise RuntimeError("Row ids %s disappeared from the read result" % missing)
         return indices
 
-    def select(self, row_ids):
-        ranges = Range.to_ranges([int(value) for value in row_ids])
+    def select(self, row_ids, *, exact=False):
+        # Older PyArrow scalars do not implement int().
+        ids = row_ids.to_pylist() if isinstance(row_ids, (pa.Array, pa.ChunkedArray)) else [int(i) for i in row_ids]
+        if exact:
+            for row_id in ids:
+                if row_id < 0 or row_id not in self:
+                    raise KeyError("Row ID outside Dataset: %s" % row_id)
+        ranges = Range.to_ranges(ids)
         return select_indexed_splits(self.splits, self.ranges, self.index, ranges)
 
 

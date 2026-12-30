@@ -28,19 +28,18 @@ from pypaimon.table.source.search_types import (PrimaryKeyVectorSearchSplit, Pri
 
 from pypaimon.common.options.options import Options
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -294,6 +293,16 @@ def _residual_matches(predicate, fields, data):
             for batch in data.to_batches() for row in batch.to_pylist())
 
 
+def _live_positions(vector, selected):
+    """Return the positions in the selected ranges that the deletion vector keeps."""
+    deleted = vector.bit_map()
+    # The deletion vector may use a 32-bit or a 64-bit bitmap.
+    candidates = type(deleted)()
+    for r in selected:
+        candidates.add_range(r.from_, r.to)
+    return type(deleted).remove_all(candidates, deleted)
+
+
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
     from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
@@ -326,10 +335,7 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
             # Use the same deletion vector for the predicate reader and the
             # physical positions of the rows it returns, in file order.
             vector = DeletionVector.read(table.file_io, deletion_file)
-            candidates = RoaringBitmap()
-            for r in selected:
-                candidates.add_range(r.from_, r.to)
-            live = RoaringBitmap.remove_all(candidates, vector.bit_map())
+            live = _live_positions(vector, selected)
             if live.is_empty():
                 continue
             positions = iter(live)

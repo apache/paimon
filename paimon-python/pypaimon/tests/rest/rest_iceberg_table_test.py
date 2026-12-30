@@ -18,7 +18,7 @@
 import pyarrow as pa
 
 from pypaimon import Schema
-from pypaimon.table.iceberg import IcebergTable
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 

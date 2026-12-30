@@ -17,7 +17,7 @@
 
 """Equivalent Arrow container inputs must work on the existing update APIs."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
@@ -133,8 +133,8 @@ def _apply(table, source, stream, operation):
                         else update.update_by_predicate(predicate, {'value': assignment}, **kwargs))
         elif operation == 'upsert':
             data = pa.table({'id': ids, 'value': chunks})
-            messages = update.upsert_by_arrow_with_key(data, ['id'], 31) if stream else \
-                update.upsert_by_arrow_with_key(data, ['id'])
+            messages = update.upsert_by_key(data, ['id'], 31) if stream else \
+                update.upsert_by_key(data, ['id'])
         else:
             data = pa.table({'id': ids, 'value': chunks})
             kwargs = {'commit_identifier': 31} if stream else {}

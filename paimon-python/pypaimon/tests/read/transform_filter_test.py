@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.read.query_auth_split import QueryAuthSplit
