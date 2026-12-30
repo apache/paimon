@@ -64,8 +64,10 @@ def _new_update(table, commit_user, columns=None, *, stream=False, plan=None, co
             update.with_update_type(columns)
     if plan is None:
         return _with_snapshot(table, update)
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    update.with_plan(plan._execution if isinstance(plan, CapturedRowIdPlan) else plan)
+    from pypaimon_rust import Plan, RowIdPlan
+    if not isinstance(plan, (Plan, RowIdPlan)):
+        raise ValueError('Row-ID plan and table must use the same execution backend')
+    update.with_plan(plan)
     return update
 
 
