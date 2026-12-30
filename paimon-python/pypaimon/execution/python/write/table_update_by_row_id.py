@@ -247,6 +247,9 @@ class PythonTableUpdateByRowId:
 
     def update_rows_columns(self, rows, row_ids_by_row, column_names):
         values = row_update_values(self.table, rows, row_ids_by_row, column_names)
+        return self.update_named_rows(values, row_ids_by_row, column_names)
+
+    def update_named_rows(self, values, row_ids_by_row, column_names):
         entries = [(row_id, row) for row, ids in zip(values, row_ids_by_row) for row_id in ids]
         if not entries:
             return []

@@ -23,7 +23,7 @@ from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import serialize_commit_message
+from pypaimon.execution.common.commit_rows import _file_row, _index_row, partition_row
 
 
 def validate_file_store_messages(table, messages):
@@ -69,8 +69,15 @@ def to_native_commit_messages(table, messages):
                     raise ValueError("Commit message belongs to a different table")
             return message._native
         validate_file_store_messages(table, [message])
-        payload = serialize_commit_message(message, table.partition_keys_fields)
-        return NativeCommitMessage.deserialize(payload, version=14)
+        # A mutable field escaped. Use the current Python metadata without
+        # rebuilding a whole Java message just to parse it again in Rust.
+        return NativeCommitMessage._from_file_rows(
+            partition_row(message, table.partition_keys_fields), message.bucket,
+            tuple([_file_row(file) for file in files] for files in (
+                message.new_files, message.deleted_files, message.changelog_files)),
+            tuple([_index_row(entry.index_file) for entry in entries] for entries in (
+                message.index_adds, message.index_deletes)),
+            total_buckets=message.total_buckets, check_from_snapshot=message.check_from_snapshot)
 
     return [convert(message) for message in messages]
 
@@ -90,6 +97,11 @@ class _PreparedMessage(CommitMessage):
         prepared._table = table
         prepared._native = message
         return prepared
+
+    def _serialize(self, partition_fields):
+        if self._native is not None and self._partition_fields == partition_fields:
+            return self._native.serialize()
+        return super()._serialize(partition_fields)
 
     def _materialize(self):
         if self._native is None:

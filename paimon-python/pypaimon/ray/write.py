@@ -30,6 +30,28 @@ if TYPE_CHECKING:
     from pypaimon.write.ray_datasink import PaimonWriteResult
 
 
+def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
+               hash_fixed_precluster='auto', static_partition=None):
+    """Share Ray coordination without constructing another local data writer."""
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    overwrite_partition = writer.static_partition if static_partition is None else static_partition
+    return write_paimon_dataset(
+        dataset, writer.table, overwrite=overwrite, static_partition=overwrite_partition,
+        concurrency=concurrency, ray_remote_args=ray_remote_args,
+        hash_fixed_precluster=hash_fixed_precluster,
+        **writer._distributed_write_options(overwrite=overwrite or overwrite_partition is not None))
+
+
+def postpone_distributed_write_options(table, bucket_plan, overwrite):
+    """Build a distributed bucket plan before worker writers receive data."""
+    from pypaimon.write.input_adapter import create_postpone_bucket_planner
+
+    if bucket_plan is None and overwrite:
+        bucket_plan = {}
+    return {'postpone_bucket_planner': create_postpone_bucket_planner(table, bucket_plan)}
+
+
 def write_paimon_dataset(
     dataset,
     table,

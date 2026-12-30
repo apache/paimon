@@ -136,10 +136,11 @@ def upsert(request, data, upsert_keys, update_cols):
                 unknown = row.keys() - request.table.field_dict.keys()
                 if unknown:
                     raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
-            data = [GenericRow(list(row.values()), [request.table.field_dict[name] for name in row])
+            data = [(GenericRow(list(row.values()), [request.table.field_dict[name] for name in row]), row)
                     for row in data]
-        from pypaimon.write.row_utils import row_to_named_values
-        data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
+        else:
+            from pypaimon.write.row_utils import row_to_named_values
+            data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
         for _, values in data:
             _validate_row_inputs(request, values, upsert_keys, update_cols)
     else:

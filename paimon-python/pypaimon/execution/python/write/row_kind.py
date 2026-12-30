@@ -22,8 +22,31 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.execution.common.pandas_input import transport_schema
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
+
+
+def _required_value_fields(table):
+    if (table.is_primary_key_table and not table.cross_partition_update
+            and table.options.merge_engine() == MergeEngine.DEDUPLICATE):
+        return table.primary_keys + table.options.sequence_field()
+    return None
+
+
+def write_value_schema(table, schema):
+    """A deduplicate DELETE may contain only the primary and sequence fields."""
+    return transport_schema(schema, _required_value_fields(table))
+
+
+def pandas_required_fields(table):
+    if table is None or not table.is_primary_key_table:
+        return None
+    raw = table.options.options.to_map()
+    if raw.get('rowkind.field') is not None and (
+            table.options.ignore_delete() or str(raw.get('ignore-update-before', 'false')).lower() == 'true'):
+        return []
+    return _required_value_fields(table)
 
 
 def row_kinds(

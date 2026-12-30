@@ -19,7 +19,6 @@ from types import SimpleNamespace
 from pypaimon.read.scan_distribution import shard_range
 from pypaimon.multimodal.columns import _prepare_column_shard
 from pypaimon.read.read_support import close_read_source
-from pypaimon.read.plan import Plan
 from pypaimon.write.table_update import create_shard_update_execution
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
@@ -69,18 +68,17 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
     from ray.exceptions import RayTaskError
 
     plan = capture_row_id_plan(table)
-    groups = [split for _, _, split in plan.groups]
-    count = min(len(groups), concurrency)
+    count = min(len(plan), concurrency)
     if not count:
         return [], 0
 
-    context = ray.put((plan.table, commit_user, inputs, schema, fn, batch_size, plan.snapshot_id))
+    context = ray.put((plan.table, commit_user, inputs, schema, fn, batch_size))
     pending = []
     try:
         try:
             for index in range(count):
-                start, end = shard_range(len(groups), index, count)
-                pending.append(worker.remote(context, groups[start:end]))
+                start, end = shard_range(len(plan), index, count)
+                pending.append(worker.remote(context, plan.group_plan(start, end)))
             results = ray.get(pending)
         except Exception as error:
             # Drain dispatched writers and retain their staged files.
@@ -104,10 +102,10 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
     return [message for messages, _ in results for message in messages], sum(rows for _, rows in results)
 
 
-def _prepare_shard(context, splits):
-    table, commit_user, inputs, schema, fn, batch_size, snapshot_id = context
+def _prepare_shard(context, plan):
+    table, commit_user, inputs, schema, fn, batch_size = context
     shard = create_shard_update_execution(
-        table, inputs, schema.names, commit_user, 0, 1, plan=Plan(splits, snapshot_id=snapshot_id))
+        table, inputs, schema.names, commit_user, 0, 1, plan=plan)
     progress = SimpleNamespace(phase="compute")
     try:
         result = _prepare_column_shard(shard, schema, fn, batch_size, progress)

@@ -34,7 +34,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import require_columns
-from pypaimon.execution.python.write.builder import create_row_id_update, new_writer
+from pypaimon.execution.python.write.builder import create_row_id_update, create_write_execution
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
@@ -155,8 +155,8 @@ class PythonTableUpsert:
             )
             for _, values_by_name in matched_items:
                 require_columns(values_by_name, cols_to_update, "upsert_by_key")
-            commit_messages.extend(self._new_row_id_updater().update_rows_columns(
-                [row for row, _ in matched_items],
+            commit_messages.extend(self._new_row_id_updater().update_named_rows(
+                [values for _, values in matched_items],
                 matched_row_ids,
                 cols_to_update,
             ))
@@ -438,10 +438,7 @@ class PythonTableUpsert:
         New rows write all supplied columns; omitted columns stay absent from
         the file. ``update_cols`` only restricts matched-row updates.
 
-        :class:`StreamTableWrite` is used so the produced commit messages
-        carry this upsert's ``commit_identifier``; in batch mode the
-        identifier is :data:`BATCH_COMMIT_IDENTIFIER`, so the on-disk
-        result is identical to using :class:`BatchTableWrite`.
+        Prepare files using the same commit identifier as the matched rows.
         """
         context = self._context
         new_data = data.take(new_indices)
@@ -450,7 +447,7 @@ class PythonTableUpsert:
         all_ordered_cols = [c for c in context.table.field_names if c in new_data.column_names]
         new_data = new_data.select(all_ordered_cols)
 
-        table_write = new_writer(context.table, context.commit_user, stream=True)
+        table_write = create_write_execution(context.table, context.commit_user)
         try:
             table_write.with_write_type(all_ordered_cols)
             table_write.write_arrow(new_data)
@@ -465,11 +462,11 @@ class PythonTableUpsert:
         context = self._context
         all_ordered_cols = self._append_row_column_names(row_items)
 
-        table_write = new_writer(context.table, context.commit_user, stream=True)
+        table_write = create_write_execution(context.table, context.commit_user)
         try:
             table_write.with_write_type(all_ordered_cols)
-            for row, _ in row_items:
-                table_write.write_row(row)
+            for row, values in row_items:
+                table_write.write_named_row(row, values)
             return table_write.prepare_commit(context.commit_identifier)
         finally:
             table_write.close()

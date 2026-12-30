@@ -70,7 +70,7 @@ def frames(tmp_path, request):
     return table
 
 
-def _prepare_without_replanning(context, splits):
+def _prepare_without_replanning(context, plan):
     from pypaimon.ray.compute_columns import _prepare_shard
 
     other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
@@ -78,7 +78,7 @@ def _prepare_without_replanning(context, splits):
              else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
-        return _prepare_shard(context, splits)
+        return _prepare_shard(context, plan)
 
 
 def _wait_for_workers(directory, count):
@@ -265,12 +265,12 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     drained = []
     ray_get = ray.get
 
-    def pause_before_writing(context, splits):
+    def pause_before_writing(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        (tmp_path / ("worker-%s" % splits[0].files[0].first_row_id)).touch()
+        (tmp_path / ("worker-%s" % plan.splits()[0].files[0].first_row_id)).touch()
         time.sleep(3)
-        return _prepare_shard(context, splits)
+        return _prepare_shard(context, plan)
 
     def interrupt_after_worker_starts(refs):
         if isinstance(refs, list):
@@ -304,10 +304,10 @@ def test_invalid_worker_output_after_another_shard_prepares(frames, tmp_path, ra
     vector_type = pa.list_(pa.float32(), 2)
     prepared = tmp_path / "prepared"
 
-    def prepare_and_signal(context, splits):
+    def prepare_and_signal(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        messages, rows = _prepare_shard(context, splits)
+        messages, rows = _prepare_shard(context, plan)
         assert messages and rows
         prepared.touch()
         return messages, rows
@@ -351,7 +351,7 @@ def test_invalid_worker_output_after_another_shard_prepares(frames, tmp_path, ra
 def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, monkeypatch):
     source = _snapshot(frames)
 
-    def prepare_with_failing_writer(context, splits):
+    def prepare_with_failing_writer(context, plan):
         from pypaimon.ray.compute_columns import _prepare_shard
 
         if is_rust_table(context[0]):
@@ -359,7 +359,7 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
         else:
             from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater
         with patch.object(Updater, "update_by_arrow_batch", side_effect=OSError("shard write failed")):
-            return _prepare_shard(context, splits)
+            return _prepare_shard(context, plan)
 
     monkeypatch.setattr(ray_compute, "_prepare_shard", prepare_with_failing_writer)
     with pytest.raises(pmm.ColumnUpdateError) as failure:

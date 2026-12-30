@@ -18,9 +18,7 @@
 
 """Shared MERGE input validation and normalization without table execution."""
 
-from typing import Any, Mapping
-
-import pyarrow as pa
+from typing import Mapping
 
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.table import Table
@@ -30,20 +28,6 @@ from pypaimon.write.merge_types import (
     TargetColumnRef,
     _NormalizedClause,
 )
-
-
-def _prepare(target_table, source, when_matched, when_not_matched, target_on_cols, source_on_cols,
-             is_self_merge, *, source_names=None, source_loader=None):
-    matched_specs, not_matched_specs = _prepare_clauses(
-        target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
-    )
-    source_table = None
-    if not is_self_merge and source_names is None:
-        source_table = (source_loader(source, source_on_cols) if source_loader is not None
-                        else _normalize_memory_source(source))
-        source_names = source_table.schema.names
-    _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs)
-    return source_table, matched_specs, not_matched_specs
 
 
 def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
@@ -79,9 +63,10 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
     return matched, inserts
 
 
-def _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs):
+def _validate_source_columns(source_table, source_names, source_on_cols, matched_specs, not_matched_specs):
     if source_names is None:
-        names = set(target_table.field_names) | set(source_on_cols)
+        # The table reader resolves ON keys. Only these keys may expose metadata to SET.
+        names = set(source_table.field_names).union(source_on_cols)
     else:
         names = set(source_names)
         missing = [name for name in source_on_cols if name not in names]
@@ -155,18 +140,3 @@ def _same_table(left, right) -> bool:
     if left is right:
         return True
     return left.location() == right.location() and left.identifier == right.identifier
-
-
-def _normalize_memory_source(source: Any) -> pa.Table:
-    if isinstance(source, pa.Table):
-        return source
-    try:
-        import pandas as pd
-    except ImportError:
-        pd = None
-    if pd is not None and isinstance(source, pd.DataFrame):
-        return pa.Table.from_pandas(source, preserve_index=False)
-    raise TypeError(
-        "source must be a pyarrow.Table, a pandas.DataFrame, or a "
-        "Paimon table; got {}.".format(type(source).__name__)
-    )

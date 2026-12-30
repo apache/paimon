@@ -26,27 +26,22 @@ from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
 
 def create_native_merge_into(table, source, on, matched, not_matched, commit_user, commit_identifier):
-    from pypaimon.write.merge_inputs import _is_self_merge, _is_table_like, _prepare
-    from pypaimon.write.merge_inputs import _normalize_on
+    from pypaimon.execution.common.merge_arrow import _normalize_memory_source
+    from pypaimon.write.merge_inputs import (
+        _is_self_merge, _is_table_like, _normalize_on, _prepare_clauses, _validate_source_columns,
+    )
 
     target_keys, source_keys = _normalize_on(on)
     self_merge = _is_self_merge(table, source, target_keys, source_keys)
     native_table = _native_table(table)
-    source_names = None
-    native_source = None
-    if _is_table_like(source) and not self_merge:
-        # The source can be an append or PK table; only the target requires DE.
-        from pypaimon.table.table_factory import is_rust_table
-        if (not is_rust_table(source)
-                or (source.is_primary_key_table and not source.trimmed_primary_keys)):
+    matched, not_matched = _prepare_clauses(table, matched, not_matched, target_keys, source_keys, self_merge)
+    if _is_table_like(source):
+        if not self_merge and source.is_primary_key_table and not source.trimmed_primary_keys:
             unsupported_native("MERGE source")
-        projection = list(dict.fromkeys(list(source.field_names) + source_keys))
-        source_fields = source.new_read_builder().with_projection(projection).read_type()
-        source_names = [field.name for field in source_fields]
-        native_source = _native_read_builder(source)
-    source, matched, not_matched = _prepare(
-        table, source, list(matched), list(not_matched), target_keys, source_keys, self_merge,
-        source_names=source_names)
+        _validate_source_columns(source, None, source_keys, matched, not_matched)
+        source = None if self_merge else _native_read_builder(source)
+    else:
+        source = _normalize_memory_source(source)
 
     on_pairs = list(zip(source_keys, target_keys))
     encoded_matched = [encode_merge_clause(clause, on_pairs) for clause in matched]
@@ -57,8 +52,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))
     writer = _with_snapshot(table, builder.new_update())
-    return NativeTableMergeInto(table, writer, native_source if native_source is not None else source,
-                                list(zip(target_keys, source_keys)),
+    return NativeTableMergeInto(table, writer, source, list(zip(target_keys, source_keys)),
                                 encoded_matched, encoded_not_matched, commit_identifier)
 
 

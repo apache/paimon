@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
-from pypaimon.write.merge_transform import _merge_callable_input
+from pypaimon.execution.common.merge_arrow import _merge_callable_input
 
 
 def vectorized_matched_transform(
@@ -36,19 +36,9 @@ def vectorized_matched_transform(
     update_schema: pa.Schema,
     callable_input: Optional[pa.Table] = None,
 ) -> pa.Table:
-    available = set(batch.schema.names)
-    arrays: list = [batch.column(f"t.{row_id_name}")]
-    for col in update_cols:
-        out_type = update_schema.field(col).type
-        if col in spec:
-            arrays.append(
-                _resolve_spec_array(
-                    spec[col], batch, available, on_pairs, out_type,
-                    callable_input=callable_input,
-                )
-            )
-        else:
-            arrays.append(batch.column(f"t.{col}"))
+    arrays = [batch.column(f"t.{row_id_name}")]
+    arrays.extend(_assignment_arrays(batch, spec, update_cols, update_schema, matched=True,
+                                     on_pairs=on_pairs, callable_input=callable_input))
     return pa.Table.from_arrays(arrays, schema=update_schema)
 
 
@@ -68,19 +58,23 @@ def vectorized_insert_transform(
     target_field_names: Sequence[str],
     target_pa_schema: pa.Schema,
 ) -> pa.Table:
-    available = set(batch.schema.names)
-    arrays: list = []
-    for col in target_field_names:
-        out_type = target_pa_schema.field(col).type
-        if col in spec:
-            arrays.append(
-                _resolve_spec_array(
-                    spec[col], batch, available, (), out_type
-                )
-            )
-        else:
-            arrays.append(pa.nulls(batch.num_rows, type=out_type))
+    arrays = _assignment_arrays(batch, spec, target_field_names, target_pa_schema, matched=False)
     return pa.Table.from_arrays(arrays, schema=target_pa_schema)
+
+
+def _assignment_arrays(batch, spec, columns, schema, *, matched, on_pairs=(), callable_input=None):
+    available = set(batch.schema.names)
+    arrays = []
+    for name in columns:
+        out_type = schema.field(name).type
+        if name not in spec:
+            arrays.append(batch.column(f"t.{name}") if matched else pa.nulls(batch.num_rows, type=out_type))
+            continue
+        value = spec[name]
+        if callable_input is None and callable(value) and not isinstance(value, type):
+            callable_input = _merge_callable_input(batch, on_pairs)
+        arrays.append(_resolve_spec_array(value, batch, available, on_pairs, out_type, callable_input))
+    return arrays
 
 
 def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:

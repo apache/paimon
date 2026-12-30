@@ -58,7 +58,13 @@ def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream):
     with pytest.raises(ValueError, match='overlapping first_row_ids'):
         updater.update_row_columns(GenericRow([10], [table.field_dict['v']]), [0], ['v'])
     assert set(tmp_path.rglob('*.parquet')) == paths
-    rows = [GenericRow([label], [table.field_dict['label']]) for label in ('both', object(), None)]
+
+    class ProjectedRow(GenericRow):
+        def get_field(self, pos):
+            assert pos == 2, 'read an unselected field'
+            return super().get_field(pos)
+
+    rows = [ProjectedRow([0, 0, label], table.fields) for label in ('both', object(), None)]
     messages = updater.update_rows_columns(rows, [[2, 0], [], [1]], ['label', 'label'])
     with pytest.raises(ValueError, match='overlapping first_row_ids'):
         updater.update_columns(pa.table({'_ROW_ID': [0], 'label': ['again']}), ['label'])

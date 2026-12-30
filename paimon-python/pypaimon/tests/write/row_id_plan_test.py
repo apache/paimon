@@ -65,6 +65,11 @@ def test_integer_chunks_route_and_select_against_one_snapshot(tmp_path, native):
     plan = capture_row_id_plan(table)
     ids = pa.chunked_array([[99, 2, 0], [], [1, 0]], type=pa.uint32()).slice(1)
     assert plan.route(ids).to_pylist() == [2, 0, 0, 0]
+    assert plan.first_row_ids == [0, 2]
+    assert plan.for_split(plan.groups[1][2]).first_row_ids == [2]
+    assert [s.row_count for s in plan.group_plan(0, 2).splits()] == [2, 1]
+    with pytest.raises(IndexError):
+        plan.group_plan(0, 3)
     assert plan.route_by_bucket(ids).to_pylist() == [0, 0, 0, 0]
     assert [split.row_count for split in plan.select(ids).splits()] == [2, 1]
     for execute in (plan.route, plan.route_by_bucket, plan.select):
@@ -105,6 +110,10 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
             ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
         routing = capture_row_id_plan(table, plan)
+        assert routing.first_row_ids == [0, 2]
+        shard = pickle.loads(pickle.dumps(routing.group_plan(1, 2)))
+        assert shard.snapshot_id == 2
+        assert table.new_read_builder().new_read().to_arrow(shard)['id'].to_pylist() == [3]
         workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))
         assert [table.new_read_builder().new_read().to_arrow(worker.plan)['id'].to_pylist()
                 for worker in workers] == [[1, 2], [3]]

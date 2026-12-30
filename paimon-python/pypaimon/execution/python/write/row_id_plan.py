@@ -189,6 +189,22 @@ class PythonRowIdPlan:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
 
+    @property
+    def first_row_ids(self):
+        return self._starts.tolist()
+
+    def group_plan(self, start, end):
+        return self.plan._with_splits(split for _, _, split in self.groups[start:end])
+
+    def for_split(self, split):
+        names = {file.file_name for file in split.files}
+        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
+        if len(groups) != 1:
+            raise ValueError('Split is not a complete captured row-ID group')
+        return self.for_group(groups[0])
+
     def for_group(self, index):
         group = self.groups[index]
         return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])

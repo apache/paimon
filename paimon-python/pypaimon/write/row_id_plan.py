@@ -18,8 +18,7 @@
 
 """Serializable routing metadata for a captured row-ID mutation plan.
 
-Ray transports Python metadata; file grouping belongs to the selected backend.
-Workers reuse complete logical groups and the original snapshot.
+The selected backend gives Ray workers complete groups from the original snapshot.
 """
 
 from dataclasses import dataclass, field
@@ -52,7 +51,7 @@ class CapturedRowIdPlan:
 
     @property
     def first_row_ids(self):
-        return [start for start, _, _ in self.groups]
+        return self._execution.first_row_ids
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
@@ -79,13 +78,13 @@ class CapturedRowIdPlan:
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
-        names = {file.file_name for file in split.files}
-        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
-                  if candidate.bucket == split.bucket and candidate.partition == split.partition
-                  and {file.file_name for file in candidate.files} == names]
-        if len(groups) != 1:
-            raise ValueError('Split is not a complete captured row-ID group')
-        return self.for_group(groups[0])
+        return CapturedRowIdPlan(self.table, self._execution.for_split(split))
+
+    def group_plan(self, start, end):
+        """Return complete groups in [start, end) for a single worker."""
+        if not 0 <= start <= end <= len(self):
+            raise IndexError('Row-ID group range out of bounds')
+        return self._execution.group_plan(start, end)
 
 
 def capture_row_id_plan(table, plan=None):

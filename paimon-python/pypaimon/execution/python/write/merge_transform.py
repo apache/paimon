@@ -32,7 +32,8 @@ from pypaimon.execution.python.write.merge_assignment import (
 from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, filter_batch, has_subquery, rewrite_condition,
 )
-from pypaimon.write.merge_transform import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.execution.common.merge_arrow import restore_join_keys
+from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
 from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
 
 
@@ -187,7 +188,7 @@ def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
                 callable(value) and not isinstance(value, type) for value in spec.values()):
             view = pa.Table.from_arrays([batch.column(f"t.{name}") for name in callable_input_columns],
                                         names=list(callable_input_columns))
-        return vectorized_matched_transform(batch, spec, on_pairs, columns, row_id, output_schema,
+        return vectorized_matched_transform(batch, spec, (), columns, row_id, output_schema,
                                             callable_input=view)
 
     return _transform(clauses, on_pairs, output_schema, project)

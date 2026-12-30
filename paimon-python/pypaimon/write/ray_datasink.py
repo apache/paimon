@@ -26,13 +26,12 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 from ray.data.datasource.datasink import Datasink
 
 from ray.util.annotations import DeveloperAPI
-from ray.data.block import BlockAccessor, Block
+from ray.data.block import Block
 from ray.data._internal.execution.interfaces import TaskContext
 
 from pypaimon.ray.write import write_paimon_dataset
-from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.write.commit_callback import CommitCallback
+from pypaimon.ray.write_task import commit_results, write_blocks
+from pypaimon.ray.write_task import _TaskCommitMessages  # noqa: F401 - unpickle existing worker results
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
@@ -49,23 +48,6 @@ class PaimonWriteResult:
 
     row_count: int
     snapshot_id: int
-
-
-class _SnapshotIdRecorder(CommitCallback):
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = context.snapshot.id
-
-
-class _TaskCommitMessages(list):
-    """Commit messages plus the logical rows written by one Ray task."""
-
-    def __init__(self, messages=(), row_count=0):
-        super().__init__(messages)
-        self.row_count = row_count
 
 
 # Python 3.8 / Ray 2.10: Datasink is not subscriptable at runtime
@@ -113,52 +95,23 @@ class PaimonDatasink(_DatasinkBase):
     def on_write_start(self, schema=None) -> None:
         logger.info(f"Starting write job for table {self._table_name}")
 
-        self._writer_builder = self.table.new_batch_write_builder()
+        self._writer_builder = self._new_builder(schema=schema)
+
+    def _new_builder(self, schema=None, bucket_plan=None):
+        if bucket_plan is None:
+            builder = self.table.new_batch_write_builder()
+        else:
+            builder = self.table.new_postpone_fixed_bucket_write_builder()
+            builder.with_bucket_plan(bucket_plan)
         if schema is not None:
-            self._writer_builder.validate_input_columns(schema.names)
-        if self._is_overwrite():
-            self._writer_builder = self._writer_builder.overwrite(self.static_partition)
+            builder.validate_input_columns(schema.names)
+        return builder.overwrite(self.static_partition) if self._is_overwrite() else builder
 
-    def write(
-        self,
-        blocks: Iterable[Block],
-        ctx: TaskContext,
-    ) -> List["BatchCommitMessage"]:
-        # Postpone workers have a per-task bucket plan. Other tasks share
-        # the driver's builder and its commit user when available.
+    def write(self, blocks: Iterable[Block], ctx: TaskContext) -> List["BatchCommitMessage"]:
         builder = self._writer_builder
-        if self._postpone_bucket_plan is not None or builder is None:
-            if self._postpone_bucket_plan is None:
-                builder = self.table.new_batch_write_builder()
-            else:
-                builder = self.table.new_postpone_fixed_bucket_write_builder()
-                builder.with_bucket_plan(self._postpone_bucket_plan)
-            if self._is_overwrite():
-                builder = builder.overwrite(self.static_partition)
-
-        writer = builder.new_write()
-        try:
-            writer.prepare_for_task()
-            schema = read_arrow_schema(self.table.fields)
-            row_count = 0
-            for block in blocks:
-                data = BlockAccessor.for_block(block).to_arrow()
-                if data.num_rows:
-                    writer.write_arrow(_cast_to_table_schema(data, schema))
-                    row_count += data.num_rows
-                elif data.num_columns:
-                    builder.validate_input_columns(data.column_names)
-            messages = _TaskCommitMessages(writer.prepare_commit(), row_count)
-            writer.close()
-            return messages
-        except Exception:
-            # Abort only this worker's active writer. Prepared files may
-            # already belong to another attempt and must be retained.
-            try:
-                writer.abort()
-            except Exception:
-                logger.warning("Error aborting worker-side table write", exc_info=True)
-            raise
+        if builder is None or self._postpone_bucket_plan is not None:
+            builder = self._new_builder(bucket_plan=self._postpone_bucket_plan)
+        return write_blocks(self.table, builder, blocks)
 
     @staticmethod
     def _extract_write_returns(write_result: Any):
@@ -183,59 +136,8 @@ class PaimonDatasink(_DatasinkBase):
             for messages in write_returns
         )
 
-    def on_write_complete(
-        self, write_result: Any
-    ):
-        table_commit = None
-        try:
-            write_returns = self._extract_write_returns(write_result)
-            from pypaimon.write.table_commit import messages_for_commit
-            messages = messages_for_commit(self.table, (msg for batch in write_returns for msg in batch))
-
-            if not messages and not self._is_overwrite():
-                logger.info("No data to commit (all commit messages are empty)")
-                return
-
-            # Ray does not call on_write_start when the input has no blocks.
-            if self._writer_builder is None:
-                self.on_write_start()
-
-            logger.info(
-                f"Committing {len(messages)} commit messages "
-                f"for table {self._table_name}"
-            )
-
-            table_commit = self._writer_builder.new_commit()
-            recorder = _SnapshotIdRecorder()
-            # Only snapshot-producing commits report a snapshot ID.
-            from pypaimon.table.table import Table
-            if (self.table._table_type_name != Table.FORMAT_TABLE
-                    and hasattr(table_commit, "add_commit_callback")):
-                table_commit.add_commit_callback(recorder)
-            table_commit.commit(messages)
-            if recorder.snapshot_id is not None:
-                self.commit_result = PaimonWriteResult(
-                    row_count=self._extract_row_count(
-                        write_result, write_returns),
-                    snapshot_id=recorder.snapshot_id,
-                )
-
-            logger.info(f"Successfully committed write job for table {self._table_name}")
-        except Exception as e:
-            logger.error(
-                f"Error committing write job for table {self._table_name}: {e}",
-                exc_info=e
-            )
-            raise
-        finally:
-            if table_commit is not None:
-                try:
-                    table_commit.close()
-                except Exception as e:
-                    logger.warning(
-                        f"Error closing table_commit: {e}",
-                        exc_info=e
-                    )
+    def on_write_complete(self, write_result: Any):
+        commit_results(self, write_result)
 
     def on_write_failed(self, error: Exception) -> None:
         logger.error(

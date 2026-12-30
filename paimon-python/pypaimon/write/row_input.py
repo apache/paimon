@@ -53,7 +53,8 @@ def row_update_values(table, rows, row_ids_by_row, column_names):
     if len(rows) != len(row_ids_by_row):
         raise ValueError(
             f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
-    values = [row_to_named_values(row, table.fields) for row in rows]
+    selected = set(column_names)
+    values = [row_to_named_values(row, table.fields, selected) for row in rows]
     for row in values:
         require_columns(row, column_names, "update_rows_columns")
     return values

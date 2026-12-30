@@ -114,5 +114,19 @@ class NativeRowIdPlan:
         # Workers can select groups without restoring the driver's full scan.
         return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
+    @property
+    def first_row_ids(self):
+        return self._native.first_row_ids()
+
+    def group_plan(self, start, end):
+        from pypaimon.execution.native.read.plan import _NativeSplits
+        return self._template._with_splits(_NativeSplits(self.table, self._native.group_plan(start, end)))
+
+    def for_split(self, split):
+        from pypaimon.table.row.generic_row import GenericRowSerializer
+        native = self._native.for_split(GenericRowSerializer.to_bytes(split.partition), split.bucket,
+                                        {file.file_name for file in split.files})
+        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=native)
+
     def for_group(self, index):
         return NativeRowIdPlan(self.table, self._template._with_splits([]), native=self._native.for_group(index))

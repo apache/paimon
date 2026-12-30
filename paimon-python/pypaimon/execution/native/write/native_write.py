@@ -16,6 +16,7 @@
 
 """Optional Rust data writer behind PyPaimon's batch and stream builders."""
 
+from functools import cached_property
 from typing import List
 
 import pyarrow as pa
@@ -41,7 +42,7 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
         if static_partition is not None:
             builder = builder.with_overwrite(static_partition)
         return NativePostponeFixedBucketTableWrite(
-            table, commit_user, static_partition, bucket_plan, builder.new_write())
+            table, commit_user, static_partition, bucket_plan, builder.new_write(), native_table)
     if stream:
         builder = native_table.new_stream_write_builder().with_commit_user(commit_user)
     else:
@@ -51,17 +52,18 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
     if restore_snapshot_id is not None:
         builder.with_restore_snapshot(restore_snapshot_id)
     writer = NativeStreamTableWrite if stream else NativeBatchTableWrite
-    return writer(table, commit_user, static_partition, builder.new_write())
+    return writer(table, commit_user, static_partition, builder.new_write(), native_table)
 
 
 class NativeTableWrite:
     """Adapt Python inputs and commit messages to one Rust writer."""
 
-    def __init__(self, table, commit_user, static_partition, native_writer):
+    def __init__(self, table, commit_user, static_partition, native_writer, native_table=None):
         self.table = table
         self.commit_user = commit_user
         self.static_partition = static_partition
         self._native_writer = native_writer
+        self._native_table = native_table
         from pypaimon_rust import TableType
         if table.table_type is TableType.FORMAT_TABLE:
             from pypaimon.execution.native.file_table import format_arrow_schema
@@ -133,14 +135,19 @@ class NativeTableWrite:
     def write_arrow_batch(self, data, bucket=None):
         self._native_writer.write_arrow(data, bucket)
 
+    @cached_property
+    def _pandas_layout(self):
+        table = self._native_table if self._native_table is not None else _native_table(self.table)
+        return table._pandas_write_layout()
+
     def write_pandas(self, dataframe, *, write_batch=None):
-        from pypaimon.write.input_adapter import _pandas_write_batch
-        batch = _pandas_write_batch(self.table, dataframe, self._schema, self._table_schema)
+        from pypaimon.execution.common.pandas_input import pandas_write_batch
+        batch = pandas_write_batch(dataframe, self._schema, self._table_schema, *self._pandas_layout)
         return (write_batch or self.write_arrow_batch)(batch)
 
     def write_ray(self, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
                   hash_fixed_precluster='auto', static_partition=None):
-        from pypaimon.write.input_adapter import _write_ray
+        from pypaimon.ray.write import _write_ray
 
         _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
                    hash_fixed_precluster, static_partition)
@@ -210,14 +217,14 @@ class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
     inputs with shared arithmetic before workers use the fixed-bucket writer.
     """
 
-    def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer):
-        super().__init__(table, commit_user, static_partition, native_writer)
+    def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer, native_table=None):
+        super().__init__(table, commit_user, static_partition, native_writer, native_table)
         self._bucket_plan = bucket_plan
         # Automatic planning stages input until all partition sizes are known.
         self._defer_blob_input = (bucket_plan is None
                                   and not table.options.options.contains(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM))
 
     def _distributed_write_options(self, *, overwrite=False):
-        from pypaimon.write.input_adapter import postpone_distributed_write_options
+        from pypaimon.ray.write import postpone_distributed_write_options
 
         return postpone_distributed_write_options(self.table, self._bucket_plan, overwrite)

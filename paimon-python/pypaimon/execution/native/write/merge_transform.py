@@ -19,7 +19,7 @@
 
 
 def _callable_assignment(function, on_pairs, callable_input_columns=None, hidden_columns=()):
-    from pypaimon.write.merge_transform import _merge_callable_input
+    from pypaimon.execution.common.merge_arrow import _merge_callable_input
 
     def evaluate(batch):
         if hidden_columns:
@@ -120,7 +120,7 @@ class _NativeMergeTransform:
     def __call__(self, batch):
         if batch.num_rows == 0:
             return self.output_schema.empty_table()
-        from pypaimon.write.merge_transform import restore_join_keys
+        from pypaimon.execution.common.merge_arrow import restore_join_keys
 
         batch = restore_join_keys(batch, self.on_pairs)
         output_schema = self.output_schema
@@ -134,8 +134,8 @@ class _NativeMergeTransform:
             from pypaimon_rust.datafusion import MergeBatchExecution
 
             clauses = [encode_merge_clause(
-                clause, self.on_pairs, batch.schema,
-                self.callable_input_columns, hidden_columns, not_matched=self.mode == 'insert',
+                clause, input_schema=batch.schema, callable_input_columns=self.callable_input_columns,
+                hidden_columns=hidden_columns, not_matched=self.mode == 'insert',
             ) for clause in self.clauses]
             if any(clause is None for clause in clauses):
                 raise TypeError('Unsupported normalized MERGE assignment')

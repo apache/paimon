@@ -63,7 +63,8 @@ class TableWrite:
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
-        return self._execution.write_pandas(dataframe, write_batch=self.write_arrow_batch)
+        callback = _batch_callback(self, TableWrite.write_arrow_batch)
+        return self._execution.write_pandas(dataframe, write_batch=callback)
 
     def with_write_type(self, write_cols: List[str]):
         self._execution.with_write_type(write_cols)
@@ -105,7 +106,7 @@ class TableWrite:
                 the Ray write runs in overwrite mode for this partition and
                 overrides any builder-level partition spec.
         """
-        from pypaimon.write.input_adapter import _write_ray
+        from pypaimon.ray.write import _write_ray
         return _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
                           hash_fixed_precluster, static_partition)
 

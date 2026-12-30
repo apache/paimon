@@ -37,24 +37,16 @@ def validate_write_columns(write_cols):
     return names
 
 
-def row_to_named_values(
-        row: InternalRow, table_fields: List[DataField]) -> Dict[str, Any]:
-    if hasattr(row, 'fields') and getattr(row, 'fields') is not None:
-        row_fields = getattr(row, 'fields')
-        return {
-            field.name: row.get_field(i)
-            for i, field in enumerate(row_fields)
-        }
-
-    if len(row) != len(table_fields):
-        raise ValueError(
-            "Rows without field metadata must have the same arity as the "
-            f"table schema: {len(row)} != {len(table_fields)}."
-        )
-    return {
-        field.name: row.get_field(i)
-        for i, field in enumerate(table_fields)
-    }
+def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
+    fields = getattr(row, 'fields', None)
+    if fields is None:
+        if len(row) != len(table_fields):
+            raise ValueError(
+                "Rows without field metadata must have the same arity as the "
+                f"table schema: {len(row)} != {len(table_fields)}.")
+        fields = table_fields
+    return {field.name: row.get_field(i) for i, field in enumerate(fields)
+            if selected is None or field.name in selected}
 
 
 def require_columns(

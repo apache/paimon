@@ -33,7 +33,8 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
-from pypaimon.write.input_adapter import _pandas_write_batch
+from pypaimon.execution.common.pandas_input import pandas_write_batch
+from pypaimon.execution.python.write.row_kind import pandas_required_fields, write_value_schema
 
 
 class PythonTableWrite:
@@ -157,7 +158,10 @@ class PythonTableWrite:
         self._write_partition_bucket_batch(partition, bucket, data)
 
     def write_row(self, row):
-        values_by_name = self._row_input_values(row)
+        return self.write_named_row(row, self._row_input_values(row))
+
+    def write_named_row(self, row, values_by_name):
+        """Reuse a row already inspected during upsert matching."""
         write_cols = self.file_store_write.write_cols
         if self._sparse_update():
             require_columns(values_by_name, write_cols if write_cols is not None else self.table.field_names,
@@ -199,8 +203,10 @@ class PythonTableWrite:
             pa_schema = self._write_cols_pyarrow_schema(write_cols)
         else:
             pa_schema = self.table_pyarrow_schema
-        record_batch = _pandas_write_batch(
-            getattr(self, 'table', None), dataframe, pa_schema, self.table_pyarrow_schema)
+        table = getattr(self, 'table', None)
+        routing = self._write_routing_columns(single_bucket=False) if table is not None and write_cols else ()
+        record_batch = pandas_write_batch(
+            dataframe, pa_schema, self.table_pyarrow_schema, routing, pandas_required_fields(table))
         return (write_batch or self.write_arrow_batch)(record_batch)
 
     def with_write_type(self, write_cols: List[str]):
@@ -339,10 +345,10 @@ class PythonTableWrite:
         return (project_arrow_batch(data, columns) if isinstance(data, pa.RecordBatch)
                 else data.select(columns))
 
-    def _write_routing_columns(self):
+    def _write_routing_columns(self, *, single_bucket=True):
         table = self.table
         routing = set(table.partition_keys)
-        if table.options.bucket() > 0:
+        if table.options.bucket() > (0 if single_bucket else 1):
             routing.update(table.table_schema.bucket_keys)
         row_kind = table.options.options.to_map().get('rowkind.field')
         if row_kind is not None:
@@ -368,7 +374,6 @@ class PythonTableWrite:
             fields.append(pa.field(field.name, field.type, nullable=declared.nullable,
                                    metadata=declared.metadata))
         schema = pa.schema(fields, metadata=self.table_pyarrow_schema.metadata)
-        from pypaimon.write.input_adapter import write_value_schema
         schema = write_value_schema(self.table, schema)
         if data.schema.equals(schema, check_metadata=True):
             return data
