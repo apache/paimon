@@ -61,12 +61,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -88,6 +94,8 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     private static final Logger LOG = LoggerFactory.getLogger(AbstractFileStoreWrite.class);
 
     private final int writerNumberMax;
+    private final int prepareCommitParallelism;
+    @Nullable private ExecutorService prepareCommitExecutor;
     @Nullable private final DynamicBucketIndexMaintainer.Factory dbMaintainerFactory;
     @Nullable private final BucketedDvMaintainer.Factory dvMaintainerFactory;
 
@@ -145,6 +153,7 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         this.tableName = tableIdentifier.getObjectName();
         this.tableIdentifier = tableIdentifier;
         this.writerNumberMax = options.writeMaxWritersToSpill();
+        this.prepareCommitParallelism = options.writePrepareCommitParallelism();
         this.legacyPartitionName = options.legacyPartitionName();
         this.options = options;
         this.partitionTimestampValidator =
@@ -240,6 +249,32 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
     @Override
     public List<CommitMessage> prepareCommit(boolean waitCompaction, long commitIdentifier)
             throws Exception {
+        Map<WriterContainer<T>, RecordWriter.PendingCommit> pendingCommits =
+                prepareCommitParallelism > 1 ? beginAllPrepareCommits(waitCompaction) : null;
+        try {
+            List<CommitMessage> result =
+                    collectCommitMessages(waitCompaction, commitIdentifier, pendingCommits);
+            // Safety net: every started writer must have been finished above. If one was missed
+            // its files would be written but never committed, so fail instead of dropping them.
+            if (pendingCommits != null && !pendingCommits.isEmpty()) {
+                throw new IllegalStateException(
+                        pendingCommits.size()
+                                + " writers started preparing their commit but were never finished.");
+            }
+            return result;
+        } catch (Throwable t) {
+            if (pendingCommits != null) {
+                cancelPendingCloses(pendingCommits);
+            }
+            throw t;
+        }
+    }
+
+    private List<CommitMessage> collectCommitMessages(
+            boolean waitCompaction,
+            long commitIdentifier,
+            @Nullable Map<WriterContainer<T>, RecordWriter.PendingCommit> pendingCommits)
+            throws Exception {
         Function<WriterContainer<T>, Boolean> writerCleanChecker;
         if (writers.values().stream()
                         .map(Map::values)
@@ -269,7 +304,17 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
                 int bucket = entry.getKey();
                 WriterContainer<T> writerContainer = entry.getValue();
 
-                CommitIncrement increment = writerContainer.writer.prepareCommit(waitCompaction);
+                // Keep the handle in the map until it is finished, so that a failure in finish()
+                // still lets cancelPendingCloses() clean up its files.
+                RecordWriter.PendingCommit pendingCommit =
+                        pendingCommits == null ? null : pendingCommits.get(writerContainer);
+                CommitIncrement increment =
+                        pendingCommit == null
+                                ? writerContainer.writer.prepareCommit(waitCompaction)
+                                : pendingCommit.finish();
+                if (pendingCommit != null) {
+                    pendingCommits.remove(writerContainer);
+                }
                 DataIncrement newFilesIncrement = increment.newFilesIncrement();
                 CompactIncrement compactIncrement = increment.compactIncrement();
                 if (writerContainer.dynamicBucketMaintainer != null) {
@@ -372,6 +417,121 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
         return writerContainer -> true;
     }
 
+    /**
+     * Step 1 of the parallel commit preparation: go through all writers one by one and start
+     * preparing each. For every writer this encodes its buffered records (on this thread) and then
+     * hands the slow part, closing the data file and waiting for the object store, to a small
+     * thread pool. While that wait is running, this thread already moves on to the next writer.
+     *
+     * <p>The pool has {@code prepareCommitParallelism} threads and this thread blocks when all of
+     * them are busy. So at most {@code prepareCommitParallelism + 1} files are open at the same
+     * time, which keeps memory bounded however many buckets there are.
+     *
+     * <p>Nothing is committed here. Step 2 ({@link #collectCommitMessages}) waits for every writer
+     * to finish and builds the commit messages.
+     */
+    private Map<WriterContainer<T>, RecordWriter.PendingCommit> beginAllPrepareCommits(
+            boolean waitCompaction) throws Exception {
+        Map<WriterContainer<T>, RecordWriter.PendingCommit> pendingCommits =
+                new IdentityHashMap<>();
+        Executor closeExecutor = boundedCloseExecutor();
+        try {
+            for (Map<Integer, WriterContainer<T>> bucketWriters : writers.values()) {
+                for (WriterContainer<T> writerContainer : bucketWriters.values()) {
+                    pendingCommits.put(
+                            writerContainer,
+                            writerContainer.writer.beginPrepareCommit(
+                                    waitCompaction, closeExecutor));
+                }
+            }
+        } catch (Throwable t) {
+            cancelPendingCloses(pendingCommits);
+            throw t;
+        }
+        return pendingCommits;
+    }
+
+    /**
+     * Called after a failure or a cancel. Interrupts the file closes that are still running, so a
+     * close in progress gives up, and deletes the files of every writer that was started but not
+     * finished. It does not wait for slow closes, so a hanging upload cannot block the task from
+     * stopping: the files of such a close are deleted by the thread that ends it.
+     *
+     * <p>Nothing from this attempt is committed. The checkpoint fails and the job restarts from the
+     * last successful checkpoint and re-reads the input, so no records are lost. Any file that
+     * could not be deleted stays behind as an unreferenced orphan file, which the {@code
+     * remove_orphan_files} procedure can delete.
+     */
+    private void cancelPendingCloses(
+            Map<WriterContainer<T>, RecordWriter.PendingCommit> pendingCommits) {
+        ExecutorService pool = prepareCommitExecutor;
+        // The next prepareCommit gets a fresh pool.
+        prepareCommitExecutor = null;
+        if (pool != null) {
+            // The pool has no queue (see prepareCommitPool), so every accepted task is already
+            // running. Interrupting them lets their closes give up.
+            pool.shutdownNow();
+        }
+        for (RecordWriter.PendingCommit pendingCommit : pendingCommits.values()) {
+            try {
+                pendingCommit.abort();
+            } catch (Throwable t) {
+                LOG.warn("Could not abort a pending commit of table {}.", tableName, t);
+            }
+        }
+        pendingCommits.clear();
+    }
+
+    /**
+     * An executor with at most {@code prepareCommitParallelism} threads whose {@code execute}
+     * blocks while all of them are busy. This is what limits the number of open files. The thread
+     * pool is only created when the first task arrives, so tables whose writers never use it do not
+     * pay for it.
+     */
+    private Executor boundedCloseExecutor() {
+        return task -> prepareCommitPool().execute(task);
+    }
+
+    /**
+     * The pool has no queue: a task is handed directly to a free thread, and when all threads are
+     * busy the caller waits until one is free. So there are never tasks that have not started,
+     * which a cancel would have to deal with. The wait can be interrupted, so if the task is
+     * cancelled while all close threads are stuck (for example on a hanging upload), the calling
+     * thread can leave instead of waiting for the uploads. Idle threads end after a short time.
+     */
+    private ExecutorService prepareCommitPool() {
+        if (prepareCommitExecutor == null) {
+            ThreadPoolExecutor pool =
+                    new ThreadPoolExecutor(
+                            prepareCommitParallelism,
+                            prepareCommitParallelism,
+                            30,
+                            TimeUnit.SECONDS,
+                            new SynchronousQueue<>(),
+                            new ExecutorThreadFactory("paimon-prepare-commit-close-" + tableName),
+                            (task, executor) -> {
+                                try {
+                                    while (!executor.getQueue()
+                                            .offer(task, 100, TimeUnit.MILLISECONDS)) {
+                                        if (executor.isShutdown()) {
+                                            throw new RejectedExecutionException(
+                                                    "The pool for closing data files is shut down.");
+                                        }
+                                    }
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IllegalStateException(
+                                            "Interrupted while waiting for a free thread to "
+                                                    + "close data files.",
+                                            e);
+                                }
+                            });
+            pool.allowCoreThreadTimeOut(true);
+            prepareCommitExecutor = pool;
+        }
+        return prepareCommitExecutor;
+    }
+
     @Override
     public void close() throws Exception {
         List<AutoCloseable> writerCloseables = new ArrayList<>();
@@ -400,6 +560,10 @@ public abstract class AbstractFileStoreWrite<T> implements FileStoreWrite<T> {
             }
             if (lazyPrimaryKeyIndexExecutor != null) {
                 lazyPrimaryKeyIndexExecutor.shutdownNow();
+            }
+            if (prepareCommitExecutor != null) {
+                prepareCommitExecutor.shutdownNow();
+                prepareCommitExecutor = null;
             }
             if (compactionMetrics != null) {
                 compactionMetrics.close();

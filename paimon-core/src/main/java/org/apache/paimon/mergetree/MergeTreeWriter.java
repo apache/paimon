@@ -44,6 +44,9 @@ import org.apache.paimon.utils.FieldsComparator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.RecordWriter;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
@@ -54,10 +57,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.stream.Collectors;
 
 /** A {@link RecordWriter} to write records and generate {@link CompactIncrement}. */
 public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
+
+    private static final Logger LOG = LoggerFactory.getLogger(MergeTreeWriter.class);
 
     private final boolean writeBufferSpillable;
     private final MemorySize maxDiskSize;
@@ -226,49 +235,251 @@ public class MergeTreeWriter implements RecordWriter<KeyValue>, MemoryOwner {
 
     private void flushWriteBuffer(boolean waitForLatestCompaction, boolean forcedFullCompaction)
             throws Exception {
+        startFlush(waitForLatestCompaction, forcedFullCompaction, null).finish();
+    }
+
+    /**
+     * First half of a flush: turns the records in the write buffer into data files.
+     *
+     * <ol>
+     *   <li><b>Encode</b>: convert the buffered records into file bytes. This is CPU work and
+     *       always runs on the calling thread, because the buffer's memory cannot be shared between
+     *       threads.
+     *   <li><b>Close</b>: finish the file, for example wait until the upload to S3 is complete.
+     *       This is mostly waiting. It runs on the calling thread, or on {@code closeExecutor} if
+     *       one is given, so that the waits of many buckets can overlap.
+     * </ol>
+     *
+     * <p>The close runs on another thread, so thread-bound state of the calling thread (such as the
+     * context class loader) is not available to it, like in other Paimon thread pools.
+     *
+     * <p>The returned {@link PendingFlush} must be finished by the calling thread. Until then the
+     * new files are not registered, so nothing is lost or committed twice.
+     */
+    private PendingFlush startFlush(
+            boolean waitForLatestCompaction,
+            boolean forcedFullCompaction,
+            @Nullable Executor closeExecutor)
+            throws Exception {
+        RollingFileWriter<KeyValue, DataFileMeta> changelogWriter = null;
+        RollingFileWriter<KeyValue, DataFileMeta> dataWriter = null;
+        CompletableFuture<Void> closeFuture = null;
         if (!writeBuffer.isEmpty()) {
             if (compactManager.shouldWaitForLatestCompaction()) {
                 waitForLatestCompaction = true;
             }
 
-            final RollingFileWriter<KeyValue, DataFileMeta> changelogWriter =
+            changelogWriter =
                     changelogProducer == ChangelogProducer.INPUT
                             ? writerFactory.createRollingChangelogFileWriter(0)
                             : null;
-            final RollingFileWriter<KeyValue, DataFileMeta> dataWriter =
-                    writerFactory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
+            dataWriter = writerFactory.createRollingMergeTreeFileWriter(0, FileSource.APPEND);
 
+            boolean written = false;
             try {
                 writeBuffer.forEach(
                         keyComparator,
                         mergeFunction,
                         changelogWriter == null ? null : changelogWriter::write,
                         dataWriter::write);
+                written = true;
             } finally {
                 writeBuffer.clear();
-                // dataWriter is a local and is reachable from nowhere else, so a failing
-                // changelogWriter.close() would strand it open with its rolled files unaborted.
-                // closeAll runs both and attaches the second failure to the first.
-                IOUtils.closeAll(changelogWriter, dataWriter);
+                if (!written || closeExecutor == null) {
+                    // Close on this thread. This also covers a failed encode, so the half-written
+                    // file is cleaned up instead of staying open.
+                    // dataWriter is a local and is reachable from nowhere else, so a failing
+                    // changelogWriter.close() would strand it open with its rolled files
+                    // unaborted. closeAll runs both and attaches the second failure to the first.
+                    IOUtils.closeAll(changelogWriter, dataWriter);
+                }
             }
 
-            if (changelogWriter != null) {
-                newFilesChangelog.addAll(changelogWriter.result());
-            }
-
-            for (DataFileMeta fileMeta : dataWriter.result()) {
-                newFiles.add(fileMeta);
-                compactManager.addNewFile(fileMeta);
+            if (closeExecutor != null) {
+                closeFuture = closeAsync(closeExecutor, changelogWriter, dataWriter);
             }
         }
+        return new PendingFlush(
+                waitForLatestCompaction,
+                forcedFullCompaction,
+                changelogWriter,
+                dataWriter,
+                closeFuture);
+    }
 
-        trySyncLatestCompaction(waitForLatestCompaction);
-        compactManager.triggerCompaction(forcedFullCompaction);
+    private static CompletableFuture<Void> closeAsync(
+            Executor closeExecutor,
+            @Nullable RollingFileWriter<KeyValue, DataFileMeta> changelogWriter,
+            RollingFileWriter<KeyValue, DataFileMeta> dataWriter) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        Runnable closeTask =
+                () -> {
+                    try {
+                        IOUtils.closeAll(changelogWriter, dataWriter);
+                        future.complete(null);
+                    } catch (Throwable t) {
+                        future.completeExceptionally(t);
+                    }
+                };
+        try {
+            closeExecutor.execute(closeTask);
+        } catch (RejectedExecutionException e) {
+            // The pool is shut down, so no thread can take the task. Close the files on this
+            // thread instead, so they are never left open and the data is written.
+            closeTask.run();
+        } catch (Throwable t) {
+            // Any other failure, most importantly an interrupt (the task is being cancelled) while
+            // waiting for a free thread. Do not wait for I/O again here. Abort the writers
+            // instead, which closes them and deletes the partial files.
+            // Keep the interrupt flag set: the stream close of a hanging upload must not be able to
+            // block the thread that is being cancelled.
+            try {
+                if (changelogWriter != null) {
+                    changelogWriter.abort();
+                }
+            } finally {
+                dataWriter.abort();
+            }
+            throw t;
+        }
+        return future;
+    }
+
+    /**
+     * A flush that has been started but not finished. Its files may still be closing on another
+     * thread. {@link #finish()} waits for them and only then registers them with this writer.
+     */
+    private class PendingFlush {
+
+        private final boolean waitForLatestCompaction;
+        private final boolean forcedFullCompaction;
+        @Nullable private final RollingFileWriter<KeyValue, DataFileMeta> changelogWriter;
+        @Nullable private final RollingFileWriter<KeyValue, DataFileMeta> dataWriter;
+        @Nullable private final CompletableFuture<Void> closeFuture;
+
+        // true once the files are registered in newFiles, from then on close() cleans them up
+        private boolean registered = false;
+
+        private PendingFlush(
+                boolean waitForLatestCompaction,
+                boolean forcedFullCompaction,
+                @Nullable RollingFileWriter<KeyValue, DataFileMeta> changelogWriter,
+                @Nullable RollingFileWriter<KeyValue, DataFileMeta> dataWriter,
+                @Nullable CompletableFuture<Void> closeFuture) {
+            this.waitForLatestCompaction = waitForLatestCompaction;
+            this.forcedFullCompaction = forcedFullCompaction;
+            this.changelogWriter = changelogWriter;
+            this.dataWriter = dataWriter;
+            this.closeFuture = closeFuture;
+        }
+
+        private void finish() throws Exception {
+            if (dataWriter != null) {
+                if (closeFuture != null) {
+                    awaitClose(closeFuture);
+                }
+
+                // From here on the files are registered one by one. Set the flag first: if
+                // registering fails halfway, abort() must not delete files that are already
+                // registered, close() takes care of those.
+                registered = true;
+                if (changelogWriter != null) {
+                    newFilesChangelog.addAll(changelogWriter.result());
+                }
+
+                for (DataFileMeta fileMeta : dataWriter.result()) {
+                    newFiles.add(fileMeta);
+                    compactManager.addNewFile(fileMeta);
+                }
+            }
+
+            trySyncLatestCompaction(waitForLatestCompaction);
+            compactManager.triggerCompaction(forcedFullCompaction);
+        }
+
+        /**
+         * Gives up this flush after a failure. The files are not registered, so {@link #close()}
+         * does not know them. Delete them as soon as their close ends: right away if it has already
+         * ended, otherwise on the thread that ends it. This never waits for a slow close.
+         */
+        private void abort() {
+            if (registered || closeFuture == null || dataWriter == null) {
+                return;
+            }
+            closeFuture.whenComplete(
+                    (ignored, failure) -> {
+                        try {
+                            if (failure == null) {
+                                if (changelogWriter != null) {
+                                    for (DataFileMeta file : changelogWriter.result()) {
+                                        writerFactory.deleteFile(file);
+                                    }
+                                }
+                                for (DataFileMeta file : dataWriter.result()) {
+                                    writerFactory.deleteFile(file);
+                                }
+                            } else {
+                                try {
+                                    if (changelogWriter != null) {
+                                        changelogWriter.abort();
+                                    }
+                                } finally {
+                                    dataWriter.abort();
+                                }
+                            }
+                        } catch (Throwable t) {
+                            LOG.warn(
+                                    "Could not delete the files of an abandoned flush, they stay "
+                                            + "as orphan files.",
+                                    t);
+                        }
+                    });
+        }
+    }
+
+    private static void awaitClose(CompletableFuture<Void> closeFuture) throws Exception {
+        try {
+            closeFuture.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) {
+                throw (Exception) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw e;
+        }
     }
 
     @Override
     public CommitIncrement prepareCommit(boolean waitCompaction) throws Exception {
-        flushWriteBuffer(waitCompaction, false);
+        return beginPrepareCommit(waitCompaction, null).finish();
+    }
+
+    @Override
+    public PendingCommit beginPrepareCommit(
+            boolean waitCompaction, @Nullable Executor closeExecutor) throws Exception {
+        PendingFlush flush = startFlush(waitCompaction, false, closeExecutor);
+        return new PendingCommit() {
+            @Override
+            public CommitIncrement finish() throws Exception {
+                return finishPrepareCommit(flush, waitCompaction);
+            }
+
+            @Override
+            public void abort() {
+                flush.abort();
+            }
+        };
+    }
+
+    private CommitIncrement finishPrepareCommit(PendingFlush flush, boolean waitCompaction)
+            throws Exception {
+        flush.finish();
         if (commitForceCompact) {
             waitCompaction = true;
         }
