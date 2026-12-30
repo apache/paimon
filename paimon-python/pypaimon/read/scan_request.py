@@ -18,7 +18,7 @@
 """Captured scan configuration and metadata-only rules shared by backends."""
 
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import pyarrow as pa
 
@@ -26,12 +26,13 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
+from pypaimon.utils.range import Range
 
 
 def scan_option(name):
     """Expose one field of the immutable request on either public scan view."""
     def get(view):
-        return getattr(view._scan_configuration, name)
+        return getattr(view._active_request, name)
 
     def set_value(view, value):
         view._configure(**{name: value})
@@ -40,7 +41,7 @@ def scan_option(name):
 
 
 def capture_row_ranges(ranges):
-    if ranges is None or isinstance(ranges, pa.Array):
+    if ranges is None or isinstance(ranges, (tuple, pa.Array)):
         return ranges
     return tuple((r.from_, r.to) for r in ranges)
 
@@ -62,16 +63,26 @@ class ScanRequest:
     end_pos_of_this_subtask: Optional[int] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None
     global_index_result: Any = None
-    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
+    row_ranges: Optional[Union[List[Range], Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
     # Keep explicit selectors in the caller's layout. Each planner derives
     # partition pruning from the row predicate when this is absent.
     partition_filter: Optional[Union[Predicate, dict]] = None
-    read_type: Optional[Tuple[DataField, ...]] = None
+    read_type: Optional[Sequence[DataField]] = None
     # None lets the planner choose each filter independently.
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
+
+    def snapshot(self):
+        """Freeze mutable scanner inputs before handing them to a planner or another scan."""
+        selector = self.partition_filter
+        if (not isinstance(selector, dict) and not isinstance(self.row_ranges, list)
+                and (self.read_type is None or isinstance(self.read_type, tuple))):
+            return self
+        return replace(self, row_ranges=capture_row_ranges(self.row_ranges),
+                       partition_filter=dict(selector) if isinstance(selector, dict) else selector,
+                       read_type=tuple(self.read_type) if self.read_type is not None else None)
 
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)

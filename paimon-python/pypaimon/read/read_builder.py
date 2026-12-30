@@ -17,17 +17,16 @@
 
 from typing import Dict, List, Optional, Union, TYPE_CHECKING
 
-import pyarrow
-
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals, _unwrap_encoded_scalar
+from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.where_parser import parse_where_clause
-from pypaimon.read.explain import ExplainResult
-from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
+from pypaimon.common.predicate_utils import (
+    ReadPredicateBuilder as _ReadPredicateBuilder, normalize_filter as _normalize_filter, normalize_scalar_literals,
+    predicate_field_names, predicate_matches_physical_names, validate_predicate_paths)
+from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
 from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, table_read_fields
-from pypaimon.read.projection_parser import (
+from pypaimon.common.projection_parser import (
     map_key_output_names, parse_expression_projection, resolve_projection_columns)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -35,67 +34,6 @@ from pypaimon.table import source
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
-
-
-def _normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
-    """Parse a SQL-like WHERE string or normalize Arrow literals in a Predicate."""
-    if isinstance(predicate, str):
-        return parse_where_clause(predicate, fields)
-    return _normalize_scalar_literals(predicate)
-
-
-def _normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predicate]:
-    """Prepare Arrow literals once for both scan planning and row filtering."""
-    if predicate is None or not predicate.literals or isinstance(predicate.literals, (TimeLiterals, TimestampLiterals)):
-        return predicate
-    literals = predicate.literals
-    if predicate.method in ('and', 'or'):
-        values = [_normalize_scalar_literals(child) for child in literals]
-    else:
-        # Keep valid timestamps in Arrow units; as_py() can lose precision
-        # or turn the earliest valid nanosecond timestamp into pandas.NaT.
-        if not any(isinstance(value, pyarrow.Scalar) for value in literals):
-            return predicate
-        values = []
-        has_submicro_time = False
-        for value in literals:
-            value = _unwrap_encoded_scalar(value)
-            if (isinstance(value, pyarrow.Time64Scalar) and value.is_valid
-                    and value.type == pyarrow.time64('ns') and TimeLiterals.to_nanos(value) % 1000):
-                has_submicro_time = True
-            elif isinstance(value, pyarrow.Scalar) and (not value.is_valid or not isinstance(
-                    value, pyarrow.TimestampScalar)):
-                value = value.as_py()
-            values.append(value)
-        if has_submicro_time:
-            return predicate.new_literals(TimeLiterals(values))
-        if predicate.method not in ARRAY_METHODS and any(isinstance(v, pyarrow.TimestampScalar) for v in values):
-            return predicate.new_literals(TimestampLiterals(values, predicate.method))
-    if all(value is original for value, original in zip(values, literals)):
-        return predicate
-    return predicate.new_literals(values)
-
-
-class _ReadPredicateBuilder(PredicateBuilder):
-
-    def __init__(self, fields, unsupported_fields, paths=None):
-        super().__init__(fields)
-        self._unsupported_fields = unsupported_fields
-        self._paths = paths or {}
-
-    def _build_predicate(self, method, field, literals=None):
-        predicate = super()._build_predicate(method, field, literals)
-        path = self._paths.get(field)
-        if path:
-            predicate.field_path = list(path)
-        return predicate
-
-    def _get_field_index(self, field: str) -> int:
-        if field in self._unsupported_fields:
-            raise NotImplementedError(
-                "Filtering projected MAP keys is not supported: {}".format(
-                    field))
-        return super()._get_field_index(field)
 
 
 class ReadBuilder(source.ReadBuilder):
@@ -138,7 +76,7 @@ class ReadBuilder(source.ReadBuilder):
                 not table.partition_keys or not predicate_matches_physical_names(selector)
                 or not predicate_field_names(selector).issubset(table.partition_keys)):
             raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        return _normalize_scalar_literals(selector)
+        return normalize_scalar_literals(selector)
 
     def with_projection(
         self,
@@ -181,34 +119,20 @@ class ReadBuilder(source.ReadBuilder):
 
     def new_scan(self) -> TableScan:
         self._validate_map_key_filter()
-        scan = TableScan(
+        return TableScan(
             table=self.table,
             predicate=self._predicate,
             limit=self._limit,
             partition_predicate=self._partition_filter,
+            read_type=self._read_type,
         )
-        scan._read_type = self._read_type
-        return scan
 
     def new_read(self) -> TableRead:
         return self._new_read(include_row_kind=False)
 
     def _new_read(self, include_row_kind: bool) -> TableRead:
         self._validate_map_key_filter()
-        # An alias bound to a leaf must not become a different column after
-        # with_projection changes the output, even if the names coincide.
-        projected_paths = None
-        pending = [self._predicate] if self._predicate is not None else []
-        while pending:
-            node = pending.pop()
-            if node.method in ('and', 'or'):
-                pending.extend(node.literals)
-            elif node.field_path and len(node.field_path) > 1:
-                if projected_paths is None:
-                    projected_paths = {tuple(path) for path in self._output_name_paths() or ()}
-                if tuple(node.field_path) not in projected_paths:
-                    raise ValueError("Predicate field %r with path %r is not in the reader projection"
-                                     % (node.field, node.field_path))
+        validate_predicate_paths(self._predicate, self._output_projection)
         return TableRead(
             table=self.table,
             predicate=self._predicate,
@@ -257,7 +181,7 @@ class ReadBuilder(source.ReadBuilder):
         and sidecar pruning to report before/after counts, so it can read
         more metadata than a regular ``new_scan().plan()``.
         """
-        from pypaimon.read.read_explain import explain
+        from pypaimon.diagnostics.read_explain import explain
         return explain(self, verbose)
 
     def read_type(self) -> List[DataField]:

@@ -17,6 +17,8 @@
 
 """Bound scan/read executors share an explicit protocol and live configuration."""
 
+import pickle
+import sys
 from copy import copy
 from inspect import signature
 from types import SimpleNamespace
@@ -33,6 +35,7 @@ from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.read.file_scanner import FileScanner
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
 
 pytestmark = pytest.mark.execution_defaults
@@ -99,6 +102,70 @@ def test_copied_read_uses_its_own_options(tmp_path, native):
     assert read.to_arrow(plan).to_pydict() == {'_row_kind': ['+I'], 'id': [1]}
     assert [row.get_field(0) for row in read.to_iterator(plan)] == [1]
     assert original.to_arrow(plan).to_pydict() == {'id': [1, 2, 3]}
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_read_reuses_the_bound_executor_and_isolates_copies(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    short = copy(read)
+    short.limit = 1
+    read.limit = 2
+    executor = NativeTableRead if native else PythonTableRead
+    with patch.object(executor, '__init__', side_effect=AssertionError('reader rebuilt')):
+        assert short.to_arrow(plan)['id'].to_pylist() == [1]
+        with read.to_arrow_batch_reader(plan) as batches:
+            assert batches.read_all()['id'].to_pylist() == [1, 2]
+        read.limit = 3
+        assert [row.get_field(0) for row in read.to_iterator(plan)] == [1, 2, 3]
+        assert short.to_arrow(plan)['id'].to_pylist() == [1]
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('limit', [None, 2])
+def test_open_batch_stream_keeps_its_limit_and_row_kind(tmp_path, native, limit):
+    builder = _table(tmp_path, native).new_read_builder()
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    read.limit = limit
+    read.include_row_kind = True
+    with read.to_arrow_batch_reader(plan) as first:
+        read.limit = 1
+        read.include_row_kind = False
+        assert read.to_arrow(plan).to_pydict() == {'id': [1]}
+        ids = [1, 2, 3][:limit]
+        assert first.read_all().to_pydict() == {'_row_kind': ['+I'] * len(ids), 'id': ids}
+
+
+class _TaggedRead(TableRead):
+    __slots__ = ('tag',)
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_read_restores_previously_pickled_executor_state(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    read = _TaggedRead(builder.table, None, builder.read_type())
+    read.tag = 'legacy'
+    # Older datasets serialized a prepared layout without a back-reference to TableRead.
+    module = sys.modules[type(read._execution).__module__]
+    name = 'NativeReadState' if native else 'PythonReadState'
+    legacy = type(name, (), {'__module__': module.__name__})
+    with patch.object(module, name, legacy, create=True):
+        state = legacy()
+        vars(state).update({k: v for k, v in vars(read._execution).items() if k != 'request'})
+        read._execution = state
+        # A shallow copy formerly shared this same layout with the original.
+        other = _TaggedRead(builder.table, None, builder.read_type(), limit=1)
+        other._execution = state
+        data = pickle.dumps((read, other))
+
+    restored, short = pickle.loads(data)
+    restored.limit = 2
+    plan = builder.new_scan().plan()
+    assert copy(restored).tag == 'legacy'
+    assert restored.to_arrow(plan).to_pydict() == {'id': [1, 2]}
+    assert short.to_arrow(plan).to_pydict() == {'id': [1]}
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -217,14 +284,14 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
     table = _table(tmp_path, native=backend == 'native')
     splits = table.new_read_builder().new_scan().plan().splits()
     read = table.new_read_builder().new_read()
-    execution = (NativeTableRead if backend == 'native' else PythonTableRead)(read)
+    execution = read._execution
     read.limit = 2
     closed = []
 
     def native_batches(config, splits, **kwargs):
         values = [1, 2, 3][:config.limit]
         batch = pa.record_batch([pa.array(values, type=pa.int32())], names=['id'])
-        if config.include_row_kind:
+        if config.include_row_kind or kwargs['internal_rows']:
             batch = pa.record_batch(
                 [pa.array(['+I'] * len(values)), batch.column(0)], names=['rowkind', 'id'])
 

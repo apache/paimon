@@ -54,7 +54,7 @@ class _Split:
 
 def _table_read(limit=None):
     read = TableRead.__new__(TableRead)
-    read._execution = Mock(reader_type=NativeTableRead)
+    read._execution = NativeTableRead(read)
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.get.side_effect = CoreOptions.from_dict({}).get
@@ -251,7 +251,7 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
     assert result.to_pydict() == {'id': [1, 2]}
     native.assert_called_once_with(
         read, [first._native_split, second._native_split], blob_parallelism=None,
-        parallelism=1,
+        parallelism=1, internal_rows=False,
         ordered=True,
     )
 
@@ -351,7 +351,7 @@ def test_read_bridges_python_planned_split():
     bridge.assert_called_once_with(split, ranges_use_row_ids=False)
     native.assert_called_once_with(
         read, [converted], blob_parallelism=1,
-        parallelism=1,
+        parallelism=1, internal_rows=False,
         ordered=False,
     )
 
@@ -940,7 +940,7 @@ def test_read_pruning_descriptor_limit_allows_non_blob_predicate():
     batch = pa.record_batch(
         [pa.array([b'selected'], type=pa.large_binary())], names=['payload'])
 
-    with patch('pypaimon.read.push_down_utils.predicate_field_names',
+    with patch('pypaimon.common.predicate_utils.predicate_field_names',
                return_value={'id'}):
         with patch('pypaimon.execution.native.read.table_read.native_read',
                    return_value=_stream(batch)) as native:

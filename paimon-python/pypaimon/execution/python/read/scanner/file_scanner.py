@@ -20,6 +20,7 @@ import os
 import time
 from bisect import bisect_left
 from copy import copy
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -39,9 +40,9 @@ from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleSta
 from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
     normalize_row_ranges, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
@@ -67,10 +68,14 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
 
-def new_scan_stats() -> ScanStats:
-    """Only Python tracks partition and bucket identities during manifest filtering."""
-    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
-                     buckets_seen=set(), buckets_after_pruning=set())
+@dataclass
+class PythonScanStats(ScanStats):
+    """Only the Python scanner tracks identities while filtering manifests."""
+
+    partition_keys_before: Set[Tuple] = field(default_factory=set)
+    partition_keys_after: Set[Tuple] = field(default_factory=set)
+    buckets_seen: Set[Tuple[Tuple, int]] = field(default_factory=set)
+    buckets_after_pruning: Set[Tuple[Tuple, int]] = field(default_factory=set)
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -762,7 +767,7 @@ class FileScanner:
         manifest reads. Restore ordinary planning even when a hook fails.
         """
         previous = self.scan_stats
-        self.scan_stats = stats = new_scan_stats()
+        self.scan_stats = stats = PythonScanStats()
         try:
             plan = self.scan()
             plan._scan_stats = stats

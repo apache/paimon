@@ -17,7 +17,6 @@
 ################################################################################
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -29,12 +28,6 @@ from pypaimon.execution.python.read.table_read import PythonTableRead
 # Patching table_read.pyarrow.array also rebinds pa.array (same module object),
 # so keep a handle to the genuine implementation for use inside the fakes.
 _REAL_ARRAY = pa.array
-
-
-def _make_table_read(include_row_kind: bool) -> PythonTableRead:
-    # The conversion method only depends on self.include_row_kind, so build a
-    # bare instance instead of standing up a full catalog/table.
-    return PythonTableRead(SimpleNamespace(_execution=SimpleNamespace(include_row_kind=include_row_kind)))
 
 
 class TableReadChunkedOverflowTest(unittest.TestCase):
@@ -51,8 +44,7 @@ class TableReadChunkedOverflowTest(unittest.TestCase):
 
     def test_zero_column_rows_keep_count_and_schema_metadata(self):
         schema = pa.schema([], metadata={b'contract': b'empty projection'})
-        read = _make_table_read(include_row_kind=False)
-        batches = list(read._convert_rows_to_arrow_batches_with_row_kind(
+        batches = list(PythonTableRead._convert_rows_to_arrow_batches_with_row_kind(
             [(), (), ()], [], schema))
         actual = pa.Table.from_batches(batches)
         self.assertEqual(actual.num_rows, 3)
@@ -77,10 +69,9 @@ class TableReadChunkedOverflowTest(unittest.TestCase):
         row_tuples = [(i, f"v{i}") for i in range(num_rows)]
         row_kinds = ["+I"] * num_rows if include_row_kind else []
 
-        tr = _make_table_read(include_row_kind)
         with patch.object(table_read.pyarrow, "array", side_effect=self._patched_array):
             batches = list(
-                tr._convert_rows_to_arrow_batches_with_row_kind(row_tuples, row_kinds, schema)
+                PythonTableRead._convert_rows_to_arrow_batches_with_row_kind(row_tuples, row_kinds, schema)
             )
 
         # The single oversized chunk must be split into multiple batches.
@@ -113,10 +104,9 @@ class TableReadChunkedOverflowTest(unittest.TestCase):
         schema = pa.schema([("id", pa.int64()), ("payload", pa.string())])
         row_tuples = [(i, f"v{i}") for i in range(self.OVERFLOW_THRESHOLD)]
 
-        tr = _make_table_read(include_row_kind=False)
         with patch.object(table_read.pyarrow, "array", side_effect=self._patched_array):
             batches = list(
-                tr._convert_rows_to_arrow_batches_with_row_kind(row_tuples, [], schema)
+                PythonTableRead._convert_rows_to_arrow_batches_with_row_kind(row_tuples, [], schema)
             )
 
         self.assertEqual(len(batches), 1)
@@ -130,10 +120,9 @@ class TableReadChunkedOverflowTest(unittest.TestCase):
         def always_chunk(obj, *args, **kwargs):
             return pa.chunked_array([_REAL_ARRAY(obj, *args, **kwargs)])
 
-        tr = _make_table_read(include_row_kind=False)
         with patch.object(table_read.pyarrow, "array", side_effect=always_chunk):
             with self.assertRaises(ValueError):
-                list(tr._convert_rows_to_arrow_batches_with_row_kind([("x",)], [], schema))
+                list(PythonTableRead._convert_rows_to_arrow_batches_with_row_kind([("x",)], [], schema))
 
 
 if __name__ == "__main__":

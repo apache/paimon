@@ -73,8 +73,8 @@ def test_request_captures_shared_scanner_settings_and_local_projection():
 
     assert before.row_ranges == ((1, 3),)
     assert after.row_ranges == ((1, 8),)
-    assert before.read_limit == scan.limit == 10 and after.read_limit == 2
-    assert before.read_predicate == scan.predicate and after.read_predicate is None
+    assert before.read_limit == 10 and after.read_limit == scan.limit == 2
+    assert before.read_predicate is not None and after.read_predicate is scan.predicate is None
     assert (after.idx_of_this_subtask, after.number_of_para_subtasks) == (1, 3)
     assert len(before.read_type) == 1 and len(after.read_type) == 2
 
@@ -156,6 +156,26 @@ def test_empty_selection_clears_in_place_scanner_edits():
     assert scan._scan_request().row_ranges == ((0, 0),)
     scan.with_row_ranges([])
     assert scan._scan_request().row_ranges == ()
+
+
+def test_file_scanner_edits_survive_recreating_the_view():
+    scan = _scan()
+    scan.file_scanner._row_ranges[0].to = 5
+    scan.file_scanner = None
+    assert scan._scan_request().row_ranges == ((1, 5),)
+    assert scan.file_scanner._row_ranges[0].to == 5
+
+
+def test_copy_freezes_projection_and_partition_filter_before_opening_a_scanner():
+    scan = _scan()
+    scan.table._read_builder_type = SimpleNamespace(create_scan=NativeTableScan)
+    scan.partition_predicate = {'pt': 'one'}
+    copied = copy(scan)
+    scan._read_type.append(DataField(1, 'extra', AtomicType('STRING')))
+    scan.partition_predicate['pt'] = 'two'
+    assert [field.name for field in copied._scan_request().read_type] == ['pt']
+    assert copied.partition_predicate == {'pt': 'one'}
+    assert scan._file_scanner is copied._file_scanner is None
 
 
 def test_copy_rebinds_an_existing_file_scanner():

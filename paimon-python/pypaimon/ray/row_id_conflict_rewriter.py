@@ -234,8 +234,8 @@ def _rewrite_group(
         distributed_update_apply,
     )
     from pypaimon.ray.partitioning import _resolve_num_partitions
-    from pypaimon.read.datasource.ray_datasource import RayDatasource
-    from pypaimon.read.datasource.split_provider import (
+    from pypaimon.ray.datasource import RayDatasource
+    from pypaimon.ray.split_provider import (
         PreResolvedSplitProvider,
     )
 

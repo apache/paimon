@@ -15,11 +15,4 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""
-Datasource implementations for reading Paimon tables into various data processing frameworks.
-
-This package provides optional integrations with:
-- Ray: for distributed data processing (ray_datasource.py)
-- PyTorch: for machine learning training pipelines (torch_dataset.py)
-
-"""
+"""Compatibility imports for previously serialized Torch and Ray datasets."""

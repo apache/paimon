@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, List, Optional, Union
 
 from pypaimon.read.split import Split
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.diagnostics.scan_stats import ScanStats
 
 
 def resolve_read_input(splits):

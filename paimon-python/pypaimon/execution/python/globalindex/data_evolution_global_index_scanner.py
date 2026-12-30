@@ -35,7 +35,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
-from pypaimon.read.push_down_utils import predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 

@@ -22,8 +22,8 @@ from typing import Optional, Tuple, TYPE_CHECKING
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.scan_request import ScanRequest, capture_row_ranges, scan_option
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.read.scan_request import ScanRequest, scan_option
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
 
 
@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
+    _read_type = scan_option('read_type')
     predicate = scan_option('read_predicate')
     limit = scan_option('read_limit')
     partition_predicate = scan_option('partition_filter')
@@ -44,12 +45,12 @@ class TableScan(source.TableScan):
         predicate: Optional[Predicate],
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
+        read_type=None,
     ):
         self.table: "Table" = table
-        self._read_type = None
         self._file_scanner = None
         self._scan_configuration = ScanRequest(
-            read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate,
+            read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate, read_type=read_type,
             is_primary_key_table=table.is_primary_key_table,
             data_evolution=table.options.data_evolution_enabled())
         self._execution = table._read_builder_type.create_scan(self)
@@ -57,12 +58,11 @@ class TableScan(source.TableScan):
     def __copy__(self):
         scan = type(self).__new__(type(self))
         scan.__dict__ = vars(self).copy()
+        scan._scan_configuration = self._active_request.snapshot()
         if isinstance(self._file_scanner, FileScanner):
-            scan._scan_configuration = self._capture_configuration()
             if self._file_scanner._scan is self:
                 scan._file_scanner = copy(self._file_scanner)
                 scan._file_scanner._scan = scan
-                scan._file_scanner._set_row_ranges(scan._scan_configuration.row_ranges)
             else:
                 scan._file_scanner = None
         scan._execution = scan.table._read_builder_type.create_scan(scan)
@@ -79,21 +79,21 @@ class TableScan(source.TableScan):
     def file_scanner(self, scanner):
         self._file_scanner = scanner
 
-    def _capture_configuration(self) -> ScanRequest:
-        scanner = self._file_scanner
+    @property
+    def _borrowed_scanner(self):
+        return isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is not self
+
+    @property
+    def _active_request(self) -> ScanRequest:
         local = self._scan_configuration
-        if not isinstance(scanner, FileScanner):
+        if not self._borrowed_scanner:
             return local
-        # The receiving scan owns the table constraints and projection.
-        request = scanner._scan_configuration
-        selector = request.partition_filter
-        return replace(request, is_primary_key_table=local.is_primary_key_table,
-                       data_evolution=local.data_evolution, row_ranges=capture_row_ranges(scanner._row_ranges),
-                       partition_filter=dict(selector) if isinstance(selector, dict) else selector)
+        # Share live options, but keep the receiving table's constraints and projection.
+        return replace(self._file_scanner._active_request, is_primary_key_table=local.is_primary_key_table,
+                       data_evolution=local.data_evolution, read_type=local.read_type)
 
     def _scan_request(self) -> ScanRequest:
-        request = self._capture_configuration()
-        return replace(request, read_type=tuple(self._read_type)) if self._read_type is not None else request
+        return self._active_request.snapshot()
 
     def plan(self) -> Plan:
         return self._execution.plan()
@@ -123,13 +123,11 @@ class TableScan(source.TableScan):
         return self._execution.scan_with_stats()
 
     def _configure(self, update=replace, *args, **options):
-        scanner = self._file_scanner
-        # Validate against the borrowed settings before taking an independent copy.
-        borrowed = isinstance(scanner, FileScanner) and scanner._scan is not self
-        current = self._capture_configuration() if borrowed else self._scan_configuration
-        self._scan_configuration = update(current, *args, **options)
+        current = self._active_request
+        borrowed = self._borrowed_scanner
+        self._scan_configuration = update(current.snapshot() if borrowed else current, *args, **options)
         if borrowed:
-            # Recreate the view lazily. Its execution hooks belong to the original scan.
+            # Detach only after validation succeeds. Hooks belong to the original scan.
             self._file_scanner = None
         return self
 
@@ -144,10 +142,7 @@ class TableScan(source.TableScan):
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
         """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        self._configure(ScanRequest.with_row_ranges, row_ranges)
-        if self._file_scanner is not None:
-            self._file_scanner._set_row_ranges(self._scan_configuration.row_ranges)
-        return self
+        return self._configure(ScanRequest.with_row_ranges, row_ranges)
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
         return self._configure(ScanRequest.with_chunk_shuffle, seed, chunk_size)

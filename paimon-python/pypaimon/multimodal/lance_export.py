@@ -25,7 +25,7 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
-from pypaimon.read.push_down_utils import rewrite_predicate_indices
+from pypaimon.common.predicate_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.read_type import table_read_fields
 from pypaimon.schema.data_types import (

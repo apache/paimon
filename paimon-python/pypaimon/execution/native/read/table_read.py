@@ -30,7 +30,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
-def read_builder(read):
+def read_builder(read, *, internal_rows=False):
     from pypaimon_rust import TableType
     # Object metadata has a fixed schema, including the required path and size.
     objects = read.table.table_type is TableType.OBJECT_TABLE
@@ -44,34 +44,36 @@ def read_builder(read):
         native_builder._native_read_builder(read.table), read.predicate, read.limit,
         [field.name for field in read.read_type] if objects else None,
         read_type=read_type,
-        include_row_kind=read.include_row_kind)
+        include_row_kind=internal_rows or read.include_row_kind)
 
 
-def _table_reader(read, blob_parallelism=None):
-    builder = read_builder(read)
+def _table_reader(read, blob_parallelism=None, *, internal_rows=False):
+    builder = read_builder(read, internal_rows=internal_rows)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
 
 
-def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None, internal_rows=False):
     """Apply the public read configuration once and stream from Rust."""
-    batches = _table_reader(read, blob_parallelism).read_arrow(splits, parallelism=parallelism, ordered=ordered)
-    return project_reader(batches, read)
+    reader = _table_reader(read, blob_parallelism, internal_rows=internal_rows)
+    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    return project_reader(batches, read, internal_rows=internal_rows)
 
 
-def project_reader(reader, read):
+def project_reader(reader, read, *, internal_rows=False):
     if read.output_projection is None:
         return reader
+    include_row_kind = internal_rows or read.include_row_kind
     columns = read.output_projection.columns
     if all(path == [name] for name, path in columns):
         names = [name for name, _ in columns]
-        return reader.project(['rowkind', *names] if read.include_row_kind else names)
+        return reader.project(['rowkind', *names] if include_row_kind else names)
 
     aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
-    if read.include_row_kind:
+    if include_row_kind:
         # The leading transport field must not overwrite a user's alias.
-        kind = read._row_kind_column
+        kind = 'rowkind' if internal_rows else read._row_kind_column
         while kind in aliases:
             kind = '_' + kind
         aliases = {kind: 'rowkind', **aliases}
@@ -137,7 +139,7 @@ class NativeTableRead:
         return batch.remove_column(batch.num_columns - 1).to_pylist()
 
     def __init__(self, read):
-        self._read = read
+        self.request = read
 
     def _materialize(self, splits, parallelism=None, blob_parallelism=None):
         with self._arrow_reader(splits, parallelism, blob_parallelism, ordered=True) as reader:
@@ -151,16 +153,16 @@ class NativeTableRead:
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, ordered):
         reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
                                    ordered=ordered)
-        return arrow_reader(reader, self._read)
+        return arrow_reader(reader, self.request)
 
     def read_batches(
             self,
             splits: List[Split],
             parallelism: Optional[int] = None,
             blob_parallelism=1,
-            ordered: bool = False):
+            ordered: bool = False, *, internal_rows=False):
         """Read batches using the selected Rust table."""
-        read = self._read
+        read = self.request
         _resolve_blob_parallelism(blob_parallelism)
         parallelism = read._resolve_parallelism(parallelism)
         from pypaimon_rust import Plan
@@ -173,7 +175,7 @@ class NativeTableRead:
         try:
             return native_read(
                 read, splits, parallelism=parallelism,
-                ordered=ordered, blob_parallelism=blob_parallelism)
+                ordered=ordered, blob_parallelism=blob_parallelism, internal_rows=internal_rows)
         except Exception as error:
             runtime.propagate_fork_safety_error(error)
             raise
@@ -182,19 +184,15 @@ class NativeTableRead:
         return self.prefetch_rows(splits, 1)
 
     def prefetch_rows(self, splits, parallelism):
-        read = self._read
-        from copy import copy
+        read = self.request
         from pypaimon.execution.native.read.row_iterator import native_rows
         from pypaimon.read.read_type import output_fields
 
-        # InternalRow carries row kind separately from projected fields.
-        read = copy(read)
-        read.include_row_kind = True
-        read._row_kind_column = 'rowkind'
         fields = output_fields(read.read_type, read.output_projection)
         if not splits:
             return iter(())
-        batches = NativeTableRead(read).read_batches(splits, parallelism=parallelism, ordered=True)
+        # InternalRow carries row kind separately from projected fields.
+        batches = self.read_batches(splits, parallelism=parallelism, ordered=True, internal_rows=True)
 
         def rows():
             failure = None
@@ -208,17 +206,16 @@ class NativeTableRead:
 
         return rows()
 
-
-class NativeReadState:
-    """Output layout for Core reads, independent of the current limit and row kind."""
-
-    reader_type = NativeTableRead
-
-    def __init__(self, read):
+    def schema_for_read(self, fields):
         from pypaimon_rust import TableType
-        self.schema_for_read = (PyarrowFieldParser.from_paimon_schema
-                                if read.table.table_type is TableType.OBJECT_TABLE else read_arrow_schema)
+        if self.request.table.table_type is TableType.OBJECT_TABLE:
+            return PyarrowFieldParser.from_paimon_schema(fields)
+        return read_arrow_schema(fields)
 
     def configure_lance_export(self, columns, validate):
         # Core never expands legacy video descriptors in ordinary BLOB columns.
         pass
+
+
+# Older TableRead pickles stored this layout separately from the executor.
+NativeReadState = NativeTableRead

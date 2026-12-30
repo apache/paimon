@@ -78,7 +78,7 @@ def test_native_partition_predicate_is_bound_by_rust(table):
     selector = builder.new_predicate_builder().equal('pt', 'b')
     builder = builder.with_projection(['id'])
     assert selector.index == 1
-    with patch('pypaimon.read.push_down_utils.bind_predicate_indices',
+    with patch('pypaimon.common.predicate_utils.bind_predicate_indices',
                side_effect=AssertionError('bound partition indices in Python')):
         scan = builder.with_partition_filter(selector).new_scan()
         assert scan._scan_request().partition_filter is selector

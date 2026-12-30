@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.auth_support import (
     authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
 
 from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-from pypaimon.read.push_down_utils import predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
@@ -65,7 +65,7 @@ class PythonTableScan:
         if self._query_auth_fn is None:
             return None
         request = scan._scan_request()
-        return authorize(scan.table, self._query_auth_fn, None if all_columns else scan._read_type,
+        return authorize(scan.table, self._query_auth_fn, None if all_columns else request.read_type,
                          request.read_predicate, request.partition_filter)
 
     def _create_file_scanner(self, request) -> FileScanner:

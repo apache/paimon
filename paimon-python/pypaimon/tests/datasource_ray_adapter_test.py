@@ -211,6 +211,11 @@ else:
     raise AssertionError('Invalid parallelism was accepted')
 resolved = PreResolvedSplitProvider(SimpleNamespace(identifier='default.data'), [], [])
 assert type(pickle.loads(pickle.dumps(resolved))) is PreResolvedSplitProvider
+from pypaimon.ray import datasource, split_provider
+from pypaimon.read.datasource.split_provider import _resolved_reader
+assert RayDatasource is datasource.RayDatasource
+assert CatalogSplitProvider is split_provider.CatalogSplitProvider
+assert _resolved_reader is split_provider._resolved_reader
 assert RayDatasource.__module__ == 'pypaimon.read.datasource.ray_datasource'
 assert CatalogSplitProvider.__module__ == 'pypaimon.read.datasource.split_provider'
 

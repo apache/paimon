@@ -143,7 +143,7 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
     assert isinstance(result._native_result, GlobalIndexResult)
     assert 'splits' not in vars(result)
     expected = sorted(position.row_position for position in result.positions)
-    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+    with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \
             patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()

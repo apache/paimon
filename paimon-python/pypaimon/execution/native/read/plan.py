@@ -24,7 +24,7 @@ from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.diagnostics.scan_stats import ScanStats
 
 
 def _scan_builder(table, request, *, limit=None, projection=None):
@@ -133,6 +133,9 @@ class _NativeSplits:
 
 
 class NativeScanStats(ScanStats):
+    # Compatibility for callers inspecting Python-only pruning details.
+    partition_keys_before = partition_keys_after = buckets_seen = buckets_after_pruning = None
+
     def _for_splits(self, plan):
         # Preserve the original pruning work, replacing only the output counters.
         splits = plan._captured_plan()

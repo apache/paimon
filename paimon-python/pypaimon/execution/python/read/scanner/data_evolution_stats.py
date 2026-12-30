@@ -21,7 +21,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import TESTERS, matches_stats
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.push_down_utils import rewrite_predicate_indices
+from pypaimon.common.predicate_utils import rewrite_predicate_indices
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.generic_row import GenericRow

@@ -16,7 +16,7 @@
 
 """File-level configuration for the public table scanner."""
 
-from pypaimon.read.push_down_utils import bind_key_predicate, predicate_for_physical_fields
+from pypaimon.common.predicate_utils import bind_key_predicate, predicate_for_physical_fields
 from pypaimon.read.scan_request import scan_option
 from pypaimon.utils.range import Range
 
@@ -46,10 +46,9 @@ class FileScanner:
         self._scan = scan
         self.table = scan.table
         self.deletion_vectors_enabled = self.table.options.deletion_vectors_enabled()
-        self._set_row_ranges(scan._scan_configuration.row_ranges)
 
     @property
-    def _scan_configuration(self):
+    def _active_request(self):
         return self._scan._scan_configuration
 
     def _configure(self, **options):
@@ -73,8 +72,17 @@ class FileScanner:
     def partition_key_predicate(self, value):
         self._partition_predicate = self.table._read_builder_type._partition_selector(self.table, value)
 
-    def _set_row_ranges(self, ranges):
-        self._row_ranges = [Range(start, end) for start, end in ranges] if isinstance(ranges, tuple) else ranges
+    @property
+    def _row_ranges(self):
+        # Legacy callers edit Range objects in place. Materialize them only on access.
+        ranges = self._active_request.row_ranges
+        if isinstance(ranges, tuple):
+            self._row_ranges = ranges = [Range(start, end) for start, end in ranges]
+        return ranges
+
+    @_row_ranges.setter
+    def _row_ranges(self, ranges):
+        self._configure(row_ranges=ranges)
 
     def scan(self):
         return self._scan._execution.file_scanner_call(self, 'scan')

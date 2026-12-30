@@ -21,7 +21,7 @@ from functools import cached_property
 
 from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slices
-from pypaimon.read import split_serializer
+from pypaimon.common import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.utils.path import to_file_io_path

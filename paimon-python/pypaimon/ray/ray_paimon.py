@@ -91,8 +91,8 @@ def read_paimon(
     """
     _require_ray_data()
 
-    from pypaimon.read.datasource.ray_datasource import create_ray_dataset
-    from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+    from pypaimon.ray.datasource import create_ray_dataset
+    from pypaimon.ray.split_provider import CatalogSplitProvider
 
     split_provider = CatalogSplitProvider(
         table_identifier=table_identifier,

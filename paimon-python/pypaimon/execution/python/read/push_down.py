@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Set, Union
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import _split_and, predicate_field_names
+from pypaimon.common.predicate_utils import _split_and, predicate_field_names
 
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
