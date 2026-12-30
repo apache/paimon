@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.split import is_native_split
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -139,8 +140,8 @@ def test_explain_preserves_limit_stopping_without_row_filter(rest_catalog, limit
         assert stats.planning_counters['limit_early_stopped']
         assert stats.planning_counters['split_candidates_built'] == limit
     assert len(plan.splits()) == expected_files
-    assert [split.file_paths for split in plan.splits()] == [
-        split.file_paths for split in reader.new_scan().plan().splits()]
+    assert [[f.path for f in split.files()] for split in plan.splits()] == [
+        [f.path for f in split.files()] for split in reader.new_scan().plan().splits()]
 
 
 @pytest.mark.parametrize('selection', ['whole_shard', 'partial_shard', 'whole_slice', 'partial_slice'])
@@ -167,8 +168,8 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
     assert counters['manifest_entries_read'] == counters['split_candidates_built'] == 3
     assert counters['splits_before_limit'] == 3
     assert counters['final_splits'] == counters['splits_after_limit'] == len(plan.splits()) == limit
-    assert counters['final_files'] == sum(len(split.files) for split in plan.splits()) == limit
-    assert counters['planned_data_file_bytes'] == sum(split.file_size for split in plan.splits())
+    assert counters['final_files'] == sum(len(split.files()) for split in plan.splits()) == limit
+    assert counters['planned_data_file_bytes'] == sum(split.total_size() for split in plan.splits())
     assert counters['limit'] == limit
     assert not counters['limit_early_stopped']  # All candidates are needed to assign positions.
     assert plan.stats() is stats
@@ -326,9 +327,9 @@ def test_incremental_explain_reports_only_the_selected_window(rest_catalog, chan
     assert stats.native_planned
     assert stats.planning_counters['manifest_entries_read'] == stats.planning_counters['final_files'] == 2
     assert plan.snapshot_id == 3
-    assert all(split.is_streaming for split in plan.splits())
+    assert all(split.is_streaming() for split in plan.splits())
     assert all(file.file_name.startswith('changelog-') == changelog
-               for split in plan.splits() for file in split.files)
+               for split in plan.splits() for file in split.data_files())
 
 
 @pytest.mark.parametrize('limit', [None, 0, 1])
@@ -379,7 +380,7 @@ def test_explain_preserves_the_authorized_plan_and_captured_policy(guarded_table
         plan, stats = scan.scan_with_stats()
     assert stats.native_planned
     assert plan.splits()
-    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert all(is_native_split(split) for split in plan.splits())
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',

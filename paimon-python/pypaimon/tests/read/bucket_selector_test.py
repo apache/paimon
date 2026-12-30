@@ -23,6 +23,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.read.split import split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -59,8 +61,8 @@ def _selected(table, predicate, stats=True, partition_filter=None, limit=None):
         else:
             plan, counters = scan.plan(), None
         rows = reader.new_read().to_arrow(plan.splits()).to_pylist()
-    files = sorted((tuple(split.partition.values), split.bucket,
-                    tuple(file.file_name for file in split.files)) for split in plan.splits())
+    files = sorted((tuple(split_partition(split).values), split_bucket(split),
+                    tuple(file.file_name for file in split_files(split))) for split in plan.splits())
     return files, sorted(rows, key=lambda row: tuple(row[name] for name in sorted(row))), counters
 
 
@@ -162,7 +164,7 @@ def test_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explic
             patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                   side_effect=AssertionError('Python replanning')):
         split, = scan.plan().splits()
-    assert list(split.partition.values) == [2]
+    assert list(split_partition(split).values) == [2]
     assert reader.new_read().to_arrow([split]).column('id').to_pylist() == [20]
 
 

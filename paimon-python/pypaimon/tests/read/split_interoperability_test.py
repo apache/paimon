@@ -28,6 +28,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_ranges
+from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
@@ -138,7 +140,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 ]))
                 plan = builder.new_scan().plan()
                 self.assertTrue(builder.explain().native_planned)
-                self.assertTrue(all(getattr(split, '_native_split', None) is not None
+                self.assertTrue(all(is_native_split(split)
                                     for split in plan.splits()))
                 self.assertEqual(self._native_rows(builder, plan),
                                  [{'k': 2, '_ROW_ID': 1}])
@@ -253,7 +255,7 @@ class PlanIntegrationTest(unittest.TestCase):
         plan = scan.plan()
         self.assertTrue(plan.splits())
         self.assertTrue(all(
-            getattr(split, '_native_split', None) is None
+            not is_native_split(split)
             for split in plan.splits()))
 
         with patch(
@@ -827,7 +829,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in blob_plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         descriptor_table = native_table.copy({'blob-as-descriptor': 'true'})
@@ -925,7 +927,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         with patch(
@@ -981,7 +983,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         with patch(
@@ -1022,7 +1024,7 @@ class PlanIntegrationTest(unittest.TestCase):
         native_table = table
         builder = native_table.new_read_builder().with_limit(1)
         plan = builder.new_scan().plan()
-        self.assertTrue(all(getattr(split, '_native_split', None) is not None
+        self.assertTrue(all(is_native_split(split)
                             for split in plan.splits()))
 
         with patch(
@@ -1059,7 +1061,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 builder.with_filter(builder.new_predicate_builder().equal(field, value))
                 plan = builder.new_scan().plan()
                 self.assertTrue(builder.explain().native_planned)
-                self.assertTrue(all(getattr(split, '_native_split', None) is not None
+                self.assertTrue(all(is_native_split(split)
                                     for split in plan.splits()))
                 self.assertEqual(self._native_rows(builder, plan),
                                  [{'id': 2, 'payload': b'selected'}])
@@ -1195,7 +1197,7 @@ class PlanIntegrationTest(unittest.TestCase):
             native_table = table
             builder = native_table.new_read_builder().with_limit(1)
             plan = builder.new_scan().plan()
-            self.assertTrue(all(getattr(split, '_native_split', None) is not None
+            self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
 
             with patch(
@@ -1239,7 +1241,7 @@ class PlanIntegrationTest(unittest.TestCase):
             builder = native_table.new_read_builder().with_limit(1)
             builder.with_filter(builder.new_predicate_builder().equal('id', 2))
             plan = builder.new_scan().plan()
-            self.assertTrue(all(getattr(split, '_native_split', None) is not None
+            self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
             with patch('pypaimon.execution.native.read.table_read.native_read',
                        wraps=native_read) as native:
@@ -1321,7 +1323,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertEqual(rows, [{'k': 2, 'v': 'b'}])
         self.assertEqual(
             [(range_.from_, range_.to)
-             for range_ in plan.splits()[0].row_ranges()],
+             for range_ in split_ranges(plan.splits()[0])],
             [(1, 1)],
         )
 

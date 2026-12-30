@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 import datetime
@@ -543,7 +544,7 @@ class TableWriteTest(unittest.TestCase):
 
         self.assertEqual([{'id': 1, 'value': 3}], self._read_sorted(table, 'id').to_pylist())
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split.files))
+        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split_files(split)))
         self.assertEqual(value, selected.table_schema.options[selector])
 
     def test_write_row_append_only_partitioned_table(self):

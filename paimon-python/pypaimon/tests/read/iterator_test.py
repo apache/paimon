@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -256,7 +257,7 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
         result = _rows(read, splits + splits)
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
-    transported = [getattr(split, '_native_split', split) for split in splits + splits]
+    transported = splits + splits
     config, received = native.call_args.args
     assert config.table is read.table and received == transported
     assert config.limit == 3
@@ -278,7 +279,9 @@ def test_iterator_uses_native_splits_without_checking_python_file_names(tmp_path
     table, _ = _table(tmp_path)
     builder = table.new_read_builder().with_projection(['id'])
     splits = builder.new_scan().plan().splits()
-    with patch.object(splits[1].files[0], 'file_name', 'part.unsupported'):
+    assert all(is_native_split(s) for s in splits)
+    with patch('pypaimon.execution.native.file_metadata.data_file',
+               side_effect=AssertionError("expanded native files")):
         rows = _rows(builder.new_read(), splits)
     assert sorted(row[0] for row, _ in rows) == [1, 2, 3]
 

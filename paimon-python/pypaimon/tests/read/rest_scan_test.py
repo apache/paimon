@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
@@ -239,7 +240,7 @@ def test_rest_blob_view_limit_filters_before_resolving_unselected_view(rest_cata
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
             side_effect=AssertionError('native view plan fell back')):
         plan = scan.plan()
-    assert all(getattr(split, '_native_split', None) is not None
+    assert all(is_native_split(split)
                for split in plan.splits())
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('native view read fell back')):

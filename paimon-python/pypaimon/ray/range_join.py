@@ -23,6 +23,7 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.read.split import is_native_split, split_files
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table,
@@ -91,7 +92,7 @@ def _manifest_stats_by_file(files, field_id, key_type):
 def _split_key_range(split, field_id, key_type, manifest_stats):
     """A split can be pruned only when all its files have usable bounds."""
     lo, hi = None, None
-    for file in split.files:
+    for file in split_files(split):
         bounds = (_file_stats_range(file, field_id, key_type)
                   or manifest_stats.get(_file_identity(file)))
         if bounds is None:
@@ -103,10 +104,9 @@ def _split_key_range(split, field_id, key_type, manifest_stats):
 
 def _range_stats_trusted(table, splits, range_col):
     """Whether stored bounds still enclose the read value."""
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.read.query_auth_split import column_masking
 
-    masked = any(isinstance(s, QueryAuthSplit) and s.auth_result.column_masking
-                 and range_col in s.auth_result.column_masking for s in splits)
+    masked = any(range_col in column_masking(s) for s in splits)
     # Merge engines may rewrite non-PK values.
     return not masked and not (
         table.primary_keys and range_col not in table.primary_keys)
@@ -154,7 +154,7 @@ def _cut_points(ranged_sides, num_ranges):
         for split, lo, hi in ranged:
             if lo is None:
                 continue
-            rows = sum(f.row_count for f in split.files)
+            rows = _split_rows(split)
             points.append((lo, rows / 2.0))
             points.append((hi, rows / 2.0))
     if not points:
@@ -174,12 +174,12 @@ def _cut_points(ranged_sides, num_ranges):
 
 
 def _split_rows(split):
-    return sum(f.row_count for f in split.files)
+    return split.row_count() if is_native_split(split) else sum(f.row_count for f in split.files)
 
 
 def _split_bytes(split):
     # Re-read cost is bytes, not rows: a wide-row split is cheap by rows, costly by I/O.
-    return sum(f.file_size for f in split.files)
+    return split.total_size() if is_native_split(split) else sum(f.file_size for f in split.files)
 
 
 def _total_reads(l_ranged, r_ranged, ranges):

@@ -25,6 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_bucket, split_snapshot, split_streaming
+from pypaimon.read.split import is_native_split, split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
@@ -114,7 +116,7 @@ def _read(table, window=(0, 300), shard=None, predicate=None,
     read.include_row_kind = True
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+            assert all(is_native_split(split) for split in plan.splits())
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('batch changelog reading used Python')
@@ -135,23 +137,23 @@ def test_changelog_shards_cover_all_events_and_pack_the_whole_window(catalog, bu
     full, rows = _read(table)
     assert sorted((row['_row_kind'], row['key'], row['value']) for row in rows) == sorted(expected)
     # Files from multiple commits in the same bucket must share batch splits.
-    assert len(full.splits()) == len({split.bucket for split in full.splits()})
-    full_files = {file.file_name for split in full.splits() for file in split.files}
+    assert len(full.splits()) == len({split_bucket(split) for split in full.splits()})
+    full_files = {file.file_name for split in full.splits() for file in split_files(split)}
     for count in (2, 5):
         seen_files, union = set(), []
         for index in range(count):
             plan, rows = _read(table, shard=(index, count))
             assert plan.snapshot_id == 3
-            assert all(split.is_streaming and split.snapshot_id == 3 for split in plan.splits())
-            names = {file.file_name for split in plan.splits() for file in split.files}
+            assert all(split_streaming(split) and split_snapshot(split) == 3 for split in plan.splits())
+            names = {file.file_name for split in plan.splits() for file in split_files(split)}
             assert seen_files.isdisjoint(names)
             seen_files.update(names)
             union.extend((row['_row_kind'], row['key'], row['value']) for row in rows)
             for split in plan.splits():
                 if dv:
-                    assert all(java_file_name_shard(file.file_name, count) == index for file in split.files)
+                    assert all(java_file_name_shard(file.file_name, count) == index for file in split_files(split))
                 else:
-                    assert split.bucket % count == index
+                    assert split_bucket(split) % count == index
             _, limited = _read(table, shard=(index, count), limit=1)
             assert len(limited) == min(1, len(rows))
             assert all(row in rows for row in limited)
@@ -219,7 +221,7 @@ def test_changelog_skips_overwrite_but_includes_compact_and_keeps_empty_end_meta
     plan, rows = _read(table, window=(0, 400), with_stats=True)
     assert plan.snapshot_id == 4
     assert sorted((row['key'], row['value']) for row in rows) == [(0, 0), (1, 1)]
-    assert all(split.snapshot_id == 4 for split in plan.splits())
+    assert all(split_snapshot(split) == 4 for split in plan.splits())
     plan, rows = _read(table, window=(200, 400), shard=(0, 2))
     assert plan.snapshot_id == 4
     assert plan.splits() == []
@@ -241,7 +243,7 @@ def test_changelog_partition_filter_and_nested_projection_remain_native(catalog)
         plan, rows = _read(table, shard=(index, 3), predicate=predicate,
                            projection=['payload.score'])
         assert plan.snapshot_id == 3
-        assert all(split.partition.get_field(0) == 'keep' for split in plan.splits())
+        assert all(split_partition(split).get_field(0) == 'keep' for split in plan.splits())
         union.extend(row['payload_score'] for row in rows)
         assert all(row['_row_kind'] == '+I' for row in rows)
     assert sorted(union) == [version * 10 + key for version in range(3) for key in range(8)]

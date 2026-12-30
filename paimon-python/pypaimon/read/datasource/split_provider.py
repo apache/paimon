@@ -34,13 +34,15 @@ from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
 from pypaimon.read.plan import Plan, resolve_read_input
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
 
 
-def estimate_split_size(split: Split) -> int:
+def estimate_split_size(split: PlannedSplit) -> int:
     """Estimate selected bytes using the average on-disk row size."""
+    if is_native_split(split):
+        return split.estimated_size()
     file_size = max(0, getattr(split, "file_size", 0))
     if not isinstance(split, IndexedSplit) or not file_size:
         return file_size
@@ -75,13 +77,18 @@ def _chunk_metadata(splits, table=None):
             total_rows = None
             break
         total_rows += rows
-    return (total_rows, _estimated_size(splits),
-            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
+    paths = []
+    for split in splits:
+        if is_native_split(split):
+            paths.extend(to_file_io_path(file.path) for file in split.files())
+        else:
+            paths.extend(getattr(split, "file_paths", None) or [])
+    return total_rows, _estimated_size(splits), paths
 
 
 def _split_by_size(
-        splits: Iterable[Split], n_chunks: int
-) -> List[List[Split]]:
+        splits: Iterable[PlannedSplit], n_chunks: int
+) -> List[List[PlannedSplit]]:
     """
     Implement a greedy knapsack algorithm to distribute the splits across tasks,
     based on their file size, as evenly as possible.
@@ -125,7 +132,7 @@ class SplitProvider(ABC):
         """Return the table to read."""
 
     @abstractmethod
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         """Return the planned splits."""
 
     @abstractmethod
@@ -278,7 +285,7 @@ class CatalogSplitProvider(SplitProvider):
     def table(self):
         return self._ensure_table()
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         self._ensure_planned()
         splits = self._splits_cached
         return splits.splits() if isinstance(splits, Plan) else splits
@@ -330,7 +337,7 @@ class PreResolvedSplitProvider(SplitProvider):
         return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
                    output_projection=read.output_projection, include_row_kind=read.include_row_kind)
 
-    def __init__(self, table, splits: Union[Plan, List[Split]], read_type, predicate=None,
+    def __init__(self, table, splits: Union[Plan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
         self._table = table
@@ -344,7 +351,7 @@ class PreResolvedSplitProvider(SplitProvider):
     def table(self):
         return self._table
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         splits = self._splits
         return splits.splits() if isinstance(splits, Plan) else splits
 

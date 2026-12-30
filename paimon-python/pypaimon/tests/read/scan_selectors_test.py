@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_bucket, split_ranges
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
@@ -147,7 +148,7 @@ def test_postpone_reads_only_real_buckets(catalog):
                             if bucket >= 0 and (shard is None or bucket % shard[1] == shard[0])
                             and (predicate is None or evaluate(
                                 predicate, GenericRow(list(row.values()), table.fields)))]
-                assert all(split.bucket >= 0 for split in plan.splits())
+                assert all(split_bucket(split) >= 0 for split in plan.splits())
                 assert plan.snapshot_id == 1
                 expected_count = min(len(expected), limit) if limit is not None else len(expected)
                 assert len(actual) == expected_count
@@ -178,7 +179,7 @@ def test_scored_de_preserves_score_mapping_and_selection(catalog, dv):
         for predicate in (None, pb.greater_than('id', 1)):
             plan, actual = read(table, predicate, shard, result=result)
             for split in plan.splits():
-                ids = [i for r in split.row_ranges() for i in range(r.from_, r.to + 1)]
+                ids = [i for r in split_ranges(split) for i in range(r.from_, r.to + 1)]
                 # Java IndexedSplit stores float[], including when a Native
                 # plan crosses the split wire format back into Python.
                 expected_scores = [pa.scalar(scores[i], type=pa.float32()).as_py()

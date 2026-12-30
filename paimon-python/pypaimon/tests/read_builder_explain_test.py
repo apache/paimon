@@ -29,6 +29,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.read.split import split_files
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.explain import ExplainResult
 from pypaimon.read.explain_render import render_predicate
@@ -213,9 +215,9 @@ class ReadBuilderExplainTest(unittest.TestCase):
 
         plan_splits = rb.new_scan().plan().splits()
         for explained, actual in zip(result.splits, plan_splits):
-            self.assertEqual(explained.bucket, actual.bucket)
-            self.assertEqual(explained.file_count, len(actual.files))
-            self.assertEqual(set(explained.file_paths), set(actual.file_paths))
+            self.assertEqual(explained.bucket, split_bucket(actual))
+            self.assertEqual(explained.file_count, len(split_files(actual)))
+            self.assertEqual(set(explained.file_paths), {f.file_path for f in split_files(actual)})
 
     # ---- 5. empty snapshot path ----------------------------------------
 

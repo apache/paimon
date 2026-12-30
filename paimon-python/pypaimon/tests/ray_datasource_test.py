@@ -28,6 +28,8 @@ import ray.cloudpickle
 from ray.data import DataContext
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import python_split
+from pypaimon.read.split import split_files
 from pypaimon.read.datasource.ray_datasource import RayDatasource
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider
 from pypaimon.read.table_read import TableRead
@@ -102,6 +104,7 @@ def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_
     table = CatalogFactory.create(catalog_options).get_table("default.data")
     builder = table.new_read_builder()
     split, = builder.new_scan().plan().splits()
+    split = python_split(split)
     sliced = SlicedSplit(split, {split.files[0].file_name: (1, 4)})
     selected = IndexedSplit(sliced, [Range(0, index_end)])
     provider = PreResolvedSplitProvider(table, [selected], builder.read_type())
@@ -114,13 +117,17 @@ def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_
 def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
     provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
     source = RayDatasource(provider)
-    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+    with patch("pypaimon.execution.native.read.plan._NativeSplits.__call__",
                side_effect=AssertionError("materialized Python splits")):
         assert source.estimate_inmemory_data_size() > 0
         task, = source.get_read_tasks(1)
         restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
         assert [x for block in restored.read_fn() for x in block["id"].to_pylist()] == list(range(5))
 
+    from pypaimon_rust import Split
+    split, = provider.splits()
+    assert isinstance(split, Split)
+    assert source.estimate_inmemory_data_size() == task.metadata.size_bytes == split.total_size()
     provider.splits().clear()
     assert source.estimate_inmemory_data_size() == 0
     assert source.get_read_tasks(1) == []
@@ -136,7 +143,7 @@ def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
     class Selected(PreResolvedSplitProvider if resolved else CatalogSplitProvider):
         def splits(self):
             split, = super().splits()
-            return [] if empty else [IndexedSplit(split, [Range(1, 2)])]
+            return [] if empty else [IndexedSplit(python_split(split), [Range(1, 2)])]
 
     if resolved:
         table = CatalogFactory.create(catalog_options).get_table("default.data")
@@ -156,15 +163,17 @@ def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
 
 
 def test_custom_grouping_receives_public_splits(catalog_options):
+    from pypaimon.read.datasource.split_provider import estimate_split_size
+
     class CustomGroups(RayDatasource):
         def _distribute_splits_into_equal_chunks(self, splits, n_chunks):
-            return [sorted(splits, key=lambda split: split.file_size)]
+            return [sorted(splits, key=estimate_split_size)]
 
     provider = CatalogSplitProvider("default.data", catalog_options)
     task, = CustomGroups(provider).get_read_tasks(1)
     split, = provider.splits()
-    assert task.metadata.size_bytes == split.file_size
-    assert list(task.metadata.input_files) == split.file_paths
+    assert task.metadata.size_bytes == sum(file.file_size for file in split_files(split)) > 0
+    assert list(task.metadata.input_files) == [file.file_path for file in split_files(split)]
 
 
 def test_task_metadata_preserves_escaped_partition_paths(rest_catalog):
@@ -189,7 +198,7 @@ def test_task_metadata_preserves_escaped_partition_paths(rest_catalog):
     path, = task.metadata.input_files
     file_system, local_path = fs.FileSystem.from_uri(path)
     assert file_system.get_file_info(local_path).type == fs.FileType.File
-    assert path == plan.splits()[0].file_paths[0]
+    assert path == split_files(plan.splits()[0])[0].file_path
 
 
 def test_catalog_task_uses_the_system_tables_reader(catalog_options):
@@ -344,6 +353,7 @@ def test_indexed_split_task_metadata(catalog_options: Dict[str, str]) -> None:
     table = CatalogFactory.create(catalog_options).get_table("default.data")
     builder = table.new_read_builder()
     base, = builder.new_scan().plan().splits()
+    base = python_split(base)
     small = IndexedSplit(base, [Range(0, 0)])
     full = IndexedSplit(base, [Range(0, 4)])
     source = RayDatasource(PreResolvedSplitProvider(table, [small, full], builder.read_type()))
@@ -365,7 +375,7 @@ def test_indexed_split_size_before_deletions(
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data")
-    original, = table.new_read_builder().new_scan().plan().splits()
+    original = python_split(table.new_read_builder().new_scan().plan().splits()[0])
     files = [replace(original.files[0], file_size=size, first_row_id=first_row_id, row_count=1000) for size in sizes]
     dvs = [DeletionFile("dv", i * 16, 16, 999 if i == 0 else 0) for i in range(len(files))]
     base = DataSplit(files, original.partition, original.bucket, raw_convertible=first_row_id is None,
@@ -389,7 +399,7 @@ def test_skewed_lookup_tasks_read_the_selected_rows(catalog_options: Dict[str, s
             commit.commit(writer.prepare_commit())
 
     read = table.new_read_builder()
-    splits = sorted(read.new_scan().plan().splits(), key=lambda split: split.row_count)
+    splits = sorted(map(python_split, read.new_scan().plan().splits()), key=lambda split: split.row_count)
     assert [split.row_count for split in splits] == [5, 40, 80, 160]
     assert splits[0].file_size < min(split.file_size for split in splits[1:])
     # All five rows of the smallest file are selected, but only the two ends of each larger file.
@@ -412,7 +422,7 @@ def test_size_uses_union_of_row_ids_across_column_files(catalog_options: Dict[st
     from pypaimon.utils.range import Range
 
     table = CatalogFactory.create(catalog_options).get_table("default.data")
-    original, = table.new_read_builder().new_scan().plan().splits()
+    original = python_split(table.new_read_builder().new_scan().plan().splits()[0])
     # Rows 105..107 occur in both column files. The third file leaves a gap after 111.
     files = [replace(original.files[0], first_row_id=start, row_count=count, file_size=size)
              for start, count, size in [(100, 8, 80), (105, 7, 70), (200, 4, 11)]]

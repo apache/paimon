@@ -23,6 +23,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.native.rust_table import RustTable
@@ -106,8 +108,8 @@ def physical_rows(table, messages):
 def read_merged_rows(table):
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
-    assert splits and all(not split.raw_convertible for split in splits)
-    assert sum(len(split.files) for split in splits) == 2
+    assert splits and all(not split_raw(split) for split in splits)
+    assert sum(len(split_files(split)) for split in splits) == 2
     return builder.new_read().to_arrow(splits).to_pylist()
 
 

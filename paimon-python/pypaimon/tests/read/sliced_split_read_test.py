@@ -17,6 +17,7 @@
 
 """Python-planned file slices remain selectors when read with Native."""
 
+from pypaimon.read.split import DataSplit, split_files, split_partition
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -37,7 +38,6 @@ from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slic
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
 from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import DataSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -74,11 +74,11 @@ def _table(catalog, tracked, deleted=False):
     if deleted:
         read = table.new_read_builder()
         plan = read.with_filter(read.new_predicate_builder().equal('p', 'a')).new_scan().plan()
-        files = plan.splits()[0].files
+        files = split_files(plan.splits()[0])
         vector = BitmapDeletionVector()
         vector.delete(0)
         entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
-            plan.splits()[0].partition, 0, {files[1].file_name: vector})
+            split_partition(plan.splits()[0]), 0, {files[1].file_name: vector})
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.commit([CommitMessage(partition=('a',), bucket=0, new_files=[], index_adds=[entry])])

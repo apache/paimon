@@ -36,7 +36,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
+from pypaimon.read.query_auth_split import column_masking, split_auth
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 
@@ -356,7 +356,7 @@ class ContiguousWindowDataset(Dataset):
                         if self.snapshot_id is not None else None)
             masks = [] if isinstance(self._splits, Plan) else sorted(set(
                 tuple(sorted(column_masking(split).items()))
-                for split in self._splits if isinstance(split, QueryAuthSplit)))
+                for split in self._splits if split_auth(split) is not None))
             metadata = (
                 self._table.location(), self._table.identifier.get_branch_name_or_default(),
                 self.snapshot_id,

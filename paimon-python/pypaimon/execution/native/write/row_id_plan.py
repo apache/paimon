@@ -46,28 +46,29 @@ def _with_bucket_path(table, split):
 
 
 def native_plan(table, plan):
-    from pypaimon_rust.datafusion import Plan
-    from pypaimon.execution.native.read.split_adapter import plan_split
+    from pypaimon_rust.datafusion import Plan, Split
+    from pypaimon.read.split import is_native_split
+    from pypaimon.read.split_serializer import serialize_split_v1
 
     captured = plan._captured_plan()
     if captured is not None:
         return captured
 
-    def prepare(split):
-        return _with_bucket_path(table, split)
-
-    schema = table._native_table().schema()
-    return Plan(plan.snapshot_id, [plan_split(split, prepare, schema=schema) for split in plan.splits()])
+    splits = []
+    schema = None
+    for split in plan.splits():
+        if not is_native_split(split):
+            if schema is None:
+                schema = table._native_table().schema()
+            data = serialize_split_v1(_with_bucket_path(table, split))
+            split = Split.deserialize(data, schema=schema)
+        splits.append(split)
+    return Plan(plan.snapshot_id, splits)
 
 
 def create_native_row_id_plan(table, plan):
     from pypaimon_rust.datafusion import RowIdPlan
     return NativeRowIdPlan(plan, RowIdPlan(native_plan(table, plan)))
-
-
-def python_groups(plan):
-    from pypaimon.execution.native.read.split_adapter import from_native_split
-    return [(start, end, from_native_split(split)) for start, end, split in plan.groups()]
 
 
 class NativeRowIdPlan:
@@ -92,11 +93,10 @@ class NativeRowIdPlan:
 
     @cached_property
     def groups(self):
-        return python_groups(self._native)
+        return self._native.groups()
 
     @cached_property
     def plan(self):
-        # A worker doing routing alone never needs Python split wrappers.
         from pypaimon.execution.native.read.plan import _NativeSplits
         return replace(self._template, _splits=_NativeSplits(self._native.plan()))
 
@@ -116,6 +116,11 @@ class NativeRowIdPlan:
 
     def for_first_row_id(self, first_row_id):
         group = self._native.for_first_row_id(first_row_id)
+        return NativeRowIdPlan(self._template._with_splits([]), group)
+
+    def for_split(self, split):
+        from pypaimon.execution.native.read.split_adapter import plan_split
+        group = self._native.for_split(plan_split(split))
         return NativeRowIdPlan(self._template._with_splits([]), group)
 
     def for_group(self, index):

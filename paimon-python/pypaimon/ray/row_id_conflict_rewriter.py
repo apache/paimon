@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
+from pypaimon.read.split import is_native_split
 from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
@@ -244,8 +245,8 @@ def _rewrite_group(
         splits,
         read_type,
     )
-    estimated_size_bytes = sum(split.file_size for split in splits)
-    estimated_num_rows = sum(split.row_count for split in splits)
+    estimated_size_bytes = sum(s.total_size() if is_native_split(s) else s.file_size for s in splits)
+    estimated_num_rows = sum(s.row_count() if is_native_split(s) else s.row_count for s in splits)
     parallelism = max(1, min(
         _resolve_num_partitions(num_partitions, estimated_size_bytes), len(splits)))
     staged_updates = ray.data.read_datasource(

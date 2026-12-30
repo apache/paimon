@@ -52,6 +52,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_bucket
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -647,7 +648,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
     @staticmethod
     def _split_buckets(splits) -> set:
         """Collect the distinct bucket numbers actually returned in a plan."""
-        return {s.bucket for s in splits}
+        return {split_bucket(s) for s in splits}
 
     @staticmethod
     def _expected_buckets(table, ids, value_field='val') -> set:
@@ -1074,7 +1075,7 @@ class BucketPruningPropertyTest(unittest.TestCase):
 
     @staticmethod
     def _split_buckets(splits) -> set:
-        return {s.bucket for s in splits}
+        return {split_bucket(s) for s in splits}
 
 
 if __name__ == '__main__':

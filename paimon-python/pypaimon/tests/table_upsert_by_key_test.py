@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import os
@@ -321,7 +322,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         old_files = [
             file
             for split in plan.splits()
-            for file in split.files
+            for file in split_files(split)
         ]
         current = read_builder.new_read().to_arrow(plan.splits()).sort_by(
             [(SpecialFields.ROW_ID.name, "ascending")]

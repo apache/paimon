@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
@@ -213,7 +214,7 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
         ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
     scan = reader.new_scan()
     splits = scan.plan().splits()
-    assert all(is_dedicated(f) for split in splits for f in split.files)
+    assert all(is_dedicated(f) for split in splits for f in split_files(split))
     if native_plan:
         from pypaimon.execution.python.read import table_read
         from pypaimon.execution.native.read.plan import NativeTableScan

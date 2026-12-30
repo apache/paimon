@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
@@ -631,7 +632,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Unfiltered scan: count total files
         rb_all = table.new_read_builder()
         all_splits = rb_all.new_scan().plan().splits()
-        all_files_count = sum(len(s.files) for s in all_splits)
+        all_files_count = sum(len(split_files(s)) for s in all_splits)
 
         # Filtered scan: b < 500 should only match a few rows (b in {100,200,300,400})
         # and prune files whose value stats don't overlap
@@ -639,7 +640,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         pred = predicate_builder.less_than('b', 500)
         rb_filtered = table.new_read_builder().with_filter(pred)
         filtered_splits = rb_filtered.new_scan().plan().splits()
-        filtered_files_count = sum(len(s.files) for s in filtered_splits)
+        filtered_files_count = sum(len(split_files(s)) for s in filtered_splits)
         filtered_result = table_sort_by(
             rb_filtered.new_read().to_arrow(filtered_splits), 'a')
 
@@ -1101,7 +1102,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that splits contain .vector.vortex files
         has_vector_file = False
         for split in splits:
-            for f in split.files:
+            for f in split_files(split):
                 if DataFileMeta.is_vector_file(f.file_name):
                     has_vector_file = True
                     self.assertIn('.vector.vortex', f.file_name)

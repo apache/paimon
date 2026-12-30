@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.tests.split_utils import split_deletions, split_raw
+from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -102,9 +104,9 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
                     plan = scan.plan()
             else:
                 plan = scan.plan()
-            assert all(split.raw_convertible for split in plan.splits())
+            assert all(split_raw(split) for split in plan.splits())
             if view is table:
-                assert all(getattr(split, '_native_split', None) is not None
+                assert all(is_native_split(split)
                            for split in plan.splits())
                 read_guard = patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -134,8 +136,8 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Native plan fell back')):
             plan = scan.plan()
-        assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
-        assert any(file.level == 0 for split in plan.splits() for file in split.files)
+        assert all(is_native_split(split) for split in plan.splits())
+        assert any(file.level == 0 for split in plan.splits() for file in split_files(split))
 
 
 @pytest.mark.parametrize('target_size', ['1b', '1mb'])
@@ -203,7 +205,7 @@ def test_first_row_level_zero_merges_before_filtering(tmp_path, target_size, com
                 plan = scan.plan()
             assert plan.snapshot_id == len(batches) + 1
             if view is table:
-                assert all(getattr(split, '_native_split', None) is not None
+                assert all(is_native_split(split)
                            for split in plan.splits())
                 read_guard = patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -281,7 +283,7 @@ def test_pk_merge_engines_read_deletion_vectors_natively(tmp_path, engine, merge
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                         side_effect=AssertionError('native plan fell back')):
                     plan = scan.plan()
-                assert all(getattr(split, '_native_split', None) is not None
+                assert all(is_native_split(split)
                            for split in plan.splits())
                 guard = patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                               side_effect=AssertionError('native read fell back'))
@@ -295,7 +297,7 @@ def test_pk_merge_engines_read_deletion_vectors_natively(tmp_path, engine, merge
             assert sorted(actual, key=lambda row: row['id']) == wanted
             assert any(deletion is not None
                        for split in plan.splits()
-                       for deletion in split.data_deletion_files or [])
+                       for deletion in split_deletions(split) or [])
 
 
 @pytest.mark.parametrize('batch_size', [1, 1024])
@@ -337,6 +339,6 @@ def test_first_row_sorted_materialized_and_l0_merge_natively(tmp_path, batch_siz
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Native read fell back')))
             plan = scan.plan()
-            assert any(not split.raw_convertible for split in plan.splits())
+            assert any(not split_raw(split) for split in plan.splits())
             rows = builder.new_read().to_arrow(plan.splits()).sort_by([('id', 'ascending')]).to_pylist()
         assert rows == [{'id': 1, 'value': 'first'}, {'id': 2, 'value': 'second'}, {'id': 3, 'value': 'third'}]

@@ -19,13 +19,13 @@
 
 import json
 from unittest.mock import patch
-from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
@@ -120,7 +120,7 @@ def test_default_update_preserves_shared_shredding_map_layout(tmp_path):
     {}, {'file.format': 'parquet'}, {'fields.metrics.map.storage-layout': 'default'}])
 def test_read_accepts_orc_map_files_after_option_changes(tmp_path, layout, overrides):
     table = _table(tmp_path, layout, **{'file.format': 'orc'}).copy(overrides)
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
+    split = mock_native_split('data.orc')
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
         result = NativeTableRead(table.new_read_builder().new_read()).read_batches([split])
         assert list(result) == []
@@ -158,7 +158,7 @@ def test_orc_native_read_propagates_errors(tmp_path, kind):
     from pypaimon_rust import ForkSafetyError
 
     table = _table(tmp_path, 'default', **{'file.format': 'orc'})
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.orc', schema_id=0)], _native_split=object())
+    split = mock_native_split('data.orc')
     error = OSError('native read failed')
     if kind != 'ordinary':
         fork = ForkSafetyError('Native runtime cannot be reused after fork')

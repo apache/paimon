@@ -18,7 +18,8 @@
 """Indexed frame-row reader used by :class:`PaimonDatasetReader`."""
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
+from pypaimon.read.split import is_native_split
 
 
 _MISSING_FRAME_INDEX = (
@@ -69,7 +70,8 @@ class _PaimonTableFrameReader:
         plan = builder.new_scan().plan()
         if self._require_index:
             from pypaimon.globalindex.indexed_split import IndexedSplit
-            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+            if any(split.row_ranges() is None if is_native_split(split) else
+                   not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
                    for split in plan.splits()):
                 raise RuntimeError(_MISSING_FRAME_INDEX)
         return builder.new_read().to_arrow(plan)
@@ -90,13 +92,7 @@ def _indexed_read_table(raw_table, projection):
     plan = read_table.new_read_builder().with_projection(
         projection).new_scan().plan()
     splits = plan.splits()
-    if any(
-            isinstance(split, QueryAuthSplit)
-            and (
-                getattr(split.auth_result, "filter", None)
-                or getattr(split.auth_result, "column_masking", None)
-            )
-            for split in splits):
+    if any(auth and (auth.filter or auth.column_masking) for auth in map(split_auth, splits)):
         raise ValueError(
             "PaimonLeRobotDataset does not support query authorization "
             "filters or column masking.")

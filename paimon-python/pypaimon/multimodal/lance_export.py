@@ -149,7 +149,8 @@ def _blob_reference_columns(table, fields, splits, materialized):
                             or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
-    policies = {id(getattr(split, "auth_result", None)): getattr(split, "auth_result", None) for split in splits}
+    from pypaimon.read.query_auth_split import split_auth
+    policies = {id(auth): auth for auth in map(split_auth, splits)}
     result = None
     for policy in list(policies.values()) or [None]:
         masks = parse_column_masking(policy.column_masking) if policy is not None else {}

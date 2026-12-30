@@ -22,7 +22,7 @@ from functools import cached_property, partial
 
 from pypaimon.execution.native.metadata import _native_snapshot, _snapshot
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
-from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
+from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -62,7 +62,7 @@ class _NativeSplit:
 
 
 class _PrimaryKeySplit(_NativeSplit):
-    data_split = cached_property(lambda self: from_native_split(self._source.data_split()))
+    data_split = cached_property(lambda self: self._source.data_split())
     payloads = cached_property(lambda self: tuple(_files(self._source.payloads())))
     uncovered_data_files = cached_property(lambda self: tuple(self._source.uncovered_data_files()))
 
@@ -162,7 +162,7 @@ def _split_to_native(split, full_text, snapshot=None):
     if isinstance(split, (PrimaryKeyVectorSearchSplit, PrimaryKeyFullTextSearchSplit)):
         cls = sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit
         data_split = split.data_split
-        if data_split.snapshot_id is None and snapshot is not None:
+        if not isinstance(data_split, sdk.Split) and snapshot is not None and data_split.snapshot_id is None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
         return cls(plan_split(data_split), files(split.payloads),
@@ -268,7 +268,7 @@ def to_native_index_result(table, result):
     if isinstance(result, GlobalIndexSplitResult):
         if table.options.query_auth_enabled:
             return GlobalIndexResult.from_splits(None, [])
-        if isinstance(result, _NativePrimaryKeyScoredResult) and result._native_result is not None:
+        if isinstance(result, _NativePrimaryKeyScoredResult):
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
@@ -296,17 +296,7 @@ class _NativePrimaryKeyScoredResult(PrimaryKeyScoredResult):
 
     @cached_property
     def splits(self):
-        # Public splits are mutable. Once exposed they own the selection.
-        splits = tuple(from_native_split(split) for split in self._native_result.data_splits())
-        self.positions
-        self._native_result = None
-        return splits
-
-    def __copy__(self):
-        self.splits
-        result = type(self).__new__(type(self))
-        result.__dict__.update(vars(self))
-        return result
+        return tuple(self._native_result.data_splits())
 
 
 def _result(value, primary_key):

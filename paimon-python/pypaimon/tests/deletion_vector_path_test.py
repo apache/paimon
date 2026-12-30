@@ -17,6 +17,7 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
+from pypaimon.tests.split_utils import split_deletions
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import os
@@ -142,7 +143,7 @@ def test_delete_paths_preserve_repeated_deletes_and_historical_reads(tmp_path, p
             decoy.write_bytes(b'not an external deletion vector')
     plan = _read(table, planner, 2, [1, 3])
     assert all(table.file_io.exists(dv.dv_index_path) for split in plan.splits()
-               for dv in split.data_deletion_files if dv is not None)
+               for dv in split_deletions(split) if dv is not None)
     _delete(table, [1])
     _read(table, planner, 3, [3])
     _read(table, planner, 2, [1, 3])
@@ -436,7 +437,7 @@ def _check_java_bucket_dv(tmp_path, planner, value, partition_type, canonical_na
             stream.write(b'not the requested floating partition')
     plan = _read(table, planner, 3, [1, 2, 3])
     paths = [dv.dv_index_path for split in plan.splits()
-             for dv in split.data_deletion_files or [] if dv is not None]
+             for dv in split_deletions(split) or [] if dv is not None]
     assert paths == [canonical_path]
     _delete(table, [1])
     _read(table, planner, 4, [2, 3])

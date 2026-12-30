@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.read.split import split_files
 from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -50,7 +51,7 @@ def _snapshot(table):
 def _files(table):
     return {file.file_name: file
             for split in table.raw_table.new_read_builder().new_scan().plan_all().splits()
-            for file in split.files}
+            for file in split_files(split)}
 
 
 def _blobs(table):

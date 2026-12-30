@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
@@ -113,7 +114,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             rb = self.table.new_read_builder().with_filter(predicate)
             splits = rb.new_scan().plan().splits()
 
-        total_files = sum(len(s.files) for s in splits)
+        total_files = sum(len(split_files(s)) for s in splits)
         self.assertEqual(total_files, 2)
 
         actual = self.table.new_read_builder().with_filter(predicate) \

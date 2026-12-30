@@ -297,8 +297,16 @@ catalogs return a single `RustTable` implementation for ordinary Paimon, Format
 and Object tables. Copies share the Rust catalog client and FileIO. To use
 Python execution, create a separate catalog with `native.enabled=false`.
 
-Use the same read builder for all three table types. Pass the splits from
-`new_scan().plan().splits()` to the reader without reconstructing them.
+Use the same read builder for all three table types. Pass the plan directly to
+the reader or call `plan.splits()` to distribute work across readers. Native
+file-store scans return read-only `pypaimon_rust.Split` objects. Use
+`split.files()` for paths and sizes, `split.data_files()` for full metadata,
+and `split.row_ranges()` for inclusive range pairs. A full split has no ranges.
+Use `split.row_count()` for selected or physical rows and `split.merged_row_count()`
+for the logical count when known. To change the selection, plan with
+`with_row_ranges()` or replace entries in the split list. Python execution
+continues to use Python split objects.
+
 Object tables are read-only. Format tables stage files until the batch
 committer publishes them. Transfer prepared messages between workers with
 pickle and call `commit()` or `abort()` on the corresponding write builder's

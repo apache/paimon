@@ -85,7 +85,7 @@ def test_reused_file_scanner_keeps_the_receiving_projection(table):
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
     _append(table, [3])
-    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
                side_effect=AssertionError('unexpected split materialization')):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id == 2
@@ -111,8 +111,9 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
     assert recaptured.plan.stats().planning_counters == selected.stats().planning_counters
     assert selected.snapshot_id == plan.snapshot_id
     assert selected.stats().planning_counters['final_splits'] == len(selected.splits())
+    assert selected._with_splits(selected.splits()).stats().planning_counters == counters
     assert plan.splits() is plan.splits()
-    assert pickle.loads(pickle.dumps(plan)).splits()[0].row_count == plan.splits()[0].row_count
+    assert pickle.loads(pickle.dumps(plan)).splits()[0].row_count() == plan.splits()[0].row_count()
     plan.splits().clear()
     assert len(capture_row_id_plan(table, plan)) == 0
 
@@ -198,10 +199,12 @@ def test_unchanged_plan_retains_native_splits(table):
         assert len(captured.groups) == 1
         assert native_plan(captured.table, captured.plan).snapshot_id() == 1
 
-    split = captured.plan.splits()[0]
-    split.total_buckets = 17
-    restored = native_plan(captured.table, captured.plan).splits()[0]
-    assert restored.total_buckets() == 17
+        split, = captured.plan.splits()
+        assert split.data_files()
+        with patch.object(captured.table, '_native_table', side_effect=AssertionError('looked up split schema')):
+            restored, = native_plan(captured.table, captured.plan).splits()
+        assert restored.serialize() == split.serialize()
+        assert captured.for_split(split).first_row_ids == [0]
 
 
 @pytest.mark.execution_defaults
@@ -209,24 +212,21 @@ def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
-    with patch('pypaimon.execution.native.write.row_id_plan.python_groups',
+    with patch('pypaimon.read.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Unexpected split conversion')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_splits',
                   side_effect=AssertionError('Python index loaded')):
         captured = capture_row_id_plan(table, plan)
         restored = pickle.loads(pickle.dumps(captured))
         assert len(restored) == restored.bucket_count == 1
-        from pypaimon.execution.native.read.split_adapter import from_native_split
-        with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
-                   wraps=from_native_split) as convert:
-            selection = restored.select(pa.array([0]))
-            convert.assert_not_called()
-            assert len(selection.splits()) == 1
-            assert selection.splits() is selection.splits()
-            convert.assert_called_once()
+        selection = restored.select(pa.array([0]))
+        assert selection._captured_plan() is not None
+        selected, = selection.splits()
+        assert selected.row_ranges() == [(0, 0)]
+        assert selection.splits() is selection.splits()
         assert restored.route(pa.array([0, 1])) == captured.route(pa.array([0, 1]))
     selected, = captured.for_split(split).plan.splits()
-    assert [file.file_name for file in selected.files] == [file.file_name for file in split.files]
+    assert [file.file_name for file in selected.data_files()] == [file.file_name for file in split.data_files()]
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id
 
 
@@ -293,23 +293,21 @@ def test_captured_split_requires_the_complete_group(table):
 
 @pytest.mark.execution_defaults
 def test_capture_routes_complete_file_groups_for_index_selection(table):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.plan import Plan
     from pypaimon.utils.range import Range
+    from pypaimon_rust import Split
 
     _append(table, [1, 2])
-    plan = table.new_read_builder().new_scan().plan_all()
-    original = plan.splits()[0]
-    indexed = Plan([IndexedSplit(original, [Range(1, 1)])], plan.snapshot_id)
+    indexed = table.new_read_builder().new_scan().with_row_ranges([Range(1, 1)]).plan()
+    original, = indexed.splits()
     captured = capture_row_id_plan(table.copy_without_time_travel({}), indexed)
-    assert captured.snapshot_id == plan.snapshot_id
+    assert captured.snapshot_id == indexed.snapshot_id
     assert captured.groups[0][:2] == (0, 1)
     assert captured.route(pa.array([0, 1])).to_pylist() == [0, 0]
     complete, = captured.plan.splits()
-    assert complete.row_count == original.row_count == 2
-    assert [f.file_name for f in complete.files] == [f.file_name for f in original.files]
-    # Normalization does not mutate the read plan used to refine the predicate.
-    assert indexed.splits()[0].row_ranges() == [Range(1, 1)]
+    assert isinstance(complete, Split)
+    assert complete.row_count() == 2
+    assert [f.path for f in complete.files()] == [f.path for f in original.files()]
+    assert original.row_ranges() == [(1, 1)]
 
 
 def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):

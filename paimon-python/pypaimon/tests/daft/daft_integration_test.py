@@ -32,6 +32,8 @@ daft = pytest.importorskip("daft")
 
 from daft import col
 
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon, write_paimon
 from pypaimon.daft.daft_paimon import _timestamp_scan_option
@@ -157,7 +159,7 @@ def test_read_paimon_data_evolution_merges_column_fragments(catalog_options):
 
     splits = table.new_read_builder().new_scan().plan().splits()
     assert len(splits) == 1
-    assert splits[0].raw_convertible is False
+    assert split_raw(splits[0]) is False
 
     result = read_paimon(identifier, catalog_options).to_pydict()
 
@@ -194,12 +196,12 @@ def test_read_paimon_renamed_column_from_old_schema_file(catalog_options):
     table = catalog.get_table(identifier)
     splits = table.new_read_builder().new_scan().plan().splits()
 
-    assert all(split.raw_convertible for split in splits)
+    assert all(split_raw(split) for split in splits)
     assert table.table_schema.id != old_schema_id
     assert {
         data_file.schema_id
         for split in splits
-        for data_file in split.files
+        for data_file in split_files(split)
     } == {old_schema_id}
 
     projected_result = (

@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_raw
 from pypaimon.execution.native.runtime import native_runtime_available
 
 
@@ -109,7 +110,7 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
         writer.close()
         commit.close()
     splits = table.new_read_builder().new_scan().plan().splits()
-    assert splits and all(split.raw_convertible for split in splits)
+    assert splits and all(split_raw(split) for split in splits)
     # Even raw-convertible splits must not be retried with the Python reader.
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism

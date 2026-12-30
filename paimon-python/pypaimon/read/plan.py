@@ -18,7 +18,7 @@
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, List, Optional, Union
 
-from pypaimon.read.split import Split
+from pypaimon.read.split import PlannedSplit, is_native_split
 from pypaimon.read.scan_stats import ScanStats
 
 
@@ -30,7 +30,7 @@ def resolve_read_input(splits):
 @dataclass(eq=False)
 class Plan:
     """A scan result whose public splits may be materialized on first access."""
-    _splits: Union[List[Split], Callable[[], List[Split]]]
+    _splits: Union[List[PlannedSplit], Callable[[], List[PlannedSplit]]]
     snapshot_id: Optional[int] = field(default=None)
     _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
     _native_stats: Any = field(default=None, repr=False, compare=False)
@@ -53,8 +53,9 @@ class Plan:
         return captured if captured is not None else self.splits()
 
     def _explain_splits(self):
-        if self._captured_plan() is not None:
-            return self._splits.explain_splits()
+        captured = self._captured_plan()
+        if captured is not None:
+            return captured.splits()
         return self.splits()
 
     def _row_id_input(self, table):
@@ -64,7 +65,8 @@ class Plan:
             return self
         return self.splits()
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
+        """Return a mutable list. Native file-store entries are read-only Rust splits."""
         if callable(self._splits):
             self._splits = self._splits()
         return self._splits
@@ -95,7 +97,7 @@ class Plan:
             files, data_bytes = 0, 0
             splits = self.splits()
             for split in splits:
-                for file in split.files:
+                for file in split.files() if is_native_split(split) else split.files:
                     files += 1
                     data_bytes += max(0, file.file_size)
         counters = self._scan_stats.planning_counters

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.split import split_partition
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os
@@ -1016,13 +1017,13 @@ class AoReaderTest(unittest.TestCase):
                 pb.is_null('pt')).new_scan().plan().splits()
         finally:
             DataFileMeta.__init__ = orig_init
-        self.assertEqual([s.partition.values for s in null_splits], [[None]])
+        self.assertEqual([split_partition(s).values for s in null_splits], [[None]])
         self.assertEqual(constructed['n'], 2)
 
         # complement: equal keeps only the matching non-null partition
         p3_splits = table.new_read_builder().with_filter(
             pb.equal('pt', 'p3')).new_scan().plan().splits()
-        self.assertEqual([s.partition.values for s in p3_splits], [['p3']])
+        self.assertEqual([split_partition(s).values for s in p3_splits], [['p3']])
 
     def _write_test_table(self, table):
         write_builder = table.new_batch_write_builder()

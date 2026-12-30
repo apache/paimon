@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.tests.split_utils import python_split
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -62,11 +62,11 @@ def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, i
     assert plan.snapshot_id == 6
     # Java's fixture also contains an uncovered APPEND file. Keep it as an
     # ordinary split; only the compacted source can use index positions.
-    indexed = [split for split in plan.splits() if isinstance(split, IndexedSplit)]
+    indexed = [split for split in plan.splits() if split.row_ranges() is not None]
     assert len(indexed) == (1 if ids else 0)
-    assert all(not split.raw_convertible for split in indexed)
+    assert all(not split.raw_convertible() for split in indexed)
     assert all(file.file_source != 1 for split in plan.splits()
-               if not isinstance(split, IndexedSplit) for file in split.files)
+               if split.row_ranges() is None for file in split.data_files())
     with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
@@ -123,17 +123,16 @@ def test_index_read_failure_keeps_data(indexed_table, index_type, column, value,
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
-        assert all(not isinstance(split, IndexedSplit) for split in plan.splits())
+        assert all(split.row_ranges() is None for split in plan.splits())
         rows = builder.new_read().to_arrow(plan.splits())
     assert sorted(rows.column('id').to_pylist()) == ids
 
 
 def test_pk_index_positions_are_file_local_with_row_tracking(indexed_table):
-    from copy import deepcopy
     table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'name-4')
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    splits = deepcopy(plan.splits())
+    splits = [python_split(s) for s in plan.splits()]
     for split in splits:
         for file in split.files:
             file.first_row_id = 100
@@ -152,7 +151,7 @@ def test_sorted_index_limit_and_shards(indexed_table, disabled):
             builder = table.new_read_builder().with_filter(predicate).with_limit(1)
             plan = builder.new_scan().with_shard(shard, 2).plan()
             if disabled:
-                assert all(not isinstance(split, IndexedSplit) for split in plan.splits())
+                assert all(split.row_ranges() is None for split in plan.splits())
             rows = builder.new_read().to_arrow(plan.splits())
             assert rows.num_rows <= 1
             ids.extend(rows.column('id').to_pylist())
@@ -172,5 +171,5 @@ def test_sorted_index_does_not_resurrect_an_old_version(indexed_table):
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
-        assert any(not split.raw_convertible and len(split.files) > 1 for split in plan.splits())
+        assert any(not split.raw_convertible() and len(split.files()) > 1 for split in plan.splits())
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0

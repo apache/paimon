@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import is_native_split
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
@@ -96,7 +97,7 @@ def _read(table, native, predicate=None, projection=None):
     else:
         plan = scan.plan()
     if native:
-        assert all(getattr(split, '_native_split', None) is not None
+        assert all(is_native_split(split)
                    for split in plan.splits())
         read_guard = patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',

@@ -24,6 +24,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import python_split, split_bucket, split_deletions, split_snapshot, split_streaming
+from pypaimon.read.split import is_native_split, split_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.identifier import Identifier
@@ -109,7 +111,7 @@ def _read(table, window, predicate=None, limit=None, shard=None,
     with ExitStack() as stack:
         if isinstance(table, RustTable):
             assert all(
-                getattr(split, '_native_split', None) is not None
+                is_native_split(split)
                 for split in plan.splits())
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -147,14 +149,14 @@ def test_timestamp_windows_preserve_append_events_and_end_snapshot(
     plan, rows = _read(history, window)
     assert plan.snapshot_id == snapshot_id
     assert sorted((row['k'], row['v']) for row in rows) == expected
-    assert all(split.snapshot_id == snapshot_id for split in plan.splits())
+    assert all(split_snapshot(split) == snapshot_id for split in plan.splits())
 
 
 def test_predicate_can_select_an_earlier_event(history):
     predicate = history.new_read_builder().new_predicate_builder().equal('v', 'intermediate')
     plan, rows = _read(history, (100, 200), predicate=predicate, with_stats=True)
     assert plan.snapshot_id == 3
-    assert all(split.snapshot_id == plan.snapshot_id for split in plan.splits())
+    assert all(split_snapshot(split) == plan.snapshot_id for split in plan.splits())
     assert rows == [{'k': 1, 'v': 'intermediate'}]
 
 
@@ -179,7 +181,7 @@ def test_primary_key_shards_preserve_all_selected_commits(catalog):
     for shard in range(4):
         plan, actual = _read(table, (100, 300), shard=(shard, 4))
         assert plan.snapshot_id == 3
-        assert all(split.bucket % 4 == shard for split in plan.splits())
+        assert all(split_bucket(split) % 4 == shard for split in plan.splits())
         result.extend(actual)
         if actual:
             _, limited = _read(table, (100, 300), shard=(shard, 4), limit=1)
@@ -205,8 +207,8 @@ def test_raw_primary_key_incremental_shards_preserve_file_events(catalog, engine
     for shard in range(5):
         plan, rows = _read(table, (100, 400), shard=(shard, 5))
         assert plan.snapshot_id == 17
-        assert all(split.is_streaming and split.bucket == 0 for split in plan.splits())
-        names = {file.file_name for split in plan.splits() for file in split.files}
+        assert all(split_streaming(split) and split_bucket(split) == 0 for split in plan.splits())
+        names = {file.file_name for split in plan.splits() for file in split_files(split)}
         assert all(java_file_name_shard(name, 5) == shard for name in names)
         assert not file_names.intersection(names)
         file_names.update(names)
@@ -303,7 +305,7 @@ def test_incremental_includes_l0_across_merge_engines(catalog, engine, dv):
             if value is not None else None
         plan, rows = _read(table, (0, 200), predicate=predicate,
                            limit=1 if value else None)
-        assert all(s.is_streaming and not s.data_deletion_files for s in plan.splits())
+        assert all(split_streaming(s) and not split_deletions(s) for s in plan.splits())
         assert sorted(row['v'] for row in rows) == ([value] if value else ['new', 'old'])
 
 
@@ -351,7 +353,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
         snapshot_id = _write(table, (kind + 1) * 100, [{'k': 1, 'v': str(kind)}], kind=RowKind(kind))
         scan.restore(snapshot_id)
         plan = scan.plan()
-        file = plan.splits()[0].files[0]
+        file = split_files(plan.splits()[0])[0]
         assert pq.read_table(file.file_path, columns=['_VALUE_KIND']).column(0).to_pylist() == [kind]
         assert file.file_size == table.file_io.get_file_size(file.file_path)
         rows = [(row.get_field(1), row.get_row_kind().value)
@@ -386,7 +388,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
     scan.restore()
     initial = scan.plan()
     scan.close()
-    assert all(not split.is_streaming for split in initial.splits())
+    assert all(not split_streaming(split) for split in initial.splits())
     assert list(table.new_read_builder().new_read().to_iterator(initial.splits())) == []
 
 
@@ -479,11 +481,11 @@ def test_streaming_changelog_frames_use_native_plan_and_read(catalog):
 
     assert [plan.snapshot_id for plan in plans] == [1, 2]
     assert all(
-        getattr(split, '_native_split', None) is not None
+        is_native_split(split)
         for plan in plans for split in plan.splits())
     assert all(
         file.file_name.startswith('changelog-')
-        for plan in plans for split in plan.splits() for file in split.files)
+        for plan in plans for split in plan.splits() for file in split_files(split))
 
     with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -544,7 +546,7 @@ def test_streaming_reader_honors_explicit_split_deletion_vector(catalog, tmp_pat
     path = tmp_path / 'explicit-dv'
     path.write_bytes(encoded)
     assert len(plan.splits()) == 1
-    split = plan.splits()[0]
+    split = python_split(plan.splits()[0])
     assert split.is_streaming
     # The planner cannot attach an endpoint DV. Build the reader input split
     # with that DV instead of mutating a previously planned (and cached) split.
@@ -613,8 +615,8 @@ def test_timestamp_auto_reads_physical_changelog(catalog):
     _write(table, 300, [{'k': 9, 'v': 'overwrite'}], overwrite=True)
     plan, rows = _read(table, (100, 300))
     assert plan.snapshot_id == 3
-    assert all(split.snapshot_id == 3 for split in plan.splits())
-    assert all(file.file_name.startswith('changelog-') for split in plan.splits() for file in split.files)
+    assert all(split_snapshot(split) == 3 for split in plan.splits())
+    assert all(file.file_name.startswith('changelog-') for split in plan.splits() for file in split_files(split))
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'new'), (2, 'insert')]
 
 
@@ -692,7 +694,7 @@ def test_event_window_does_not_use_python_scanner(catalog, options):
                side_effect=AssertionError('native event window fell back to Python')):
         plan, rows = _read_incremental_options(table, options)
     assert plan.snapshot_id == 2
-    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert all(is_native_split(split) for split in plan.splits())
     assert rows == [{'k': 2, 'v': 'change'}]
 
 
@@ -821,7 +823,7 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
     assert sorted(row['v'] for row in rows) == ([] if mode == 'changelog' and producer == 'none' else ['1', '2'])
     changelog = mode == 'changelog' or (mode == 'auto' and producer != 'none')
     assert all(file.file_name.startswith('changelog-') == changelog
-               for split in plan.splits() for file in split.files)
+               for split in plan.splits() for file in split_files(split))
 
 
 def test_incremental_scan_mode_skips_compact_and_overwrite(history):
@@ -867,5 +869,5 @@ def test_incremental_to_auto_tag_uses_previous_period(catalog, kind):
     assert plan.snapshot_id == 2
     assert reader.to_arrow(plan)['v'].to_pylist() == ['after']
     # Inspecting metadata must preserve the before-image used to suppress unchanged keys.
-    assert plan.splits()[0].files
+    assert split_files(plan.splits()[0])
     assert reader.to_arrow(plan.splits())['v'].to_pylist() == ['after']

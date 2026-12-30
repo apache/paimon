@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import sys
 from abc import ABC, abstractmethod
-from typing import List, Optional, Callable
+from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.generic_row import GenericRow
@@ -24,11 +25,36 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
 
+if TYPE_CHECKING:
+    from pypaimon_rust import Split as NativeSplit
+
+
+def is_native_split(split):
+    """Recognize an SDK split without loading Rust in Python execution."""
+    return isinstance(split, getattr(sys.modules.get('pypaimon_rust'), 'Split', ()))
+
+
+def split_files(split):
+    """Full file metadata for consumers that need Python stats or resolved paths."""
+    if is_native_split(split):
+        from pypaimon.execution.native.file_metadata import data_file
+        return [data_file(file, bucket_path=split.bucket_path()) for file in split.data_files()]
+    return split.files
+
+
+def split_partition(split):
+    """Read typed partition values, including nulls, from a planned split."""
+    if is_native_split(split):
+        from pypaimon.execution.native.file_metadata import partition_row
+        return partition_row(split.partition_bytes(), split.partition_fields())
+    return split.partition
+
+
 class Split(ABC):
     """
     Base interface for Split following Java's org.apache.paimon.table.source.Split.
 
-    All split implementations should inherit from this class.
+    Python execution uses this interface. Native file-store scans return pypaimon_rust.Split.
     """
 
     @property
@@ -63,6 +89,9 @@ class Split(ABC):
         will be returned.
         """
         return None
+
+
+PlannedSplit = Union[Split, 'NativeSplit']
 
 
 class DataSplit(Split):

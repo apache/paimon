@@ -22,6 +22,7 @@ from collections import Counter
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.explain import ExplainResult, ExplainSplitInfo
 from pypaimon.read.explain_render import render_predicate
+from pypaimon.read.split import is_native_split, split_files, split_partition
 from pypaimon.table.bucket_mode import BucketMode
 
 
@@ -46,24 +47,22 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
 
 
 def _split_info(split, table):
-    # Keep the plan's counts before exposing mutable file lists.
-    row_count = split.row_count
-    merged = split.merged_row_count()
-    files = getattr(split, 'files', []) or []
-    deletions = getattr(split, 'data_deletion_files', None) or []
+    native = is_native_split(split)
+    files = split_files(split) if native else getattr(split, 'files', []) or []
+    deletions = (split.deletion_files() if native else getattr(split, 'data_deletion_files', None)) or []
     deletion_count = sum(d is not None for d in deletions)
     return ExplainSplitInfo(
         partition=_format_partition(split, table),
-        bucket=int(getattr(split, 'bucket', -1)),
+        bucket=split.bucket() if native else int(getattr(split, 'bucket', -1)),
         file_count=len(files),
-        row_count=row_count,
-        merged_row_count=merged,
-        file_size=int(getattr(split, 'file_size', 0) or 0),
-        raw_convertible=bool(getattr(split, 'raw_convertible', False)),
+        row_count=split.row_count() if native else split.row_count,
+        merged_row_count=split.merged_row_count(),
+        file_size=split.total_size() if native else int(getattr(split, 'file_size', 0) or 0),
+        raw_convertible=split.raw_convertible() if native else bool(getattr(split, 'raw_convertible', False)),
         has_deletion_vectors=deletion_count > 0,
         level_histogram=dict(Counter(getattr(f, 'level', 0) or 0 for f in files)),
         deletion_file_count=deletion_count,
-        file_paths=list(getattr(split, 'file_paths', []) or []),
+        file_paths=[f.file_path for f in files] if native else list(getattr(split, 'file_paths', []) or []),
         data_files=list(files),
     )
 
@@ -77,7 +76,7 @@ def _safe_bucket_mode(table) -> str:
 
 def _format_partition(split, table) -> dict:
     keys = list(table.partition_keys or [])
-    partition = getattr(split, 'partition', None)
+    partition = split_partition(split) if keys else None
     if partition is None or not keys:
         return {}
     values = getattr(partition, 'values', None) or []

@@ -20,6 +20,7 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_streaming
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
@@ -182,7 +183,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
     assert plan.snapshot_id == 2
-    assert all(s.is_streaming for s in plan.splits())
+    assert all(split_streaming(s) for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
         '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [2, 2],

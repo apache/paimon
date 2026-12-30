@@ -99,7 +99,7 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
 
 
 class _NativeSplits:
-    """Keep the captured SDK plan until the public, mutable splits are requested."""
+    """Keep the SDK plan until the public split list is requested."""
 
     def __init__(self, native, convert=None):
         self.native = native
@@ -108,15 +108,9 @@ class _NativeSplits:
     def captured_plan(self, snapshot_id):
         return self.native if self.native.snapshot_id() == snapshot_id else None
 
-    def explain_splits(self):
-        # All native splits have file metadata, including format and object
-        # splits whose public reader types expose only a path or location.
-        from pypaimon.execution.native.read.split_adapter import from_native_split
-        return (from_native_split(split) for split in self.native.splits())
-
     def __call__(self):
         if self.convert is None:
-            return list(self.explain_splits())
+            return self.native.splits()
         return [self.convert(split) for split in self.native.splits()]
 
 

@@ -79,7 +79,7 @@ def _compare(table, text='Paimon', limit=10):
     assert [p.score for p in actual.positions] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
     assert len(actual.splits) == len(expected.splits)
     for actual_split, expected_split in zip(actual.splits, expected.splits):
-        assert len(actual_split.files) == 1
+        assert len(actual_split.files()) == 1
         assert actual_split.row_ranges() == expected_split.row_ranges()
         assert actual_split.scores() == pytest.approx(expected_split.scores(), abs=1e-6)
     rows = vectors._rows(native, actual)

@@ -24,6 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.read.split import split_partition
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
@@ -206,5 +208,5 @@ def test_upsert_reads_only_exact_input_partitions(tmp_path):
     # unrelated files prove that matching did not scan their data.
     read = table.new_read_builder()
     splits = [split for split in read.new_scan().plan().splits()
-              if relevant(table.path_factory().bucket_path(tuple(split.partition.values), split.bucket))]
+              if relevant(table.path_factory().bucket_path(tuple(split_partition(split).values), split_bucket(split)))]
     assert sorted(read.new_read().to_arrow(splits)['value'].to_pylist()) == [20, 30, 40]

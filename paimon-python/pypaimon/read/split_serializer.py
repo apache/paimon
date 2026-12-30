@@ -32,7 +32,7 @@ from pypaimon.common.data_file_meta_serializer import (
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.read.split import DataSplit, PlannedSplit, Split, is_native_split
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.table.source.deletion_file import DeletionFile
@@ -54,13 +54,10 @@ _SPLIT_VERSION = 9
 assert DATA_FILE_ARITY == max(_DFM_ARITY_BY_VERSION.values())
 
 
-def serialize_split_v1(split: Split, include_scores: bool = True) -> bytes:
-    """Serialize a Python DataSplit/IndexedSplit as SplitSerializer v1.
-
-    ``include_scores=False`` is used by the Rust read bridge because native
-    DataSplit models row ranges but not vector scores. Scores stay attached to
-    the original Python IndexedSplit and are never needed to select rows.
-    """
+def serialize_split_v1(split: PlannedSplit, include_scores: bool = True) -> bytes:
+    """Serialize a split as a Java v1 frame, optionally omitting vector scores."""
+    if is_native_split(split):
+        return split.serialize(include_scores=include_scores)
     writer = BinaryWriter()
     writer.i64(_SPLIT_SER_MAGIC)
     writer.i32(_SPLIT_SER_VERSION)

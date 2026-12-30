@@ -24,7 +24,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan, resolve_read_input
-from pypaimon.read.split import Split
+from pypaimon.read.split import PlannedSplit
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -60,7 +60,7 @@ class TableRead(source.TableRead):
         self.limit = limit
         self._reader_type = table._read_builder_type.reader_type(self)
 
-    def to_iterator(self, splits: Union[Plan, List[Split]]) -> Iterator:
+    def to_iterator(self, splits: Union[Plan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
 
         Rows retain their kind separately from projected fields. Like the
@@ -75,7 +75,7 @@ class TableRead(source.TableRead):
 
     def to_arrow_batch_reader(
             self,
-            splits: Union[Plan, List[Split]],
+            splits: Union[Plan, List[PlannedSplit]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
         """Lazily read batches using bounded native split concurrency.
@@ -95,7 +95,7 @@ class TableRead(source.TableRead):
 
     def _to_managed_arrow_batch_reader(
             self,
-            splits: Union[Plan, List[Split]],
+            splits: Union[Plan, List[PlannedSplit]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
@@ -106,7 +106,7 @@ class TableRead(source.TableRead):
 
     def to_arrow(
         self,
-        splits: Union[Plan, List[Split]],
+        splits: Union[Plan, List[PlannedSplit]],
         parallelism: Optional[int] = None,
         blob_parallelism: Optional[int] = None,
     ) -> pyarrow.Table:
@@ -154,7 +154,7 @@ class TableRead(source.TableRead):
 
     def to_pandas(
         self,
-        splits: Union[Plan, List[Split]],
+        splits: Union[Plan, List[PlannedSplit]],
         parallelism: Optional[int] = None,
     ) -> pandas.DataFrame:
         """Read ``splits`` into a pandas ``DataFrame``.
@@ -164,7 +164,7 @@ class TableRead(source.TableRead):
         arrow_table = self.to_arrow(splits, parallelism=parallelism)
         return arrow_table.to_pandas()
 
-    def to_duckdb(self, splits: List[Split], table_name: str,
+    def to_duckdb(self, splits: List[PlannedSplit], table_name: str,
                   connection: Optional["DuckDBPyConnection"] = None,
                   parallelism: Optional[int] = None) -> "DuckDBPyConnection":
         """Materialize ``splits`` into an in-memory table registered with DuckDB.
@@ -179,7 +179,7 @@ class TableRead(source.TableRead):
 
     def to_ray(
         self,
-        splits: Union[Plan, List[Split]],
+        splits: Union[Plan, List[PlannedSplit]],
         *,
         ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
@@ -210,7 +210,7 @@ class TableRead(source.TableRead):
 
     def to_torch(
         self,
-        splits: Union[Plan, List[Split]],
+        splits: Union[Plan, List[PlannedSplit]],
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,

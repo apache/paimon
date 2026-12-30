@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
@@ -76,7 +78,7 @@ class PkReaderTest(unittest.TestCase):
         splits = table_scan.plan().splits()
         value_kind_field_found = False
         for split in splits:
-            for file in split.files:
+            for file in split_files(split):
                 file_path = file.file_path
                 table_path = os.path.join(self.warehouse, 'default.db', 'test_pk_parquet')
                 full_path = os.path.join(table_path, file_path)
@@ -378,7 +380,7 @@ class PkReaderTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         table_scan = read_builder.new_scan()
         all_splits = table_scan.plan().splits()
-        merge_splits = [s for s in all_splits if not s.raw_convertible]
+        merge_splits = [s for s in all_splits if not split_raw(s)]
         self.assertGreater(
             len(merge_splits), 0,
             "Should have at least one merge split to test limit with merge scenario")

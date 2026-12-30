@@ -24,6 +24,7 @@ Ray task with no global shuffle -- the no-shuffle alternative to ``ray.data.join
 from typing import Any, Dict, List, Optional
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.read.split import is_native_split
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table as _shared_get_table,
@@ -67,7 +68,7 @@ def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total
     plan = scan._planner().plan_for_bucket_join(expected_total_buckets)
     by_bucket = {}
     for s in plan.splits():
-        by_bucket.setdefault(s.bucket, []).append(s)
+        by_bucket.setdefault(s.bucket() if is_native_split(s) else s.bucket, []).append(s)
     return by_bucket, schema_id
 
 

@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -198,7 +199,7 @@ def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(table, 
 def test_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
     execution = NativeTableRead(read)
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())
+    split = mock_native_split()
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
         assert list(execution.read_batches([split], parallelism=3, ordered=ordered)) == []
     assert native.call_args[1]['parallelism'] == 3

@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.offset_row import OffsetRow
@@ -588,7 +589,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         table = self.catalog.get_table(table_name)
         builder = table.new_read_builder()
         splits = builder.new_scan().plan().splits()
-        files = [file for split in splits for file in split.files]
+        files = [file for split in splits for file in split_files(split)]
         normal_files = [file for file in files if not DataFileMeta.is_vector_file(file.file_name)]
         self.assertEqual([row_count], [file.row_count for file in normal_files])
         updated_ranges = [(start, updated_rows_per_file)

@@ -143,32 +143,40 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
     assert isinstance(result._native_result, GlobalIndexResult)
     assert 'splits' not in vars(result)
     expected = sorted(position.row_position for position in result.positions)
+    from pypaimon_rust import Split
+    for split in result.splits:
+        assert isinstance(split, Split)
+        unscored = Split.deserialize(serialize_split_v1(split, include_scores=False))
+        assert unscored.row_ranges() == split.row_ranges()
+        assert unscored.scores() is None
+        assert split.scores()
     with patch('pypaimon.read.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \
             patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
     assert plan.snapshot_id == result.snapshot_id
-    assert sorted(position for split in plan.splits() for r in split.row_ranges()
-                  for position in range(r.from_, r.to + 1)) == expected
+    assert sorted(position for split in plan.splits() for start, end in split.row_ranges()
+                  for position in range(start, end + 1)) == expected
 
 
-def test_exposed_python_splits_and_pickled_results_use_current_metadata(source):
+def test_inspected_and_pickled_native_results_keep_selection(source):
     table, _ = source
     result = text._builder(table).execute_local()
     transported = pickle.loads(pickle.dumps(result))
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().with_global_index_result(transported).plan()
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
-    # Accessing splits exposes mutable lists. Subsequent scans must respect
-    # the edited selections, including a deliberately empty one.
+    # Rust returns copies of the ranges and scores. Inspecting them must
+    # preserve the original selection, including after a worker transfer.
     for split in result.splits:
         split.row_ranges().clear()
         split.scores().clear()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
     assert plan.snapshot_id == result.snapshot_id
-    assert all(split.row_count == 0 and split.scores() == [] for split in plan.splits())
-    assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
+    assert sum(split.row_count() for split in plan.splits()) == 2
+    assert [s.serialize() for s in plan.splits()] == [s.serialize() for s in transported.splits]
+    assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
 
 
 def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalog):
@@ -189,7 +197,7 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
     assert plan.splits() == []
 
 
-def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source):
+def test_shallow_copy_preserves_the_original_selection(source):
     table = source[0]
     result = text._builder(table).execute_local()
     alias = copy.copy(result)
@@ -199,7 +207,8 @@ def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
     assert plan.snapshot_id == result.snapshot_id
-    assert all(split.row_count == 0 for split in plan.splits())
+    assert sum(split.row_count() for split in plan.splits()) == 2
+    assert all(split.scores() for split in plan.splits())
 
 
 def test_pk_vector_results_use_the_same_native_scan(pk_vector_table):
@@ -246,9 +255,9 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
         expected = {}
     actual = {}
     for split in plan.splits():
-        for range_ in split.row_ranges():
-            for row_id in range(range_.from_, range_.to + 1):
-                actual[row_id] = split.get_score(row_id)
+        ids = [i for start, end in split.row_ranges() for i in range(start, end + 1)]
+        assert len(ids) == len(split.scores())
+        actual.update(zip(ids, split.scores()))
     assert actual == pytest.approx(expected)
 
 

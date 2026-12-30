@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.split_utils import split_bucket
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.table_schema import TableSchema
@@ -191,7 +192,7 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
     rows = []
     for split in read_builder.new_scan().plan().splits():
         split_rows = reader.to_arrow([split]).to_pylist()
-        assert all(row['id'] % 5 == split.bucket for row in split_rows)
+        assert all(row['id'] % 5 == split_bucket(split) for row in split_rows)
         rows.extend(split_rows)
     assert sorted(rows, key=lambda row: row['id']) == [
         {'id': value, 'value': 'updated' if value == -3 else 'original'} for value in sorted(values)]

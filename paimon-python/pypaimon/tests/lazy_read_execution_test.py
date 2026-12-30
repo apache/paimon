@@ -18,12 +18,12 @@
 """A selected Native backend never constructs Python execution resources."""
 
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
@@ -123,7 +123,7 @@ def test_read_never_initializes_or_replays_python_read(table, end):
         finally:
             events.append('closed')
 
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())
+    split = mock_native_split()
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.merge_engine_support.check_supported',
@@ -189,8 +189,6 @@ def test_setup_failure_does_not_allocate_python_resources(table):
     read_builder = table.new_read_builder()
     splits = read_builder.new_scan().plan().splits()
     assert splits
-    for split in splits:
-        split._native_split = object()
     with patch('pypaimon.execution.python.read.merge_engine_support.check_supported', wraps=check_supported) as check, \
             patch('pypaimon.execution.python.read.table_read.RawFileSplitRead', wraps=RawFileSplitRead) as create, \
             patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('prepare')):

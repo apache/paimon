@@ -32,7 +32,6 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
@@ -427,7 +426,7 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
     # Ordered bitmap probes need the build schema to verify the dictionary
     # ordering. With an unknown schema Core scans the original rows instead.
-    assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == (
+    assert any(split.row_ranges() is not None for split in plan.splits()) == (
         kind != 'bitmap' or source_schema_id >= 0)
     assert _ids(table, predicate) == [1, 5]
 

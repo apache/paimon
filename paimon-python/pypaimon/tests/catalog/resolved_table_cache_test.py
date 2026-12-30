@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import is_native_split
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -118,11 +119,11 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
                side_effect=AssertionError('Re-encoded a captured snapshot')):
         assert _native_snapshot(snapshot).id() == snapshot.id
     # The value file and BLOB file cover the same logical row.
-    assert split.row_count == 2
-    assert split.file_size > 0
+    assert split.row_count() == 2
+    assert split.total_size() > 0
     assert split.merged_row_count() == 1
-    assert '_files' not in vars(split)
-    assert plan_split(split) is split._native_split
+    assert is_native_split(split)
+    assert plan_split(split) is split
     snapshot.id += 1
     assert _native_snapshot(snapshot).id() == snapshot.id
 

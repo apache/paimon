@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.split import split_files, split_partition
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -64,7 +65,7 @@ def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
     reader = builder.new_read()
-    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
                side_effect=AssertionError('materialized the captured plan')):
         assert sorted(row.get_field(0) for row in reader.to_iterator(plan)) == [1, 2]
     plan.splits().clear()
@@ -184,7 +185,7 @@ def test_python_scan_converts_partition_specs_from_the_shared_builder(table):
 
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     scan = ReadBuilder(table).with_partition_filter({'pt': 'b'}).new_scan()
-    assert [split.partition.values[0] for split in scan.plan().splits()] == ['b']
+    assert [split_partition(split).values[0] for split in scan.plan().splits()] == ['b']
 
 
 def test_file_scanner_validates_partition_selectors_before_pruning(table):
@@ -309,7 +310,7 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
     assert native.call_args[0][1].read_predicate == predicate
     assert native.call_args[0][1].partition_filter is None
     assert requested == []
-    assert {split.partition.values[0] for split in plan.splits()} == {'a'}
+    assert {split_partition(split).values[0] for split in plan.splits()} == {'a'}
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 1}]
 
 
@@ -403,7 +404,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
                 scan.plan()
     plan = scan.plan()
     assert len(plan.splits()) == 1
-    assert all(file.level == 0 for split in plan.splits() for file in split.files)
+    assert all(file.level == 0 for split in plan.splits() for file in split_files(split))
 
 
 def test_python_file_scanner_configuration_can_change_after_first_plan(table):

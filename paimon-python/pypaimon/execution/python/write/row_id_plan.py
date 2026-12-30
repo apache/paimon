@@ -191,3 +191,13 @@ class PythonRowIdPlan:
     def for_group(self, index):
         group = self.groups[index]
         return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])
+
+    def for_split(self, split):
+        """Keep one complete logical group and its captured snapshot metadata."""
+        names = {file.file_name for file in split.files}
+        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
+        if len(groups) != 1:
+            raise ValueError('Split is not a complete captured row-ID group')
+        return self.for_group(groups[0])

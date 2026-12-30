@@ -28,6 +28,7 @@ import pyarrow.dataset as ds
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.read.predicate import evaluate, predicate_to_arrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -1430,7 +1431,7 @@ class DataEvolutionTest(unittest.TestCase):
         splits = table_scan.plan().splits()
 
         for split in splits:
-            for f in split.files:
+            for f in split_files(split):
                 if f.write_cols is None:
                     f.max_sequence_number = 999999
 
