@@ -41,6 +41,8 @@ class FileScanner:
     _explicit_partition_filter = _option('explicit_partition_filter')
     auth_has_non_partition_filter = _option('auth_has_non_partition_filter')
     limit = _option('limit')
+    skip_level0 = _option('skip_level0')
+    only_read_real_buckets = _option('only_read_real_buckets')
     data_evolution = _option('data_evolution')
     deletion_vectors_enabled = _option('deletion_vectors_enabled')
     idx_of_this_subtask = _option('idx_of_this_subtask')
@@ -55,8 +57,6 @@ class FileScanner:
         self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
         self._partition_predicate = scan.partition_predicate
-        self.is_streaming, skip_level0, real_buckets = scan._planner_type.file_scan_defaults(self.table)
-        self._default_filters = skip_level0, real_buckets
         self.auth_partition_predicate = None
         self.scan_stats = None
         self._scanned_snapshot = None
@@ -96,22 +96,6 @@ class FileScanner:
         request = self._scan._scan_configuration
         # The list and its Range objects remain mutable until planning.
         return replace(request, row_ranges=capture_row_ranges(self._row_ranges))
-
-    @property
-    def skip_level0(self):
-        return (self._scan._scan_configuration.file_filters or self._default_filters)[0]
-
-    @skip_level0.setter
-    def skip_level0(self, value):
-        self._update(file_filters=(value, self.only_read_real_buckets))
-
-    @property
-    def only_read_real_buckets(self):
-        return (self._scan._scan_configuration.file_filters or self._default_filters)[1]
-
-    @only_read_real_buckets.setter
-    def only_read_real_buckets(self, value):
-        self._update(file_filters=(self.skip_level0, value))
 
     def scan(self):
         return self._scan._planner().file_scanner_call(self, 'scan')

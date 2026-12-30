@@ -54,10 +54,6 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
                                   fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
 
 
-def validate_commit_options(table):
-    table._native_table().validate_commit_options()
-
-
 def prepare_commit(owner, messages):
     from pypaimon.execution.native.write.commit import prepare_native_commit
     return prepare_native(prepare_native_commit, owner, messages)

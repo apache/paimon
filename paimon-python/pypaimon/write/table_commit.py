@@ -39,7 +39,6 @@ class TableCommit:
     """
 
     def __init__(self, table: Table, commit_user: str, static_partition: Optional[dict]):
-        table._write.validate_commit_options(table)
         self.table = table
         self.commit_user = commit_user
         self.overwrite_partition = static_partition

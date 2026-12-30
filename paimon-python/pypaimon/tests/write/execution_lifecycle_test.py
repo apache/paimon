@@ -210,20 +210,15 @@ def _core_builder():
     'commit.max-retry-wait', 'manifest.target-file-size',
     'data-evolution.row-id-conflict-rewrite.max-size', 'manifest.compression',
 ])
-def test_invalid_commit_configuration_fails_before_allocating_either_backend(
-        tmp_path, native, option):
+def test_invalid_commit_configuration_fails_before_publishing(tmp_path, native, option):
     table = _data_evolution_table(tmp_path, native=native).copy({option: 'typo'})
-    with patch.object(table, 'new_snapshot_commit',
-                      side_effect=AssertionError('Python snapshot committer was constructed')) as snapshot, \
-            patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit',
-                  side_effect=AssertionError('Python file committer was constructed')) as pure, \
-            patch('pypaimon.execution.native.write.native_commit.create_native_commit',
-                  side_effect=AssertionError('Native committer was constructed')) as core:
+    commit = table.new_batch_write_builder().overwrite().new_commit()
+    try:
         with pytest.raises(ValueError):
-            table.new_batch_write_builder().new_commit()
-        snapshot.assert_not_called()
-        pure.assert_not_called()
-        core.assert_not_called()
+            commit.commit([])
+        assert table.snapshot_manager().get_latest_snapshot() is None
+    finally:
+        commit.close()
 
 
 @pytest.mark.execution_defaults

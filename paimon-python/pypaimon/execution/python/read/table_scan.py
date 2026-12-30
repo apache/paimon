@@ -22,7 +22,6 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import ChangelogProducer, StartupMode
-from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
 from threading import local
@@ -52,12 +51,6 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
 
 class PythonTableScan:
     """Plan with Python's file scanner and the public scan configuration."""
-
-    @staticmethod
-    def file_scan_defaults(table):
-        incremental = py_options.startup_mode(table.options) in (StartupMode.INCREMENTAL, StartupMode.LATEST_DELTA)
-        skip = not incremental and py_options.batch_scan_skip_level0(table.options)
-        return incremental, skip, table.options.bucket() == BucketMode.POSTPONE_BUCKET.value
 
     def __init__(self, scan):
         self._scan = scan
@@ -278,8 +271,11 @@ class PythonTableScan:
         scanner._explicit_partition_filter = configuration._explicit_partition_filter
         scanner._set_predicate(configuration.predicate)
         scanner.partition_key_predicate = configuration.partition_key_predicate
-        for name in ('limit', 'skip_level0', 'only_read_real_buckets', 'is_streaming'):
-            setattr(scanner, name, getattr(configuration, name))
+        scanner.limit = configuration.limit
+        if configuration.skip_level0 is not None:
+            scanner.skip_level0 = configuration.skip_level0
+        if configuration.only_read_real_buckets is not None:
+            scanner.only_read_real_buckets = configuration.only_read_real_buckets
 
     @staticmethod
     def _configure_hooks(scanner, configuration):

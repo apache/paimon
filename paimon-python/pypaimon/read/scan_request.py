@@ -70,7 +70,9 @@ class ScanRequest:
     read_limit: Optional[int] = None
     partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None
-    file_filters: Optional[Tuple[bool, bool]] = None
+    # None lets the planner choose each filter independently.
+    skip_level0: Optional[bool] = None
+    only_read_real_buckets: Optional[bool] = None
 
     @classmethod
     def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):

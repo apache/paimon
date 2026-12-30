@@ -670,8 +670,7 @@ def _read_incremental_options(table, options, configure_scanner=False):
     builder = table.copy(options).new_read_builder()
     scan = builder.new_scan()
     if configure_scanner:
-        assert scan.file_scanner.is_streaming
-        assert not scan.file_scanner.skip_level0
+        assert scan.file_scanner.skip_level0 is None
     plan = scan.plan()
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
 
