@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Binary file rows shared by the Java v14 codec and native metadata imports."""
+"""Filter file increments and encode binary rows shared by the two commit backends."""
 
 from itertools import compress
 import struct

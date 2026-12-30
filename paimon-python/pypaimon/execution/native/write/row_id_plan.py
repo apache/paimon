@@ -63,9 +63,7 @@ def mutation_plan(table, plan):
     """Reuse native grouping and convert raw split plans only on first use."""
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(plan, CapturedRowIdPlan):
-        if isinstance(plan._execution, NativeRowIdPlan):
-            return plan._execution._native
-        table, plan = plan.table, plan.plan
+        return plan._execution._native
     return native_plan(table, plan)
 
 

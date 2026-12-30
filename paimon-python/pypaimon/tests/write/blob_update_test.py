@@ -166,6 +166,20 @@ def test_upsert_updates_normal_columns_and_appends_blob_rows(tmp_path, stream, r
     assert [row['payload'] for row in after[:4]] == [row['payload'] for row in before]
 
 
+def test_upsert_accepts_one_shot_blob_mappings_without_editing_them(tmp_path):
+    from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
+
+    table, _ = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    blob = _StreamingOnlyBlob(b'streamed')
+    row = {'id': 4, 'pt': 'b', 'value': 400, 'payload': blob}
+    with _native_only():
+        messages = builder.new_update().upsert_by_key(iter([row]), ['id'])
+    assert row['payload'] is blob and blob.opened
+    _commit(builder, messages, False)
+    assert _read(table)[-1]['payload'] == b'streamed'
+
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('predicate_delete', [False, True])
 def test_blob_table_delete_preserves_remaining_rows(tmp_path, stream, predicate_delete):

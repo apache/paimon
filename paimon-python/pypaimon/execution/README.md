@@ -75,9 +75,11 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
-      commit_rows.py            Partition, data file and index metadata row encoding
-      merge_arrow.py            Arrow sources and qualified MERGE callback columns
+      commit_rows.py            File increment filtering, partition and index encoding
+      merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
+      merge_inputs.py           MERGE clauses and source column validation
       pandas_input.py           DataFrame conversion using the writer's column layout
+      row_input.py              Named row values, upsert iterators and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -286,7 +288,9 @@ Native execution evaluates the rules in Rust.
 
 The Ray datasink keeps its public class and serialization hooks. Ray tasks
 write blocks and report logical row counts. The coordinator filters empty
-increments once and records the snapshot from the commit callback.
+increments once and records the snapshot from the commit callback. Rust
+filters batches of intact native messages. Edited messages and custom hooks
+use their current Python values. Format tables validate every message.
 Local and Ray MERGE take their executors from the target table. Ray prepares
 the update, delete and insert transforms before sending work to workers.
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
