@@ -23,7 +23,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
@@ -354,6 +356,30 @@ def test_system_table_uses_its_own_schema_and_builder(catalog):
         assert provider.output_projection() is None
         assert len(provider.splits()) == 1
         assert provider.reader_factory(1)().to_arrow(provider.splits()).to_pydict() == {"snapshot_id": [1]}
+
+
+@pytest.mark.parametrize("error_type", [OSError, FileNotFoundError])
+def test_object_table_listing_error(tmp_path, error_type):
+    (tmp_path / "child").mkdir()
+    (tmp_path / "visible.txt").write_text("data")
+    file_io = LocalFileIO.create()
+    table = ObjectTable(file_io, Identifier("db", "objects"), TableSchema(), str(tmp_path))
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    list_status = file_io.list_status
+
+    def fail_on_child(path):
+        if path.endswith("/child"):
+            raise error_type("failed to list child")
+        return list_status(path)
+
+    with patch.object(file_io, "list_status", side_effect=fail_on_child):
+        if error_type is FileNotFoundError:
+            result = builder.new_read().to_arrow(splits)
+            assert result.column("path").to_pylist() == ["visible.txt"]
+        else:
+            with pytest.raises(OSError, match="failed to list child"):
+                builder.new_read().to_arrow(splits)
 
 
 @pytest.mark.parametrize("selection", [

@@ -43,7 +43,7 @@ def _list_files_recursive(file_io, directory: str) -> list:
     results = []
     try:
         infos = file_io.list_status(directory)
-    except Exception:
+    except FileNotFoundError:
         return results
 
     directory_rstrip = directory.rstrip("/")
