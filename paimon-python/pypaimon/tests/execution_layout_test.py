@@ -110,8 +110,9 @@ def test_python_writers_allocate_external_paths():
         'data-file.external-paths': 'file:///external',
         'data-file.external-paths.strategy': 'round-robin',
     })
-    paths = PythonTablePaths('/warehouse', [DataField(0, 'p', AtomicType('STRING'))], options)
-    table = SimpleNamespace(path_factory=lambda: paths, options=options)
+    table = SimpleNamespace(table_path='/warehouse', options=options,
+                            partition_keys_fields=[DataField(0, 'p', AtomicType('STRING'))])
+    table.path_factory = lambda: PythonTablePaths(table)
     indexes = IndexPathProvider(table)
     assert {indexes.new_root_path(), indexes.new_root_path()} == {'/a', '/b'}
     provider = ExternalPathProvider.for_bucket(table, ('x',), 0)
@@ -145,7 +146,9 @@ def test_bucket_indexes_preserve_literal_escapes_in_file_uris():
     from pypaimon.schema.data_types import AtomicType, DataField
 
     options = CoreOptions.from_dict({'index-file-in-data-file-dir': 'true'})
-    paths = PythonTablePaths('file:///warehouse/t', [DataField(0, 'p#t', AtomicType('STRING'))], options)
+    paths = PythonTablePaths(SimpleNamespace(
+        table_path='file:///warehouse/t', options=options,
+        partition_keys_fields=[DataField(0, 'p#t', AtomicType('STRING'))]))
     index = SimpleNamespace(file_name='idx', external_path=None)
     directory = paths.bucket_index_directory(('a/b%',), 2)
     assert directory == '/warehouse/t/p%23t=a%2Fb%25/bucket-2'

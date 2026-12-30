@@ -442,17 +442,21 @@ class FileScanner:
         if (not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or predicate is None
                 or snapshot is None
-                or not splits):
+                or not any(split.raw_convertible for split in splits)):
             return splits
 
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+        from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
+            PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily)
         from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
 
-        definitions = PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+        definitions = [
+            d for d in PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+            if d.family in (PrimaryKeyIndexFamily.BTREE, PrimaryKeyIndexFamily.BITMAP)
+        ]
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}

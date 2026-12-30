@@ -123,8 +123,10 @@ class SplitOrderTest(unittest.TestCase):
         table_path = '/table'
         options = CoreOptions.from_dict({})
 
+        partition_keys_fields = []
+
         def path_factory(self):
-            return PythonTablePaths(self.table_path, [], self.options)
+            return PythonTablePaths(self)
 
     @staticmethod
     def _entry(name, sequence, first_row_id=0, external_path=None):

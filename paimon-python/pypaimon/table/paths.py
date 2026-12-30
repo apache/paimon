@@ -63,6 +63,8 @@ class TablePaths:
         return self.index_path()
 
     def bucket_index_path(self, partition: Tuple, bucket: int, index_file) -> str:
+        if not self.index_file_in_data_file_dir:
+            return self.index_file_path(index_file)
         if index_file.external_path:
             return to_file_io_path(index_file.external_path)
         directory = self.bucket_index_directory(partition, bucket)

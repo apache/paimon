@@ -195,7 +195,7 @@ class FileStoreTable(Table):
 
     def path_factory(self):
         from pypaimon.execution.python.table_paths import PythonTablePaths
-        return PythonTablePaths(self.table_path, self.partition_keys_fields, self.options)
+        return PythonTablePaths(self)
 
     def metadata_reader(self):
         return FileStoreTableMetadata(self)

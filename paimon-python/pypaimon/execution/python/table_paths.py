@@ -18,11 +18,9 @@
 """Typed partition formatting and physical file paths for Python execution."""
 
 from pathlib import Path
-from typing import List, Tuple
+from typing import Tuple
 
-from pypaimon.common.options.options import Options
 from pypaimon.execution.python.utils.string_utils import is_null_or_whitespace_only, render_object, render_value
-from pypaimon.schema.data_types import DataField
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.paths import TablePaths
 from pypaimon.utils import path_options
@@ -37,30 +35,13 @@ def _escape_partition_component(value: str) -> str:
                    for char in value)
 
 
-def canonical_data_file_path(table, partition, bucket, file_name):
-    """Locate a file in Java's escaped partition directory."""
-    factory = table.path_factory()
-    bucket_path = factory.bucket_path(tuple(partition), bucket)
-    path = f"{bucket_path.rstrip('/')}/{file_name}"
-    data_root = factory.data_file_path()
-    root = resolve_path(data_root, '.').rstrip('/')
-    if not root.startswith('file:') or not path.startswith(root + '/'):
-        return path
-    relative_path = path[len(root) + 1:]
-    if any(char in relative_path for char in '%?#'):
-        # Resolve the original URI through the table's FileIO to honor FUSE mounts.
-        # Append the literal suffix afterwards so URI parsing cannot decode %2F
-        # or truncate a file name at '?' or '#'.
-        return str(Path(table.file_io.to_filesystem_path(data_root)) / relative_path)
-    return path
-
-
 class PythonTablePaths(TablePaths):
-    def __init__(self, root, partition_fields: List[DataField], options: Options):
-        super().__init__(root, options)
-        self.partition_fields = partition_fields
-        self.default_part_value = options.get(path_options.PARTITION_DEFAULT_NAME)
-        self.legacy_partition_name = options.get(path_options.PARTITION_GENERATE_LEGACY_NAME)
+    def __init__(self, table):
+        super().__init__(table.table_path, table.options)
+        self._table = table
+        self.partition_fields = table.partition_keys_fields
+        self.default_part_value = table.options.get(path_options.PARTITION_DEFAULT_NAME)
+        self.legacy_partition_name = table.options.get(path_options.PARTITION_GENERATE_LEGACY_NAME)
 
     def partition_spec(self, partition: Tuple) -> dict:
         """Compute the unescaped partition names used in metadata and commit statistics."""
@@ -87,3 +68,19 @@ class PythonTablePaths(TablePaths):
     def bucket_path(self, partition: Tuple, bucket: int) -> str:
         path = resolve_path(self._root, self.relative_bucket_path(partition, bucket))
         return to_file_io_path(path) if self.data_file_path_directory is not None else path
+
+    def physical_data_file_path(self, partition, bucket: int, file_name: str) -> str:
+        """Locate a file in Java's escaped partition directory."""
+        bucket_path = self.bucket_path(tuple(partition), bucket)
+        path = f"{bucket_path.rstrip('/')}/{file_name}"
+        data_root = self.data_file_path()
+        root = resolve_path(data_root, '.').rstrip('/')
+        if not root.startswith('file:') or not path.startswith(root + '/'):
+            return path
+        relative_path = path[len(root) + 1:]
+        if any(char in path for char in '%?#'):
+            # Resolve the original URI through the table's FileIO to honor FUSE mounts.
+            # Append the literal suffix afterwards so URI parsing cannot decode %2F
+            # or truncate a file name at '?' or '#'.
+            return str(Path(self._table.file_io.to_filesystem_path(data_root)) / relative_path)
+        return path

@@ -138,8 +138,6 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         Walk the candidate ranges in physical read order to pair each vector
         with its original position across Arrow batches.
         """
-        from pypaimon.execution.python.read.split_read import _RerankSplit
-
         sources = [split.data_split for split in plan.splits()]
         result = PrimaryKeyScoredResult(plan.snapshot_id, sources, candidates)
         read_table = self._table
@@ -154,7 +152,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             prefix = (_partition_bytes(data.partition), data.bucket, data.files[0].file_name)
             ranges = split.row_ranges()
             keys = (prefix + (p,) for r in ranges for p in range(r.from_, r.to + 1))
-            for batch in reader.to_arrow([_RerankSplit(data, ranges)]).to_batches():
+            for batch in reader.to_arrow([split]).to_batches():
                 batch_keys = list(islice(keys, batch.num_rows))
                 if len(batch_keys) != batch.num_rows:
                     raise ValueError("Primary-key vector rerank read unexpected row.")

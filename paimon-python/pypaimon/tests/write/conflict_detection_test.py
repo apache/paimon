@@ -354,9 +354,12 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
                   for i, (name, type_name) in enumerate(field_types)]
         table = Mock()
         from pypaimon.common.options import CoreOptions
-        table.path_factory.return_value = PythonTablePaths("/table", fields, CoreOptions.from_dict({
+        table.table_path = "/table"
+        table.partition_keys_fields = fields
+        table.options = CoreOptions.from_dict({
             "partition.default-name": "MISSING", "partition.legacy-name": str(legacy).lower(),
-            "data-file.path-directory": "data"}))
+            "data-file.path-directory": "data"})
+        table.path_factory.return_value = PythonTablePaths(table)
 
         result = self._missing_file_conflict(table, fields, values)
 

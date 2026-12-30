@@ -416,8 +416,10 @@ class DataEvolutionGroupStatsPlanningTest(unittest.TestCase):
             table_path = '/tmp/table'
             options = CoreOptions.from_dict({})
 
+            partition_keys_fields = []
+
             def path_factory(self):
-                return PythonTablePaths(self.table_path, [], self.options)
+                return PythonTablePaths(self)
 
         predicate = PredicateBuilder(fields).equal('id', 5)
         group_filter = DataEvolutionGroupStatsFilter(

@@ -340,7 +340,7 @@ def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, exp
     table = SimpleNamespace(
         location=lambda: root, table_path=root, options=CoreOptions.from_dict(options),
         partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))])
-    table.path_factory = lambda: PythonTablePaths(table.table_path, table.partition_keys_fields, table.options)
+    table.path_factory = lambda: PythonTablePaths(table)
     metadata = FileStoreTableMetadata(table)
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),
                             partition=GenericRow(['a/b'], [DataField(0, 'pt', AtomicType('STRING'))]), bucket=0)

@@ -317,11 +317,11 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     read.assert_called_once()
     assert read.call_args.kwargs["row_ranges"] == ranges
 
-    # The final lookup also has a single-file IndexedSplit, but still uses the normal merge reader.
+    # The final single-file lookup can push down the same physical positions as refinement.
     with patch.object(split_read, "FormatPyArrowReader", wraps=split_read.FormatPyArrowReader) as lookup:
         assert _read_search_result(table, result).column("id").to_pylist() == [i + 1 for i in positions]
     lookup.assert_called_once()
-    assert lookup.call_args.kwargs["row_ranges"] is None
+    assert lookup.call_args.kwargs["row_ranges"] == ranges
 
 
 def test_java_primary_key_vector_refinement_uses_persisted_metric(python_catalog):

@@ -111,6 +111,35 @@ def _read(table, planner, snapshot_id, expected):
     return plan
 
 
+@pytest.mark.python_only
+@pytest.mark.parametrize('redirect_data', [False, True])
+def test_table_index_preserves_encoded_warehouse_uri(tmp_path, redirect_data):
+    catalog = CatalogFactory.create({
+        'warehouse': (tmp_path / 'warehouse space').as_uri(), 'native.enabled': False})
+    catalog.create_database('db', True)
+    schema = pa.schema([('k', pa.int64())])
+    options = {
+        'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': 'false'}
+    if redirect_data:
+        options['data-file.path-directory'] = str(tmp_path / 'data')
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options=options), False)
+    table = catalog.get_table('db.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'k': [0, 1]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    _delete(table, [0])
+    _read(table, 'python', 2, [1])
+    _delete(table, [1])
+    _read(table, 'python', 3, [])
+    _read(table, 'python', 2, [1])
+
+
 @pytest.mark.parametrize('planner', _PLANNERS)
 @pytest.mark.parametrize('layout', ['table', 'bucket', 'bucket-external', 'global-external'])
 def test_delete_paths_preserve_repeated_deletes_and_historical_reads(tmp_path, planner, layout):
@@ -352,7 +381,9 @@ def test_ltz_canonical_partition_normalizes_timezone(monkeypatch, local_zone, ty
     from pypaimon.common.options import CoreOptions
     from pypaimon.schema.data_types import DataField
     options = CoreOptions.from_dict({'partition.legacy-name': str(legacy).lower()})
-    factory = PythonTablePaths('/table', [DataField(0, 'p', AtomicType(type_name))], options)
+    from types import SimpleNamespace
+    factory = PythonTablePaths(SimpleNamespace(
+        table_path='/table', options=options, partition_keys_fields=[DataField(0, 'p', AtomicType(type_name))]))
     # Naive LTZ values represent UTC, just as GenericRow serialization does.
     with monkeypatch.context() as context:
         context.setenv('TZ', local_zone)
