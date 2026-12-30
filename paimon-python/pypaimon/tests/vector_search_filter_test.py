@@ -121,13 +121,7 @@ class _StubTable:
         return types.SimpleNamespace(get_latest_snapshot=lambda: None)
 
     def path_factory(self):
-        class _P:
-            def global_index_path_factory(self_inner):
-                class _G:
-                    def index_path(self_g):
-                        return "/tmp/unused"
-                return _G()
-        return _P()
+        return types.SimpleNamespace(index_path=lambda: "/tmp/unused")
 
     def copy(self, options):
         return self
@@ -216,7 +210,7 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
             return _Plan(self._row_ids)
 
     class _Read:
-        _read_parallelism = 1
+        table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
         def to_arrow(self, splits):
             row_ids = list(splits)
@@ -3099,7 +3093,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
                     "_ROW_ID": pa.array([5, 6], type=pa.int64()),
                 })
 
-            _read_parallelism = 1
+            table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
             def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]

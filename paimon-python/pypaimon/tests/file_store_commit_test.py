@@ -45,7 +45,7 @@ from pypaimon.execution.python.write.file_store_commit import (
     _reject_compact_increment,
     _row_id_check_from_messages,
 )
-from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.table_paths import PythonTablePaths
 
 
 class TestRowIdCheckFromMessages(unittest.TestCase):
@@ -113,6 +113,7 @@ class TestExplicitCommitAbort(unittest.TestCase):
                 compact_index_deletes=[old_index])
             commit = FileStoreCommit.__new__(FileStoreCommit)
             commit.table = Mock(file_io=LocalFileIO())
+            commit.table.path_factory.return_value = PythonTablePaths(directory, [], CoreOptions.from_dict({}))
             commit.abort([message])
             commit.abort([message])
             for i, path in enumerate(paths):
@@ -135,8 +136,10 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
     def setUp(self):
         self.mock_table = Mock()
         self.mock_table.partition_keys = ['dt', 'region']
-        self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
+        self.mock_table.partition_keys_fields = [
+            DataField(0, 'dt', AtomicType('STRING')), DataField(1, 'region', AtomicType('STRING'))]
+        self.mock_table.path_factory.return_value = PythonTablePaths(
+            '/test/table/path', self.mock_table.partition_keys_fields, CoreOptions.from_dict({}))
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
@@ -356,8 +359,8 @@ class TestFileStoreCommit(unittest.TestCase):
             DataField(0, 'dt', AtomicType('STRING')),
             DataField(1, 'region', AtomicType('STRING')),
         ]
-        self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
+        self.mock_table.path_factory.return_value = PythonTablePaths(
+            '/test/table/path', self.mock_table.partition_keys_fields, CoreOptions.from_dict({}))
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
@@ -823,6 +826,8 @@ class TestFileStoreCommit(unittest.TestCase):
         # Update mock table to have no partition keys
         self.mock_table.partition_keys = []
         self.mock_table.partition_keys_fields = []
+        self.mock_table.path_factory.return_value = PythonTablePaths(
+            self.mock_table.table_path, [], CoreOptions.from_dict({}))
 
         # Create FileStoreCommit instance
         file_store_commit = self._create_file_store_commit()

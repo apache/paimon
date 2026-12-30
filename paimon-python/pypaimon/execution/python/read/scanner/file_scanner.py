@@ -19,6 +19,7 @@ import logging
 import os
 import time
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
@@ -466,13 +467,10 @@ class FileScanner:
         )
         index_plan = primary_key_sorted_index_scan.plan(
             snapshot.id, splits, definitions, entries)
-        evaluated = primary_key_sorted_index_scan.evaluate(
-            index_plan,
-            self.table.fields,
-            predicate,
-            definitions,
-            primary_key_sorted_index_scan.reader_factory(self.table),
-        )
+        with ThreadPoolExecutor(max_workers=self.table.options.get(py_options.GLOBAL_INDEX_THREAD_NUM)) as executor:
+            evaluated = primary_key_sorted_index_scan.evaluate(
+                index_plan, self.table.fields, predicate, definitions,
+                primary_key_sorted_index_scan.reader_factory(self.table, executor))
         return list(PrimaryKeySortedIndexResult(evaluated).splits)
 
     def _filter_data_evolution_window(self, entries, deletion_files, row_ranges):

@@ -99,7 +99,7 @@ def _index_paths(table, entries):
     return [entry.index_file.external_path or (
         factory.bucket_index_path(tuple(entry.partition.values), entry.bucket, entry.index_file)
         if entry.index_file.index_type in ('HASH', 'DELETION_VECTORS') else
-        factory.global_index_path_factory().to_path(entry.index_file.file_name)) for entry in entries]
+        factory.index_file_path(entry.index_file)) for entry in entries]
 
 
 @contextmanager

@@ -339,7 +339,7 @@ class AbstractVectorSearchReadImpl:
         reader = _create_vector_reader(
             vector_index_files[0].index_type,
             self._table.file_io,
-            self._table.path_factory().global_index_path_factory().index_path(),
+            self._table.path_factory().index_path(),
             index_io_meta_list,
             self._resolved_index_options(vector_index_files[0].index_type),
             metric_only=metric_only,
@@ -388,7 +388,7 @@ class AbstractVectorSearchReadImpl:
         splits: "List[Split]"
         table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
         metric = self._search_metric(index_type)
-        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             source = table_read._to_managed_arrow_batch_reader(splits)
         else:
@@ -614,7 +614,7 @@ class AbstractVectorSearchReadImpl:
             union_candidates.to_range_list(), include_filter=False, snapshot=snapshot)
         metric = self._search_metric(index_type)
         query_vectors = [self._scoring_query(q, metric) for q in query_vectors]
-        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             return self._score_refine_splits(
                 table_read, splits, queries_by_row, query_vectors)
@@ -815,7 +815,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         table_read, splits = self._plan_raw_read(raw_row_ranges, True, snapshot)
         metric = self._search_metric(index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
-        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
+        workers = _raw_read_workers(table_read, len(splits))
         if workers <= 1:
             return self._score_raw_splits(table_read, splits, queries)
 
@@ -851,6 +851,11 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
                         _offer_score(heap, self._limit, row_id, score)
             del batch, row_ids, vectors
         return [_scored_result(heap) for heap in heaps]
+
+
+def _raw_read_workers(table_read: "TableRead", num_splits: int) -> int:
+    parallelism = table_read.table.options.get(py_options.READ_PARALLELISM)
+    return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
 
 
 def _parallel_raw_batches(

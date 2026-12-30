@@ -41,7 +41,7 @@ def _partition_spec_value(value, data_type):
 
     from pypaimon.execution.python.casting.decimal_cast import cast_decimal
     from pypaimon.execution.python.utils.numeric_utils import java_floating_string
-    from pypaimon.utils.temporal_utils import _local_to_utc_seconds
+    from pypaimon.common.time_utils import local_to_utc_seconds
     from pypaimon.execution.python.utils.temporal_utils import _signed
     from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.row.generic_row import _parse_type_precision_scale
@@ -222,7 +222,7 @@ def _partition_spec_value(value, data_type):
         epoch = whole - datetime(1970, 1, 1)
         seconds = epoch.days * 86400 + epoch.seconds
         if target.tz is not None:
-            seconds = _local_to_utc_seconds(seconds)
+            seconds = local_to_utc_seconds(seconds)
         ticks_per_second = {'s': 1, 'ms': 1000, 'us': 1000000, 'ns': 1000000000}[target.unit]
         return pa.scalar(seconds * ticks_per_second + nanos // (1000000000 // ticks_per_second), type=target).as_py()
     raise ValueError('Unsupported partition spec type %s' % data_type)

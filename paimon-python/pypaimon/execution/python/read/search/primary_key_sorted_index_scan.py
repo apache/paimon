@@ -155,17 +155,13 @@ def evaluate(index_plan, fields, predicate, definitions, reader_factory):
     return EvaluatedPlan(index_plan.snapshot_id, tuple(evaluated))
 
 
-def reader_factory(table):
-    path_factory = table.path_factory()
+def reader_factory(table, executor):
+    paths = table.path_factory()
 
     def create(file_plan, definition, payloads):
         field = next(field for field in table.fields if field.id == definition.field_id)
-        if path_factory.index_file_in_data_file_dir:
-            index_path = path_factory.bucket_path(
-                tuple(file_plan.source_split.partition.values),
-                file_plan.source_split.bucket)
-        else:
-            index_path = path_factory.global_index_path_factory().index_path()
+        split = file_plan.source_split
+        index_path = paths.bucket_index_directory(tuple(split.partition.values), split.bucket)
         io_metas = [
             GlobalIndexIOMeta(
                 payload.file_name, payload.file_size,
@@ -174,7 +170,7 @@ def reader_factory(table):
         ]
         readers = _create_inner_readers(
             definition.index_type, table.file_io, index_path,
-            field, io_metas, options=CoreOptions(definition.options))
+            field, io_metas, executor=executor, options=CoreOptions(definition.options))
         if len(readers) != 1:
             raise ValueError("Expected exactly one primary-key sorted-index reader.")
         return readers[0]

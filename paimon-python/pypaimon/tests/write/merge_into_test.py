@@ -527,7 +527,8 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
         writer.close()
     # Java's path wins even if an incorrectly laid-out file has the same name.
     for message in messages:
-        wrong_bucket = source.path_factory().bucket_path(tuple(message.partition), message.bucket)
+        data_root = source.path_factory().data_file_path()
+        wrong_bucket = f"{data_root}/pa#rt={message.partition[0]}/bucket-{message.bucket}"
         for file in message.new_files:
             if not file.external_path:
                 with source.file_io.new_output_stream(wrong_bucket + '/' + file.file_name) as output:

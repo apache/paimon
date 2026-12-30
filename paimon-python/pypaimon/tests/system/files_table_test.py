@@ -321,7 +321,7 @@ def test_ltz_partition_strings_preserve_submicrosecond_fraction(value, monkeypat
     import pandas as pd
 
     # The precision regression must also run outside the timezone golden jobs.
-    monkeypatch.setattr('pypaimon.utils.temporal_utils._local_offset', lambda _seconds: 0)
+    monkeypatch.setattr('pypaimon.common.time_utils.local_offset', lambda _seconds: 0)
     row = GenericRow([pd.Timestamp(value, tz='UTC')],
                      [DataField(0, 'pt', AtomicType('TIMESTAMP_LTZ(9)'))])
     assert _render_partition(row) == '{' + value + '}'
@@ -336,9 +336,12 @@ def test_ltz_partition_strings_preserve_submicrosecond_fraction(value, monkeypat
 def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, expected, data_directory):
     from pypaimon.execution.python.file_store_table import FileStoreTableMetadata
     options = {'data-file.path-directory': data_directory} if data_directory else {}
-    metadata = FileStoreTableMetadata(SimpleNamespace(
+    from pypaimon.execution.python.table_paths import PythonTablePaths
+    table = SimpleNamespace(
         location=lambda: root, table_path=root, options=CoreOptions.from_dict(options),
-        partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))]))
+        partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))])
+    table.path_factory = lambda: PythonTablePaths(table.table_path, table.partition_keys_fields, table.options)
+    metadata = FileStoreTableMetadata(table)
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),
                             partition=GenericRow(['a/b'], [DataField(0, 'pt', AtomicType('STRING'))]), bucket=0)
     assert metadata.data_file_path(entry) == (

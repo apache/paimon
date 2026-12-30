@@ -203,9 +203,9 @@ class FileStoreWrite:
             return
         part_info = "table"
         if self.table.partition_keys:
-            values = self.table.path_factory()._canonical_partition(partition)
+            spec = self.table.path_factory().partition_spec(partition)
             part_info = "partition {" + ", ".join(
-                "{}={}".format(key, value) for key, value in zip(self.table.partition_keys, values)) + "}"
+                "{}={}".format(key, value) for key, value in spec.items()) + "}"
         expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
         raise RuntimeError(
             "Try to write {} with a new bucket num {}, but the previous bucket num is {}. "

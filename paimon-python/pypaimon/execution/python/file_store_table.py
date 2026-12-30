@@ -193,6 +193,10 @@ class FileStoreTable(Table):
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.resolve_snapshot(self)
 
+    def path_factory(self):
+        from pypaimon.execution.python.table_paths import PythonTablePaths
+        return PythonTablePaths(self.table_path, self.partition_keys_fields, self.options)
+
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
 
@@ -667,13 +671,8 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
-    def _new_path_factory(self):
-        from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
-        return FileStorePathFactory.from_table(self._table)
-
     def partition_spec(self, partition) -> dict:
-        values = self.path_factory()._canonical_partition(tuple(partition.values))
-        return dict(zip(self._table.partition_keys, values))
+        return self.path_factory().partition_spec(tuple(partition.values))
 
     def data_file_path(self, entry) -> str:
         if entry.file.external_path is not None:
@@ -681,7 +680,7 @@ class FileStoreTableMetadata(TableMetadataReader):
         # Display the logical bucket path before filesystem URI conversions.
         from pypaimon.utils.path import resolve_path
         relative = self.path_factory().relative_bucket_path(
-            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+            tuple(entry.partition.values), int(entry.bucket))
         bucket = resolve_path(self._table.location(), relative)
         return bucket.rstrip('/') + '/' + entry.file.file_name
 

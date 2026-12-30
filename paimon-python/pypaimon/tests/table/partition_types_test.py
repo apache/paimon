@@ -209,7 +209,7 @@ def test_cow_merge_uses_java_partition_path(tmp_path, action):
 def test_binary_partition_string_conversion_matches_java(tmp_path, value, expected, legacy):
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
-    assert table.path_factory().relative_bucket_path((value,), 0, canonical_partition=True) == (
+    assert table.path_factory().relative_bucket_path((value,), 0) == (
         'p=' + expected + '/bucket-0')
 
 
@@ -282,7 +282,7 @@ def test_python_binary_partition_write_commit_and_reopen(tmp_path, legacy, mode)
             assert table.file_io.exists(file.file_path)
             # Resolve independently from the typed partition bytes, as a
             # reopened reader does; no Python bytes repr or object identity.
-            from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
+            from pypaimon.execution.python.table_paths import canonical_data_file_path
             assert file.file_path == canonical_data_file_path(
                 table, message.partition, message.bucket, file.file_name)
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})

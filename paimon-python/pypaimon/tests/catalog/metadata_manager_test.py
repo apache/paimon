@@ -83,9 +83,9 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
     paths = metadata.path_factory()
     partition = tuple(entry.partition.values)
-    assert paths.relative_bucket_path(partition, entry.bucket, True) == (
+    assert paths.relative_bucket_path(partition, entry.bucket) == (
         'data/pt=a%2Fb/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0')
-    assert paths.bucket_path(partition, entry.bucket, True) == entry.file.file_path.rsplit('/', 1)[0]
+    assert paths.bucket_path(partition, entry.bucket) == entry.file.file_path.rsplit('/', 1)[0]
 
 
 def test_native_prefilters_follow_raw_splits_after_edits(table):

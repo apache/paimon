@@ -20,6 +20,7 @@ from typing import Any, List, Optional
 import pyarrow
 
 from pypaimon.execution.python.schema.data_file import data_file_fields
+from pypaimon.execution.python.utils.string_utils import render_object, render_value
 from pypaimon.utils.path import format_identifier
 
 
@@ -28,80 +29,18 @@ _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 _WRITE_COLS_TYPE = pyarrow.list_(pyarrow.string())
 
 
-def _render_value(value, data_type=None) -> str:
-    if value is None:
-        return "null"
-    if data_type is not None:
-        from pypaimon.utils.row_to_string import cast_value_to_string
-        from pypaimon.execution.python.utils.numeric_utils import java_floating_string
-        type_name = str(getattr(data_type, 'type', data_type)).upper()
-        if type_name in ('FLOAT', 'REAL', 'DOUBLE'):
-            return java_floating_string(value, type_name != 'DOUBLE')
-        if type_name in ('BYTES', 'BINARY', 'VARBINARY') or type_name.startswith(('BINARY(', 'VARBINARY(')):
-            from pypaimon.execution.python.utils.file_store_path_factory import _decode_java_utf8
-            return _decode_java_utf8(value)
-        if 'TIMESTAMP_LTZ' in type_name or 'WITH LOCAL TIME ZONE' in type_name:
-            from pypaimon.utils.temporal_string import format_timestamp_parts
-            from pypaimon.utils.temporal_utils import _local_offset
-            from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_date
-            from pypaimon.table.row.generic_row import (
-                _datetime_to_millis_and_nanos, _normalize_ltz, _parse_type_precision_scale)
-            # BinaryRow timestamps need not fit Arrow's i64 nanosecond range.
-            value = _normalize_ltz(value)
-            millis, nanos = _datetime_to_millis_and_nanos(value)
-            seconds = millis // 1000
-            day, second_of_day = divmod(seconds + _local_offset(seconds), 86400)
-            year, month, day = _epoch_day_to_date(day)
-            hour, second_of_day = divmod(second_of_day, 3600)
-            minute, second = divmod(second_of_day, 60)
-            nanos += millis % 1000 * 1000000
-            precision, _ = _parse_type_precision_scale(data_type)
-            return format_timestamp_parts(year, month, day, hour, minute, second, nanos, precision)
-        return cast_value_to_string(value, data_type)
-    if isinstance(value, bool):
-        return 'true' if value else 'false'
-    return str(value)
-
-
-def _render_object(value, data_type=None) -> str:
-    # Java InternalRowUtils.get returns integer DATE/TIME and a Timestamp
-    # whose toString is ISO LocalDateTime, including for LTZ key/stats cells.
-    if value is None:
-        return 'null'
-    type_name = str(getattr(data_type, 'type', data_type)).upper()
-    if type_name == 'DATE':
-        from datetime import date
-        return str((value - date(1970, 1, 1)).days)
-    if type_name.startswith('TIME') and not type_name.startswith('TIMESTAMP'):
-        return str(((value.hour * 60 + value.minute) * 60 + value.second) * 1000 + value.microsecond // 1000)
-    if type_name.startswith('TIMESTAMP'):
-        from datetime import timezone
-        if value.tzinfo is not None:
-            value = value.astimezone(timezone.utc).replace(tzinfo=None)
-        nanos = value.microsecond * 1000 + getattr(value, 'nanosecond', 0)
-        text = '{:04d}-{:02d}-{:02d}T{:02d}:{:02d}'.format(
-            value.year, value.month, value.day, value.hour, value.minute)
-        if value.second or nanos:
-            text += ':{:02d}'.format(value.second)
-        if nanos:
-            precision = 3 if nanos % 1000000 == 0 else 6 if nanos % 1000 == 0 else 9
-            text += '.' + '{:09d}'.format(nanos)[:precision]
-        return text
-    return _render_value(value, data_type)
-
-
 def _render_key(row) -> Optional[str]:
     if row is None or not len(row):
         return None
     fields = getattr(row, 'fields', [])
-    return '[' + ', '.join(_render_object(row.get_field(i), fields[i].type) for i in range(len(row))) + ']'
+    return '[' + ', '.join(render_object(row.get_field(i), fields[i].type) for i in range(len(row))) + ']'
 
 
 def _render_partition(partition_row) -> Optional[str]:
     if partition_row is None:
         return None
     fields = getattr(partition_row, 'fields', [])
-    return '{' + ', '.join(_render_value(partition_row.get_field(i), field.type)
+    return '{' + ', '.join(render_value(partition_row.get_field(i), field.type)
                            for i, field in enumerate(fields)) + '}'
 
 
@@ -117,8 +56,8 @@ def _stats_fields(stats_row) -> List[str]:
 
 def _render_stats_map(values: List[Any], columns: List[str], fields=None) -> str:
     values = values or []
-    pairs = {name: _render_object(values[i] if i < len(values) else None,
-                                  fields[i].type if fields else None)
+    pairs = {name: render_object(values[i] if i < len(values) else None,
+                                 fields[i].type if fields else None)
              for i, name in enumerate(columns)}
     return '{' + ', '.join(name + '=' + pairs[name] for name in sorted(pairs)) + '}'
 

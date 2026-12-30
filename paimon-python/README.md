@@ -50,10 +50,17 @@ the original settings to Rust without loading those Python modules.
 Python writers select new file locations in
 `pypaimon.execution.python.common.external_path_provider`. For direct use,
 call `ExternalPathProvider.for_bucket(table, partition, bucket)` for data files
-and `IndexPathProvider(table)` for indexes. Use `table.path_factory()` for
-existing files. The selected backend resolves canonical bucket paths.
-The Python implementation lives in
-`pypaimon.execution.python.utils.file_store_path_factory`.
+and `IndexPathProvider(table)` for indexes.
+
+For existing files, use `paths = table.path_factory()`. Both backends now
+format typed partitions and escape directory names in
+`paths.bucket_path(partition, bucket)` and `paths.relative_bucket_path(partition, bucket)`.
+Drop the `canonical_partition` argument when migrating callers.
+Use `table.metadata_reader().partition_spec(partition_row)` for unescaped values.
+The former `global_index_path_factory()` calls become `paths.index_path()`
+for the directory and `paths.index_file_path(index_file)` for a global index file.
+For a bucket index, use `paths.bucket_index_path(partition, bucket, index_file)`.
+Both file methods honor an explicit external location.
 
 Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
 For direct Python evaluation, import `evaluate`, `matches_stats` and
