@@ -185,6 +185,10 @@ public class PostgresRecordParser
             case "boolean":
                 return DataTypes.BOOLEAN();
             case "string":
+                if (ZonedTimestamp.SCHEMA_NAME.equals(field.name())
+                        && !typeMapping.containsMode(TO_STRING)) {
+                    return DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6);
+                }
                 return DataTypes.STRING();
             case "bytes":
                 if (field.name() != null && field.name().endsWith(decimalLogicalName())) {
@@ -325,9 +329,13 @@ public class PostgresRecordParser
                                 .toLocalDateTime();
                 newValue = DateTimeUtils.formatLocalDateTime(localDateTime, 6);
             } else if (ZonedTimestamp.SCHEMA_NAME.equals(className)) {
-                // timestamptz
+                // timestamptz, the sink parses TIMESTAMP_LTZ strings in the default time zone
+                ZoneId zone =
+                        typeMapping.containsMode(TO_STRING)
+                                ? serverTimeZone
+                                : ZoneId.systemDefault();
                 LocalDateTime localDateTime =
-                        Instant.parse(oldValue).atZone(serverTimeZone).toLocalDateTime();
+                        Instant.parse(oldValue).atZone(zone).toLocalDateTime();
                 newValue = DateTimeUtils.formatLocalDateTime(localDateTime, 6);
             } else if (MicroTime.SCHEMA_NAME.equals(className)) {
                 long microseconds = Long.parseLong(oldValue);
