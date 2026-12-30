@@ -18,12 +18,13 @@
 
 """Select the first matching MERGE action for each Python input row."""
 
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
 from pypaimon.execution.python.write.merge_condition import _load_datafusion
-from pypaimon.write.merge_types import _NormalizedClause
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 from pypaimon.write.merge_transform import (
     cast_to_schema,
     vectorized_delete_transform,
@@ -32,9 +33,102 @@ from pypaimon.write.merge_transform import (
 )
 
 
-def bind_condition(sql, source_keys=None):
+def _condition_columns(clauses, source_names, target_names=None):
     from pypaimon.execution.python.write.merge_condition import extract_columns, rewrite_condition
-    return rewrite_condition(sql), extract_columns(sql)
+
+    target, source = set(), set()
+    for clause in clauses:
+        if clause.condition is None:
+            continue
+        for ref in extract_columns(clause.condition):
+            alias, name = ref.split(".", 1)
+            if alias == "t":
+                if target_names is None:
+                    raise ValueError(f"WhenNotMatched condition must not reference target columns (t.*): {name}")
+                if name not in target_names:
+                    raise ValueError(f"condition references unknown target column '{name}'")
+                target.add(name)
+            else:
+                if name not in source_names:
+                    raise ValueError(f"condition references unknown source column '{name}'")
+                source.add(name)
+        clause.condition = rewrite_condition(clause.condition)
+    return target, source
+
+
+@dataclass(frozen=True)
+class _MergePlan:
+    update_columns: List[str]
+    update_target: List[str]
+    update_source: List[str]
+    delete_target: List[str]
+    delete_source: List[str]
+    insert_source: List[str]
+    source_projection: List[str]
+    has_delete: bool
+    matched_conditions: List[Optional[str]]
+
+
+def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
+    from pypaimon.table.special_fields import SpecialFields
+
+    target_columns = target_schema.names
+    row_id = SpecialFields.ROW_ID.name
+    self_merge = source_columns is None
+    if self_merge:
+        source_columns = target_columns
+    extra = {row_id} if self_merge else set()
+    source_names = set(source_columns) | extra
+    delete_target, delete_source = _condition_columns(matched, source_names, set(target_columns) | extra)
+    _, insert_source = _condition_columns(inserts, source_names)
+
+    def assignments(clauses, target, source):
+        for clause in clauses:
+            for value in clause.spec.values():
+                if isinstance(value, TargetColumnRef):
+                    target.add(value.column)
+                elif isinstance(value, SourceColumnRef):
+                    source.add(value.column)
+                elif callable(value) and not isinstance(value, type):
+                    target.update(read_columns if self_merge and read_columns else target_columns)
+                    if not self_merge:
+                        source.update(source_columns)
+
+    def target_projection(target, source):
+        needed = target | source if self_merge else target
+        return [row_id] + [c for c in target_columns if c in needed and c != row_id]
+
+    def source_projection(needed):
+        return [c for c in source_columns if c in needed]
+
+    delete_target.update(on)
+    delete_source.update(on.values())
+    target, source = delete_target.copy(), delete_source.copy()
+    updates = [c for c in matched if not c.delete]
+    outputs = list(dict.fromkeys(name for c in updates for name in c.spec))
+    target.update(name for name in outputs if any(name not in c.spec for c in updates))
+    assignments(updates, target, source)
+    insert_source.update(on.values())
+    assignments(inserts, set(), insert_source)
+    return _MergePlan(
+        outputs, target_projection(target, source), source_projection(source),
+        target_projection(delete_target, delete_source), source_projection(delete_source),
+        source_projection(insert_source), source_projection(source | insert_source),
+        any(c.delete for c in matched), [c.condition for c in matched],
+    )
+
+
+def scan_predicate(plan, fields):
+    from pypaimon.common.predicate_builder import PredicateBuilder
+    from pypaimon.execution.python.write.self_merge_predicate import try_parse_self_merge_predicate
+
+    predicates = []
+    for condition in plan.matched_conditions:
+        predicate = try_parse_self_merge_predicate(condition, fields)
+        if predicate is None:
+            return None
+        predicates.append(predicate)
+    return PredicateBuilder.or_predicates(predicates) if predicates else None
 
 
 def _build_matched_transform(

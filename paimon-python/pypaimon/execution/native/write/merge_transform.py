@@ -37,9 +37,32 @@ def _callable_assignment(function, on_pairs, callable_input_columns=None, hidden
     return evaluate
 
 
-def bind_condition(sql, source_keys=None):
-    from pypaimon_rust import MergeBatchExecution
-    return MergeBatchExecution._bind_condition(sql, source_keys)
+def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
+    from pypaimon_rust.datafusion import MergePlan
+
+    plan = MergePlan(
+        target_schema, source_columns, on,
+        [encode_merge_clause(c) for c in matched],
+        [encode_merge_clause(c, not_matched=True) for c in inserts],
+        read_columns,
+    )
+    # Ray ships the normalized clauses, not a driver-side SDK object.
+    for clause, condition in zip(matched, plan.matched_conditions):
+        clause.condition = condition
+    for clause, condition in zip(inserts, plan.insert_conditions):
+        clause.condition = condition
+    return plan
+
+
+def scan_predicate(plan, fields):
+    from pypaimon.common.predicate import Predicate
+
+    def convert(node):
+        if 'children' in node:
+            return Predicate(node['method'], None, None, [convert(child) for child in node['children']])
+        return Predicate(node['method'], node['index'], node['field'], node['literals'] or None)
+
+    return convert(plan.scan_predicate) if plan.scan_predicate else None
 
 
 def encode_merge_clause(clause, on_pairs=(), input_schema=None,

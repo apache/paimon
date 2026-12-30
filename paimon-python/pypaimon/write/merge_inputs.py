@@ -132,29 +132,6 @@ def _prepare(
     return source_table, matched_specs, not_matched_specs
 
 
-def _bind_conditions(table, matched, inserts, source_keys=None):
-    for clauses, matched_action in ((matched, True), (inserts, False)):
-        for clause in clauses:
-            if clause.condition is None:
-                continue
-            clause.condition, references = table._write.merge_transforms().bind_condition(
-                clause.condition, source_keys if matched_action else None)
-            clause.references = tuple(references)
-
-
-def _validate_conditions(matched, inserts, source_names, target_names):
-    for clauses, matched_action in ((matched, True), (inserts, False)):
-        for clause in clauses:
-            for ref in clause.references:
-                alias, name = ref.split(".", 1)
-                if alias == "t" and not matched_action:
-                    raise ValueError(f"WhenNotMatched condition must not reference target columns (t.*): {name}")
-                if alias == "t" and name not in target_names:
-                    raise ValueError(f"condition references unknown target column '{name}'")
-                if alias == "s" and name not in source_names:
-                    raise ValueError(f"condition references unknown source column '{name}'")
-
-
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
     if isinstance(on, Mapping):
         target_cols = list(on.keys())

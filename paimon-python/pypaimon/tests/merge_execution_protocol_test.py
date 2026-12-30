@@ -382,9 +382,12 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     transforms = object()
     table = SimpleNamespace(_write=SimpleNamespace(merge_transforms=lambda: transforms))
     ctx = SimpleNamespace(
-        is_self_merge=self_merge, full_target_field_names=['id', 'value'],
-        settable_field_names=['id', 'value'], target_on_cols=['id'], source_on_cols=['source_id'],
-        update_pa_schema=_update_schema(), full_pa_schema=_update_schema(),
+        is_self_merge=self_merge,
+        target_on_cols=['id'], source_on_cols=['source_id'], full_pa_schema=_update_schema(),
+        plan=SimpleNamespace(update_columns=['value'], has_delete=True,
+                             update_target=['_ROW_ID', 'id'], update_source=['source_id'],
+                             delete_target=['_ROW_ID', 'id'], delete_source=['source_id'],
+                             insert_source=['source_id']),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
         read_columns=('value',),
     )
@@ -413,7 +416,7 @@ def test_native_merge_does_not_probe_the_runtime_again(native_protocol):
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert', 'self-update', 'self-delete'])
 @pytest.mark.execution_defaults
 def test_ray_preparation_does_not_require_python_datafusion(
-        tmp_path, monkeypatch, native_protocol, operation):
+        tmp_path, monkeypatch, operation):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
     from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
@@ -443,7 +446,11 @@ def test_ray_preparation_does_not_require_python_datafusion(
     assert is_rust_table(table)
     transforms = table._write.merge_transforms()
     assert ctx.is_self_merge is self_merge
-    assert ctx.self_merge_scan_predicate is None
+    if self_merge:
+        predicate = ctx.self_merge_scan_predicate
+        assert (predicate.method, predicate.field, predicate.literals) == ('greaterThan', 'value', [0])
+    else:
+        assert ctx.self_merge_scan_predicate is None
     if operation == 'update':
         output_schema = _update_schema()
         transform = transforms._build_matched_transform(
@@ -461,11 +468,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
         transform = transforms._build_insert_transform(
             not_matched, schema.names, schema,
         )
-    native_protocol.execute.return_value = output_schema.empty_table()
     batch = (pa.table({'s.id': pa.array([1], pa.int32()), 's.value': pa.array([10], pa.int32())})
              if operation == 'insert' else _joined_batch())
-    assert transform(batch).schema == output_schema
-    assert native_protocol.calls[0][2][0].condition == '"s.value" > 0'
+    result = transform(batch)
+    assert result.schema == output_schema
+    assert result.num_rows == batch.num_rows
+    assert (matched or not_matched)[0].condition == '"s.value" > 0'
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
@@ -562,9 +570,42 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     source = Mock()
     source.schema.return_value = pa.schema([('key', pa.int32()), ('flag', pa.int32())])
     with patch.object(merge, '_normalize_source', return_value=source) as load:
-        _, _, matched, _, _ = merge._prepare(
+        _, _, matched, _, ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
     assert set(load.call_args.kwargs['projection']) == {'key', 'flag'}
-    assert set(matched[0].references) == {'s.key', 's.flag'}
+    assert ctx.plan.update_source == ['key', 'flag']
+    assert ctx.plan.update_target == ['_ROW_ID', 'id']
+
+
+def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+
+    options = {'warehouse': str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database('default', True)
+    for name, fields in [('t', ['id', 'a', 'b', 'floor', 'unused']),
+                         ('src', ['key', 'flag', 'val', 'new_val', 'unused'])]:
+        schema = pa.schema([(field, pa.int32()) for field in fields])
+        catalog.create_table('default.' + name, Schema.from_pyarrow_schema(schema, options={
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+            'deletion-vectors.enabled': 'true',
+        }), False)
+
+    with patch.object(merge, '_normalize_source') as load:
+        _, _, _, _, ctx = merge._prepare(
+            'default.t', 'default.src', options,
+            [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
+             WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
+            [WhenNotMatched({'a': SourceColumnRef('new_val')}, 's.key > 0')], {'id': 'key'})
+
+    assert load.call_args.kwargs['projection'] == ['key', 'flag', 'val', 'new_val']
+    assert ctx.plan.update_columns == ['b', 'a']
+    assert ctx.plan.update_target == ['_ROW_ID', 'id', 'a', 'b', 'floor']
+    assert ctx.plan.update_source == ['key', 'flag', 'val']
+    assert ctx.plan.delete_target == ['_ROW_ID', 'id', 'floor']
+    assert ctx.plan.delete_source == ['key', 'flag']
+    assert ctx.plan.insert_source == ['key', 'new_val']

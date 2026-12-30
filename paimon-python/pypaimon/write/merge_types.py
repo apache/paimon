@@ -96,4 +96,3 @@ class _NormalizedClause:
     spec: Dict[str, Any]
     condition: Optional[str] = None
     delete: bool = False
-    references: tuple = ()

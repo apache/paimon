@@ -132,9 +132,9 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
         pa.table({'_ROW_ID': [0], 'v': [9]}), ['v'])
     table.new_batch_write_builder().new_commit().commit(messages)
     plan = build_self_merge_update_plan(
-        table=table, clauses=[], target_field_names=table.field_names,
+        table=table, clauses=[], projection=['_ROW_ID', 'v'],
         target_pa_schema=pa.schema([('id', pa.int32()), ('v', pa.int32())]),
-        update_cols=['v'], resolve_target_projection=lambda *args, **kwargs: ['v'])
+        update_cols=['v'])
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups}

@@ -28,6 +28,8 @@ from pypaimon.execution.python.write.merge_transform import (
     _build_insert_transform,
     _build_matched_delete_transform,
     _build_matched_transform,
+    _MergePlan,
+    plan_merge,
 )
 from pypaimon.write.merge_transform import (
     build_delete_schema,
@@ -46,67 +48,16 @@ from pypaimon.write.merge_inputs import (
     _prepare,
 )
 from pypaimon.write.merge_types import (
-    OnSpec, SourceColumnRef, TargetColumnRef, WhenMatched, WhenNotMatched, _NormalizedClause)
+    OnSpec, WhenMatched, WhenNotMatched, _NormalizedClause)
 
 
 @dataclass(frozen=True)
 class _PrepareCtx:
     target_on_cols: List[str]
     source_on_cols: List[str]
-    full_target_field_names: List[str]
+    plan: _MergePlan
     full_pa_schema: pa.Schema
     is_self_merge: bool = False
-
-
-def _union_update_cols(clauses: List[_NormalizedClause]) -> List[str]:
-    seen: List[str] = []
-    seen_set: set = set()
-    for clause in clauses:
-        for col in clause.spec.keys():
-            if col not in seen_set:
-                seen.append(col)
-                seen_set.add(col)
-    return seen
-
-
-def _needed_target_cols(
-    clauses: List[_NormalizedClause],
-    on: Sequence[str],
-    update_cols: Sequence[str],
-    all_target_cols: Sequence[str],
-) -> list:
-    # Target needs only: join keys, t.col refs, and cols that may fall back
-    # (not set by every clause). Cols all clauses set from source aren't read.
-    needed = set(on)
-    set_by_all = set(update_cols)
-    for clause in clauses:
-        for value in clause.spec.values():
-            if isinstance(value, TargetColumnRef):
-                needed.add(value.column)
-        set_by_all &= set(clause.spec.keys())
-    needed |= set(update_cols) - set_by_all
-    return [c for c in all_target_cols if c in needed]
-
-
-def _resolve_target_projection(
-    clauses: List[_NormalizedClause],
-    target_on: Sequence[str],
-    update_cols: Sequence[str],
-    target_field_names: Sequence[str],
-    callable_columns: Optional[Sequence[str]] = None,
-) -> list:
-    needed = set(_needed_target_cols(
-        clauses, target_on, update_cols, target_field_names,
-    ))
-    if any(callable(value) and not isinstance(value, type)
-           for clause in clauses for value in clause.spec.values()):
-        needed.update(target_field_names if callable_columns is None else callable_columns)
-    if any(c.condition is not None for c in clauses):
-        target_set = set(target_field_names)
-        for clause in clauses:
-            if clause.condition is not None:
-                needed |= {ref[2:] for ref in clause.references if ref.startswith("t.")} & target_set
-    return [c for c in target_field_names if c in needed]
 
 
 class PythonTableMergeInto:
@@ -185,13 +136,9 @@ class PythonTableMergeInto:
         )
         from pypaimon.schema.data_types import PyarrowFieldParser
         schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
-        names = list(target_table.field_names)
-        from pypaimon.write.merge_inputs import _bind_conditions, _validate_conditions
-        _bind_conditions(target_table, matched_specs, not_matched_specs)
-        _validate_conditions(matched_specs, not_matched_specs,
-                             set(names) | set(source_on) if self_merge else set(source_table.schema.names),
-                             set(names) | set(target_on) if self_merge else set(names))
-        ctx = _PrepareCtx(target_on, source_on, names, schema, self_merge)
+        plan = plan_merge(schema, None if self_merge else source_table.schema.names,
+                          dict(zip(target_on, source_on)), matched_specs, not_matched_specs)
+        ctx = _PrepareCtx(target_on, source_on, plan, schema, self_merge)
 
         update_table, delete_table, insert_table, update_cols_union = _build_tables(
             target_table,
@@ -226,11 +173,10 @@ def _build_tables(
     update_table = None
     delete_table = None
     insert_table = None
-    update_cols_union: List[str] = []
+    update_cols_union = ctx.plan.update_columns if base_snapshot is not None else []
 
     if ctx.is_self_merge:
         if matched_specs and base_snapshot is not None:
-            update_cols_union = _union_update_cols(matched_specs)
             if update_cols_union:
                 update_table = _build_self_merge_update_table(
                     target_table,
@@ -239,7 +185,7 @@ def _build_tables(
                     update_cols_union,
                     base_snapshot_id,
                 )
-            if any(c.delete for c in matched_specs):
+            if ctx.plan.has_delete:
                 delete_table = _build_self_merge_delete_table(
                     target_table,
                     matched_specs,
@@ -249,8 +195,7 @@ def _build_tables(
         return update_table, delete_table, insert_table, update_cols_union
 
     if matched_specs and base_snapshot is not None:
-        update_cols_union = _union_update_cols(matched_specs)
-        if not update_cols_union and not any(c.delete for c in matched_specs):
+        if not update_cols_union and not ctx.plan.has_delete:
             names = list(dict.fromkeys(ctx.target_on_cols + [SpecialFields.ROW_ID.name]))
             target = _read_table(target_table, projection=names, snapshot_id=base_snapshot_id)
             target = _rename_with_prefix(target, "t.")
@@ -267,7 +212,7 @@ def _build_tables(
                 update_cols_union,
                 base_snapshot_id,
             )
-        if any(c.delete for c in matched_specs):
+        if ctx.plan.has_delete:
             delete_table = _build_matched_delete_table(
                 target_table,
                 source_table,
@@ -297,31 +242,7 @@ def _build_self_merge_update_table(
     snapshot_id: Optional[int],
 ) -> pa.Table:
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = set(
-        _resolve_target_projection(
-            clauses,
-            [row_id_name],
-            update_cols,
-            ctx.full_target_field_names,
-        )
-    )
-    for clause in clauses:
-        for value in clause.spec.values():
-            if isinstance(value, SourceColumnRef):
-                needed_cols.add(value.column)
-    target_set = set(ctx.full_target_field_names)
-    for clause in clauses:
-        if clause.condition is not None:
-
-            for ref in clause.references:
-                prefix, col = ref.split(".", 1)
-                if prefix == "s" and col in target_set:
-                    needed_cols.add(col)
-    projection = [row_id_name] + [
-        c for c in ctx.full_target_field_names if c in needed_cols
-    ]
-
-    target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
+    target = _read_table(target_table, projection=ctx.plan.update_target, snapshot_id=snapshot_id)
     update_schema = build_update_schema(
         ctx.full_pa_schema, update_cols, row_id_name
     )
@@ -351,27 +272,7 @@ def _build_self_merge_delete_table(
     snapshot_id: Optional[int],
 ) -> pa.Table:
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = set(
-        _resolve_target_projection(
-            clauses,
-            [row_id_name],
-            [],
-            ctx.full_target_field_names,
-        )
-    )
-    target_set = set(ctx.full_target_field_names)
-    for clause in clauses:
-        if clause.condition is not None:
-
-            for ref in clause.references:
-                prefix, col = ref.split(".", 1)
-                if prefix == "s" and col in target_set:
-                    needed_cols.add(col)
-    projection = [row_id_name] + [
-        c for c in ctx.full_target_field_names if c in needed_cols
-    ]
-
-    target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
+    target = _read_table(target_table, projection=ctx.plan.delete_target, snapshot_id=snapshot_id)
     delete_schema = build_delete_schema(row_id_name)
     if target.num_rows == 0:
         return delete_schema.empty_table()
@@ -399,14 +300,7 @@ def _build_matched_update_table(
     snapshot_id: Optional[int],
 ) -> pa.Table:
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = _resolve_target_projection(
-        clauses,
-        ctx.target_on_cols,
-        update_cols,
-        ctx.full_target_field_names,
-    )
-    projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
-    target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
+    target = _read_table(target_table, projection=ctx.plan.update_target, snapshot_id=snapshot_id)
     update_schema = build_update_schema(
         ctx.full_pa_schema, update_cols, row_id_name
     )
@@ -414,7 +308,7 @@ def _build_matched_update_table(
         return update_schema.empty_table()
 
     target_renamed = _rename_with_prefix(target, "t.")
-    source_renamed = _rename_with_prefix(source_table, "s.")
+    source_renamed = _rename_with_prefix(source_table.select(ctx.plan.update_source), "s.")
     joined = _join_with_row_indices(
         target_renamed,
         source_renamed,
@@ -442,20 +336,13 @@ def _build_matched_delete_table(
     snapshot_id: Optional[int],
 ) -> pa.Table:
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = _resolve_target_projection(
-        clauses,
-        ctx.target_on_cols,
-        [],
-        ctx.full_target_field_names,
-    )
-    projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
-    target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
+    target = _read_table(target_table, projection=ctx.plan.delete_target, snapshot_id=snapshot_id)
     delete_schema = build_delete_schema(row_id_name)
     if target.num_rows == 0 or source_table.num_rows == 0:
         return delete_schema.empty_table()
 
     target_renamed = _rename_with_prefix(target, "t.")
-    source_renamed = _rename_with_prefix(source_table, "s.")
+    source_renamed = _rename_with_prefix(source_table.select(ctx.plan.delete_source), "s.")
     joined = _join_with_row_indices(
         target_renamed,
         source_renamed,
@@ -482,7 +369,7 @@ def _build_not_matched_insert_table(
     snapshot_id: Optional[int],
     target_empty: bool = False,
 ) -> pa.Table:
-    source_renamed = _rename_with_prefix(source_table, "s.")
+    source_renamed = _rename_with_prefix(source_table.select(ctx.plan.insert_source), "s.")
     if source_renamed.num_rows == 0:
         return ctx.full_pa_schema.empty_table()
 
@@ -507,7 +394,7 @@ def _build_not_matched_insert_table(
             )
 
     transform = _build_insert_transform(
-        clauses, ctx.full_target_field_names, ctx.full_pa_schema
+        clauses, ctx.full_pa_schema.names, ctx.full_pa_schema
     )
     return transform(unmatched)
 

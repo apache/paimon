@@ -110,10 +110,13 @@ def test_self_update_callable_keeps_explicit_unqualified_projection():
         return rows.column('value')
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    condition, columns = transforms.bind_condition('s.id > 1', {'id': 'id'})
-    assert set(columns) == {'s.id'}
+    clauses = [_NormalizedClause({'value': assignment}, condition='s.id > 1')]
+    target = pa.schema([('id', pa.int64()), ('value', pa.int32())])
+    plan = transforms.plan_merge(target, ['id'], {'id': 'id'}, clauses, [])
+    assert plan.update_source == ['id']
+    assert not calls
     transform = transforms._build_matched_transform(
-        [_NormalizedClause({'value': assignment}, condition=condition)],
+        clauses,
         {'id': 'id'}, [('id', 'id')], ['value'], '_ROW_ID', schema,
         callable_input_columns=['value', 'id'])
     batch = pa.table({'t._ROW_ID': [0, 1], 't.id': [1, 2],

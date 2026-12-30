@@ -4546,67 +4546,51 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
 
 class TargetProjectionTest(unittest.TestCase):
 
+    def _schema(self, fields):
+        return pa.schema([(name, pa.int64()) for name in fields])
+
     def _clause(self, spec, condition=None):
-        from pypaimon.ray import data_evolution_merge_into as m
-        from pypaimon.execution.python.write.merge_condition import extract_columns
-        refs = tuple(extract_columns(condition)) if condition else ()
-        return m._NormalizedClause(spec=spec, condition=condition, references=refs)
+        from pypaimon.write.merge_types import _NormalizedClause
+        return _NormalizedClause(spec=spec, condition=condition)
 
     def test_unconditional_set_excludes_target_update_col(self):
-        from pypaimon.ray import data_evolution_merge_into as m
-        cols = m._resolve_target_projection(
-            [self._clause({'feature': 's.feature'})],
-            ['id'], ['feature'], ['id', 'feature', 'image'],
-        )
-        self.assertEqual(['id'], cols)
+        from pypaimon.execution.python.write.merge_transform import plan_merge
+        from pypaimon.write.merge_types import SourceColumnRef
+
+        plan = plan_merge(self._schema(['id', 'feature', 'image']), ['id', 'feature'], {'id': 'id'},
+                          [self._clause({'feature': SourceColumnRef('feature')})], [])
+        self.assertEqual(['_ROW_ID', 'id'], plan.update_target)
 
     def test_condition_adds_referenced_target_cols(self):
-        from pypaimon.ray import data_evolution_merge_into as m
-        cols = m._resolve_target_projection(
-            [self._clause({'feature': 's.feature'}, condition='s.age > t.age')],
-            ['id'], ['feature'], ['id', 'feature', 'age', 'image'],
-        )
-        self.assertIn('age', cols)
-        self.assertIn('id', cols)
+        from pypaimon.execution.python.write.merge_transform import plan_merge
+        from pypaimon.write.merge_types import SourceColumnRef
+
+        fields = ['id', 'feature', 'age', 'image']
+        clause = self._clause({'feature': SourceColumnRef('feature')}, condition='s.age > t.age')
+        plan = plan_merge(self._schema(fields), fields, {'id': 'id'}, [clause], [])
+        self.assertEqual(['_ROW_ID', 'id', 'age'], plan.update_target)
 
     def test_matched_source_projection_prunes_unneeded_cols(self):
-        from pypaimon.ray.data_evolution_merge_join import (
-            _resolve_source_projection,
-        )
-        from pypaimon.ray.data_evolution_merge_transform import (
-            LiteralValue,
-            SourceColumnRef,
-            TargetColumnRef,
-        )
+        from pypaimon.execution.python.write.merge_transform import plan_merge
+        from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
 
-        cols = _resolve_source_projection(
-            [
-                self._clause(
-                    {
-                        'age': SourceColumnRef('id'),
-                        'name': TargetColumnRef('name'),
-                        'note': LiteralValue('literal'),
-                    },
-                    condition="s.status = 't.fake' AND s.score > t.score",
-                )
-            ],
-            ['uid'],
-            ['uid', 'id', 'name', 'status', 'score', 'payload'],
+        clause = self._clause(
+            {'age': SourceColumnRef('id'), 'name': TargetColumnRef('name'), 'note': LiteralValue('literal')},
+            condition="s.status = 't.fake' AND s.score > t.score",
         )
-        self.assertEqual(['uid', 'id', 'status', 'score'], cols)
+        plan = plan_merge(self._schema(['id', 'age', 'name', 'note', 'score']),
+                          ['uid', 'id', 'name', 'status', 'score', 'payload'],
+                          {'id': 'uid'}, [clause], [])
+        self.assertEqual(['uid', 'id', 'status', 'score'], plan.update_source)
 
     def test_literal_update_source_projection_keeps_only_join_key(self):
-        from pypaimon.ray.data_evolution_merge_join import (
-            _resolve_source_projection,
-        )
-        from pypaimon.ray.data_evolution_merge_transform import LiteralValue
+        from pypaimon.execution.python.write.merge_transform import plan_merge
+        from pypaimon.write.merge_types import LiteralValue
 
-        cols = _resolve_source_projection(
-            [self._clause({'name': LiteralValue('updated')})],
-            ['id'],
-            ['id', 'name', 'age', 'payload'],
-        )
-        self.assertEqual(['id'], cols)
+        fields = ['id', 'name', 'age', 'payload']
+        plan = plan_merge(self._schema(fields), fields, {'id': 'id'},
+                          [self._clause({'name': LiteralValue('updated')})], [])
+        self.assertEqual(['id'], plan.update_source)
 
     def test_matched_update_selects_needed_source_cols(self):
         from pypaimon.ray.data_evolution_merge_join import build_matched_update_ds
@@ -4647,7 +4631,8 @@ class TargetProjectionTest(unittest.TestCase):
                 target_on=['id'],
                 source_on=['id'],
                 clauses=[self._clause({'name': SourceColumnRef('name')})],
-                target_field_names=['id', 'name'],
+                projection=['_ROW_ID', 'id'],
+                source_cols=['id', 'name'],
                 target_pa_schema=pa.schema([
                     ('id', pa.int32()),
                     ('name', pa.string()),
@@ -4655,7 +4640,6 @@ class TargetProjectionTest(unittest.TestCase):
                 update_cols=['name'],
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=1,
-                resolve_target_projection=lambda *args: ['id'],
             )
 
         self.assertIs(out, result)
@@ -4719,7 +4703,8 @@ class TargetProjectionTest(unittest.TestCase):
                 target_on=['id'],
                 source_on=['id'],
                 clauses=[self._clause({'name': SourceColumnRef('name')})],
-                target_field_names=['id', 'name'],
+                projection=['_ROW_ID', 'id'],
+                source_cols=['id', 'name'],
                 target_pa_schema=pa.schema([
                     ('id', pa.int32()),
                     ('name', pa.string()),
@@ -4728,7 +4713,6 @@ class TargetProjectionTest(unittest.TestCase):
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=None,
                 estimated_size_bytes=512,
-                resolve_target_projection=lambda *args: ['id'],
             )
 
         join_kwargs = target_renamed.join.call_args.kwargs
@@ -4764,6 +4748,7 @@ class TargetProjectionTest(unittest.TestCase):
             target_on=['id'],
             source_on=['id'],
             clauses=[self._clause({'name': SourceColumnRef('name')})],
+            source_cols=['id', 'name'],
             target_field_names=['id', 'name'],
             target_pa_schema=pa.schema([
                 ('id', pa.int32()),
@@ -4784,9 +4769,9 @@ class TargetProjectionTest(unittest.TestCase):
 
 
 def try_parse_self_merge_predicate(condition, fields):
-    from pypaimon.execution.python.write.merge_transform import bind_condition
-    from pypaimon.ray.self_merge_predicate import try_parse_self_merge_predicate as parse
-    return parse(bind_condition(condition)[0], fields)
+    from pypaimon.execution.python.write.merge_condition import rewrite_condition
+    from pypaimon.execution.python.write.self_merge_predicate import try_parse_self_merge_predicate as parse
+    return parse(rewrite_condition(condition), fields)
 
 
 class MergeConditionUnitTest(unittest.TestCase):
@@ -4914,7 +4899,7 @@ class MergeConditionUnitTest(unittest.TestCase):
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_predicate_parse_failure_is_logged(self):
         with self.assertLogs(
-                'pypaimon.ray.self_merge_predicate', level='DEBUG') as logs:
+                'pypaimon.execution.python.write.self_merge_predicate', level='DEBUG') as logs:
             self.assertIsNone(try_parse_self_merge_predicate(
                 't.id =', self._predicate_fields(),
             ))

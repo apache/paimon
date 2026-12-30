@@ -288,13 +288,15 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
-    from pypaimon.ray.data_evolution_merge_into import _resolve_target_projection
+    from pypaimon.execution.python.write.merge_transform import plan_merge
     from pypaimon.ray.data_evolution_merge_transform import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
-    assert _resolve_target_projection(clauses, ['_ROW_ID'], ['value'], fields,
-                                      callable_columns=['value']) == ['value']
-    assert _resolve_target_projection(clauses, ['id'], ['value'], fields) == fields
+    schema = pa.schema([(field, pa.int64()) for field in fields])
+    plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
+    assert plan.update_target == ['_ROW_ID', 'value']
+    plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
+    assert plan.update_target == ['_ROW_ID'] + fields
 
 
 def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():

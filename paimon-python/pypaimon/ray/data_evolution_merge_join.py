@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import pyarrow as pa
 
 from pypaimon.write.merge_transform import (
-    SourceColumnRef,
     _NormalizedClause,
     build_delete_schema,
     build_update_schema,
@@ -100,37 +99,13 @@ class _SelfMergeUpdateContext:
     callable_input_columns: Optional[List[str]]
 
 
-def _resolve_source_projection(
-    clauses: List[_NormalizedClause],
-    source_on: Sequence[str],
-    source_field_names: Sequence[str],
-) -> list:
-    needed = set(source_on)
-    source_set = set(source_field_names)
-
-    for clause in clauses:
-        for value in clause.spec.values():
-            if callable(value) and not isinstance(value, type):
-                needed.update(source_field_names)
-            if isinstance(value, SourceColumnRef):
-                needed.add(value.column)
-        if clause.condition is not None:
-            for ref in clause.references:
-                prefix, col = ref.split(".", 1)
-                if prefix == "s" and col in source_set:
-                    needed.add(col)
-
-    return [c for c in source_field_names if c in needed]
-
-
 def build_self_merge_update_plan(
     *,
     table,
     clauses: List[_NormalizedClause],
-    target_field_names: Sequence[str],
+    projection: List[str],
     target_pa_schema: pa.Schema,
     update_cols: Sequence[str],
-    resolve_target_projection,
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
     read_columns: Sequence[str] = (),
@@ -142,26 +117,6 @@ def build_self_merge_update_plan(
     from pypaimon.write.row_id_plan import capture_row_id_plan
 
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = set(resolve_target_projection(
-        clauses, [row_id_name], update_cols, target_field_names,
-        callable_columns=read_columns or None,
-    ))
-    needed_cols.update(read_columns)
-    for clause in clauses:
-        for value in clause.spec.values():
-            if isinstance(value, SourceColumnRef):
-                needed_cols.add(value.column)
-    target_set = set(target_field_names)
-    for clause in clauses:
-        if clause.condition is not None:
-            for ref in clause.references:
-                prefix, col = ref.split(".", 1)
-                if prefix == "s" and col in target_set:
-                    needed_cols.add(col)
-    projection = [row_id_name] + [
-        c for c in target_field_names if c in needed_cols
-    ]
-
     dynamic_options = {}
     if snapshot_id is not None:
         dynamic_options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot_id)
@@ -352,9 +307,8 @@ def build_self_merge_delete_ds(
     *,
     target_identifier: str,
     clauses: List[_NormalizedClause],
-    target_field_names: Sequence[str],
+    projection: List[str],
     catalog_options: Dict[str, str],
-    resolve_target_projection,
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
@@ -364,20 +318,6 @@ def build_self_merge_delete_ds(
     from pypaimon.table.special_fields import SpecialFields
 
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = set(resolve_target_projection(
-        clauses, [row_id_name], [], target_field_names,
-    ))
-    target_set = set(target_field_names)
-    for clause in clauses:
-        if clause.condition is not None:
-            for ref in clause.references:
-                prefix, col = ref.split(".", 1)
-                if prefix == "s" and col in target_set:
-                    needed_cols.add(col)
-    projection = [row_id_name] + [
-        c for c in target_field_names if c in needed_cols
-    ]
-
     read_kwargs = {}
     if scan_predicate is not None:
         from pypaimon.common.options.core_options import (
@@ -434,12 +374,12 @@ def build_matched_update_ds(
     target_on: Sequence[str],
     source_on: Sequence[str],
     clauses: List[_NormalizedClause],
-    target_field_names: Sequence[str],
+    projection: List[str],
+    source_cols: List[str],
     target_pa_schema: pa.Schema,
     update_cols: Sequence[str],
     catalog_options: Dict[str, str],
     num_partitions: Optional[int],
-    resolve_target_projection,
     estimated_size_bytes: Optional[int] = None,
     snapshot_id: Optional[int] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
@@ -449,11 +389,6 @@ def build_matched_update_ds(
     from pypaimon.table.special_fields import SpecialFields
 
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = resolve_target_projection(
-        clauses, target_on, update_cols, target_field_names,
-    )
-    projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
-
     target_ds = read_paimon(
         target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
@@ -465,9 +400,6 @@ def build_matched_update_ds(
     )
     num_partitions = _resolve_matched_num_partitions(
         num_partitions, estimated_size_bytes, target_renamed,
-    )
-    source_cols = _resolve_source_projection(
-        clauses, source_on, source_ds.schema().names,
     )
     source_ds = source_ds.select_columns(source_cols)
     source_renamed = source_ds.rename_columns(
@@ -500,10 +432,10 @@ def build_matched_delete_ds(
     target_on: Sequence[str],
     source_on: Sequence[str],
     clauses: List[_NormalizedClause],
-    target_field_names: Sequence[str],
+    projection: List[str],
+    source_cols: List[str],
     catalog_options: Dict[str, str],
     num_partitions: Optional[int],
-    resolve_target_projection,
     estimated_size_bytes: Optional[int] = None,
     snapshot_id: Optional[int] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
@@ -513,14 +445,6 @@ def build_matched_delete_ds(
     from pypaimon.table.special_fields import SpecialFields
 
     row_id_name = SpecialFields.ROW_ID.name
-    needed_cols = resolve_target_projection(
-        clauses,
-        target_on,
-        [],
-        target_field_names,
-    )
-    projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
-
     target_ds = read_paimon(
         target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
@@ -533,7 +457,7 @@ def build_matched_delete_ds(
     num_partitions = _resolve_matched_num_partitions(
         num_partitions, estimated_size_bytes, target_renamed,
     )
-    source_cols = list(source_ds.schema().names)
+    source_ds = source_ds.select_columns(source_cols)
     source_renamed = source_ds.rename_columns(
         {c: f"s.{c}" for c in source_cols}
     )
@@ -879,6 +803,7 @@ def build_not_matched_insert_ds(
     target_on: Sequence[str],
     source_on: Sequence[str],
     clauses: List[_NormalizedClause],
+    source_cols: List[str],
     target_field_names: Sequence[str],
     target_pa_schema: pa.Schema,
     catalog_options: Dict[str, str],
@@ -893,9 +818,6 @@ def build_not_matched_insert_ds(
     captured_field_names = list(target_field_names)
     out_schema = target_pa_schema
 
-    source_cols = _resolve_source_projection(
-        clauses, source_on, source_ds.schema().names,
-    )
     source_ds = source_ds.select_columns(source_cols)
     source_renamed = source_ds.rename_columns(
         {c: f"s.{c}" for c in source_cols}
