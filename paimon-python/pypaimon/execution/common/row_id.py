@@ -50,11 +50,11 @@ def validate_captured_row_id_plan(table, captured):
 
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None):
+                                  stream=False, plan=None, configured=None):
     """Validate builder, direct and worker requests before capturing files."""
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
     if columns == []:
         raise ValueError('Shard update columns must not be empty')
     return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan)
+                                     stream=stream, plan=plan, configured=configured)

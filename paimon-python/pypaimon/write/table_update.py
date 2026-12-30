@@ -43,10 +43,11 @@ class TableUpdate:
         self.table = table
         self.commit_user = commit_user
         self.update_cols = None
+        self._configured = None
         self.projection = None
 
     def with_update_type(self, update_cols: List[str]):
-        self.update_cols = self.table._write.update_columns(self.table, update_cols)
+        self.update_cols, self._configured = self.table._write.configure_update(self, update_cols)
         return self
 
     def with_read_projection(self, projection: List[str]):
@@ -59,14 +60,15 @@ class TableUpdate:
         """Create a shard updater for scan and rewrite style updates."""
         return create_shard_update_execution(
             self.table, self.projection, self.update_cols, self.commit_user,
-            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate))
+            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), configured=self._configured)
 
     def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[CommitMessage]:
         return self.table._write.row_update(self, commit_identifier).update_by_arrow_with_row_id(table)
 
     def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert(
-            data, upsert_keys, self.update_cols)
+        request = TableUpsertByKey(self.table, self.commit_user, commit_identifier)
+        operation = self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
+        return operation.upsert()
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[CommitMessage]:
@@ -284,6 +286,7 @@ class ShardTableUpdator:
 
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None):
+                                  stream=False, plan=None, configured=None):
     from pypaimon.execution.common.row_id import create_shard_update_execution as create
-    return create(table, projection, columns, commit_user, shard, shard_count, stream=stream, plan=plan)
+    return create(table, projection, columns, commit_user, shard, shard_count,
+                  stream=stream, plan=plan, configured=configured)

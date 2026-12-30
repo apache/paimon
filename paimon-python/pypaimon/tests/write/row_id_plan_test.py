@@ -177,6 +177,19 @@ def test_native_capture_and_shard_keep_the_selected_view(tmp_path):
     assert mutation_plan(restored.table, worker) is worker
 
 
+@pytest.mark.execution_defaults
+def test_native_plan_keeps_incremental_head_without_promoting_changes_to_mutation_groups(tmp_path):
+    table = _create_table(tmp_path, **{'native.enabled': True})
+    for value in (1, 2, 3):
+        _append(table, [value])
+    incremental = table.copy({'incremental-between': '1,2'})
+    plan = incremental.new_read_builder().new_scan().plan_all()
+    assert plan.snapshot_id == 2
+    assert plan._captured_plan().snapshot().id() == 3
+    with pytest.raises(ValueError, match='full snapshot file groups'):
+        capture_row_id_plan(incremental)
+
+
 def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table):
     _append(table, [1, 2])
     captured = pickle.loads(pickle.dumps(capture_row_id_plan(table)))

@@ -34,7 +34,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
-from pypaimon.execution.common.pandas_input import pandas_write_batch
+from pypaimon.execution.python.write.pandas_input import pandas_write_batch
 from pypaimon.execution.python.write.row_kind import pandas_required_fields, write_value_schema
 
 

@@ -53,12 +53,13 @@ def prepare_commit(owner, messages):
     return owner._execution, messages
 
 
-def update_columns(table, columns):
+def configure_update(owner, columns):
+    table = owner.table
     names = list(dict.fromkeys(columns))
     for name in names:
         if name not in table.field_dict:
             raise ValueError(f"Column {name} is not in table schema.")
-    return None if len(names) == len(table.field_names) else names
+    return (None if len(names) == len(table.field_names) else names), None
 
 
 def validate_restore_snapshot(table, snapshot_id):
@@ -93,7 +94,7 @@ def row_id_delete(request, commit_identifier):
     return PythonTableUpdate(request, commit_identifier)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     _authorize_update(table)
     return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
@@ -133,7 +134,7 @@ def create_row_id_delete(table, precomputed):
     return PythonTableDeleteByRowId(table, precomputed)
 
 
-def upsert(request, data, upsert_keys, update_cols):
+def upsert(request, data, upsert_keys, update_cols, *, configured=None):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
     import pyarrow as pa

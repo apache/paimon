@@ -42,7 +42,7 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
         if static_partition is not None:
             builder = builder.with_overwrite(static_partition)
         return NativePostponeFixedBucketTableWrite(
-            table, commit_user, static_partition, bucket_plan, builder.new_write(), native_table)
+            table, commit_user, static_partition, bucket_plan, builder.new_write())
     if stream:
         builder = native_table.new_stream_write_builder().with_commit_user(commit_user)
     else:
@@ -52,20 +52,18 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
     if restore_snapshot_id is not None:
         builder.with_restore_snapshot(restore_snapshot_id)
     writer = NativeStreamTableWrite if stream else NativeBatchTableWrite
-    return writer(table, commit_user, static_partition, builder.new_write(), native_table)
+    return writer(table, commit_user, static_partition, builder.new_write())
 
 
 class NativeTableWrite:
     """Adapt Python inputs and commit messages to one Rust writer."""
 
-    def __init__(self, table, commit_user, static_partition, native_writer, native_table=None):
+    def __init__(self, table, commit_user, static_partition, native_writer):
         self.table = table
         self.commit_user = commit_user
         self.static_partition = static_partition
         self._native_writer = native_writer
-        self._native_table = native_table
         self._write_cols = None
-        self._row_columns = None
         self._blob_rows = None
         self._defer_blob_input = False
         self._blob_fields = [field.name for field in table.table_schema.fields if is_blob_file_field(field)]
@@ -101,7 +99,8 @@ class NativeTableWrite:
         self._native_writer.with_write_type(names)
         self.__dict__.pop('_schema', None)
         self._write_cols = names
-        self._row_columns = None
+        self.__dict__.pop('_input_schema', None)
+        self.__dict__.pop('_row_columns', None)
         return self
 
     def with_blob_consumer(self, blob_consumer):
@@ -147,13 +146,15 @@ class NativeTableWrite:
         self._native_writer.write_arrow(data, bucket)
 
     @cached_property
-    def _input_layout(self):
-        table = self._native_table if self._native_table is not None else _native_table(self.table)
-        return table._write_input_layout()
+    def _input_schema(self):
+        return self._native_writer.input_schema()
+
+    @cached_property
+    def _row_columns(self):
+        return set(self._input_schema.names) if self._write_cols is not None else None
 
     def write_pandas(self, dataframe, *, write_batch=None):
-        from pypaimon.execution.common.pandas_input import pandas_write_batch
-        batch = pandas_write_batch(dataframe, self._schema, self._table_schema, *self._input_layout)
+        batch = pa.RecordBatch.from_pandas(dataframe, schema=self._input_schema)
         return (write_batch or self.write_arrow_batch)(batch)
 
     def write_ray(self, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
@@ -173,8 +174,6 @@ class NativeTableWrite:
         # actual video boundary, independently of a caller's group estimates.
 
     def write_row(self, row):
-        if self._write_cols is not None and self._row_columns is None:
-            self._row_columns = set(self._write_cols).union(self._input_layout[0])
         values = row_to_named_values(row, self.table.table_schema.fields, self._row_columns)
         for name in self._blob_fields:
             if values.get(name) is not None:
@@ -236,8 +235,8 @@ class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
     inputs with shared arithmetic before workers use the fixed-bucket writer.
     """
 
-    def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer, native_table=None):
-        super().__init__(table, commit_user, static_partition, native_writer, native_table)
+    def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer):
+        super().__init__(table, commit_user, static_partition, native_writer)
         self._bucket_plan = bucket_plan
         # Automatic planning stages input until all partition sizes are known.
         self._defer_blob_input = (bucket_plan is None

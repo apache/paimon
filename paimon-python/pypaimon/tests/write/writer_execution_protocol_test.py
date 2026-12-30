@@ -262,13 +262,15 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
 
 def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
-    core = Mock(spec_set=['with_write_type', 'write_row', 'close'])
+    core = Mock(spec_set=['with_write_type', 'input_schema', 'write_row', 'close'])
+    core.input_schema.return_value = pa.schema([('id', pa.int32())])
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(table, {'id': 1}))
         writer.write_row(_named_row(table, {'id': 2}))
         core.with_write_type.assert_called_once_with(['id'])
+        core.input_schema.assert_called_once_with()
         assert core.write_row.call_args_list == [call({'id': 1}, 0), call({'id': 2}, 0)]
     finally:
         writer.close()

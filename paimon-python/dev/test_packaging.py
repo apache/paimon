@@ -208,7 +208,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/common/merge_arrow.py",
             "pypaimon/execution/common/merge_inputs.py",
             "pypaimon/execution/common/row_input.py",
-            "pypaimon/execution/common/pandas_input.py",
+            "pypaimon/execution/python/write/pandas_input.py",
             "pypaimon/execution/python/catalog_branch_manager.py",
             "pypaimon/execution/python/filesystem_branch_manager.py",
             "pypaimon/execution/python/file_store_table.py",

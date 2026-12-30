@@ -17,8 +17,10 @@
 
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
+from functools import cached_property
 
 from pypaimon.common.json_util import JSON
+from pypaimon.write.commit_callback import CommitCallbackContext
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
@@ -262,16 +264,32 @@ def prepare_native_row_id_conflict_check(table, messages):
     return NativeTableCommit(native, is_batch=True), converted
 
 
-def native_commit_callback(table, callbacks):
-    """Translate the native notification into the existing Python context."""
-    from pypaimon.execution.native.read.file_scan import manifest_entries
-    from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.write.commit_callback import CommitCallbackContext
+class _NativeCommitContext(CommitCallbackContext):
+    """All listeners share the same lazily converted notification."""
 
+    def __init__(self, table, context):
+        self._table = table
+        self._context = context
+        self.identifier = context.identifier
+
+    @property
+    def snapshot_id(self):
+        return self._context.snapshot_id
+
+    @cached_property
+    def snapshot(self):
+        from pypaimon.snapshot.snapshot import Snapshot
+        return JSON.from_json(self._context._snapshot_json(), Snapshot)
+
+    @cached_property
+    def commit_entries(self):
+        from pypaimon.execution.native.read.file_scan import manifest_entries
+        return manifest_entries(self._table, self._context.commit_entries)
+
+
+def native_commit_callback(table, callbacks):
     def notify(native_context):
-        entries = manifest_entries(table, native_context.commit_entries)
-        context = CommitCallbackContext(
-            JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
+        context = _NativeCommitContext(table, native_context)
         for callback in callbacks:
             callback.call(context)
 

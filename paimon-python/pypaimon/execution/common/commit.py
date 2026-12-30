@@ -30,11 +30,10 @@ class _SnapshotIdRecorder(CommitCallback):
     def __init__(self):
         self.snapshot_id = None
 
-    def record(self, snapshot_id):
-        self.snapshot_id = snapshot_id
-
     def call(self, context):
-        self.record(context.snapshot.id)
+        self.snapshot_id = getattr(context, 'snapshot_id', None)
+        if self.snapshot_id is None:
+            self.snapshot_id = context.snapshot.id
 
 
 def conflict_baseline(message):

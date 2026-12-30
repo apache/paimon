@@ -70,13 +70,8 @@ class NativeTableCommit:
 
     def _register_callbacks(self, table, callbacks):
         if callbacks and not self._callbacks_registered:
-            from pypaimon.execution.common.commit import _SnapshotIdRecorder
             from pypaimon.execution.native.write.native_commit import native_commit_callback
-
-            if self._is_batch and len(callbacks) == 1 and type(callbacks[0]) is _SnapshotIdRecorder:
-                self._native_commit._add_snapshot_id_callback(callbacks[0].record)
-            else:
-                self._native_commit.add_commit_callback(native_commit_callback(table, callbacks))
+            self._native_commit.add_commit_callback(native_commit_callback(table, callbacks))
             self._callbacks_registered = True
 
 

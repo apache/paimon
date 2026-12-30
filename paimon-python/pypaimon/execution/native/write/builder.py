@@ -54,9 +54,10 @@ def prepare_commit(owner, messages):
     return prepare_native(prepare_native_commit, owner, messages)
 
 
-def update_columns(table, columns):
-    from pypaimon.execution.native.table import _native_table
-    return _native_table(table)._normalize_update_columns(list(columns))
+def configure_update(owner, columns):
+    from pypaimon.execution.native.write.native_update import ConfiguredUpdate
+    configured = prepare_native(ConfiguredUpdate, owner, columns)
+    return None if configured.columns is None else configured.columns.copy(), configured
 
 
 def validate_restore_snapshot(table, snapshot_id):
@@ -66,7 +67,8 @@ def validate_restore_snapshot(table, snapshot_id):
 
 def row_update(update, commit_identifier):
     from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, update.table, update.commit_user, update.update_cols)
+    return prepare_native(create_native_update, update.table, update.commit_user, update.update_cols,
+                          configured=update._configured, commit_identifier=commit_identifier)
 
 
 def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
@@ -84,10 +86,10 @@ def row_id_delete(request, commit_identifier):
     return prepare_native(create_native_delete, request.table, request.commit_user)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
     return prepare_native(create_native_shard_updator, table, commit_user,
-                          projection, columns, shard, count, stream=stream, plan=plan)
+                          projection, columns, shard, count, stream=stream, plan=plan, configured=configured)
 
 
 def update_columns_by_row_id(operation, table, source, columns):
@@ -120,9 +122,10 @@ def create_row_id_delete(table, precomputed):
     return prepare_native(create_native_row_id_delete, table, precomputed)
 
 
-def upsert(request, data, upsert_keys, update_cols):
+def upsert(request, data, upsert_keys, update_cols, *, configured=None):
     from pypaimon.execution.native.write.native_update import create_native_upsert
-    return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys, update_cols)
+    return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys,
+                          update_cols, configured=configured)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):

@@ -19,22 +19,18 @@
 """Typed split transport for Core's captured row-ID plans."""
 
 
-from dataclasses import replace
+from copy import deepcopy
 from functools import cached_property
 
 
 def capture(table):
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    from pypaimon.execution.native.read.builder import _with_snapshot
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon.read.plan import Plan
+    from pypaimon.execution.native.read.plan import native_plan
 
     table._require_file_store("snapshots")
-    builder = _with_snapshot(table, _native_table(table).new_read_builder())
-    head, routing, stats = builder._capture_row_id_plan()
-    view = table._with_captured_head(head)
-    template = Plan([], snapshot_id=routing.snapshot_id(), _native_stats=stats)
-    return CapturedRowIdPlan(view, NativeRowIdPlan(view, template, native=routing))
+    plan = native_plan(table, all_files=True)
+    view = table._with_captured_head(plan._captured_plan().snapshot())
+    return CapturedRowIdPlan(view, NativeRowIdPlan(view, plan))
 
 
 def _with_bucket_path(table, split):
@@ -97,12 +93,19 @@ def python_groups(table, plan):
 class NativeRowIdPlan:
     """Transport Arrow row IDs to Core without reading or replanning files."""
 
-    def __init__(self, table, plan, *, native=None):
+    def __init__(self, table, plan=None, *, native=None, stats=None):
         self.table = table
         self._native = native if native is not None else create_native_row_id_plan(table, plan)
-        # Preserve the original planning work even when the worker receives
-        # a single group. Rust supplies the output counters for each selection.
-        self._template = replace(plan, _splits=[])
+        # Rust carries scan counters on every selection. Only a caller-supplied
+        # list of Python splits can have counters that are absent from the SDK.
+        self._stats = plan.stats() if plan is not None and plan._captured_plan() is None else stats
+
+    def _plan(self, native):
+        from pypaimon.execution.native.read.plan import _NativeSplits, _from_native_plan
+        if self._stats is None:
+            return _from_native_plan(self.table, native)
+        from pypaimon.read.plan import Plan
+        return Plan(_NativeSplits(self.table, native), self.snapshot_id, deepcopy(self._stats), _splits_replaced=True)
 
     @property
     def snapshot_id(self):
@@ -121,12 +124,10 @@ class NativeRowIdPlan:
 
     @cached_property
     def plan(self):
-        # A worker doing routing alone never needs Python split wrappers.
-        from pypaimon.execution.native.read.plan import _NativeSplits
-        return replace(self._template, _splits=_NativeSplits(self.table, self._native.plan()))
+        return self._plan(self._native.plan())
 
     def __getstate__(self):
-        return dict(table=self.table, _native=self._native, _template=self._template)
+        return dict(table=self.table, _native=self._native, _stats=self._stats)
 
     def route(self, row_ids):
         return self._native.route(row_ids)
@@ -135,9 +136,7 @@ class NativeRowIdPlan:
         return self._native.route_by_bucket(row_ids)
 
     def select(self, row_ids):
-        from pypaimon.execution.native.read.plan import _NativeSplits
-        # Workers can select groups without restoring the driver's full scan.
-        return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
+        return self._plan(self._native.select(row_ids))
 
     @property
     def first_row_ids(self):
@@ -147,18 +146,17 @@ class NativeRowIdPlan:
         return self._native.for_groups(start, end)
 
     def group_plan(self, start, end):
-        from pypaimon.execution.native.read.plan import _NativeSplits
-        return self._template._with_splits(_NativeSplits(self.table, self._native.group_plan(start, end)))
+        return self._plan(self._native.group_plan(start, end))
 
     def for_split(self, split):
         from pypaimon.table.row.generic_row import GenericRowSerializer
         native = self._native.for_split(GenericRowSerializer.to_bytes(split.partition), split.bucket,
                                         {file.file_name for file in split.files})
-        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=native)
+        return NativeRowIdPlan(self.table, native=native, stats=self._stats)
 
     def for_first_row_id(self, first_row_id):
         group = self._native.for_first_row_id(first_row_id)
-        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=group)
+        return NativeRowIdPlan(self.table, native=group, stats=self._stats)
 
     def for_group(self, index):
-        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=self._native.for_group(index))
+        return NativeRowIdPlan(self.table, native=self._native.for_group(index), stats=self._stats)

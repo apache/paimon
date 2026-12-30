@@ -208,13 +208,36 @@ def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}))
         commit.add_commit_callback(recorder)
-        with patch('pypaimon.execution.native.write.native_commit.native_commit_callback',
-                   side_effect=AssertionError('created full callback context')):
+        retained = Mock()
+        commit.add_commit_callback(retained)
+        with patch('pypaimon.execution.native.read.file_scan.manifest_entries',
+                   side_effect=AssertionError('converted unused manifest entries')), \
+                patch('pypaimon.execution.native.write.native_commit.JSON.from_json',
+                      side_effect=AssertionError('decoded unused snapshot')):
             commit.commit(writer.prepare_commit())
         assert recorder.snapshot_id == 1
+        context = retained.call.call_args[0][0]
+        assert context.snapshot.id == context.snapshot_id == 1
+        assert context.commit_entries is context.commit_entries
+        assert len(context.commit_entries) == 1
     finally:
         writer.close()
         commit.close()
+
+
+def test_native_pandas_follows_reconfigured_writer_schema(tmp_path):
+    import pyarrow as pa
+    table = _data_evolution_table(tmp_path)
+    writer = table.new_batch_write_builder().new_write()
+    frame = pa.table({'id': [1], 'value': [10]}).to_pandas()
+    batches = []
+    try:
+        for name in ('id', 'value'):
+            writer.with_write_type([name])
+            writer.write_pandas(frame, write_batch=batches.append)
+    finally:
+        writer.close()
+    assert [batch.to_pydict() for batch in batches] == [{'id': [1]}, {'value': [10]}]
 
 
 def test_native_arrow_projection_defers_python_schema(tmp_path):

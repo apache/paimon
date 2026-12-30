@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.options.core_options import CoreOptions, MergeEngine
-from pypaimon.execution.common.pandas_input import transport_schema
+from pypaimon.execution.python.write.pandas_input import transport_schema
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
 
