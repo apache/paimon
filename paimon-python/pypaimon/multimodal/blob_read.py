@@ -53,31 +53,49 @@ def open_blob(table, descriptor):
 def fetch_blob_bodies(
         source, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=(), *, descriptor_cols=()):
     """Fetch all BLOB leaves in one read and restore ARRAY and MAP row boundaries."""
-    columns = {}
+    columns, map_keys = {}, {}
     for name in blob_cols:
         column = as_array(data[name])
         if isinstance(column, pa.ExtensionArray):
-            column = column.to_pylist()
+            if name in map_blob_cols and isinstance(column.storage, pa.MapArray):
+                column = column.storage
+            else:
+                column = column.to_pylist()
         if name in map_blob_cols:
             if not isinstance(column, pa.MapArray):
-                column = _map_array(column)
+                map_keys[name], column = _map_values(column)
         elif name in array_blob_cols:
             if not isinstance(column, pa.Array) or pa.types.is_null(column.type):
                 column = pa.array(column, type=pa.list_(pa.large_binary()))
         else:
             column = binary_array(column)
         columns[name] = column
-    return read_payloads(source, columns, parallelism, descriptor_cols)
+    bodies = read_payloads(source, columns, parallelism, descriptor_cols)
+    for name, keys in map_keys.items():
+        bodies[name] = [None if row is None else list(zip(row_keys, row))
+                        for row_keys, row in zip(keys, bodies[name])]
+    return bodies
 
 
-def _map_array(column):
-    # Ray row transforms may replace Arrow MAPs with dicts or lists of pairs.
+def _map_values(column):
+    # Ray may supply dicts or pairs. Only encode the values: inferring an
+    # Arrow type for the keys can truncate nanosecond timestamps.
     if isinstance(column, pa.Array):
         column = column.to_pylist()
-    rows = [None if row is None else [(key, value) for key, value in (
-        row.items() if isinstance(row, dict) else row)] for row in column]
-    keys = pa.array([key for row in rows if row for key, _ in row])
-    return pa.array(rows, type=pa.map_(keys.type if len(keys) else pa.string(), pa.large_binary()))
+    keys, values = [], []
+    for row in column:
+        if row is None:
+            keys.append(None)
+            values.append(None)
+            continue
+        pairs = row.items() if isinstance(row, dict) else row
+        row_keys, row_values = [], []
+        for key, value in pairs:
+            row_keys.append(key)
+            row_values.append(value)
+        keys.append(row_keys)
+        values.append(row_values)
+    return keys, pa.array(values, type=pa.list_(pa.large_binary()))
 
 
 def binary_array(column):

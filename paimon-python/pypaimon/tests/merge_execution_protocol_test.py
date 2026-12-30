@@ -621,14 +621,28 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
         assert ctx.self_merge_scan_predicate is None
 
 
-def test_python_mixed_merge_evaluates_each_condition_once():
+@pytest.mark.parametrize("condition", [
+    "__merge_ordinal = 0", "__merge_position = 0", "s.__merge_position = (SELECT 0)", "COUNT(*) > 0",
+])
+def test_python_merge_rejects_invalid_delete_conditions(condition):
+    pytest.importorskip("datafusion")
+    from pypaimon.execution.python.write import merge_transform
+
+    clauses = [_NormalizedClause({}, condition, delete=True), _NormalizedClause({'value': LiteralValue(3)})]
+    transform = merge_transform.for_matched(clauses, [], _update_schema())
+    with pytest.raises(ValueError, match="__merge_|Aggregate"):
+        transform(pa.table({'t._ROW_ID': [7, 8], 's.v': [4, 5]}))
+
+
+@pytest.mark.parametrize("condition", ["s.__merge_position < 0", "s.__merge_position < (SELECT 0)"])
+def test_python_mixed_merge_evaluates_each_condition_once(condition):
     pytest.importorskip("datafusion")
     from pypaimon.execution.python.write import merge_condition, merge_transform
 
-    clauses = [_NormalizedClause({}, 's.v < 0', delete=True), _NormalizedClause({'value': LiteralValue(3)})]
-    joined = pa.table({'t._ROW_ID': [1, 2, 3], 's.v': [-1, None, 0]})
+    clauses = [_NormalizedClause({}, condition, delete=True), _NormalizedClause({'value': LiteralValue(3)})]
+    joined = pa.table({'t._ROW_ID': [1, 2, 3], 's.__merge_position': pa.chunked_array([[-1, None], [0]])})
     transform = merge_transform.for_matched(clauses, [], _update_schema())
-    with patch.object(merge_condition, "filter_batch", wraps=merge_condition.filter_batch) as evaluate:
+    with patch.object(merge_condition, "_condition_mask", wraps=merge_condition._condition_mask) as evaluate:
         updates, deletes = transform(joined)
     evaluate.assert_called_once()
     assert updates.column(0).to_pylist() == [2, 3]

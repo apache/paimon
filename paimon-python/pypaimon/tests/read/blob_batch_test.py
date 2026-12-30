@@ -169,15 +169,19 @@ def test_affinity_reuses_locations_between_prefetch_and_reads(images, tmp_path, 
 def test_blob_column_order_and_duplicates(images):
     first = BlobDescriptor("memory:/first", 0, 1).serialize()
     second = BlobDescriptor("memory:/second", 0, 1).serialize()
-    cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
+    pairs = [[("k", first), ("k", second)], None]
+    maps = pa.array(pairs, type=pa.map_(pa.string(), pa.binary()))
+    cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": pairs, "d": maps}
+    expected = [[("k", b"A"), ("k", b"B")], None]
     with patch.object(images.raw_table.file_io, "_io") as handle:
-        handle.read_blobs.return_value = [b"A", None, [b"B", b"raw"], [], [("k", b"A"), ("k", b"B")], None]
-        values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c"], ["b"])
+        handle.read_blobs.return_value = [b"A", None, [b"B", b"raw"], [], [b"A", b"B"], None, *expected]
+        values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c", "d"], ["b"])
         handle.read_blobs.assert_called_once()
         arrays = handle.read_blobs.call_args.args[0]
         assert handle.read_blobs.call_args.kwargs == {"parallelism": 2}
-        assert [array.to_pylist() for array in arrays] == list(cells.values())
-    assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
+        assert [array.to_pylist() for array in arrays] == [cells["a"], cells["b"], [[first, second], None], pairs]
+        assert arrays[3] is maps
+    assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": expected, "d": expected}
 
 
 def test_blob_column_failure_is_not_retried(images):
