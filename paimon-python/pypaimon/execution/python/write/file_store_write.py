@@ -25,11 +25,8 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_utils import (
-    normalize_inline_blob_row,
-    require_columns,
-    row_values_to_arrow_table,
-)
+from pypaimon.write.row_utils import require_columns
+from pypaimon.execution.python.write.row_input import normalize_inline_blob_row, row_values_to_arrow_table
 from pypaimon.schema.arrow_schema import project_arrow_batch
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
@@ -138,32 +135,23 @@ class FileStoreWrite:
         if self._has_blob_columns():
             descriptor_fields = CoreOptions.blob_descriptor_fields(self.options)
             view_fields = CoreOptions.blob_view_fields(self.options)
-            inline_columns = [name for name in column_names if name in descriptor_fields or name in view_fields]
             row, values_by_name = normalize_inline_blob_row(
-                row,
-                values_by_name,
-                self.table.field_dict,
-                column_names,
-                descriptor_fields,
-                view_fields,
-            )
+                self.table, row, values_by_name, column_names, descriptor_fields, view_fields)
             if not self.table.is_primary_key_table:
                 if writer is None:
+                    inline_columns = descriptor_fields | view_fields
                     ordinary_columns = [
                         name for name in column_names
                         if name in inline_columns or not is_blob_file_field(self.table.field_dict[name])
                     ]
                     if ordinary_columns:
-                        row_values_to_arrow_table(
-                            values_by_name, self.table.table_schema.fields, ordinary_columns)
+                        row_values_to_arrow_table(self.table, values_by_name, ordinary_columns)
             else:
-                data = row_values_to_arrow_table(
-                    values_by_name, self.table.table_schema.fields, column_names)
+                data = row_values_to_arrow_table(self.table, values_by_name, column_names)
                 from pypaimon.execution.python.write.row_kind import with_row_kind
                 data = with_row_kind(self.table, data, row)
         elif writer is None or not hasattr(writer, 'write_row'):
-            data = row_values_to_arrow_table(
-                values_by_name, self.table.table_schema.fields, column_names)
+            data = row_values_to_arrow_table(self.table, values_by_name, column_names)
             from pypaimon.execution.python.write.row_kind import with_row_kind
             data = with_row_kind(self.table, data, row)
 

@@ -18,9 +18,7 @@
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List
 
-import pyarrow as pa
-
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser, is_blob_file_field
+from pypaimon.schema.data_types import DataField, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobView
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.vector import Vector
@@ -90,38 +88,6 @@ def inline_blob_value(value: Any, descriptor: bool, view: bool) -> Any:
     return value
 
 
-def normalize_inline_blob_row(
-        row: InternalRow,
-        values_by_name: Dict[str, Any],
-        field_dict: Dict[str, DataField],
-        column_names: List[str],
-        descriptor_fields: Iterable[str],
-        view_fields: Iterable[str]):
-    """Normalize inline BLOB reference fields in a row and value map to bytes."""
-    descriptor_set = set(descriptor_fields)
-    view_set = set(view_fields)
-    inline_columns = [
-        name for name in column_names
-        if name in descriptor_set or name in view_set
-    ]
-    if not inline_columns:
-        return row, values_by_name
-    values_by_name = dict(values_by_name)
-    for name in inline_columns:
-        values_by_name[name] = inline_blob_value(
-            values_by_name[name],
-            name in descriptor_set,
-            name in view_set,
-        )
-    from pypaimon.table.row.generic_row import GenericRow
-    row = GenericRow(
-        [values_by_name[name] for name in column_names],
-        [field_dict[name] for name in column_names],
-        row.get_row_kind(),
-    )
-    return row, values_by_name
-
-
 def value_for_arrow(value: Any, field: DataField) -> Any:
     if isinstance(value, Vector):
         return value.to_list()
@@ -144,17 +110,3 @@ def _contains_blob_value(value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         return any(_contains_blob_value(item) for item in value)
     return False
-
-
-def row_values_to_arrow_table(
-        values_by_name: Dict[str, Any],
-        fields: List[DataField],
-        column_names: List[str]) -> pa.Table:
-    field_by_name = {field.name: field for field in fields}
-    selected_fields = [field_by_name[name] for name in column_names]
-    schema = PyarrowFieldParser.from_paimon_schema(selected_fields)
-    data = {
-        name: [value_for_arrow(values_by_name[name], field_by_name[name])]
-        for name in column_names
-    }
-    return pa.Table.from_pydict(data, schema=schema)
