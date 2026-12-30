@@ -21,7 +21,9 @@ package org.apache.paimon.globalindex;
 import org.apache.paimon.CoreOptions.GlobalIndexSearchMode;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
@@ -240,10 +242,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 pinnedSnapshot,
                 partitionFilter,
                 indexFiles.stream()
-                        .filter(
-                                file ->
-                                        !isMultiFieldIndex(file)
-                                                && schema.supportsColumnFilter(file))
+                        .filter(file -> isScalarFilterIndex(file, schema))
                         .collect(Collectors.toList()),
                 searchMode,
                 schema);
@@ -421,6 +420,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return indexFileFilter;
     }
 
+    static boolean isScalarFilterIndex(IndexFileMeta file, DataEvolutionIndexSchema schema) {
+        return !isMultiFieldIndex(file) && schema.supportsColumnFilter(file);
+    }
+
     private static boolean isMultiFieldIndex(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
         return meta != null && meta.extraFieldIds() != null && meta.extraFieldIds().length > 0;
@@ -430,6 +433,38 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     static boolean isIndexInSchema(RowType rowType, IndexFileMeta file) {
         return file.globalIndexMeta().getIndexedFieldIds().stream()
                 .allMatch(rowType::containsField);
+    }
+
+    public static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
+        return GlobalIndexEvaluator.normalizedChildren(predicate);
+    }
+
+    public static boolean isUnsupportedEsStringRange(DataField field, Predicate predicate) {
+        return GlobalIndexQuery.isUnsupportedEsStringRange(field, predicate);
+    }
+
+    /** Checks per-predicate coverage on selectively indexed fields without opening files. */
+    public static boolean hasPartialTextCoverage(
+            FileStoreTable table,
+            @Nullable Predicate filter,
+            List<IndexFileMeta> scalarFiles,
+            List<Range> dataRanges,
+            DataEvolutionGlobalIndexCoverage coverage,
+            DataEvolutionIndexSchema schema) {
+        return GlobalIndexQuery.hasPartialTextCoverage(
+                table, filter, scalarFiles, dataRanges, coverage, schema);
+    }
+
+    /** Returns the ranges missing coverage for any predicate on a selectively indexed field. */
+    public static List<Range> unindexedTextRanges(
+            FileStoreTable table,
+            @Nullable Predicate filter,
+            Collection<IndexFileMeta> scalarFiles,
+            @Nullable List<Range> dataRanges,
+            DataEvolutionGlobalIndexCoverage coverage,
+            DataEvolutionIndexSchema schema) {
+        return GlobalIndexQuery.unindexedTextRanges(
+                table, filter, scalarFiles, dataRanges, coverage, schema);
     }
 
     public Optional<GlobalIndexResult> scan(Predicate predicate) {
@@ -502,7 +537,53 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     }
 
     private boolean requiresTextQuery(@Nullable Predicate predicate) {
-        return TextMatch.isPresentIn(predicate) && !uniformFullTextIndex();
+        if (predicate == null || uniformFullTextIndex()) {
+            return false;
+        }
+        if (TextMatch.isPresentIn(predicate)) {
+            return true;
+        }
+        for (int id : collectFieldIds(rowType, predicate)) {
+            for (IndexMetaFileGroup group :
+                    indexGroupsByField.getOrDefault(id, Collections.emptyList())) {
+                if (group.fieldIds.size() != 1) {
+                    continue;
+                }
+                Set<String> types = group.metas.keySet();
+                if (types.contains(TextMatch.INDEX_TYPE)) {
+                    return true;
+                }
+                // The column reader unions index types and cannot report coverage by predicate.
+                boolean mixedFm =
+                        types.size() > 1 && types.contains(FMGlobalIndexerFactory.IDENTIFIER);
+                boolean mixedEs =
+                        types.contains("es-index")
+                                && (types.contains(BTreeGlobalIndexerFactory.IDENTIFIER)
+                                        || types.contains(BitmapGlobalIndexerFactory.IDENTIFIER));
+                if ((mixedFm || mixedEs)
+                        && needsIndexSelection(
+                                group.indexField(rowType), predicate, mixedFm, mixedEs)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean needsIndexSelection(
+            DataField field, Predicate predicate, boolean mixedFm, boolean mixedEs) {
+        if (predicate instanceof CompoundPredicate) {
+            return ((CompoundPredicate) predicate)
+                    .children().stream()
+                            .anyMatch(child -> needsIndexSelection(field, child, mixedFm, mixedEs));
+        }
+        return predicate instanceof LeafPredicate
+                && ((mixedFm && !GlobalIndexQuery.supportsFmPredicate(predicate))
+                        || (mixedEs && isUnsupportedEsStringRange(field, predicate)))
+                && ((LeafPredicate) predicate)
+                        .fieldRefOptional()
+                        .map(ref -> field.name().equals(ref.name()))
+                        .orElse(false);
     }
 
     private boolean uniformFullTextIndex() {
@@ -548,6 +629,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         GlobalIndexQuery query = planQuery(predicate);
         if (hasArrayFieldPredicate(predicate)
                 || TextMatch.isPresentIn(predicate)
+                || requiresTextQuery(predicate)
                 || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.

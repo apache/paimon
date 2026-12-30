@@ -213,7 +213,8 @@ public class DataEvolutionVectorScan implements VectorScan {
                             snapshot,
                             scalarFiles,
                             effectiveOptions.scalarPrefilterSearchMode(),
-                            filterFieldIds);
+                            filterFieldIds,
+                            centroidFilterCoverage);
             if (!centroidFilterCoverage.isEmpty()) {
                 List<Range> covered = Range.sortAndMergeOverlap(centroidFilterCoverage, true);
                 scalarUnindexedRanges =
@@ -276,8 +277,9 @@ public class DataEvolutionVectorScan implements VectorScan {
             @Nullable Snapshot snapshot,
             List<IndexFileMeta> scalarFiles,
             GlobalIndexSearchMode searchMode,
-            Set<Integer> filterFieldIds) {
-        if (searchMode == GlobalIndexSearchMode.FAST) {
+            Set<Integer> filterFieldIds,
+            List<Range> centroidFilterCoverage) {
+        if (searchMode == GlobalIndexSearchMode.FAST || scalarFiles.isEmpty()) {
             return Collections.emptyList();
         }
         DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
@@ -285,13 +287,23 @@ public class DataEvolutionVectorScan implements VectorScan {
                 new DataEvolutionGlobalIndexCoverage(
                         table, snapshot, partitionFilter, scalarFiles, searchMode, schema);
         List<Range> dataRanges = coverage.unindexedRanges(Collections.emptySet(), null);
-        boolean possiblyPartial = false;
-        for (int fieldId : filterFieldIds) {
-            List<Range> missing =
-                    coverage.unindexedRanges(Collections.singleton(fieldId), dataRanges);
-            if (!missing.isEmpty() && !missing.equals(dataRanges)) {
-                possiblyPartial = true;
-                break;
+        if (!centroidFilterCoverage.isEmpty()
+                && coverage.unindexedRangesFromCoverage(
+                                Range.sortAndMergeOverlap(centroidFilterCoverage, true), dataRanges)
+                        .isEmpty()) {
+            return Collections.emptyList();
+        }
+        boolean possiblyPartial =
+                DataEvolutionGlobalIndexScanner.hasPartialTextCoverage(
+                        table, filter, scalarFiles, dataRanges, coverage, schema);
+        if (!possiblyPartial) {
+            for (int fieldId : filterFieldIds) {
+                List<Range> missing =
+                        coverage.unindexedRanges(Collections.singleton(fieldId), dataRanges);
+                if (!missing.isEmpty() && !missing.equals(dataRanges)) {
+                    possiblyPartial = true;
+                    break;
+                }
             }
         }
         if (!possiblyPartial) {

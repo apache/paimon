@@ -25,6 +25,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexCache;
@@ -54,6 +55,7 @@ import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
@@ -87,6 +89,11 @@ import java.util.List;
 import static org.apache.paimon.table.source.DeletionVectorTestUtils.commitDeletionVectors;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** Tests for {@link FullTextSearchBuilder} using test-only brute-force full-text index. */
 public class FullTextSearchBuilderTest extends TableTestBase {
@@ -1305,6 +1312,62 @@ public class FullTextSearchBuilderTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testUnsupportedFmRangeWithAndWithoutCandidates(String mode) throws Exception {
+        FileStoreTable original = createMultiTextTable();
+        String[] titles = {"paimon alpha", "paimon brook", "paimon lake", "paimon river"};
+        String[] bodies = {"a lake", "brook", "lake", "river"};
+        String[][] documents = new String[titles.length][];
+        for (int i = 0; i < titles.length; i++) {
+            documents[i] = new String[] {titles[i], bodies[i]};
+        }
+        writeMultiTextDocuments(original, documents);
+        buildAndCommitIndexForColumn(original, "title", titles);
+        buildAndCommitTextColumnIndex(
+                original, "body", bodies, FMGlobalIndexerFactory.IDENTIFIER, null);
+        buildAndCommitTextColumnIndex(
+                original, "title", titles, BTreeGlobalIndexerFactory.IDENTIFIER, null);
+
+        FileIO fileIO = spy(original.fileIO());
+        FileStoreTable table =
+                new AppendOnlyFileStoreTable(
+                                fileIO,
+                                original.location(),
+                                original.schema(),
+                                original.catalogEnvironment())
+                        .copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), mode));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate range = builder.greaterThan(2, BinaryString.fromString("a"));
+        Predicate filter =
+                PredicateBuilder.and(range, builder.contains(1, BinaryString.fromString("lake")));
+        assertThat(titleHits(table, filter)).isEmpty();
+        verify(fileIO, never())
+                .newInputStream(argThat(path -> path.getName().endsWith(".parquet")));
+
+        FileStoreTable refined =
+                table.copy(
+                        Collections.singletonMap(
+                                CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA.key(), "true"));
+        assertThat(titleHits(refined, filter)).containsExactly(2L);
+        verify(fileIO, atLeastOnce())
+                .newInputStream(argThat(path -> path.getName().endsWith(".parquet")));
+
+        // Without candidates from another leaf, the unsupported range still falls back to data.
+        assertThat(titleHits(table, range)).containsExactly(0L, 1L, 2L, 3L);
+    }
+
+    private static RoaringNavigableMap64 titleHits(FileStoreTable table, Predicate filter) {
+        return table.newFullTextSearchBuilder()
+                .withQuery("title", matchQuery("paimon"))
+                .withFilter(filter)
+                .withLimit(4)
+                .executeLocal()
+                .results();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"fast", "full", "detail"})
     public void testFullTextSearchWithExactFMContains(String scalarMode) throws Exception {
         Options options = new Options();
@@ -1371,6 +1434,7 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         // A BTree whose schema is unavailable cannot participate in the union.
         buildAndCommitTextColumnIndex(
                 table,
+                TEXT_FIELD_NAME,
                 documents,
                 BTreeGlobalIndexerFactory.IDENTIFIER,
                 new DataEvolutionIndexSourceMeta(1, Long.MAX_VALUE).serialize());
@@ -2722,14 +2786,18 @@ public class FullTextSearchBuilderTest extends TableTestBase {
 
     private void buildAndCommitTextColumnIndex(
             FileStoreTable table, String[] documents, String indexType) throws Exception {
-        buildAndCommitTextColumnIndex(table, documents, indexType, null);
+        buildAndCommitTextColumnIndex(table, TEXT_FIELD_NAME, documents, indexType, null);
     }
 
     private void buildAndCommitTextColumnIndex(
-            FileStoreTable table, String[] documents, String indexType, @Nullable byte[] sourceMeta)
+            FileStoreTable table,
+            String column,
+            String[] documents,
+            String indexType,
+            @Nullable byte[] sourceMeta)
             throws Exception {
         Options options = table.coreOptions().toConfiguration();
-        DataField textField = table.rowType().getField(TEXT_FIELD_NAME);
+        DataField textField = table.rowType().getField(column);
 
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
