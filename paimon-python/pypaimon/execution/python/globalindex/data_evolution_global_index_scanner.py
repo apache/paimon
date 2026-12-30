@@ -134,7 +134,7 @@ class DataEvolutionGlobalIndexScanner:
 
     @staticmethod
     def create(table, index_files=None, partition_filter=None, predicate=None,
-               snapshot=None, allow_composite=False) -> Optional['DataEvolutionGlobalIndexScanner']:
+               snapshot=None, allow_composite=False, index_entries=None) -> Optional['DataEvolutionGlobalIndexScanner']:
         """Create a DataEvolutionGlobalIndexScanner.
 
         Can be called in two ways:
@@ -143,6 +143,8 @@ class DataEvolutionGlobalIndexScanner:
            scan index files from snapshot. ``snapshot`` may be passed in by the
            caller to avoid a duplicate ``get_latest_snapshot`` REST round-trip
            (the caller usually already fetched it for manifest scanning).
+           Pass unfiltered ``index_entries`` from the same snapshot to reuse
+           the manifest while still applying partition and field filters.
         """
         from pypaimon.index.index_file_handler import IndexFileHandler
 
@@ -188,8 +190,10 @@ class DataEvolutionGlobalIndexScanner:
             return global_index_meta.index_field_id in filter_field_ids
 
         snapshot = _resolve_snapshot(table, snapshot)
-        index_file_handler = IndexFileHandler(table=table)
-        entries = index_file_handler.scan(snapshot, index_file_filter)
+        if index_entries is None:
+            entries = IndexFileHandler(table).scan(snapshot, index_file_filter)
+        else:
+            entries = filter(index_file_filter, index_entries)
         scanned_index_files = [entry.index_file for entry in entries]
 
         if len(scanned_index_files) == 0:

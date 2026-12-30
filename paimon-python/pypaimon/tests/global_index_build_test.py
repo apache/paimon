@@ -554,6 +554,37 @@ class GlobalIndexBuildTest(
                 self.assertEqual([2], rows.column('id').to_pylist())
                 self.assertEqual(0, table.create_global_index('name', index_type=kind))
 
+    def test_scalar_scan_shares_index_manifest_with_deletion_vectors_per_plan(self):
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+
+        for kind in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER):
+            with self.subTest(kind=kind):
+                table = self._create_table(options={**self.table_options, 'deletion-vectors.enabled': 'true'})
+                self._write_arrow(table, pa.table({
+                    'id': [1, 2, 3], 'name': ['a', 'b', 'a'],
+                    'age': [10, 20, 30], 'city': ['x', 'y', 'z'],
+                }, schema=self.pa_schema))
+                self.assertEqual(1, table.create_global_index('name', index_type=kind))
+                read = table.new_read_builder()
+                read.with_filter(read.new_predicate_builder().equal('name', 'a'))
+
+                def scan_ids():
+                    with patch.object(IndexManifestFile, 'read', autospec=True,
+                                      side_effect=IndexManifestFile.read) as load:
+                        splits = read.new_scan().plan().splits()
+                    self.assertEqual(1, load.call_count)
+                    self.assertEqual([Range(0, 0), Range(2, 2)], splits[0].row_ranges())
+                    return read.new_read().to_arrow(splits).column('id').to_pylist()
+
+                self.assertEqual([1, 3], scan_ids())
+                builder = table.new_batch_write_builder()
+                commit = builder.new_commit()
+                try:
+                    commit.commit(builder.new_update().delete_by_row_id([0]))
+                finally:
+                    commit.close()
+                self.assertEqual([3], scan_ids())
+
     def test_scalar_scan_includes_unindexed_rows_by_default(self):
         schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         table = self._create_table(pa_schema=schema)
