@@ -62,23 +62,6 @@ class ScanRequest:
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
 
-    @staticmethod
-    def from_custom_scanner(scan, scanner):
-        """Snapshot an externally supplied scanner without sharing its mutable ranges."""
-        row_ranges = getattr(scanner, '_row_ranges', None)
-        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
-        return ScanRequest(
-            is_primary_key_table=scan.table.is_primary_key_table,
-            data_evolution=scanner.data_evolution,
-            idx_of_this_subtask=scanner.idx_of_this_subtask,
-            number_of_para_subtasks=scanner.number_of_para_subtasks,
-            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
-            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
-            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
-            global_index_result=scanner._global_index_result,
-            row_ranges=capture_row_ranges(row_ranges),
-        )
-
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)
         return replace(self, idx_of_this_subtask=index, number_of_para_subtasks=count)

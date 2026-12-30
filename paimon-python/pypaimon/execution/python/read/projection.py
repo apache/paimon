@@ -282,9 +282,9 @@ def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordB
         actual = output_schema(batch.schema, adapted_projection)
         declared = _declared_output_schema(read)
         fields = [field.with_nullable(field.nullable or actual[i].nullable) for i, field in enumerate(declared)]
-        if read.include_row_kind and read._row_kind_column in batch.schema.names:
-            arrays.insert(0, batch.column(read._row_kind_column))
-            fields.insert(0, batch.schema.field(read._row_kind_column))
+        if read.include_row_kind and read.request._row_kind_column in batch.schema.names:
+            arrays.insert(0, batch.column(read.request._row_kind_column))
+            fields.insert(0, batch.schema.field(read.request._row_kind_column))
         if not arrays:
             return zero_column_batch(batch.num_rows, batch.schema.metadata)
         return pyarrow.RecordBatch.from_arrays(
@@ -292,8 +292,8 @@ def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordB
     if not needs_output_projection(read):
         return batch
     output_names = list(read._output_column_names)
-    if read.include_row_kind and read._row_kind_column in batch.schema.names:
-        output_names.insert(0, read._row_kind_column)
+    if read.include_row_kind and read.request._row_kind_column in batch.schema.names:
+        output_names.insert(0, read.request._row_kind_column)
     if batch.schema.names == output_names:
         return batch
     name_to_pos = {name: i for i, name in enumerate(batch.schema.names)}

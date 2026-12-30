@@ -267,7 +267,7 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
     read._read_parallelism = 1
     read.include_row_kind = False
     read.output_projection = None
-    read._python_merge_validated = True
+    read._execution = SimpleNamespace(request=read, limit=None)
     read.limit = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
@@ -367,7 +367,7 @@ def _python_read_source(primary=None, cleanup=None):
     )
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    execution = PythonTableRead(read)
+    execution = PythonTableRead(SimpleNamespace(_execution=read))
     execution._create_reader_for_split = lambda *args, **kwargs: source
     return execution, source, schema
 

@@ -123,7 +123,8 @@ def _make_scan(auth_result, read_type, table):
     scan._execution = None
     scan.predicate = None
     scan.partition_predicate = None
-    scan._query_auth_fn = lambda select: auth_result
+    table.identifier = "db.t"
+    table.catalog_environment = SimpleNamespace(table_query_auth=lambda *_: lambda select: auth_result)
     scan._read_type = read_type
     scan.table = table
     scan.limit = None
@@ -144,10 +145,13 @@ def _make_read(table, read_type, nested_name_paths=None):
         from pypaimon.read.read_type import project_read_type
         read.read_type = project_read_type(table.fields, nested_name_paths)
     from pypaimon.execution.python.read.projection import reader_adapter
-    read._adapter_read_type, read._adapter_paths = reader_adapter(read.read_type, table.fields)
+    adapter, paths = reader_adapter(read.read_type, table.fields)
     if nested_name_paths:
         from pypaimon.read.read_type import OutputProjection
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
+    read._execution = SimpleNamespace(
+        table=table, read_type=read.read_type, predicate=None, output_projection=read.output_projection,
+        _adapter_read_type=adapter, _adapter_paths=paths)
     return read
 
 
@@ -894,7 +898,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         read = self._reader(table, fields)
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
         read.to_arrow([QueryAuthSplit(object(), auth)], parallelism=1)
-        pickle.dumps(read._auth_schema)
+        pickle.dumps(read._execution._auth_schema)
 
 
 @pytest.mark.python_only

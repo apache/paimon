@@ -3025,9 +3025,6 @@ class BlobTest(unittest.TestCase):
         from types import SimpleNamespace
 
         from pypaimon.common.identifier import Identifier
-        from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.table_read import TableRead
-        from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
         from pypaimon.execution.python.read.blob_view_lookup import BlobViewLookup
 
@@ -3037,17 +3034,8 @@ class BlobTest(unittest.TestCase):
         lookup = BlobViewLookup(object())
         lookup._store_chunk_results({view_struct: descriptor}, set())
 
-        table_read = TableRead.__new__(TableRead)
-        table_read.table = SimpleNamespace(options=CoreOptions(Options({
-            "blob-as-descriptor": "true",
-            "blob-view-field": "picture",
-        })))
-        table_read.read_type = [
-            DataField(0, "id", AtomicType("INT")),
-            DataField(1, "picture", AtomicType("BYTES")),
-        ]
-        table_read._blob_as_descriptor = True
-        table_read._blob_view_output_indices = (1,)
+        state = SimpleNamespace(_blob_as_descriptor=True, _blob_view_output_indices=(1,))
+        table_read = SimpleNamespace(_execution=state)
         reader = SimpleNamespace(blob_view_lookup=lookup)
         row = OffsetRow((view_bytes, view_bytes), 0, 2)
 
@@ -3056,13 +3044,13 @@ class BlobTest(unittest.TestCase):
         self.assertEqual(converted[0], view_bytes)
         self.assertEqual(converted[1], descriptor.serialize())
 
-        table_read._blob_view_output_indices = ()
+        state._blob_view_output_indices = ()
         skipped = PythonTableRead(table_read)._serialize_blob_view_row_tuple(
             row, SimpleNamespace())
         self.assertEqual(skipped, (view_bytes, view_bytes))
 
-        table_read._blob_view_output_indices = (1,)
-        table_read._blob_as_descriptor = False
+        state._blob_view_output_indices = (1,)
+        state._blob_as_descriptor = False
         not_descriptor = PythonTableRead(table_read)._serialize_blob_view_row_tuple(row, reader)
         self.assertEqual(not_descriptor, (view_bytes, view_bytes))
 

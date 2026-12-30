@@ -18,7 +18,7 @@
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -75,7 +75,8 @@ class _FakeScan(TableScan):
     def __init__(self, plan, auth_result=None):
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         self.table = SimpleNamespace(identifier=Identifier("db", "table"))
-        self._query_auth_fn = None
+        self.table.options = None
+        self.table.catalog_environment = SimpleNamespace(table_query_auth=lambda *_: None)
         self.file_scanner = SimpleNamespace(skip_level0=False, scan=lambda: plan)
         self._execution = PythonTableScan(self)
         self._execution._authorize = lambda all_columns: auth_result if all_columns else None
@@ -170,21 +171,20 @@ class TestTableQueryAuthResult(unittest.TestCase):
 
     def test_auth_wrapping_preserves_lazy_native_statistics(self):
         result = TableQueryAuthResult([_simple_filter_json()], None)
-        handle = object()
-        plan = Plan([_FakeSplit("s1")], snapshot_id=7, _native_stats=handle)
         counters = ScanStats(native_planned=True, planning_counters={})
         counters.entries_total = 10
         counters.planning_counters.update(manifest_entries_read=10, final_splits=1, splits_after_limit=1)
-        with patch.object(ScanStats, 'from_native', return_value=counters) as convert:
-            wrapped = wrap_plan_with_auth(result, plan)
-            convert.assert_not_called()
-            self.assertEqual(wrapped.snapshot_id, 7)
-            self.assertIsInstance(wrapped.splits()[0], QueryAuthSplit)
-            self.assertIs(wrapped.stats(), counters)
-            self.assertIs(wrapped.stats(), counters)
-            self.assertEqual(counters.planning_counters['manifest_entries_read'], 10)
-            self.assertEqual(counters.planning_counters['final_splits'], 1)
-            convert.assert_called_once_with(handle)
+        convert = Mock(return_value=counters)
+        plan = Plan([_FakeSplit("s1")], snapshot_id=7, _scan_stats=convert)
+        wrapped = wrap_plan_with_auth(result, plan)
+        convert.assert_not_called()
+        self.assertEqual(wrapped.snapshot_id, 7)
+        self.assertIsInstance(wrapped.splits()[0], QueryAuthSplit)
+        self.assertIs(wrapped.stats(), counters)
+        self.assertIs(wrapped.stats(), counters)
+        self.assertEqual(counters.planning_counters['manifest_entries_read'], 10)
+        self.assertEqual(counters.planning_counters['final_splits'], 1)
+        convert.assert_called_once_with()
 
     def test_wraps_splits_with_masking(self):
         result = TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})

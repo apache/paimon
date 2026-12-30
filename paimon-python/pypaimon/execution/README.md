@@ -52,6 +52,7 @@ pypaimon/
     predicate.py                Predicate tree and literal validation
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
+    projection_parser.py        Column paths, aliases and projection expressions
     query_auth_split.py         Split and captured authorization result
     split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
@@ -181,18 +182,21 @@ the table's execution mode. The public builders share this behavior with
 direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
-Each scan retains its selected executor until its configuration changes. The
-Python executor owns its private file scanner and applies public file-level
-configuration. Installing, replacing or removing scanner execution hooks
-invalidates that executor. Explicit instance and subclass hooks require a
-Python table and run after authorization.
-The Python executor also compares captured requests before reusing its scanner,
-so in-place changes to range containers refresh planning without selecting a
-different backend or retaining an earlier authorization scope.
+
+`TableRead` keeps the requested projection. The Python backend prepares its
+file schema, projection adapters and caches in `PythonReadState`. The native
+adapter converts Rust planning counters when a caller requests statistics
+or serializes the plan.
+
+Each scan retains its executor across configuration changes. The Python
+executor compares captured requests before reusing its private file scanner,
+so in-place changes to range containers refresh planning. Instance and subclass
+hooks require a Python table. The executor binds them after authorization and
+restores the scanner's methods when the operation finishes.
 Scanner hooks delegate base calls to the current Python scanner, preserving its
 snapshot and statistics when nested hooks change configuration. Unchanged query
 scopes reuse their grant and wrap the plan once. Adding protected filter fields
-requires a new grant; explicit raw-file calls still require whole-table permission.
+requires a new grant. Explicit raw-file calls still require whole-table permission.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without

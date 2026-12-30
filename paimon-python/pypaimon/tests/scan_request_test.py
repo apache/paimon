@@ -26,6 +26,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
@@ -66,14 +67,16 @@ def _scan():
 
 def test_request_captures_mutable_ranges_and_keeps_authorization_changes_on_custom_scanner():
     scan = _scan()
-    before = scan._scan_request()
+    with patch('pypaimon.execution.python.read.table_scan.table_query_auth', return_value=None):
+        execution = PythonTableScan(scan)
+    before = execution._scan_request()
     scanner = scan.file_scanner
     scanner._row_ranges[0].to = 8
     scanner.limit = 2
     scanner.predicate = None
     scanner.idx_of_this_subtask, scanner.number_of_para_subtasks = 1, 3
     scan._read_type.append(DataField(1, 'extra', AtomicType('STRING')))
-    after = scan._scan_request()
+    after = execution._scan_request()
 
     assert before.row_ranges == ((1, 3),)
     assert after.row_ranges == ((1, 8),)
@@ -85,8 +88,9 @@ def test_request_captures_mutable_ranges_and_keeps_authorization_changes_on_cust
 
 def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
-    with patch.object(NativeTableScan, '_has_scanner_hooks', return_value=False), \
-            patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
+    scan._scan_configuration = ScanRequest(row_ranges=((1, 3),))
+    scan.file_scanner = None
+    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         assert NativeTableScan(scan).plan().snapshot_id == 7
         assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []

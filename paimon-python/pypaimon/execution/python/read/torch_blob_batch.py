@@ -147,7 +147,7 @@ def _scalar_rows(dataset, read, splits, files, key):
 
     cache = dataset._scalar_cache
     if isinstance(cache, _DecodedRowGroupCache):
-        read._parquet_row_group_cache = cache
+        read._execution._parquet_row_group_cache = cache
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     def gather(item):
@@ -181,7 +181,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     options = read.table.options
     fields = read.read_type
     if (options.query_auth_enabled or options.get(CoreOptions.READ_PARALLELISM) is not None
-            or read.output_projection is not None
+            or read._execution.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None
             or options.blob_as_descriptor() or options.blob_descriptor_fields()
@@ -237,7 +237,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     names = [f.name for f in fields]
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)
-            or read.limit is not None or read.output_projection is not None
+            or read.limit is not None or read._execution.output_projection is not None
             or options.query_auth_enabled or options.blob_as_descriptor()
             or set(names) & (options.blob_descriptor_fields() | options.blob_view_fields()
                              | options.video_frame_fields())

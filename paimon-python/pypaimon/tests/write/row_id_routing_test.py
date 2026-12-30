@@ -19,7 +19,6 @@
 
 from dataclasses import replace
 import pickle
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -225,8 +224,7 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
 def test_selected_plan_stats_keep_work_and_update_output_without_mutating_original(captured, state, selected_ids):
     counters = dict(manifest_files_before_partition_pruning=2, manifest_files_after_partition_pruning=1,
                     manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
-    captured.plan._scan_stats = None
-    captured.plan._native_stats = SimpleNamespace(to_dict=counters.copy)
+    captured.plan._scan_stats = lambda: ScanStats(native_planned=True, planning_counters=counters.copy())
     if state == 'materialized':
         captured.plan.stats()
     elif state == 'pickled':

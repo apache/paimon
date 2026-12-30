@@ -93,14 +93,14 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
         query._table, fields, splits, read_payloads)
     read = builder.new_read()
-    if read_payloads and descriptor_columns:
+    if read_payloads and descriptor_columns and read._execution is not None:
         # Python can also resolve legacy video descriptors in ordinary BLOB fields.
         # Check before materialization, without changing the predicate or mask inputs.
         def validate_descriptors(name, values):
             if name in descriptor_columns:
                 _check_descriptor_column(name, values)
 
-        read._validate_blob_descriptors = validate_descriptors
+        read._execution._validate_blob_descriptors = validate_descriptors
     reader = read._to_managed_arrow_batch_reader(
         splits, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None

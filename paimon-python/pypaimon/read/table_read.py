@@ -60,7 +60,7 @@ class TableRead(source.TableRead):
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
         self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
-        self._reader_type = table._read_builder_type.reader_type(self)
+        self._reader_type, self._execution = table._read_builder_type.prepare_read(self)
 
     def to_iterator(self, splits: Union[Plan, List[Split]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.

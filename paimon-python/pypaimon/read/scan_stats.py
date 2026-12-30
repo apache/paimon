@@ -55,16 +55,3 @@ class ScanStats:
     # Native counters describe actual planning work; skipped metadata is not decoded
     # to reconstruct the Python scanner's before/after funnel.
     planning_counters: Optional[Dict[str, Any]] = None
-
-    @classmethod
-    def from_native(cls, stats):
-        counters = stats.to_dict()
-        return cls(
-            manifest_files_total=counters['manifest_files_before_partition_pruning'],
-            manifest_files_after_partition=counters['manifest_files_after_partition_pruning'],
-            entries_total=counters['manifest_entries_read'],
-            entries_potential_total=None, entries_after_partition=None,
-            entries_after_bucket=None, entries_after_stats=None,
-            planning_counters=counters,
-            partition_keys_before=None, partition_keys_after=None,
-            buckets_seen=None, buckets_after_pruning=None, native_planned=True)

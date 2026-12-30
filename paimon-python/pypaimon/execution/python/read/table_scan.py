@@ -30,8 +30,10 @@ from threading import local
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.auth_support import (
-    authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
+    authorization_columns, authorize, prune_scanner_by_auth, table_query_auth, wrap_plan_with_auth)
 
+from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
+from pypaimon.read.scan_request import ScanRequest, capture_row_ranges
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
@@ -55,15 +57,40 @@ class PythonTableScan:
 
     def __init__(self, scan):
         self._scan = scan
+        self._query_auth_fn = table_query_auth(scan.table)
         self._file_scanner_cache = None
         self._configuration = None
 
+    def _scan_request(self):
+        scan = self._scan
+        scanner = scan._file_scanner
+        if scanner is None or isinstance(scanner, PublicFileScanner):
+            return scan._scan_request()
+        # Only Python supports a user-supplied scanner.
+        row_ranges = getattr(scanner, '_row_ranges', None)
+        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
+        return ScanRequest(
+            read_predicate=scan.predicate,
+            read_limit=scan.limit,
+            partition_filter=scan.partition_predicate,
+            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
+            is_primary_key_table=scan.table.is_primary_key_table,
+            data_evolution=scanner.data_evolution,
+            idx_of_this_subtask=scanner.idx_of_this_subtask,
+            number_of_para_subtasks=scanner.number_of_para_subtasks,
+            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
+            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
+            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
+            global_index_result=scanner._global_index_result,
+            row_ranges=capture_row_ranges(row_ranges),
+        )
+
     def _authorize(self, all_columns=False):
         scan = self._scan
-        if scan._query_auth_fn is None:
+        if self._query_auth_fn is None:
             return None
-        request = scan._scan_request()
-        return authorize(scan.table, scan._query_auth_fn, None if all_columns else scan._read_type,
+        request = self._scan_request()
+        return authorize(scan.table, self._query_auth_fn, None if all_columns else scan._read_type,
                          request.read_predicate, request.partition_filter)
 
     def _create_file_scanner(self, request) -> FileScanner:
@@ -181,11 +208,9 @@ class PythonTableScan:
         """Return the private Python scanner without entering public dispatch."""
         scan = self._scan
         public_scanner = getattr(scan, '_file_scanner', None)
-        from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
         if public_scanner is not None and not isinstance(public_scanner, PublicFileScanner):
-            self._file_scanner_cache = public_scanner
             return public_scanner
-        request = scan._scan_request()
+        request = self._scan_request()
         scanner = self._file_scanner_cache
         # Mutable public range/configuration containers can change without a
         # facade setter. Refresh this backend's scanner from the captured values
@@ -219,37 +244,15 @@ class PythonTableScan:
         if request.only_read_real_buckets is not None:
             scanner.only_read_real_buckets = request.only_read_real_buckets
 
-    @staticmethod
-    def _configure_hooks(scanner, configuration):
-        from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-        for name in PublicFileScanner._EXECUTION_HOOKS:
-            if (name in vars(configuration)
-                    or getattr(type(configuration), name) is not getattr(PublicFileScanner, name)):
-                setattr(scanner, name, PythonTableScan._file_scanner_hook(configuration, name))
-            else:
-                vars(scanner).pop(name, None)
-
-    @staticmethod
-    def _file_scanner_hook(configuration, name):
-        hook = getattr(configuration, name)
-
-        def call():
-            with file_scanner_hook(configuration, name):
-                return hook()
-        return call
-
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
         scan = self._scan
         scanner = self._file_scanner()
         configuration = scan._file_scanner
-        from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
         public = isinstance(configuration, PublicFileScanner)
-        if public:
-            self._configure_hooks(scanner, configuration)
         unrestricted = all_files or method == 'plan_files'
 
         def auth_scope(request):
-            if scan._query_auth_fn is None or unrestricted:
+            if self._query_auth_fn is None or unrestricted:
                 return None
             columns = authorization_columns(scan.table, request.read_type,
                                             request.read_predicate, request.partition_filter)
@@ -263,7 +266,7 @@ class PythonTableScan:
             # Only a public hook calling its base method can have changed the
             # active request. Ordinary scans use the configuration captured above.
             nonlocal auth_result, authorized_scope
-            request = scan._scan_request()
+            request = self._scan_request()
             scope = auth_scope(request)
             if scope != authorized_scope:
                 auth_result = self._authorize()
@@ -281,13 +284,13 @@ class PythonTableScan:
             return run(method, base=True)
 
         def run(method, base):
-            if scan._query_auth_fn is not None:
+            if self._query_auth_fn is not None:
                 prune_scanner_by_auth(scan.table, scanner, auth_result)
             skip_level0 = scanner.skip_level0 if all_files else None
             try:
                 if all_files:
                     scanner.skip_level0 = False
-                with file_scanner_execution(configuration, delegate):
+                with file_scanner_execution(scanner, configuration, delegate):
                     result = (getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)())
                 if configuration is not None and method == 'plan_files':
                     configuration._scanned_snapshot = scanner._scanned_snapshot
@@ -357,14 +360,37 @@ _file_scanner_calls = local()
 
 
 @contextmanager
-def file_scanner_execution(configuration, delegate):
-    """Keep a public hook's base calls inside its authorized Python operation."""
+def file_scanner_execution(scanner, configuration, delegate):
+    """Bind public hooks only for the duration of this authorized call."""
+    if not isinstance(configuration, PublicFileScanner):
+        yield
+        return
     previous = getattr(_file_scanner_calls, 'delegates', ())
     _file_scanner_calls.delegates = previous + ((configuration, delegate),)
+    overrides = {}
     try:
+        for name in PublicFileScanner._EXECUTION_HOOKS:
+            if (name in vars(configuration)
+                    or getattr(type(configuration), name) is not getattr(PublicFileScanner, name)):
+                overrides[name] = vars(scanner).get(name)
+                setattr(scanner, name, _file_scanner_hook(configuration, name))
         yield
     finally:
+        for name, prior in overrides.items():
+            if prior is None:
+                vars(scanner).pop(name, None)
+            else:
+                setattr(scanner, name, prior)
         _file_scanner_calls.delegates = previous
+
+
+def _file_scanner_hook(configuration, name):
+    hook = getattr(configuration, name)
+
+    def call():
+        with file_scanner_hook(configuration, name):
+            return hook()
+    return call
 
 
 @contextmanager

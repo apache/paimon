@@ -91,14 +91,14 @@ class FileScanner:
         self._row_ranges = [Range(start, end) for start, end in ranges] if isinstance(ranges, tuple) else ranges
 
     def scan(self):
-        return self._scan._planner().file_scanner_call(self, 'scan')
+        return self._scan._execution.file_scanner_call(self, 'scan')
 
     def scan_with_stats(self):
-        plan, self.scan_stats = self._scan._planner().file_scanner_call(self, 'scan_with_stats')
+        plan, self.scan_stats = self._scan._execution.file_scanner_call(self, 'scan_with_stats')
         return plan, self.scan_stats
 
     def plan_files(self):
-        return self._scan._planner().file_scanner_call(self, 'plan_files')
+        return self._scan._execution.file_scanner_call(self, 'plan_files')
 
     def with_all_buckets(self):
         self.only_read_real_buckets = False
@@ -130,4 +130,4 @@ class FileScanner:
 
 def plan_files(scanner):
     """Plan raw file metadata only with unrestricted whole-table permission."""
-    return scanner._scan._planner().scan_files(scanner)
+    return scanner._scan._execution.scan_files(scanner)

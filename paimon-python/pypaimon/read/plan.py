@@ -16,7 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
@@ -32,8 +32,7 @@ class Plan:
     """A scan result whose public splits may be materialized on first access."""
     _splits: Union[List[Split], Callable[[], List[Split]]]
     snapshot_id: Optional[int] = field(default=None)
-    _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
-    _native_stats: Any = field(default=None, repr=False, compare=False)
+    _scan_stats: Optional[Union[ScanStats, Callable[[], ScanStats]]] = field(default=None, repr=False, compare=False)
     _splits_replaced: bool = field(default=False, repr=False, compare=False)
 
     def __eq__(self, other):
@@ -78,9 +77,8 @@ class Plan:
         return self._scan_stats
 
     def _materialize_scan_stats(self):
-        if self._native_stats is not None:
-            self._scan_stats = ScanStats.from_native(self._native_stats)
-            self._native_stats = None
+        if callable(self._scan_stats):
+            self._scan_stats = self._scan_stats()
 
     def _update_split_counters(self):
         # Keep the actual planning work while describing the returned splits.
@@ -88,9 +86,7 @@ class Plan:
             return
         splits = self._captured_plan()
         if splits is not None:
-            # Core refreshes the output counters when selecting row IDs.
-            stats = splits.stats()
-            files, data_bytes = stats.final_files, stats.planned_data_file_bytes
+            files, data_bytes = self._splits.file_counts()
         else:
             files, data_bytes = 0, 0
             splits = self.splits()
@@ -104,7 +100,7 @@ class Plan:
 
     def _with_splits(self, splits):
         stats = self._scan_stats
-        if stats is not None:
+        if stats is not None and not callable(stats):
             counters = stats.planning_counters
             stats = replace(stats, planning_counters=None if counters is None else dict(counters))
         return replace(self, _splits=splits if callable(splits) else list(splits),

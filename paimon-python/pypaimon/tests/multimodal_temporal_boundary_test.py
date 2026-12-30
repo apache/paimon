@@ -115,12 +115,14 @@ def test_temporal_cache_is_shared_only_within_one_python_join():
     from types import SimpleNamespace
     from pypaimon.execution.python.read.temporal import payload_reader
 
-    builder = SimpleNamespace(_output_name_paths=lambda: None, new_read=SimpleNamespace)
+    builder = SimpleNamespace(_output_name_paths=lambda: None,
+                              new_read=lambda: SimpleNamespace(_execution=SimpleNamespace()))
     new_read = payload_reader()
     first = new_read(builder)
     second = new_read(builder)
-    assert first._parquet_row_group_cache is second._parquet_row_group_cache
-    assert payload_reader()(builder)._parquet_row_group_cache is not first._parquet_row_group_cache
+    cache = first._execution._parquet_row_group_cache
+    assert cache is second._execution._parquet_row_group_cache
+    assert payload_reader()(builder)._execution._parquet_row_group_cache is not cache
 
 
 def test_python_split_readers_share_read_state_without_public_dispatch():
@@ -131,7 +133,8 @@ def test_python_split_readers_share_read_state_without_public_dispatch():
 
     cache = _DecodedRowGroupCache(1024)
     validate = Mock()
-    execution = PythonTableRead(SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate))
+    state = SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate)
+    execution = PythonTableRead(SimpleNamespace(_execution=state))
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
     with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
         first = execution._create_split_read(object())

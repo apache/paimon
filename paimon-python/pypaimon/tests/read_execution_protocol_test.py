@@ -67,6 +67,33 @@ def _table(tmp_path, native, options=None):
     return table
 
 
+def test_python_reader_keeps_the_public_request_and_state_separate(table):
+    builder = table.new_read_builder().with_projection(['id'])
+    projection = builder.output_projection()
+    read = builder.new_read()
+    scan = builder.new_scan()
+    assert read.output_projection is projection
+    assert read._execution.output_projection is None
+    assert not {'_scan_read_type', '_adapter_read_type', '_parquet_row_group_cache'} & vars(read).keys()
+    assert '_query_auth_fn' not in vars(scan)
+    plan = scan.plan()
+    read.limit = 1
+    assert read.to_arrow(plan)['id'].to_pylist() == [1]
+    read.limit = 2
+    assert [row.get_field(0) for row in read.to_iterator(plan)] == [1, 2]
+    assert read.output_projection is projection
+
+
+def test_replacing_scanner_drops_hooks_even_if_the_request_is_unchanged(table):
+    scan = table.new_read_builder().new_scan()
+    scanner = scan.file_scanner
+    scanner.scan = Mock(wraps=scanner.scan)
+    scan.plan()
+    scan.file_scanner = None
+    scan.plan()
+    scanner.scan.assert_called_once_with()
+
+
 @pytest.mark.parametrize('backend', ['python', 'native'])
 @pytest.mark.parametrize('method', ['read_rows', 'to_arrow_batch_reader', 'managed_arrow_batch_reader'])
 def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, backend, method):
