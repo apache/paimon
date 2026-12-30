@@ -40,6 +40,9 @@ import java.util.function.Function;
 /** Commit operation which provides commit and overwrite. */
 public interface FileStoreCommit extends AutoCloseable {
 
+    /** Whether a lookup compaction without a changelog belongs to an overwrite. */
+    String LOOKUP_COMPACT_FROM_OVERWRITE = "lookup.compact-from-overwrite";
+
     FileStoreCommit withIOManager(IOManager ioManager);
 
     FileStoreCommit ignoreEmptyCommit(boolean ignoreEmptyCommit);

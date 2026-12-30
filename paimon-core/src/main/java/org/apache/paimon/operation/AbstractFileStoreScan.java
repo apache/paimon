@@ -305,7 +305,16 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
         return plan(true);
     }
 
+    @Override
+    public Plan plan(Filter<ManifestEntry> fileFilter) {
+        return plan(true, fileFilter);
+    }
+
     protected Plan plan(boolean reportMetrics) {
+        return plan(reportMetrics, null);
+    }
+
+    private Plan plan(boolean reportMetrics, @Nullable Filter<ManifestEntry> fileFilter) {
         long started = System.nanoTime();
         ManifestsReader.Result manifestsResult = readManifests();
         Snapshot snapshot = manifestsResult.snapshot;
@@ -314,6 +323,9 @@ public abstract class AbstractFileStoreScan implements FileStoreScan {
         Iterator<ManifestEntry> iterator = readManifestEntries(manifests, false);
 
         List<ManifestEntry> files = ListUtils.toList(iterator);
+        if (fileFilter != null) {
+            files.removeIf(entry -> !fileFilter.test(entry));
+        }
         if (postFilterManifestEntriesEnabled()) {
             files = postFilterManifestEntries(files);
         }

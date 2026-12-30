@@ -468,7 +468,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 compactionBaselines,
                                 committable.identifier(),
                                 committable.watermark(),
-                                committable.properties(),
+                                changes.compactChangelog.isEmpty()
+                                        ? compactProperties(committable, false)
+                                        : committable.properties(),
                                 null,
                                 CommitKind.COMPACT,
                                 false,
@@ -670,7 +672,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                                 compactionBaselines,
                                 committable.identifier(),
                                 committable.watermark(),
-                                committable.properties(),
+                                compactProperties(committable, !skipOverwrite),
                                 null,
                                 CommitKind.COMPACT,
                                 false,
@@ -1152,6 +1154,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         Collectors.toMap(
                                 Map.Entry::getKey,
                                 entry -> RowRangeIndex.create(entry.getValue())));
+    }
+
+    private Map<String, String> compactProperties(
+            ManifestCommittable committable, boolean fromOverwrite) {
+        // The engine's logical operation may differ from the physical commit path.
+        if (options.changelogProducer() != CoreOptions.ChangelogProducer.LOOKUP) {
+            return committable.properties();
+        }
+        Map<String, String> properties = new HashMap<>(committable.properties());
+        properties.put(LOOKUP_COMPACT_FROM_OVERWRITE, Boolean.toString(fromOverwrite));
+        return properties;
     }
 
     private int tryCommit(
