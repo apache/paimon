@@ -19,7 +19,7 @@ import logging
 from urllib.parse import urlparse
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.config import FuseOptions
+from pypaimon.execution.python.common.options import FuseOptions
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, FuseLocalFileIO
 
 logger = logging.getLogger(__name__)

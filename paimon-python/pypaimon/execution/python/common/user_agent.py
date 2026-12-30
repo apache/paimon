@@ -24,7 +24,7 @@ import requests
 
 from pypaimon import build_info
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 
 NAME = "pypaimon"
 

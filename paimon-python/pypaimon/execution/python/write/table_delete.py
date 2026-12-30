@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
@@ -61,7 +62,7 @@ class PythonTableDeleteByRowId:
         self.table: FileStoreTable = table
         self.file_io = table.file_io
         self._plan = plan
-        self._path_factory = None
+        self._index_paths = None
 
     def delete(self, row_ids: Sequence[int]) -> List[CommitMessage]:
         self._validate_delete()
@@ -286,9 +287,9 @@ class PythonTableDeleteByRowId:
             deletion_vectors: Dict[str, DeletionVector],
     ) -> IndexManifestEntry:
         file_name = f"{FileStorePathFactory.INDEX_PREFIX}{uuid.uuid4()}-1"
-        if self._path_factory is None:
-            self._path_factory = self.table.path_factory()
-        path, external = self._path_factory.new_bucket_index_path(
+        if self._index_paths is None:
+            self._index_paths = IndexPathProvider(self.table)
+        path, external = self._index_paths.new_bucket_index_path(
             tuple(partition.values), bucket, file_name)
 
         position = 1

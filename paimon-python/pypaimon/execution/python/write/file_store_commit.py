@@ -22,10 +22,13 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -154,9 +157,9 @@ class FileStoreCommit:
         self.manifest_file_manager = ManifestFileManager(table)
         self.manifest_list_manager = ManifestListManager(table)
 
-        self.manifest_target_size = table.options.manifest_target_size()
+        self.manifest_target_size = table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes()
 
-        self.commit_max_retries = table.options.commit_max_retries()
+        self.commit_max_retries = table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
         self.commit_timeout = table.options.commit_timeout()
         self.commit_min_retry_wait = table.options.commit_min_retry_wait()
         self.commit_max_retry_wait = table.options.commit_max_retry_wait()
@@ -189,7 +192,8 @@ class FileStoreCommit:
             snapshot_properties: Optional[Dict[str, str]] = None,
             *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
-        ignore_empty_commit = not allow_empty_commit and self.table.options.snapshot_ignore_empty_commit()
+        ignore_empty_commit = not allow_empty_commit and self.table.options.get(
+            CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
         if not commit_messages and ignore_empty_commit:
             return
 
@@ -275,7 +279,7 @@ class FileStoreCommit:
         partition_filter = None
 
         # Partition filter is built from dynamic or static partition according to options.
-        if len(self.table.partition_keys) > 0 and self.table.options.dynamic_partition_overwrite():
+        if len(self.table.partition_keys) > 0 and self.table.options.get(py_options.DYNAMIC_PARTITION_OVERWRITE):
             data_messages = [message for message in commit_messages
                              if message.new_files or message.deleted_files]
             if not data_messages:
@@ -353,9 +357,9 @@ class FileStoreCommit:
         commit_result_may_be_uncertain = False
         uncertain_commit_exception = None
         rewritten_commit_entries = None
-        acquire_on_retry = self.table.options.rest_commit_retry_acquire_lock() is True
+        acquire_on_retry = self.table.options.get(py_options.REST_COMMIT_RETRY_ACQUIRE_LOCK) is True
         if acquire_on_retry:
-            if not self.table.options.rest_commit_lock_enabled():
+            if not self.table.options.get(py_options.REST_COMMIT_LOCK_ENABLED):
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
             from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
             from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -543,7 +547,7 @@ class FileStoreCommit:
         # attempt's base + read only the incremental changes (mirrors Java).
         base_data_files = None
         discard_duplicates = (
-            commit_kind == "APPEND" and self.table.options.commit_discard_duplicate_files() is True)
+            commit_kind == "APPEND" and self.table.options.get(py_options.COMMIT_DISCARD_DUPLICATE_FILES) is True)
         if detect_conflicts or discard_duplicates:
             incremental = None
             commit_fail_retry = (
@@ -622,7 +626,7 @@ class FileStoreCommit:
         if row_tracking_enabled:
             commit_entries = self._assign_snapshot_id(new_snapshot_id, commit_entries)
             group_by_partition = (
-                self.table.options.row_tracking_partition_group_on_commit())
+                self.table.options.get(py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT))
             if group_by_partition:
                 commit_entries = self._group_commit_entries_by_partition(
                     commit_entries)
@@ -913,7 +917,7 @@ class FileStoreCommit:
             return None
         for msg in commit_messages:
             row = OffsetRow(msg.partition, 0, len(msg.partition))
-            if not partition_filter.test(row):
+            if not evaluate(partition_filter, row):
                 raise RuntimeError(f"Trying to overwrite partition {overwrite_partition}, but the changes "
                                    f"in {msg.partition} does not belong to this partition")
         return partition_filter

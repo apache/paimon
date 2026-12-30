@@ -139,7 +139,7 @@ def commit_updates_with_compaction_retry(
 
         if (
                 time.monotonic() > deadline
-                or retry_count >= table.options.commit_max_retries()
+                or retry_count >= table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
         ):
             raise conflict
 

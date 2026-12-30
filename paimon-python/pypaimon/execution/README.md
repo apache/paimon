@@ -45,7 +45,10 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
-    external_path_provider.py   Shared external file placement strategies
+    file_io.py                  Storage contract and filesystem factory entry point
+    options/                    Shared option definitions and typed conversion
+    predicate.py                Predicate tree and literal validation
+    uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
     query_auth_split.py         Split and captured authorization result
     read_support.py             Shared output, schema and reader ownership
@@ -53,12 +56,11 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     input_adapter.py            Pandas transport and distributed input conversion
-    merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
     merge_transform.py          Shared Arrow assignments and callable inputs
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
-  index/                        Shared index metadata, definitions and input routing
+  index/                        Shared index metadata and input routing
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
@@ -69,9 +71,13 @@ pypaimon/
       catalog.py                Load data and system tables on the selected branch
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
+      file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
       filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
+        external_path_provider.py Placement of new data and index files
+        options.py              Python catalog, storage and per-field options
+        table_options.py        Python scan, writer, cache and index settings
       schema/                   Type casts and field defaults
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
@@ -80,6 +86,7 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
@@ -91,9 +98,9 @@ pypaimon/
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    Row-kind filtering, file writers, commits and updates
+      write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
-      index/                    Primary-key index source selection and sorted-index grouping
+      index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
@@ -119,8 +126,8 @@ The public factory selects the backend before loading a built-in catalog.
 `CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
 An entry overrides the built-in catalog with the same name. Removing the entry
 restores the default selection based on `native.enabled`. Native passes the
-metastore to Rust, which rejects unsupported types. Set `native.enabled=false`
-for JDBC. Python execution handles Python and custom catalog constructors.
+metastore to Rust, including JDBC. Python execution handles Python and custom
+catalog constructors.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 
@@ -199,10 +206,10 @@ execution, corresponding to Rust Core's deletion-vector implementation.
 `DeletionFile` and `DeletionVectorMeta` remain shared metadata in `table/source`
 and `index`; importing or transporting them does not load either backend.
 
-Primary-key index source selection, payload eligibility and sorted-index coverage
-planning belong to `execution/python/index`. Index definitions, source metadata
-and their wire formats remain in `index`, shared with public builders and Native
-adapters. Native index planning performs source selection and grouping in Rust.
+Python builds primary-key index definitions and selects index sources in
+`execution/python/index`. Native search builders ask Rust whether a query
+uses primary-key file positions or global row IDs, even when the plan is empty.
+The public adapters wrap the resulting plans and scores in `table/source`.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
 numeric, calendar and metadata text helpers stay in `utils`; Native read and
@@ -224,15 +231,33 @@ distributed producers use it to route inputs before either backend writes.
 `input_routing` and `bucket_planning` similarly serve both backends' input
 protocols without retaining a file writer or publishing data.
 
-External-path round-robin, weighted selection and entropy directories are shared
-path utilities in `common`. Shared path factories retain configuration and
-existing-file resolution, loading a provider when a caller allocates a new file.
+Shared option definitions use `ConfigOption` directly. Keep definitions needed
+by the shared table model or Native adapter in `common/options`. Python readers
+and writers use `CoreOptions.get` with the keys in `execution/python/common/table_options.py`.
+That module also handles Python-specific validation and defaults. Catalog and
+filesystem settings live in `execution/python/common/options.py` alongside the
+aggregate and MAP field helpers. Python formats tag retention for display.
+Both backends parse durations in nanoseconds.
+Only callers that ask for milliseconds round the result.
+
+Shared path factories resolve existing files using their recorded locations.
+Python writers select external data and index paths in
+`execution/python/common/external_path_provider.py`. Each Python index build
+or bucket index writer owns its directory rotation. Native writes use Rust
+for file placement.
+
 MAP BLOB key serializers implement the physical file format and are
-shared within the Python backend. Generic URI/FileIO contracts, resource
-caches and integer codecs stay in `common`; Native Blob inputs also use the
-URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
-and Vortex codec construction belongs to the selected Python executor, rather
-than to format-specific FileIO convenience methods.
+shared within the Python backend.
+
+`FileIO` defines the storage operations shared by both backends. `PythonFileIO`
+provides the Python implementations and format writers. `RustFileIO` delegates
+to the SDK. A `UriReaderFactory` created from a FileIO reuses that instance for
+all non-HTTP URIs and leaves it open when the factory closes. A factory created
+from options owns the FileIOs it opens and closes them together.
+
+The shared `Predicate` describes a filter. Python readers evaluate rows, check
+file statistics and build Arrow expressions in `execution/python/read/predicate`.
+Native readers pass the filter to Rust.
 
 The catalog returns a `TableQueryAuthResult` containing the original row filters
 and column masks. `QueryAuthSplit` carries that result across serialization.

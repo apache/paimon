@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import (
     CoreOptions,
     GlobalIndexSearchMode,
@@ -360,7 +361,7 @@ class PythonTableUpsert:
                  else predicate_builder.equal(k, v))
                 for k, v in partition_spec.items()
             ])
-        if scan_table.options.global_index_enabled():
+        if scan_table.options.get(py_options.GLOBAL_INDEX_ENABLED):
             from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
             snapshot = TimeTravelUtil.resolve_snapshot(scan_table)
@@ -369,7 +370,7 @@ class PythonTableUpsert:
                     scan_table, snapshot, match_keys,
                     predicate_builder.and_predicates(sub_predicates)):
                 scan_table = scan_table.copy_without_time_travel({
-                    CoreOptions.GLOBAL_INDEX_ENABLED.key(): 'false',
+                    py_options.GLOBAL_INDEX_ENABLED.key(): 'false',
                 })
             read_builder = scan_table.new_read_builder()
         for i, key in enumerate(match_keys):

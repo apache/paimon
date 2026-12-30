@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
@@ -229,7 +230,7 @@ def _prepare(
         is_self_merge=is_self_merge,
         self_merge_scan_predicate=(
             transforms.scan_predicate(plan, table.fields)
-            if is_self_merge and table.options.data_evolution_merge_into_file_pruning() else None
+            if is_self_merge and table.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
         ),
         read_columns=read_columns,
     )

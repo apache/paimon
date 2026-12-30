@@ -451,7 +451,7 @@ def native_vector_scan(builder, batch=False):
     native = _native_vector_builder(builder, batch)
     return NativeSearchScan(
         builder._table, native.new_vector_search_scan(), False,
-        builder._is_primary_key_vector_search(), _capture_builder(builder), batch)
+        native.is_primary_key_search(), _capture_builder(builder), batch)
 
 
 def native_vector_read(builder, batch=False):
@@ -462,7 +462,7 @@ def native_vector_read(builder, batch=False):
     reader = native.new_batch_vector_search_read() if batch else native.new_vector_search_read()
     reader_type = _BatchSearchRead if batch else _SingleSearchRead
     return reader_type(
-        builder._table, reader, builder._is_primary_key_vector_search(), False,
+        builder._table, reader, native.is_primary_key_search(), False,
         builder, batch)
 
 
@@ -471,7 +471,7 @@ def native_full_text_scan(builder):
     native = _native_full_text_builder(builder)
     return NativeSearchScan(
         builder._table, native.new_full_text_scan(), True,
-        builder._primary_key_full_text_definition() is not None, _capture_builder(builder))
+        native.is_primary_key_search(), _capture_builder(builder))
 
 
 def native_full_text_read(builder):
@@ -479,7 +479,7 @@ def native_full_text_read(builder):
     native = _native_full_text_builder(builder)
     return _SingleSearchRead(
         builder._table, native.new_full_text_read(),
-        builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))
+        native.is_primary_key_search(), True, _capture_builder(builder))
 
 
 def new_vector_scan(request):
@@ -518,7 +518,7 @@ def new_full_text_read(request):
 
 
 def execute_hybrid(builder, executor):
-    from pypaimon.common.native_support import unsupported_native
+    from pypaimon.execution.native.runtime import unsupported_native
     from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_search
     if not _standard_hybrid_builder(builder):
         unsupported_native('custom hybrid search hooks')

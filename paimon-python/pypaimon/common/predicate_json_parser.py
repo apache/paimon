@@ -51,22 +51,6 @@ def parse_column_masking(column_masking):
     return parsed
 
 
-def extract_referenced_fields(json_str: str) -> set:
-    data = json.loads(json_str)
-    fields = set()
-    _collect_fields(data, fields)
-    return fields
-
-
-def _collect_fields(data: dict, fields: set):
-    kind = data.get("kind")
-    if kind == "LEAF":
-        _collect_all_field_refs_from_transform(data["transform"], fields)
-    elif kind == "COMPOUND":
-        for child in data["children"]:
-            _collect_fields(child, fields)
-
-
 def _collect_all_field_refs_from_transform(transform: dict, fields: set = None) -> set:
     if fields is None:
         fields = set()

@@ -20,7 +20,7 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
@@ -215,7 +215,7 @@ class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
         self._bucket_plan = bucket_plan
         # Automatic planning stages input until all partition sizes are known.
         self._defer_blob_input = (bucket_plan is None
-                                  and table.options.postpone_default_bucket_num() is None)
+                                  and not table.options.options.contains(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM))
 
     def _distributed_write_options(self, *, overwrite=False):
         from pypaimon.write.input_adapter import postpone_distributed_write_options

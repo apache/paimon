@@ -17,6 +17,8 @@
 
 from typing import Dict, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -197,12 +199,14 @@ class PythonPostponeBucketPlanner:
                 .format(bucket_function)
             )
 
-        self.default_bucket_num = options.postpone_default_bucket_num()
+        self.default_bucket_num = options.get(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM)
+        if self.default_bucket_num is not None and not 0 < self.default_bucket_num <= 2147483647:
+            raise ValueError('postpone.default-bucket-num must be a positive 32-bit integer')
         self.target_row_num_per_bucket = None
         self.target_size_per_bucket = None
         if self.default_bucket_num is None:
             self.max_num_buckets = (
-                options.postpone_batch_write_fixed_bucket_max_parallelism()
+                options.get(py_options.POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM)
             )
             if self.max_num_buckets <= 0:
                 raise ValueError(
@@ -210,7 +214,7 @@ class PythonPostponeBucketPlanner:
                     "positive, got {}".format(self.max_num_buckets)
                 )
             self.target_row_num_per_bucket = (
-                options.postpone_target_row_num_per_bucket()
+                options.get(py_options.POSTPONE_TARGET_ROW_NUM_PER_BUCKET)
             )
             if self.target_row_num_per_bucket is not None:
                 if self.target_row_num_per_bucket <= 0:
@@ -221,7 +225,7 @@ class PythonPostponeBucketPlanner:
                 self.target_size_per_bucket = None
             else:
                 self.target_size_per_bucket = (
-                    options.postpone_target_size_per_bucket()
+                    options.get(py_options.POSTPONE_TARGET_SIZE_PER_BUCKET).get_bytes()
                 )
                 if self.target_size_per_bucket <= 0:
                     raise ValueError(
@@ -243,7 +247,7 @@ class PythonPostponeBucketPlanner:
         manifest_files, _ = scan.manifest_scanner()
         entries = scan.manifest_file_manager.read_entries_parallel(
             manifest_files,
-            max_workers=table.options.scan_manifest_parallelism(),
+            max_workers=table.options.get(py_options.SCAN_MANIFEST_PARALLELISM),
         )
 
         known = {}

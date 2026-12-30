@@ -264,7 +264,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('FIRST_ROW', str(ctx.exception))
 
     def test_aggregation_last_value_respects_sequence_field(self):
@@ -297,7 +297,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('nope', str(ctx.exception))
 
     def test_duplicate_sequence_field_rejected(self):
@@ -308,7 +308,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('ts', str(ctx.exception))
 
     def test_empty_segment_sequence_field_rejected(self):
@@ -322,7 +322,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         # The empty field name is the one that can't be found in the schema.
         self.assertIn('can not be found', str(ctx.exception))
 
@@ -335,7 +335,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('cross partition', str(ctx.exception).lower())
 
     def test_aggregate_function_on_sequence_field_rejected(self):
@@ -350,7 +350,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._write(table, [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'x'}])
         with self.assertRaises(ValueError) as ctx:
-            table.new_read_builder().new_read()
+            table.new_read_builder().new_read().to_arrow([])
         self.assertIn('fields.ts.aggregate-function', str(ctx.exception))
 
     @pytest.mark.usefixtures("python_catalog")

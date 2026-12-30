@@ -15,23 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import calendar
-import struct
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from functools import partial
 from decimal import Decimal
 from typing import Any, List, Optional
 
-import pandas
 import pyarrow
 
-from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
-from pypaimon.table.row.internal_row import InternalRow
 
 
-_TIMESTAMP_UNIT_SCALE = {'s': 9, 'ms': 6, 'us': 3, 'ns': 0}
 _ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
 if hasattr(pyarrow, "RunEndEncodedScalar"):
     _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
@@ -43,30 +36,6 @@ def _unwrap_encoded_scalar(value):
     while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
         value = value.value
     return value
-
-
-def _timestamp_literal_in_field_units(value, unit):
-    """Express a timestamp literal exactly in column units without a bounded ns cast."""
-    if value is None:
-        return None
-    if isinstance(value, pyarrow.TimestampScalar):
-        if not value.is_valid:
-            return None
-        nanos = value.value * 10 ** _TIMESTAMP_UNIT_SCALE[value.type.unit]
-    else:
-        # timetuple() also calls dst(), which a fixed-offset tzinfo need not supply.
-        seconds = calendar.timegm((value.year, value.month, value.day, value.hour, value.minute, value.second))
-        micros = seconds * 1000000 + value.microsecond
-        offset = value.utcoffset()
-        if offset is not None:
-            micros -= (offset.days * 86400 + offset.seconds) * 1000000 + offset.microseconds
-        # Some datetime subclasses include the microseconds in their nanosecond attribute.
-        nanos = micros * 1000 + (getattr(value, 'nanosecond', 0) % 1000)
-    scale = _TIMESTAMP_UNIT_SCALE[unit]
-    ticks, remainder = divmod(nanos, 10 ** scale)
-    if not remainder:
-        return ticks
-    return Decimal((int(nanos < 0), tuple(int(digit) for digit in str(abs(nanos))), -scale))
 
 
 class TimeLiterals(list):
@@ -92,34 +61,6 @@ class TimestampLiterals(list):
         super().__init__(values)
         self._membership = method in ('in', 'notIn')
         self._ticks = {}
-
-    def in_units(self, unit, aware):
-        key = (unit, aware)
-        if key not in self._ticks:
-            self._ticks[key] = self._convert(unit, aware)
-        return self._ticks[key]
-
-    def _convert(self, unit, aware):
-        ticks = []
-        for value in self:
-            if value is None:
-                ticks.append(None)
-                continue
-            if isinstance(value, pyarrow.TimestampScalar):
-                literal_aware = value.type.tz is not None
-            elif isinstance(value, datetime) and value is not pandas.NaT:
-                literal_aware = value.utcoffset() is not None
-            else:
-                return None
-            if literal_aware != aware:
-                if self._membership:
-                    continue  # A naive timestamp cannot equal an aware one.
-                return None
-            tick = _timestamp_literal_in_field_units(value, unit)
-            if self._membership and not isinstance(tick, int):
-                continue  # A fractional tick cannot equal any stored value.
-            ticks.append(tick)
-        return ticks
 
 
 def _null_literal(literals, arity=1) -> bool:
@@ -175,44 +116,12 @@ class Predicate:
             literals=literals,
             field_path=self.field_path)
 
-    def test(self, record: InternalRow) -> bool:
-        from pypaimon.execution.python.read.predicate import test
-        return test(self, record)
-
-    def test_by_simple_stats(self, stat: SimpleStats, row_count: int) -> bool:
-        from pypaimon.execution.python.read.predicate import test_by_simple_stats
-        return test_by_simple_stats(self, stat, row_count)
-
-    def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
-        from pypaimon.execution.python.read.predicate import to_arrow
-        return to_arrow(self, schema)
-
 
 ARRAY_METHODS = frozenset(('arrayContains', 'arraysOverlap', 'arrayContainsAll'))
 
 
-def _array_element_key(value, float_format=None):
-    if value is None:
-        return None
-    if float_format or isinstance(value, float):
-        # Java Float/Double.compare canonicalizes NaNs and distinguishes signed zeros.
-        try:
-            return struct.pack(float_format or '>d', float('nan') if value != value else value)
-        except (OverflowError, struct.error):
-            return struct.pack(float_format or '>d', float('-inf') if value < 0 else float('inf'))
-    if isinstance(value, pyarrow.TimestampScalar):
-        return value.type.tz is not None, _timestamp_literal_in_field_units(value, 'ns')
-    if isinstance(value, datetime):
-        # Compare instants across time zones, including repeated local times.
-        aware = value.utcoffset() is not None
-        if isinstance(value, pandas.Timestamp):
-            value = pyarrow.scalar(value.asm8)
-        return aware, _timestamp_literal_in_field_units(value, 'ns')
-    return bytes(value) if isinstance(value, bytearray) else value
-
-
 class ArrayLiterals(list):
-    """Typed literals and their lookup keys, prepared once by the builder."""
+    """Validated array operands with the original element type."""
 
     def __init__(self, field, column_type, literals):
         if not isinstance(column_type, ArrayType):
@@ -222,10 +131,7 @@ class ArrayLiterals(list):
             raise ValueError("Unsupported ARRAY element type {} for {!r}".format(element, field))
         self.column_type = column_type
         element_type = PyarrowFieldParser.from_paimon_type(element)
-        self.key = _array_element_key
-        if pyarrow.types.is_floating(element_type):
-            float_format = '>f' if pyarrow.types.is_float32(element_type) else '>d'
-            self.key = partial(_array_element_key, float_format=float_format)
+        self._lookup = None
         if isinstance(literals, (str, bytes, bytearray)):
             raise TypeError("Expected a sequence of element literals for {!r}".format(field))
         super().__init__(bytes(v) if isinstance(v, bytearray) else v for v in literals)
@@ -233,7 +139,6 @@ class ArrayLiterals(list):
             if value is not None and not self._valid_literal(element_type, value):
                 raise ValueError("Invalid literal at position {} for {!r} ({}): {!r}".format(
                     i, field, column_type, value))
-        self.keys = frozenset(self.key(v) for v in self)
 
     @staticmethod
     def _valid_literal(t, value):

@@ -94,10 +94,8 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     @staticmethod
     def create(options):
-        from pypaimon.execution.native.runtime import native_runtime_available
-        if not native_runtime_available():
-            from pypaimon.common.native_support import unsupported_native
-            unsupported_native('pypaimon-rust is unavailable')
+        from pypaimon.execution.native.runtime import require_native_runtime
+        require_native_runtime()
 
         from pypaimon_rust.datafusion import PaimonCatalog
         native = PaimonCatalog(_options_to_native(options.to_map()))

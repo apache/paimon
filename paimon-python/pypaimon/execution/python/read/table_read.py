@@ -24,6 +24,7 @@ from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -188,7 +189,7 @@ class PythonTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
         ranges = []
@@ -197,7 +198,7 @@ class PythonTableRead:
         session = _range_session(dataset)
         limit = session.capacity if session.auto_oss else min(session.capacity, dataset._blob_parallelism or 1)
         fetch = dataset.table_read.table.file_io.read_ranges_coalesced
-        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
+        if getattr(fetch, '__func__', None) is PythonFileIO.read_ranges_coalesced:
             return fetch(ranges, limit, _session=session)
         return fetch(ranges, limit)
 
@@ -598,7 +599,7 @@ class PythonTableRead:
 
         table = reader.table
         split = reader.split
-        snapshot_id = table.options.scan_snapshot_id()
+        snapshot_id = table.options.get(CoreOptions.SCAN_SNAPSHOT_ID)
         if (snapshot_id is None or split.snapshot_id != snapshot_id or table.options.query_auth_enabled
                 or table.catalog_environment.rest_table_response is not None
                 or split.is_streaming or any(split.data_deletion_files or ())):

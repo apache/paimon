@@ -24,6 +24,7 @@ import pyarrow
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.system.files import _render_partition
@@ -94,7 +95,7 @@ def _index_rows(table, entry, file_filter):
     file_path = table.metadata_reader().data_file_path(entry)
     if file_filter is not None:
         row = GenericRow([partition, entry.bucket, file_path], _FILE_FIELDS)
-        if not file_filter.test(row):
+        if not evaluate(file_filter, row):
             return
     if len(index_files) > 1:
         raise ValueError("Found more than one file index for {}: {}".format(

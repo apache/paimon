@@ -28,6 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
@@ -2873,14 +2874,8 @@ class MultimodalTableTest(unittest.TestCase):
             .select(["id"])
             .to_list(),
         )
-        self.assertEqual(
-            snapshot_id,
-            docs.search(
-                [1.0, 0.0, 0.0],
-                column="embedding",
-                snapshot_id=snapshot_id,
-            )._table.options.scan_snapshot_id(),
-        )
+        search = docs.search([1.0, 0.0, 0.0], column='embedding', snapshot_id=snapshot_id)
+        self.assertEqual(snapshot_id, search._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
 
     def test_time_travel_rejects_snapshot_id_and_tag_name_together(self):
         docs = self.conn.create_table(

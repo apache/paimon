@@ -21,7 +21,7 @@ from unittest import mock
 
 from pypaimon import build_info
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.filesystem import oss_user_agent
 from pypaimon.execution.python.filesystem import pyarrow_file_io
 from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO

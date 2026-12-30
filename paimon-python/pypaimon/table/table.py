@@ -47,7 +47,7 @@ class TableOptions(CoreOptions):
         return dict(self.options.to_map())
 
     def with_overrides(self, overrides: dict) -> Dict[str, str]:
-        if "type" in overrides and overrides["type"] != self.type():
+        if "type" in overrides and overrides["type"] != self.get(CoreOptions.TYPE):
             raise ValueError("Cannot change table type dynamically")
         options = {**self(), **overrides}
         return {key: value for key, value in options.items() if value is not None}
@@ -160,9 +160,6 @@ class Table(ABC):
 
     def path_factory(self):
         return self.metadata_reader().path_factory()
-
-    def _create_external_paths(self):
-        return self.metadata_reader()._create_external_paths()
 
     def _require_file_store(self, operation):
         raise self._unsupported(operation)

@@ -22,6 +22,7 @@ from copy import copy
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
@@ -144,7 +145,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
     descriptor_fields = table.options.blob_descriptor_fields()
     video_fields = table.options.video_frame_fields()
     unresolved_views = (table.options.blob_view_fields()
-                        if (not table.options.blob_view_resolve_enabled()
+                        if (not table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                             or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.

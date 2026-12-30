@@ -18,11 +18,12 @@
 
 """Bind query authorization rules to the table schema and the Python read projection."""
 
+import json
 from typing import Dict, List, Optional
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.predicate_json_parser import (
-    _collect_all_field_refs_from_transform, extract_referenced_fields, parse_column_masking)
+    _collect_all_field_refs_from_transform, parse_column_masking)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.special_fields import SpecialFields
 
@@ -36,6 +37,19 @@ _SYSTEM_FIELD_IDS = {
 # SchemaValidation forbids a stored column from carrying one of these names, so such a rule
 # always means the synthetic field, which binds only where the query already projects it.
 _RESERVED_RULE_NAMES = SpecialFields.SYSTEM_FIELD_NAMES
+
+
+def extract_referenced_fields(json_str: str) -> set:
+    """Collect transform inputs from the leaves of a row filter."""
+    fields = set()
+    pending = [json.loads(json_str)]
+    while pending:
+        node = pending.pop()
+        if node.get("kind") == "COMPOUND":
+            pending.extend(node["children"])
+        elif node.get("kind") == "LEAF":
+            _collect_all_field_refs_from_transform(node["transform"], fields)
+    return fields
 
 
 def _check_field_exists(

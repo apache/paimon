@@ -22,7 +22,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import chain
 
-from pypaimon.common.like_optimization import string_match_fields
+from pypaimon.execution.python.read.search.global_index_row_filter import string_match_fields
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult

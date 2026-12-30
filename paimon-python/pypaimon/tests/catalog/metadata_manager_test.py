@@ -315,7 +315,7 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
     assert reader.file_io is io
     blobs = [BlobRef(reader, BlobDescriptor(path.as_uri(), 2, 3)), None, BlobData(b'inline'),
              BlobRef(reader, BlobDescriptor(path.as_uri(), 0, 2))]
-    with patch('pypaimon.execution.python.file_io.read_blobs_concurrent',
+    with patch('pypaimon.execution.python.file_io.PythonFileIO.read_blobs_concurrent',
                side_effect=AssertionError("Python BLOB scheduler")):
         assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
 

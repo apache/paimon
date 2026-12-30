@@ -20,7 +20,7 @@
 from dataclasses import dataclass
 from typing import Optional
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
 
 
@@ -32,7 +32,7 @@ class VectorIndexOptions:
 
     @staticmethod
     def columns(options, index_type=None):
-        core = CoreOptions(options)
+        core = IndexOptions(options)
         if index_type is not None:
             declared = core.global_index_columns(index_type)
             return declared if declared else [column for column in VectorIndexOptions._legacy_columns(options)
@@ -49,7 +49,7 @@ class VectorIndexOptions:
 
     @staticmethod
     def columns_option_key(options):
-        core = CoreOptions(options)
+        core = IndexOptions(options)
         types = VectorIndexOptions._index_types(core)
         if not types:
             return 'pk-vector.index.columns'
@@ -57,7 +57,7 @@ class VectorIndexOptions:
 
     @staticmethod
     def _index_types(core):
-        return [kind for kind in core.global_index_types() if CoreOptions._is_vector_index_type(kind)]
+        return [kind for kind in core.global_index_types() if IndexOptions._is_vector_index_type(kind)]
 
     @staticmethod
     def _legacy_index_type(options, column):
@@ -68,7 +68,7 @@ class VectorIndexOptions:
     def resolve(options, index_type, column, *, default_metric=True):
         values = dict(options.to_map())
         if index_type is None:
-            core = CoreOptions(options)
+            core = IndexOptions(options)
             declared = [kind for kind in VectorIndexOptions._index_types(core)
                         if column in core.global_index_columns(kind)]
             index_type = ((declared[0] if len(declared) == 1 else None) if declared
@@ -89,7 +89,7 @@ class VectorIndexOptions:
         # mistaken for conflicting generic strings when options are resolved twice.
         for key in aliases:
             values.pop(key, None)
-        resolved = CoreOptions(Options(values)).global_index_options(index_type, column).to_map()
+        resolved = IndexOptions(Options(values)).global_index_options(index_type, column).to_map()
         metric = next((resolved[key] for key in aliases if resolved.get(key) is not None), metric)
         if metric is not None or default_metric:
             normalized = _normalize_metric(metric)

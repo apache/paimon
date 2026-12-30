@@ -27,7 +27,7 @@ from pyarrow.fs import FileInfo, FileSelector, FileType
 
 from pypaimon.execution.python.common.jindo import JINDO_AVAILABLE, jfs, jutil
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.filesystem import oss_user_agent
 
 

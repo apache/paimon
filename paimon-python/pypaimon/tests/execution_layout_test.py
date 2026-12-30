@@ -69,7 +69,6 @@ modules = [
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
     'pypaimon.common.predicate_json_parser',
     'pypaimon.common.predicate',
-    'pypaimon.common.external_path_provider',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
     'pypaimon.table.object', 'pypaimon.common.file_io',
 ]
@@ -82,10 +81,10 @@ from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
-    '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['/external'], external_path_strategy='round-robin')
-provider = factory.create_external_path_provider(('x',), 0, canonical_partition=True)
-assert provider.get_next_external_data_path('data.parquet') == '/external/p=x/bucket-0/data.parquet'
+    '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
+indexes = factory.global_index_path_factory()
+assert indexes.to_path('existing') == factory.index_path() + '/existing'
+assert factory.relative_bucket_path(('x',), 0, canonical_partition=True) == 'p=x/bucket-0'
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """
@@ -93,6 +92,26 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_python_writers_allocate_external_paths():
+    from types import SimpleNamespace
+
+    from pypaimon.common.options import CoreOptions
+    from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider, IndexPathProvider
+    from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+
+    factory = FileStorePathFactory(
+        '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
+    table = SimpleNamespace(path_factory=lambda: factory, options=CoreOptions.from_dict({
+        'global-index.external-paths': '/a,/b',
+        'data-file.external-paths': 'file:///external',
+        'data-file.external-paths.strategy': 'round-robin',
+    }))
+    indexes = IndexPathProvider(table)
+    assert {indexes.new_root_path(), indexes.new_root_path()} == {'/a', '/b'}
+    provider = ExternalPathProvider.for_bucket(table, ('x',), 0)
+    assert provider.get_next_external_data_path('data.parquet').endswith('/external/p=x/bucket-0/data.parquet')
 
 
 def test_snapshot_loader_annotation_resolves():

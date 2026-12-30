@@ -17,6 +17,7 @@
 
 from typing import Dict, List, Optional, Union
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.common.catalog import load_table
@@ -39,8 +40,8 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
@@ -165,8 +166,8 @@ class FileSystemCatalog(PythonCatalog):
         return PagedList(self.list_tables(database_name))
 
     def _load_data_table(self, identifier: Identifier) -> Table:
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        if self.catalog_options.contains(py_options.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {py_options.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
         table_schema = self.get_table_schema(identifier)
 
@@ -554,8 +555,8 @@ class FileSystemCatalog(PythonCatalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         check_not_system_table(identifier, "fast_forward")
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        if self.catalog_options.contains(py_options.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {py_options.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
         current_branch = identifier.get_branch_name_or_default()
         schema_manager = SchemaManager(self.file_io, table_path, current_branch)

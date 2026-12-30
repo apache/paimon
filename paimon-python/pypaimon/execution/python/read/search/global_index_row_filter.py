@@ -17,11 +17,31 @@
 
 """Exact row filtering for data-evolution search candidates."""
 
-from pypaimon.common.like_optimization import string_match_fields
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.predicate_builder import try_optimize_like
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.read.search.global_index_live_row_filter import live_rows, table_at_snapshot
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+
+def string_match_fields(predicate):
+    """Fields with contains, suffix or LIKE filters left after equality/prefix rewrites."""
+    fields = set()
+    pending = [predicate] if predicate is not None else []
+    while pending:
+        leaf = pending.pop()
+        method = leaf.method
+        if method in ('and', 'or'):
+            pending.extend(leaf.literals)
+            continue
+        if method == 'like':
+            optimized = try_optimize_like(leaf.literals[0])
+            if optimized is not None:
+                method = optimized[0]
+        if method in ('contains', 'endsWith', 'ends_with', 'like'):
+            fields.add(leaf.field)
+    return fields
 
 
 def scalar_index_result(table, predicate, files, partition_filter, snapshot, *, keep_exact_or_matches=False):
@@ -38,7 +58,7 @@ def scalar_index_result(table, predicate, files, partition_filter, snapshot, *, 
         return None
 
     try:
-        refine = table.options.global_index_filter_refine_from_data()
+        refine = table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA)
         eligible = None
         if not refine and string_match_fields(predicate):
             live = live_rows(table, partition_filter, snapshot)

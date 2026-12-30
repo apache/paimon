@@ -19,6 +19,7 @@ import uuid
 from abc import ABC
 from typing import Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table import Table, sink
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
@@ -64,7 +65,7 @@ class WriteBuilder(ABC):
         return self
 
     def _create_commit_user(self):
-        commit_user_prefix = self.table.options.commit_user_prefix()
+        commit_user_prefix = self.table.options.get(CoreOptions.COMMIT_USER_PREFIX)
         if commit_user_prefix is not None:
             return f"{commit_user_prefix}_{uuid.uuid4()}"
         else:

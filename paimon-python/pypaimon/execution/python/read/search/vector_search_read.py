@@ -29,9 +29,10 @@ from typing import (
     TYPE_CHECKING, Callable, Container, Dict, Generator, Iterable, Iterator, List, Optional, Sequence, Tuple,
 )
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -220,7 +221,7 @@ class AbstractVectorSearchReadImpl:
     def _refine_scalar_result(self, splits, result, snapshot=None):
         if result is not None and result.is_exact():
             return result.results()
-        if not self._table.options.global_index_filter_refine_from_data():
+        if not self._table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA):
             logging.getLogger(__name__).warning(
                 "Scalar index candidates are excluded because the row filter %s cannot be "
                 "evaluated exactly. Set global-index.filter.refine-from-data=true to verify "
@@ -295,7 +296,7 @@ class AbstractVectorSearchReadImpl:
             include_ranges.extend(
                 scanner.unindexed_ranges(
                     self._filter,
-                    search_mode=effective_core.scalar_prefilter_search_mode(),
+                    search_mode=py_options.scalar_prefilter_search_mode(effective_core),
                     contributing_field_ids=(
                         evaluation.contributing_field_ids),
                 ))
@@ -532,7 +533,7 @@ class AbstractVectorSearchReadImpl:
         yield from self._map_index_splits(len(active_indices), search)
 
     def _map_index_splits(self, split_count, operation):
-        option = CoreOptions.GLOBAL_INDEX_THREAD_NUM
+        option = py_options.GLOBAL_INDEX_THREAD_NUM
         key = option.key()
         value = _table_options_map(self._table).get(key, option.default_value())
         try:

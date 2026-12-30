@@ -40,12 +40,15 @@ from pypaimon.tests.rest.rest_branch_transport_test import transport_catalog, tr
 pytestmark = pytest.mark.execution_defaults
 
 
-@pytest.fixture(params=['filesystem', 'rest'])
+@pytest.fixture(params=['filesystem', 'rest', 'jdbc'])
 def catalog(request, tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     if request.param == 'rest':
         return request.getfixturevalue('rest_catalog')[0]
-    cat = CatalogFactory.create({'warehouse': str(tmp_path)})
+    options = {'warehouse': str(tmp_path)}
+    if request.param == 'jdbc':
+        options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
+    cat = CatalogFactory.create(options)
     assert type(cat) is RustCatalog
     cat.create_database('default', True)
     return cat
@@ -69,12 +72,8 @@ def _read(table):
 
 def test_native_catalog_delegates_unsupported_metastores_to_rust(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
-    db = tmp_path / 'catalog.db'
-    options = {'metastore': 'jdbc', 'native.enabled': True, 'warehouse': str(tmp_path),
-               'uri': 'jdbc:sqlite:' + str(db)}
-    with pytest.raises(ValueError, match="Unknown metastore type: 'jdbc'"):
-        CatalogFactory.create(options)
-    assert not db.exists()
+    with pytest.raises(ValueError, match="Unknown metastore type: 'unknown'"):
+        CatalogFactory.create({'metastore': 'unknown', 'native.enabled': True, 'warehouse': str(tmp_path)})
 
 
 def test_hive_requires_native_unless_overridden():
@@ -457,8 +456,14 @@ def test_relative_warehouse_retains_native_location(tmp_path, monkeypatch, wareh
 def test_system_table_path_uses_physical_table(catalog):
     _create(catalog)
     source = catalog.get_table('default.t')
-    source.branch_manager().create_branch('dev')
-    for name in ('default.t$snapshots', 'default.t$branch_dev$snapshots'):
+    if catalog.context.options.to_map().get('metastore') == 'jdbc':
+        with pytest.raises(NotImplementedError, match='only supports the main branch'):
+            catalog.get_table('default.t$branch_dev$snapshots')
+        names = ['default.t$snapshots']
+    else:
+        source.branch_manager().create_branch('dev')
+        names = ['default.t$snapshots', 'default.t$branch_dev$snapshots']
+    for name in names:
         system = catalog.get_table(name)
         assert catalog.get_table_path(system.identifier) == catalog.get_table_path(source.identifier)
 

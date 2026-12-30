@@ -27,6 +27,7 @@ from unittest import mock
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 
@@ -233,7 +234,8 @@ def test_data_directory_cannot_change_on_table_copy(tmp_path, stored, requested)
     table = catalog.get_table('db.t')
     for copy in (table.copy, table.copy_without_time_travel):
         if stored == requested:
-            assert copy({'data-file.path-directory': requested}).options.data_file_path_directory() == stored
+            copied = copy({'data-file.path-directory': requested})
+            assert copied.options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY) == stored
         else:
             with pytest.raises(ValueError, match='immutable option'):
                 copy({'data-file.path-directory': requested})

@@ -48,10 +48,13 @@ for name in (
 import pypaimon.globalindex as indexes
 for name in indexes.__all__:
     getattr(indexes, name)
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
+assert not {'write_avro', 'write_orc', 'write_parquet', '_resolve_coalesce_limits'}.intersection(vars(FileIO))
 predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id', 1)
 assert predicate.field == 'id'
+assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(predicate)))
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''

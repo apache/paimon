@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -224,7 +225,7 @@ def test_partition_group_option_uses_python_boolean_normalization(rest_client, g
     _commit(builder, _prepare(builder, [1], 'a') + _prepare(builder, [2], 'b')
             + _prepare(builder, [3], 'a'))
     _, _, entries = _delta(table)
-    expected = [['a'], ['a'], ['b']] if table.options.row_tracking_partition_group_on_commit() else [
+    expected = [['a'], ['a'], ['b']] if table.options.get(py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT) else [
         ['a'], ['b'], ['a']]
     assert [entry.partition.values for entry in entries] == expected
 

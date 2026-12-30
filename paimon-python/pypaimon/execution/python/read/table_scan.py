@@ -19,7 +19,10 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer, IncrementalBetweenScanMode, StartupMode
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import ChangelogProducer, StartupMode
+from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
 from threading import local
 
@@ -67,7 +70,7 @@ class PythonTableScan:
         manifest_list_manager = ManifestListManager(scan.table)
 
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
-        startup_mode = scan.table.options.startup_mode()
+        startup_mode = py_options.startup_mode(scan.table.options)
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
         has_incremental = startup_mode == StartupMode.INCREMENTAL
 
@@ -105,12 +108,12 @@ class PythonTableScan:
                     partition_predicate=scan.partition_predicate,
                 )
             start_id, end_id = snapshot_range
-            mode = scan.table.options.incremental_between_scan_mode()
+            mode = scan.table.options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE)
             if mode == IncrementalBetweenScanMode.DIFF:
                 raise NotImplementedError("incremental-between-scan-mode 'diff' is not supported in pypaimon.")
             changelog = (mode == IncrementalBetweenScanMode.CHANGELOG
                          or (mode == IncrementalBetweenScanMode.AUTO
-                             and scan.table.options.changelog_producer() != ChangelogProducer.NONE))
+                             and scan.table.options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE))
 
             def incremental_manifest():
                 snapshots_in_range = []
@@ -144,9 +147,9 @@ class PythonTableScan:
                             StartupMode.FROM_CREATION_TIMESTAMP):
             starting_snapshot = None
             if startup_mode == StartupMode.FROM_FILE_CREATION_TIME:
-                creation_time_millis = scan.table.options.scan_file_creation_time_millis()
+                creation_time_millis = scan.table.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
             else:
-                creation_time_millis = scan.table.options.scan_creation_time_millis()
+                creation_time_millis = scan.table.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
                 starting_snapshot = _resolve_creation_timestamp_snapshot(
                     scan.table, creation_time_millis)
 
@@ -160,7 +163,7 @@ class PythonTableScan:
                     scan.predicate,
                     scan.limit,
                     partition_predicate=scan.partition_predicate,
-                    skip_level0=scan.table.options.batch_scan_skip_level0(),
+                    skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
                 )
 
             def latest_manifests_with_creation_filter():
@@ -173,7 +176,7 @@ class PythonTableScan:
                 scan.predicate,
                 scan.limit,
                 partition_predicate=scan.partition_predicate,
-                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
                 file_creation_time_millis=creation_time_millis,
             )
 
@@ -192,7 +195,7 @@ class PythonTableScan:
                 scan.predicate,
                 scan.limit,
                 partition_predicate=scan.partition_predicate,
-                skip_level0=scan.table.options.batch_scan_skip_level0(),
+                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
             )
 
         def all_manifests():
@@ -205,7 +208,7 @@ class PythonTableScan:
             scan.predicate,
             scan.limit,
             partition_predicate=scan.partition_predicate,
-            skip_level0=scan.table.options.batch_scan_skip_level0(),
+            skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
         )
 
     def file_scanner_call(self, scanner, method):
@@ -268,8 +271,11 @@ class PythonTableScan:
         scanner._explicit_partition_filter = configuration._explicit_partition_filter
         scanner._set_predicate(configuration.predicate)
         scanner.partition_key_predicate = configuration.partition_key_predicate
-        for name in ('limit', 'skip_level0', 'only_read_real_buckets', 'is_streaming'):
-            setattr(scanner, name, getattr(configuration, name))
+        scanner.limit = configuration.limit
+        if configuration.skip_level0 is not None:
+            scanner.skip_level0 = configuration.skip_level0
+        if configuration.only_read_real_buckets is not None:
+            scanner.only_read_real_buckets = configuration.only_read_real_buckets
 
     @staticmethod
     def _configure_hooks(scanner, configuration):

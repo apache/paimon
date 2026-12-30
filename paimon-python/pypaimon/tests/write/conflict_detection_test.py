@@ -356,9 +356,7 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
         table.path_factory.return_value = FileStorePathFactory(
             root="/table", partition_keys=[f.name for f in fields],
             partition_types=[f.type for f in fields], default_part_value="MISSING",
-            format_identifier="parquet", data_file_prefix="data-",
-            changelog_file_prefix="changelog-", legacy_partition_name=legacy,
-            file_suffix_include_compression=False, file_compression="zstd",
+            legacy_partition_name=legacy,
             data_file_path_directory="data")
 
         result = self._missing_file_conflict(table, fields, values)

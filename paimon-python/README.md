@@ -34,6 +34,31 @@ and optional branch.
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
 The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
 import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
+`FileIO.get()` still creates a Python filesystem. Custom Python filesystems can
+extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
+and BLOB reads, location parsing, atomic writes, file copies and format writers.
+
+Pass table and catalog options as dictionaries as before. Declare custom
+options with `ConfigOption` or `ConfigOptions.key()` from `pypaimon.common.options`.
+Use a string or `Description(text)` for descriptions. Python catalog, FUSE,
+filesystem and JDBC option classes live in `pypaimon.execution.python.common.options`.
+For typed access to Python table settings, import `table_options` from
+`pypaimon.execution.python.common` and use, for example,
+`table.options.get(table_options.READ_BATCH_SIZE)`. Native execution passes
+the original settings to Rust without loading those Python modules.
+
+Python writers select new file locations in
+`pypaimon.execution.python.common.external_path_provider`. For direct use,
+call `ExternalPathProvider.for_bucket(table, partition, bucket)` for data files
+and `IndexPathProvider(table)` for indexes. The shared path factories resolve
+existing files.
+
+Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
+For direct Python evaluation, import `evaluate`, `matches_stats` and
+`predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.
+These functions take the predicate as their first argument and replace
+`Predicate.test()`, `Predicate.test_by_simple_stats()` and `Predicate.to_arrow()`,
+respectively.
 
 Use `CatalogFactory` and table builders to select a backend. Code that needs
 a concrete implementation can import it from `pypaimon.execution.python` or

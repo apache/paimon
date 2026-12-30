@@ -30,6 +30,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
@@ -152,7 +153,7 @@ class ManifestSidecarReadTest(unittest.TestCase):
                 options = Options({'local-cache.enabled': True, 'local-cache.max-size': '1 mb',
                                    'local-cache.block-size': '128 bytes'})
                 if disk:
-                    options.set(CoreOptions.LOCAL_CACHE_DIR, directory)
+                    options.set(py_options.LOCAL_CACHE_DIR, directory)
                 cache = CachingFileIO.create_cache_manager(options)
                 delegate = SimpleNamespace(new_input_stream=Mock(side_effect=lambda path: BytesIO(data)),
                                            get_file_size=Mock(return_value=len(data)))
@@ -267,7 +268,7 @@ class ManifestSidecarReadTest(unittest.TestCase):
 class ManifestSidecarFormatTest(unittest.TestCase):
 
     def test_settings_default_to_manifest_sort_with_explicit_override(self):
-        self.assertIsNone(CoreOptions.MANIFEST_SIDECAR_ENABLED.default_value())
+        self.assertIsNone(py_options.MANIFEST_SIDECAR_ENABLED.default_value())
         for sort, enabled in product((None, False, True), repeat=2):
             with self.subTest(sort=sort, enabled=enabled):
                 values = {'manifest-sort.enabled': sort, 'manifest.sidecar.enabled': enabled}
@@ -448,7 +449,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
 
     def setUp(self):
         super().setUp()
-        self.table.options.options.set(CoreOptions.MANIFEST_SORT_ENABLED, True)
+        self.table.options.options.set(py_options.MANIFEST_SORT_ENABLED, True)
         self.table.options.options.set(CoreOptions.DATA_EVOLUTION_ENABLED, True)
 
     def entry(self, name, first, count=10, kind=0):
@@ -458,7 +459,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
     def test_enabling_sidecar_reads_does_not_change_python_writes(self):
         manager = self.manifest_file_manager
         entries = [self.entry('data.parquet', 100)]
-        self.assertTrue(self.table.options.manifest_sidecar_enabled())
+        self.assertTrue(py_options.manifest_sidecar_enabled(self.table.options))
         self.assertIsNone(manager.write('plain-writer', entries))
         self.assertFalse(Path(manager.manifest_path, 'plain-writer' + SUFFIX).exists())
         for meta in manager.rolling_write(entries, 1, 'rolling-writer'):
@@ -493,7 +494,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
         metadata = self.write_meta('buckets', entries)
         results = []
         for enabled in (False, True):
-            self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+            self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: ([metadata], None))
             scanner._bucket_selector = selector
             with patch.object(manifest_file_manager, 'read_selected_bytes',
@@ -536,7 +537,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
         predicate = Predicate('equal', 0, 'p', [1])
         results = []
         for enabled in (False, True):
-            self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+            self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: ([manifest], None), partition_predicate=predicate)
             with patch.object(manifest_file_manager, 'read_selected_bytes',
                               wraps=read_selected_bytes) as read_blocks:
@@ -583,7 +584,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
             results = []
             for enabled in (False, True):
                 with self.subTest(partition=partition_filter, row_ranges=row_ranges, sidecar=enabled):
-                    self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+                    self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
                     scanner = FileScanner(self.table, lambda: ([manifest], None),
                                           partition_predicate=partition_filter)
                     scanner.scan_stats = ScanStats()
@@ -627,7 +628,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
     def test_manifest_list_index_reference_compatibility(self):
         indexed = self.write_meta('indexed', [self.entry('data.parquet', 100)])
         indexed = replace(indexed, extra_files=['other-index'] + indexed.extra_files)
-        self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, False)
+        self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, False)
         unindexed = self.write_meta('legacy-entry', [self.entry('old.parquet', None)])
         self.assertIsNone(sidecar_file_name(unindexed))
         lists = ManifestListManager(self.table)
@@ -655,7 +656,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
         outputs = []
         reader = fastavro.reader
         for enabled in (False, True):
-            self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+            self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: ([meta], None))
             scanner.with_global_index_result(GlobalIndexResult.from_ranges([Range(2000005, 2000005)]))
             decoded = []
@@ -691,7 +692,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
             metas.append(self.write_meta('manifest-%d' % i, entries))
         results = []
         for enabled in (False, True):
-            self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+            self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: (metas, None))
             scanner.with_global_index_result(GlobalIndexResult.from_ranges([Range(50, 50)]))
             manager = scanner.manifest_file_manager
@@ -711,7 +712,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
                  self.write_meta('gap', [self.entry('lo', 0), self.entry('hi', 100)])]
         manager = self.manifest_file_manager
         for enabled in (False, True):
-            self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
+            self.table.options.options.set(py_options.MANIFEST_SIDECAR_ENABLED, enabled)
             with patch.object(manager, 'read', wraps=manager.read) as read_body:
                 entries = manager.read_entries_parallel(metas[:2], row_ranges=[Range(50, 50)])
             self.assertEqual(entries, [])

@@ -31,7 +31,6 @@ from datetime import datetime, timedelta, timezone
 
 from pypaimon.common.json_util import JSON
 from pypaimon.common.time_utils import (
-    duration_to_iso8601,
     duration_to_json_seconds,
     json_array_to_local_datetime,
     json_seconds_to_duration,
@@ -40,6 +39,7 @@ from pypaimon.common.time_utils import (
     local_datetime_to_system_zone_millis,
     parse_duration_nanos,
 )
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.tag.tag import Tag
 

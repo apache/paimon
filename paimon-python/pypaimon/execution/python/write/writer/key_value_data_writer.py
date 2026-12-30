@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
@@ -363,7 +364,7 @@ class KeyValueDataWriter(DataWriter):
         sort_orders = ['ascending'] * len(sort_columns)
         sequence_fields = self.options.sequence_field()
         if sequence_fields:
-            sequence_order = ('ascending' if self.options.sequence_field_sort_order_is_ascending()
+            sequence_order = ('ascending' if py_options.sequence_field_sort_order_is_ascending(self.options)
                               else 'descending')
             for field in sequence_fields:
                 column = data.column(field)

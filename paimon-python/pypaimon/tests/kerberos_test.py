@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import SecurityOptions
+from pypaimon.execution.python.common.options import SecurityOptions
 
 
 class SecurityOptionsTest(unittest.TestCase):

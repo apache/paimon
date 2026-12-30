@@ -26,7 +26,7 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import HdfsOptions
+from pypaimon.execution.python.common.options import HdfsOptions
 
 
 def _install_fake_hdfs_native():
