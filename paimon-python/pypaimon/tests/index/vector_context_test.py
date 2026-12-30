@@ -15,29 +15,24 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Unused CatalogContext attributes must not select Python vector search."""
+"""Native vector search uses its bound table directly."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read import native_vector_search
 
 
-@pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
 @pytest.mark.parametrize('batch', [False, True], ids=['single', 'batch'])
 @pytest.mark.parametrize('declaration', [None, 'legacy', 'dlf'])
-def test_unused_context_attributes_preserve_native_vector_execution(option, batch, declaration):
-    context = CatalogContext.create_from_options({'metastore': 'rest', 'uri': 'http://unused'})
-    unused = Mock(side_effect=AssertionError('An unused IO loader was invoked'))
-    setattr(context, option, {'unused': 'value'} if option == 'hadoop_conf' else unused)
-    loader = RESTCatalogLoader(context)
+def test_native_vector_search_uses_the_bound_table(batch, declaration):
+    loader = Mock()
+    loader.context.side_effect = AssertionError('loaded context')
     values = {'global-index.enabled': 'false'}
     if declaration == 'legacy':
         values.update({'pk-vector.index.columns': 'embedding',
@@ -46,8 +41,7 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
     elif declaration == 'dlf':
         values.update({'global-index.ivf-flat.index-columns': 'embedding',
                        'fields.embedding.index-options': '{"nlist":64}'})
-    environment = SimpleNamespace(catalog_loader=loader)
-    table = SimpleNamespace(options=CoreOptions(Options(values)), catalog_environment=environment)
+    table = SimpleNamespace(options=CoreOptions(Options(values)), catalog_loader=loader)
     builder = SimpleNamespace(
         _table=table, _vector_column=SimpleNamespace(name='embedding'), _limit=2,
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
@@ -68,7 +62,6 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
     assert result is not None
     resolve.assert_called_once()
     resolved_table = resolve.call_args[0][0]
-    assert resolved_table.catalog_environment is environment
     core.with_vector_column.assert_called_once_with('embedding')
     core.with_limit.assert_called_once_with(2)
     assert resolved_table is table
@@ -76,7 +69,6 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
     core.with_filter.assert_called_once_with({'method': 'equal', 'field': 'id', 'literals': [7]})
     core.with_partition_filter.assert_called_once_with({'method': 'equal', 'field': 'pt', 'literals': [1]})
-    unused.assert_not_called()
     if batch:
         core.with_query_vectors.assert_called_once_with(queries)
         results = result

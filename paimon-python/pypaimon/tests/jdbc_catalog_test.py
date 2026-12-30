@@ -140,6 +140,11 @@ class JdbcCatalogTest(unittest.TestCase):
 
         reloaded = CatalogFactory.create(self.options)
         table = reloaded.get_table("test_db.test_table")
+        cache = table.catalog_environment.blob_index_cache()
+        self.assertIs(cache, reloaded.context.blob_index_cache)
+        self.assertIsNot(cache, catalog.context.blob_index_cache)
+        with table.catalog_environment.catalog_loader.load() as loaded:
+            self.assertIs(loaded.context.blob_index_cache, cache)
         self.assertEqual(table.fields[0].name, "f0")
         self.assertTrue(isinstance(table.fields[0].type, AtomicType))
         self.assertEqual(table.fields[0].type.type, "INT")

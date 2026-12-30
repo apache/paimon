@@ -23,21 +23,9 @@ from pypaimon.common.identifier import Identifier
 
 
 class CatalogBranchManager(BranchManager):
-    """
-    Branch manager for managing branches via catalog.
-
-    This implementation delegates branch operations to the underlying catalog,
-    which handles branch storage and management at the catalog level.
-    This is useful for catalog-based table access (e.g., REST catalog).
-    """
+    """Delegate branch operations to the catalog that manages the table."""
 
     def __init__(self, catalog_loader: CatalogLoader, identifier: Identifier):
-        """Initialize CatalogBranchManager.
-
-        Args:
-            catalog_loader: CatalogLoader instance to load catalog
-            identifier: Identifier for the table
-        """
         self.catalog_loader = catalog_loader
         self.identifier = identifier
 

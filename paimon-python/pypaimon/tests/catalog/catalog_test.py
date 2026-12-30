@@ -122,6 +122,22 @@ def test_native_context_uses_the_regular_catalog_constructor(tmp_path):
         create.assert_called_once_with(options)
 
 
+def test_native_loader_only_retains_the_bound_catalog(tmp_path):
+    from pypaimon.catalog.catalog_context import CatalogContext
+
+    options = {'warehouse': str(tmp_path), 'native.enabled': True,
+               'cache.blob-index.max-size': 'unused by Rust'}
+    context = CatalogContext.create_from_options(options)
+    assert vars(context) == {'options': context.options}
+    catalog = CatalogFactory.create_from_context(context)
+    loader = catalog.catalog_loader()
+    assert vars(loader) == {'_catalog': catalog._native}
+    catalog.create_database('db', False)
+    for view in (loader.load(), pickle.loads(pickle.dumps(catalog))):
+        assert 'db' in view.list_databases()
+        assert view.context.options.to_map() == view._native.options()
+
+
 def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalog):  # noqa: F811
     from pypaimon.schema.data_types import AtomicType
 
@@ -182,7 +198,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert isinstance(table, RustTable)
     assert isinstance(loader, RustCatalogLoader)
     if catalog.supports_version_management():
-        from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
+        from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
         assert isinstance(table.branch_manager(), CatalogBranchManager)
     assert loader.load()._native is catalog._native
     assert loader.load().catalog_loader() is loader
@@ -485,7 +501,9 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
     assert native is not None
     server.requests.clear()
     model = ProviderModelDefinition('vendor', 'v1', [ModelField('photo', 'BLOB')])
-    stored = {'name': 'classifier', 'definition': model.to_wire()}
+    stored = {'name': 'classifier', 'definition': {
+        'type': 'provider', 'provider': 'vendor', 'providerModel': 'v1',
+        'inputs': [{'name': 'photo', 'dataType': 'BLOB'}], 'options': {}}}
     view = {'name': 'saved', 'definition': {'format': 'yaml', 'content': 'stored'}}
     responses = iter([
         {'functions': [{'database': 'db', 'object': 'fn'}]},
@@ -625,7 +643,7 @@ def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
 
 @pytest.mark.parametrize('native', [True, False])
 def test_filesystem_partition_listing_uses_selected_snapshot(tmp_path, native):
-    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     cat.create_database('default', True)
@@ -666,7 +684,7 @@ def test_filesystem_create_validates_sequence_field(tmp_path):
 
 
 def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
-    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+    from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
     from pypaimon_rust import CatalogError
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -698,7 +716,7 @@ def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
 
 
 def test_filesystem_fast_forward_reuses_native_table(tmp_path):
-    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+    from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true',
                                  'local-cache.dir': str(tmp_path / 'cache')})
@@ -716,6 +734,6 @@ def test_filesystem_fast_forward_reuses_native_table(tmp_path):
         cat.fast_forward('default.t', 'dev')
     assert _native_table(main) is handle
     assert _read(main) == [1, 2]
-    with patch('pypaimon.catalog.catalog_utils.list_partitions_from_file_system',
+    with patch('pypaimon.execution.python.catalog.catalog.list_partitions_from_file_system',
                side_effect=AssertionError('unexpected Python manifest scan')):
         assert sum(p.record_count for p in cat.list_partitions_paged('default.t').elements) == 2

@@ -77,8 +77,21 @@ _DATE_EXTRACT = {
 }
 
 
+def compile_row_filter(rules):
+    if len(rules) == 1:
+        return parse_predicate_to_batch_filter(rules[0])
+    # Java PredicateBuilder.and evaluates entries in their original order.
+    return _compile_batch_filter({
+        'kind': 'COMPOUND', 'function': 'AND',
+        'children': [json.loads(rule) for rule in rules],
+    })
+
+
 def parse_predicate_to_batch_filter(json_str: str) -> Callable[[pa.RecordBatch], pa.Array]:
-    data = json.loads(json_str)
+    return _compile_batch_filter(json.loads(json_str))
+
+
+def _compile_batch_filter(data):
     execute = _build_filter(data)
     validate = _build_filter(data, short_circuit=False)
     validated_schema = None

@@ -3288,7 +3288,7 @@ class BlobEndToEndTest(unittest.TestCase):
             writer.close()
 
     def test_blob_index_cache_size_controls_repeated_file_reads(self):
-        from pypaimon.catalog.catalog_context import CatalogContext
+        from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 
         field = DataField(0, "blob_field", AtomicType("BLOB"))
         file_io = LocalFileIO(self.temp_dir, Options({}))
@@ -3302,7 +3302,7 @@ class BlobEndToEndTest(unittest.TestCase):
             ("0 b", 34, 0),
         ]:
             with self.subTest(max_size=max_size):
-                cache = CatalogContext.create_from_options(
+                cache = PythonCatalogContext(
                     Options({"cache.blob-index.max-size": max_size})).blob_index_cache
                 streams = []
 
@@ -3363,17 +3363,17 @@ class BlobEndToEndTest(unittest.TestCase):
     def test_blob_index_cache_catalog_scope_and_serialization(self):
         import pickle
         from pypaimon import CatalogFactory, Schema
-        from pypaimon.catalog.catalog_context import CatalogContext
+        from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 
         self.assertEqual(
             64 * 1024 * 1024,
-            CatalogContext.create_from_options(
+            PythonCatalogContext(
                 Options({})).blob_index_cache.max_size_bytes,
         )
         for value in ("-1 mb", "invalid"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                CatalogContext.create_from_options(
-                    Options({"cache.blob-index.max-size": value}))
+                CatalogFactory.create({"warehouse": self.temp_dir, "native.enabled": False,
+                                       "cache.blob-index.max-size": value})
 
         options = {"warehouse": self.temp_dir, "cache.blob-index.max-size": "64 kb", "native.enabled": False}
         catalog = CatalogFactory.create(options)

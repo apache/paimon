@@ -656,17 +656,15 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
-@pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
-def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    context = rest_client.catalog_loader().context()
-    unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
-    setattr(context, option, unused)
-    table = _table(tmp_path, catalog=CatalogFactory.create_from_context(context))
-    assert getattr(table.catalog_loader.context(), option) is unused
-    commit = table.new_batch_write_builder().new_commit()
-    commit.commit([])
-    commit.close()
-    unused.assert_not_called()
+@requires_native
+def test_native_commit_does_not_load_catalog_context(tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
+    with patch.object(table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
+        builder = table.new_batch_write_builder()
+        commit = builder.new_commit()
+        with _must_not_fallback(commit):
+            commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
+        commit.close()
 
 
 @pytest.mark.parametrize('write_cols', [None, ['id']])

@@ -308,6 +308,15 @@ class TestValidateReadType(unittest.TestCase):
             _string_field(4, "dept"),
         ]
 
+    def test_projection_parses_each_set_of_rules_once(self):
+        result = TableQueryAuthResult([_filter_json("id")], {"dept": _field_ref_mask("s", 1)})
+        fields = self._table_fields()
+        with patch.object(result, "filter_field_names", wraps=result.filter_field_names) as filters, \
+                patch.object(result, "parsed_column_masking", wraps=result.parsed_column_masking) as masks:
+            result.validate_read_type(fields, fields)
+        filters.assert_called_once_with()
+        masks.assert_called_once_with()
+
     def test_nested_subfield_projection_of_mask_target_is_rejected(self):
         result = TableQueryAuthResult(None, {"s": _null_mask()})
         read = [_string_field(0, "id"), _string_field(2, "s_a")]

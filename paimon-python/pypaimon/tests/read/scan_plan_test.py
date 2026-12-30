@@ -57,9 +57,8 @@ def _variant_read_type_json(read_type, options):
         read_type, options)).to_dict())
 
 
-def _rust_loader(context=None):
-    context = context or CatalogContext.create_from_options({})
-    return RustCatalogLoader(context, Mock(options=context.options.to_map))
+def _rust_loader(options=None):
+    return RustCatalogLoader(Mock(options=lambda: dict(options or {})))
 
 
 def _rust_plan_table():
@@ -438,14 +437,9 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "global-index result"):
             to_native_index_result(Mock(), object())
 
-    def test_unrelated_io_context_does_not_affect_scan_selection(self):
-        # These context markers are not consumed by Python FileIO either.
-        for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
-            fs = Mock(partition_key_predicate=None)
-            scan = _scan(NativeTableScan, fs)
-            context = CatalogContext.create_from_options({})
-            setattr(context, attr, object())
-            scan.table.catalog_loader = _rust_loader(context)
+    def test_native_scan_does_not_load_catalog_context(self):
+        scan = _scan(NativeTableScan, Mock(partition_key_predicate=None))
+        with patch.object(scan.table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
             self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
 
     def test_planning_supports_creation_time_scans(self):
@@ -727,10 +721,10 @@ class PlanTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.execution.native.read.builder import _native_read_builder
 
-        loader = _rust_loader(CatalogContext.create_from_options({
+        loader = _rust_loader({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
-            'fs.oss.cpp.library.path': '/test/libbridge.so'}))
+            'fs.oss.cpp.library.path': '/test/libbridge.so'})
         from pypaimon.execution.native.rust_table import RustTable
 
         identifier = Identifier('db', 't', branch='dev')
@@ -824,9 +818,9 @@ class PlanTest(unittest.TestCase):
                 table.options = CoreOptions(Options(table.table_schema.options))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())
-                context = CatalogContext.create_from_options({'metastore': metastore})
-                catalog = SimpleNamespace(options=context.options.to_map, get_table=lambda _: incomplete_table)
-                table.catalog_loader = RustCatalogLoader(context, catalog)
+                catalog = SimpleNamespace(options=lambda: {'metastore': metastore},
+                                          get_table=lambda _: incomplete_table)
+                table.catalog_loader = RustCatalogLoader(catalog)
                 with self.assertRaises(AttributeError):
                     _native_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()

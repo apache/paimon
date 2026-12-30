@@ -21,17 +21,19 @@ import json
 from typing import Dict, List, Optional, Union
 
 from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.catalog.catalog_utils import (
     check_function_name, check_not_branch, check_not_system_database, check_not_system_table,
-    is_valid_function_name, load_table,
+    is_valid_function_name,
 )
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.common.catalog import load_table
 from pypaimon.execution.native.catalog import records
 from pypaimon.execution.native.catalog.records import native_identifier
 from pypaimon.execution.native.file_io import RustFileIO
@@ -61,13 +63,11 @@ def _main_table(value, operation):
 class RustCatalogLoader(CatalogLoader):
     """Share one PaimonCatalog across the catalog facade and its tables."""
 
-    def __init__(self, context, catalog):
-        self._context = context.with_options(catalog.options())
+    def __init__(self, catalog):
         self._catalog = catalog
 
     def context(self):
-        # Callers may edit the options without changing the bound catalog.
-        return self._context.with_options(self._context.options.copy())
+        return CatalogContext(self._catalog.options())
 
     def native_catalog(self):
         return self._catalog
@@ -88,10 +88,10 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self.file_io = RustFileIO(self._native, self.catalog_options)
 
     @staticmethod
-    def create(context):
+    def create(options):
         from pypaimon_rust.datafusion import PaimonCatalog
-        native = PaimonCatalog(_options_to_native(context.options.to_map()))
-        return RustCatalogLoader(context, native).load()
+        native = PaimonCatalog(_options_to_native(options.to_map()))
+        return RustCatalogLoader(native).load()
 
     def catalog_loader(self):
         return self._loader
