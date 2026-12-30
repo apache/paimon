@@ -49,7 +49,7 @@ jobs:
         shell: bash
         run: |
           commits=(
-            6f4a8fafbad2f3ac0d6463589516164b40c86c79  # paimon-rust #2022
+            615d77b6fcfe9d577d4c092eadbe37a9ddf750d8  # paimon-rust #2022
             82675c790ebbb4e4b91c6a56a51d120545eebc96  # paimon-rust #2023
             9547fe21be3844a25ba85fc2e3be6eee09ecff2f  # paimon-rust #2024
             8bdd637527e4378a32b68f68624354cec345e6b3  # paimon-rust #2025

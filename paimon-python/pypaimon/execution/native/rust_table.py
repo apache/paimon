@@ -319,7 +319,7 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
             return self._read_snapshot
-        return _snapshot(self._native_table().snapshot_for_scan())
+        return _snapshot(self._native_table().resolve_snapshot())
 
     def copy_with_latest_schema(self):
         self._require_file_store("schema refresh")
