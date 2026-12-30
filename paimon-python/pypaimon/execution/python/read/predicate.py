@@ -269,6 +269,13 @@ def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
                 units_type = pyarrow.decimal128(19, 0)
                 return decimal_arrow_expression(
                     field.cast(pyarrow.int64()).cast(units_type), units_type, self.method, ticks)
+            if (field_type.tz is not None and not isinstance(literals, TimestampLiterals)
+                    and all(value is None or (isinstance(value, datetime) and value.utcoffset() is not None)
+                            for value in literals)):
+                # Arrow cannot compare timestamps that differ in both unit and timezone,
+                # and a file may store a different unit from the column.
+                return _temporal_arrow_expression(
+                    self, field, pyarrow.timestamp('us', tz=field_type.tz), literals)
         if (
             pyarrow.types.is_decimal(field_type)
             and literals
@@ -305,7 +312,7 @@ def to_arrow(self, schema: Optional[pyarrow.Schema] = None) -> Any:
 
 def _temporal_arrow_expression(self, field, field_type, ticks):
     if self.method in ('in', 'notIn'):
-        if self.method == 'notIn' and None in ticks:
+        if self.method == 'notIn' and any(tick is None for tick in ticks):
             return field.is_valid() & field.is_null()
         matches = field.isin(pyarrow.array(ticks, type=field_type))
         return (matches if self.method == 'in' else ~matches) & field.is_valid()
