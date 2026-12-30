@@ -100,7 +100,8 @@ def test_partition_truncate_does_not_consume_the_append_commit(backend):
         core.commit.assert_called_once_with([])
     else:
         core.drop_partitions.assert_called_once_with(partitions, BATCH_COMMIT_IDENTIFIER)
-        core.commit.assert_called_once_with(commit_messages=[], commit_identifier=BATCH_COMMIT_IDENTIFIER)
+        core.commit.assert_called_once_with(
+            commit_messages=[], commit_identifier=BATCH_COMMIT_IDENTIFIER, allow_empty_commit=True)
 
 
 @pytest.mark.parametrize('backend', ['python', 'native'])

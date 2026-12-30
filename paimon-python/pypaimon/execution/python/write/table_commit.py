@@ -30,6 +30,10 @@ class PythonTableCommit:
         if self.overwrite_partition is not None:
             return self.file_store_commit.overwrite(
                 overwrite_partition=self.overwrite_partition, **kwargs)
+        # The public committer already skipped ignored empty batches. An
+        # empty stream checkpoint must be published even after unpickling.
+        if not messages:
+            kwargs['allow_empty_commit'] = True
         return self.file_store_commit.commit(**kwargs)
 
     def abort(self, messages):
@@ -57,16 +61,13 @@ def create_python_commit(owner):
     """Allocate snapshot publication and conflict checks for Python execution."""
     from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
-    from pypaimon.write.table_commit import StreamTableCommit
-
     snapshot_commit = owner.table.new_snapshot_commit()
     if snapshot_commit is None:
         raise RuntimeError("Table does not provide a SnapshotCommit instance")
     try:
         commit = FileStoreCommit(
             snapshot_commit, owner.table, owner.commit_user,
-            commit_callbacks=owner._commit_callbacks, close_commit_callbacks=False,
-            stream=isinstance(owner, StreamTableCommit))
+            commit_callbacks=owner._commit_callbacks, close_commit_callbacks=False)
         return PythonTableCommit(commit, owner.overwrite_partition)
     except Exception:
         close = getattr(snapshot_commit, 'close', None)

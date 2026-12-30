@@ -141,10 +141,9 @@ class FileStoreCommit:
 
     def __init__(self, snapshot_commit: SnapshotCommit, table, commit_user: str,
                  commit_callbacks: Optional[List[CommitCallback]] = None,
-                 close_commit_callbacks: bool = True, *, stream: bool = False):
+                 close_commit_callbacks: bool = True):
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
-        self._stream = stream
         self.snapshot_commit = snapshot_commit
         self.table: FileStoreTable = table
         self.commit_user = commit_user
@@ -187,9 +186,10 @@ class FileStoreCommit:
             self,
             commit_messages: List[CommitMessage],
             commit_identifier: int,
-            snapshot_properties: Optional[Dict[str, str]] = None):
+            snapshot_properties: Optional[Dict[str, str]] = None,
+            *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
-        ignore_empty_commit = not self._stream and self.table.options.snapshot_ignore_empty_commit()
+        ignore_empty_commit = not allow_empty_commit and self.table.options.snapshot_ignore_empty_commit()
         if not commit_messages and ignore_empty_commit:
             return
 

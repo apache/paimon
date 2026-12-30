@@ -195,6 +195,9 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
     result = table.new_read_builder().explain(verbose=True)
     assert result.file_count == sum(s.file_count for s in result.splits) == 2
     assert result.estimated_merged_row_count is None
+    assert result.estimated_row_count is None
+    assert table.new_read_builder().explain().estimated_row_count is None
+    assert "Estimated rows: unknown" in " ".join(str(result).split())
     assert sorted(s.partition["pt"] for s in result.splits) == ["a", "b"]
     assert all(s.merged_row_count is None and len(s.file_paths) == 1 for s in result.splits)
 
@@ -266,7 +269,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
     snapshot = table.latest_snapshot()
-    with patch('pypaimon.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
                side_effect=AssertionError("Python publisher")):
         with table.new_snapshot_commit() as publisher:
             assert not publisher.commit(None, snapshot, [])
@@ -298,7 +301,7 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
 
 
 def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
 
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     context = catalog.catalog_loader().context()
