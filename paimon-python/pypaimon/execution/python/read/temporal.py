@@ -47,7 +47,7 @@ def time_keys(values, time_type):
 def payload_reader():
     """Share decoded groups across all payload reads in a temporal join."""
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
-    from pypaimon.read.read_type import OutputProjection
+    from pypaimon.common.read_projection import OutputProjection
     from pypaimon.read.table_read import TableRead
     cache = _DecodedRowGroupCache(64 * 1024 * 1024)
 

@@ -22,6 +22,15 @@ from typing import List, Optional
 import pyarrow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.utils.arrow_utils import zero_column_batch
+
+
+def restore_state(obj, state):
+    """Restore both normal attributes and slots declared by reader subclasses."""
+    attributes, slots = state if isinstance(state, tuple) else (state, {})
+    vars(obj).update(attributes)
+    for name, value in slots.items():
+        setattr(obj, name, value)
 
 
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
@@ -52,6 +61,8 @@ def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
 
 
 def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
-    columns_data = zip(*row_tuples)
-    pydict = {name: list(column) for name, column in zip(schema.names, columns_data)}
-    return pyarrow.RecordBatch.from_pydict(pydict, schema=schema)
+    if not schema:
+        return zero_column_batch(len(row_tuples), schema.metadata)
+    arrays = [pyarrow.array([row[i] for row in row_tuples], type=field.type)
+              for i, field in enumerate(schema)]
+    return pyarrow.RecordBatch.from_arrays(arrays, schema=schema)

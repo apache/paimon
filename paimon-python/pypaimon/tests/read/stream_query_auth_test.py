@@ -315,6 +315,33 @@ def test_hidden_predicate_fields_are_authorized_in_initial_and_follow_up_frames(
     assert selections and all(set(select) == {'id', 'name'} for select in selections)
 
 
+@pytest.mark.parametrize('source', ['pk'], indirect=True)
+@pytest.mark.parametrize('selector', ['slice', 'index'])
+@pytest.mark.parametrize('native_reader', [False, True])
+def test_selected_authorized_changelog_preserves_row_kind(source, selector, native_reader):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.utils.range import Range
+
+    plain, table, server, _ = source
+    snapshot = _write(plain, [
+        {'id': 1, 'name': 'alice', 'p': 'a'}, {'id': 1, 'name': 'zed', 'p': 'a'},
+    ], [RowKind.UPDATE_BEFORE, RowKind.UPDATE_AFTER])
+    server.table_query_auth_store[table.identifier.get_full_name()] = _policy('LESS_THAN', 3)
+    builder = _builder(python_table(table), ['name'])
+    authorized, = _frame(builder, snapshot).splits()
+    if selector == 'slice':
+        selected = SlicedSplit(authorized, {authorized.files[0].file_name: (0, 1)})
+    else:
+        selected = IndexedSplit(authorized, [Range(0, 0)])
+    reader = (_builder(table, ['name']) if native_reader else builder).new_read()
+    expected = [{'_row_kind': '-U', 'name': 'ALICE'}]
+    assert reader.to_arrow([selected]).to_pylist() == expected
+    with reader.to_arrow_batch_reader([selected]) as batches:
+        reader.include_row_kind = False
+        assert batches.read_all().to_pylist() == expected
+
+
 @pytest.mark.parametrize('projection', [['name'], []])
 def test_retractions_and_deletes_keep_their_kinds_after_authorization(source, projection):
     plain, table, server, mode = source

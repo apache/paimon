@@ -56,7 +56,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
     def scan(self, *, partition_entries=None):
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.read.push_down_utils import predicate_field_names
+        from pypaimon.common.predicate_utils import predicate_field_names
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         vector_column = self._vector_column

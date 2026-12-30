@@ -30,9 +30,6 @@ class _StreamPolling:
 
     def __init__(self, poll_interval_ms):
         self.poll_interval = poll_interval_ms / 1000.0
-        self._closed = False
-        self._generation = 0
-        self._clear_pending_consumer()
 
     @property
     def next_snapshot_id(self):
@@ -42,34 +39,18 @@ class _StreamPolling:
     def next_snapshot_id(self, next_snapshot_id):
         self.restore(next_snapshot_id)
 
-    def _require_open(self):
-        if self._closed:
-            raise RuntimeError("stream scan is closed")
+    # Only the polling iterator owns an unacknowledged frame. A cursor used
+    # through plan() alone never creates pending progress.
+    _pending = None
 
-    def _check_generation(self, generation):
-        self._require_open()
-        if generation != self._generation:
-            raise RuntimeError("stream scan was restored during planning")
-
-    def _reset_polling(self):
-        self._generation += 1
-        self._clear_pending_consumer()
-
-    def close(self):
-        """Stop polling without acknowledging rows still owned by the caller."""
-        if not self._closed:
-            self._closed = True
-            self._reset_polling()
-            self._close()
-
-    def _clear_pending_consumer(self):
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
+    @property
+    def _pending_consumer_snapshot(self):
+        return self._pending[1] if self._pending is not None else None
 
     def _flush_pending_consumer(self):
         if self._pending_consumer_snapshot is not None:
             self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._clear_pending_consumer()
+            self._pending = None
 
     async def stream(self) -> AsyncGenerator[ScanPlan, None]:
         """Poll public controls and acknowledge a yielded frame on resume."""
@@ -82,17 +63,15 @@ class _StreamPolling:
                 if plan is None:
                     next_snapshot = self.checkpoint()
                     if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._pending_consumer_snapshot = next_snapshot
-                        self._pending_consumer_owner = owner
+                        self._pending = (owner, next_snapshot)
                         self._flush_pending_consumer()
                     await asyncio.sleep(self.poll_interval)
                     continue
-                self._pending_consumer_snapshot = self.checkpoint()
-                self._pending_consumer_owner = owner
+                self._pending = (owner, self.checkpoint())
                 yield plan
         except (GeneratorExit, asyncio.CancelledError):
-            if self._pending_consumer_owner is owner:
-                self._clear_pending_consumer()
+            if self._pending is not None and self._pending[0] is owner:
+                self._pending = None
                 self.cancel_prefetch()
             raise
 
@@ -126,7 +105,7 @@ class _StreamingScan(_StreamPolling):
         self._read_type = read_type
         self._bucket_filter = bucket_filter
         self._consumer_id = consumer_id
-        self._execution = create_streaming_scan(
+        self._execution = table._read_builder_type.stream_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
 
     def checkpoint(self):
@@ -139,27 +118,23 @@ class _StreamingScan(_StreamPolling):
 
     def restore(self, next_snapshot_id=None):
         """Restore a checkpoint, or reset to the configured starting position."""
-        self._require_open()
         self._execution.restore(next_snapshot_id)
-        self._reset_polling()
+        self._pending = None
 
     def notify_checkpoint_complete(self, next_snapshot):
         """Persist progress only after the caller has processed its plan."""
-        self._require_open()
         self._execution.notify_checkpoint_complete(next_snapshot)
 
     def plan(self):
         """Plan one available frame without changing execution backends."""
-        self._require_open()
-        generation = self._generation
-        plan = self._execution.plan()
-        self._check_generation(generation)
-        return plan
+        return self._execution.plan()
 
     def cancel_prefetch(self):
         self._execution.cancel_prefetch()
 
-    def _close(self):
+    def close(self):
+        """Stop polling without acknowledging a frame still owned by the caller."""
+        self._pending = None
         self._execution.close()
 
 
@@ -196,7 +171,3 @@ class StreamTableScan(_StreamingScan):
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
-
-
-def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True, diff_threshold=10):
-    return scan.table._read_builder_type.stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold)

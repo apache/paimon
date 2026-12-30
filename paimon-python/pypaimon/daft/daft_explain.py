@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from pypaimon.read.explain import ExplainResult
+    from pypaimon.diagnostics.explain import ExplainResult
 
 
 READER_MODE_NATIVE_PARQUET = "native_parquet"

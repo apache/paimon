@@ -17,11 +17,11 @@
 
 """Single-split planning for system tables."""
 
-from dataclasses import dataclass
 from typing import List, Optional
 
 from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.read.plan import SplitPlan as SystemPlan
 from pypaimon.read.split import Split
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -47,20 +47,6 @@ class SystemSplit(Split):
     @property
     def bucket(self) -> int:
         return -1
-
-
-@dataclass
-class SystemPlan:
-    """System tables plan a single metadata task independently of the data backend."""
-
-    _splits: List[SystemSplit]
-    snapshot_id = None
-
-    def splits(self) -> List[SystemSplit]:
-        return self._splits
-
-    def stats(self):
-        return None
 
 
 class SystemTableScan(TableScan):

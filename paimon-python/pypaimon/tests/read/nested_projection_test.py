@@ -313,6 +313,7 @@ def test_empty_reader_request_keeps_filtered_rows_and_limit(tmp_path, mode, entr
     else:
         builder.with_projection([])
     builder.with_filter(table.new_read_builder().new_predicate_builder().greater_than('id', 1)).with_limit(1)
+    assert builder.explain().projection == []
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
     for result in (read.to_arrow(splits), read.to_arrow_batch_reader(splits).read_all()):
@@ -434,10 +435,10 @@ def test_whole_parent_and_child_apply_authorization_before_extraction(
 def test_map_projection_preserves_masked_key_nullability(rest_catalog):
     table = _masked_table(rest_catalog, 'pk', 'id')
     builder = table.new_read_builder().with_projection(['attrs', "attrs['overflow']", 'id'])
-    # A logical NOT NULL key becomes nullable after masking. Test the captured
-    # batch schema independently of the core's conservative read nullability.
-    with patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
-            patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
+    # The projection must preserve the masked batch's nullability even when
+    # its declared schema uses the logical NOT NULL key.
+    assert not PyarrowFieldParser.from_paimon_schema(builder.read_type()).field('id').nullable
+    with patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
         splits = builder.new_scan().plan().splits()
         result = builder.new_read().to_arrow_batch_reader(splits).read_all()
     assert result.num_rows == 3

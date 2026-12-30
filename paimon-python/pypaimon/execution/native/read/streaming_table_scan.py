@@ -17,27 +17,19 @@
 
 """Polling adapters for Native stateful streaming scans."""
 
+from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.execution.native.read.plan import native_stream_scan
 
 
-class StreamTableScan:
+class StreamTableScan(StreamCursor):
     """Poll a single Rust plan and guard concurrent close or restore."""
 
     def __init__(self, table, predicate=None, read_type=None, poll_interval_ms=1000,
                  bucket_filter=None, consumer_id=None):
+        super().__init__(poll_interval_ms)
         self._scan = native_stream_scan(
             table, predicate=predicate, read_type=read_type,
             bucket_filter=bucket_filter, consumer_id=consumer_id)
-        self._closed = False
-        self._generation = 0
-
-    @property
-    def next_snapshot_id(self):
-        return self.checkpoint()
-
-    @next_snapshot_id.setter
-    def next_snapshot_id(self, next_snapshot_id):
-        self.restore(next_snapshot_id)
 
     def checkpoint(self):
         return self._scan.checkpoint()
@@ -45,35 +37,17 @@ class StreamTableScan:
     def watermark(self):
         return self._scan.watermark()
 
-    def restore(self, next_snapshot_id=None):
-        self._require_open()
+    def _restore(self, next_snapshot_id):
         self._scan.restore(next_snapshot_id)
-        self._generation += 1
 
-    def notify_checkpoint_complete(self, next_snapshot):
-        self._require_open()
+    def _notify_checkpoint_complete(self, next_snapshot):
         self._scan.notify_checkpoint_complete(next_snapshot)
 
-    def plan(self):
-        self._require_open()
-        generation = self._generation
-        plan = self._scan.plan()
-        self._check_generation(generation)
-        return plan
-
-    def _require_open(self):
-        if self._closed:
-            raise RuntimeError("stream scan is closed")
-
-    def _check_generation(self, generation):
-        self._require_open()
-        if generation != self._generation:
-            raise RuntimeError("stream scan was restored during planning")
+    def _plan(self, generation):
+        return self._scan.plan()
 
     def cancel_prefetch(self):
         """Native plans frames on demand, with no speculative frame to cancel."""
 
-    def close(self):
-        """Stop polling without acknowledging a plan still owned by the caller."""
-        self._closed = True
-        self._generation += 1
+    def _close(self):
+        """The SDK cursor holds no background resources."""

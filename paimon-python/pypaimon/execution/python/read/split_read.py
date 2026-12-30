@@ -49,7 +49,7 @@ from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
 from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,

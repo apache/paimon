@@ -73,7 +73,7 @@ class _RetainedBatches:
 
 
 class _Reader:
-    _reader_type = PythonTableRead
+    _execution = PythonTableRead
     limit = None
 
     def __init__(self, rows=None, batches=None):
@@ -105,6 +105,8 @@ class _HookedBatchDataset(TorchBatchIterDataset):
 
 
 def test_torch_adapters_preserve_public_identity_pickle_and_runtime_hooks():
+    from pypaimon.torch import dataset as torch_dataset
+    assert TorchBatchIterDataset is torch_dataset.TorchBatchIterDataset
     dataset = _HookedBatchDataset(_Reader(), ['unselected'], 'pyarrow', 1)
     dataset.events = []
     dataset.marker = 'public state'
@@ -181,8 +183,8 @@ def test_torch_prefetch_cancellation_closes_all_retained_sources():
             return sources[splits[0]]
 
     dataset = TorchIterDataset(Reader(), [0, 1], prefetch_concurrency=2)
-    with patch('pypaimon.read.datasource.torch_dataset.queue.Queue', TrackingQueue), \
-            patch('pypaimon.read.datasource.torch_dataset.threading.Thread', producer_thread):
+    with patch('pypaimon.torch.dataset.queue.Queue', TrackingQueue), \
+            patch('pypaimon.torch.dataset.threading.Thread', producer_thread):
         rows = iter(dataset)
         try:
             assert next(rows) == {'id': 7}
@@ -242,7 +244,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                     return 7
 
             class Reader:
-                _reader_type = SimpleNamespace(
+                _execution = SimpleNamespace(
                     rebatch=lambda batches, size: (
                         b.slice(i, size) for b in batches for i in range(0, len(b), size)),
                     shuffle_rows=lambda rows, *args: rows,

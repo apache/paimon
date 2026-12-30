@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    from pypaimon.read.explain import ExplainSplitInfo
+    from pypaimon.diagnostics.explain import ExplainSplitInfo
     from pypaimon.read.split import Split
     from pypaimon.table.table import Table
 
@@ -1149,7 +1149,7 @@ class PaimonDataSource(DataSource):
 
         read_columns = list(task_columns)
         if paimon_predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
 
             return self._append_existing_columns(table, read_columns, predicate_field_names(paimon_predicate))
 

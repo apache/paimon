@@ -16,10 +16,12 @@
 # limitations under the License.
 ################################################################################
 
-from pypaimon.read.split import Split, is_native_split
+from pypaimon.read.split import Split, _DelegatingSplit, _SelectedSplit, is_native_split
 
 
 def split_auth(split):
+    while isinstance(split, _SelectedSplit):
+        split = split.data_split()
     if is_native_split(split):
         return split.auth_result()
     return getattr(split, 'auth_result', None)
@@ -33,7 +35,7 @@ def column_masking(split):
     return {}
 
 
-class QueryAuthSplit(Split):
+class QueryAuthSplit(_DelegatingSplit):
 
     def __init__(self, split: Split, auth_result):
         self._split = split
@@ -51,28 +53,8 @@ class QueryAuthSplit(Split):
     def row_count(self) -> int:
         return self._split.row_count
 
-    @property
-    def files(self):
-        return self._split.files
-
-    @property
-    def partition(self):
-        return self._split.partition
-
-    @property
-    def bucket(self) -> int:
-        return self._split.bucket
-
-    @property
-    def is_streaming(self):
-        return getattr(self._split, 'is_streaming', False)
-
-    @property
-    def raw_convertible(self) -> bool:
-        return self._split.raw_convertible
-
     def merged_row_count(self):
-        if self._auth_result.filter:
+        if self._auth_result is not None and self._auth_result.filter:
             return None
         return self._split.merged_row_count()
 

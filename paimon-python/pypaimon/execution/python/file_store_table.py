@@ -88,8 +88,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonReadState
-        return PythonReadState(read)
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        return PythonTableRead(read)
 
     @staticmethod
     def _partition_selector(table, selector):
@@ -112,8 +112,6 @@ class PythonReadBuilder(ReadBuilder):
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        if scan.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         execution = AsyncStreamingTableScan(
             table=scan.table,
             predicate=scan.predicate,

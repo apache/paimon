@@ -132,10 +132,16 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertIsNone(result.bucket_pruning)
         self.assertIsNone(result.file_skipping)
         self.assertIsNone(result.predicate)
+        self.assertIsNone(result.projection)
+        self.assertIn('<all columns>', str(result))
+
+        empty = rb.with_projection([]).explain()
+        self.assertEqual([], empty.projection)
+        self.assertRegex(str(empty), r'Projection:\s+\[\]')
 
         read = rb.with_projection(['val', 'id']).new_read()
-        self.assertIsNone(read._execution.output_projection)
         self.assertEqual(['val', 'id'], read._output_arrow_schema().names)
+        self.assertEqual(['val', 'id'], read.to_arrow(plan_splits).column_names)
         self.assertEqual(['val', 'id'], rb.explain().projection)
 
     # ---- 2. PK + partition + bucket pruning ----------------------------

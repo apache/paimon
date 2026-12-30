@@ -23,16 +23,15 @@ from pypaimon.read.split import is_native_split
 
 
 def _python_split(table, split):
-    from pypaimon.read.split_serializer import deserialize_split_v1
+    from pypaimon.common.split_serializer import deserialize_split_v1
     return deserialize_split_v1(split.serialize(), table.partition_keys_fields, table.trimmed_primary_keys_fields)
 
 
 def read_splits(table, splits):
-    if isinstance(splits, (list, tuple)):
-        if not any(map(is_native_split, splits)):
-            return splits
-    elif hasattr(splits, 'splits'):
+    if hasattr(splits, 'splits'):
         splits = splits.splits()
+    if isinstance(splits, (list, tuple)) and not any(map(is_native_split, splits)):
+        return splits
     return [_python_split(table, split) if is_native_split(split) else split for split in splits]
 
 
