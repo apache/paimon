@@ -539,7 +539,6 @@ class FileStoreCommit:
 
         # process new_manifest
         new_manifest_file = f"manifest-{str(uuid.uuid4())}"
-        new_index_manifest = None
         # process snapshot
         new_snapshot_id = latest_snapshot.id + 1 if latest_snapshot else 1
         index_entries = (index_deletes or []) + (index_adds or [])
@@ -639,36 +638,43 @@ class FileStoreCommit:
         changelog_manifest_list_name = None
         changelog_manifest_list_size = None
         changelog_record_count = None
+        previous_index_manifest = latest_snapshot.index_manifest if latest_snapshot else None
+        index_manifest = previous_index_manifest
         try:
-            new_manifest_file_metas = self._write_manifest_files(commit_entries, new_manifest_file)
-            delta_manifest_list_size = self.manifest_list_manager.write(
-                delta_manifest_list, new_manifest_file_metas)
+            if (latest_snapshot and index_entries and not commit_entries and not changelog_entries
+                    and self._can_parallelize_index_manifests()):
+                from concurrent.futures import ThreadPoolExecutor
 
-            # Write changelog manifest if changelog entries exist
-            if changelog_entries:
-                changelog_manifest_file = f"manifest-{str(uuid.uuid4())}-changelog"
-                changelog_manifest_file_metas = self._write_manifest_files(
-                    changelog_entries, changelog_manifest_file)
-                changelog_manifest_list_name = f"manifest-list-{unique_id}-changelog"
-                changelog_manifest_list_size = self.manifest_list_manager.write(
-                    changelog_manifest_list_name, changelog_manifest_file_metas)
-                # kind==0 means ADD; pypaimon producers only support additions currently
-                changelog_record_count = sum(
-                    entry.file.row_count for entry in changelog_entries if entry.kind == 0)
+                # Each output has a distinct name. Record the index before waiting
+                # for the lists, then join both writers before cleanup on any error.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    base = pool.submit(self._write_base_list, base_manifest_list, latest_snapshot)
+                    delta = pool.submit(self.manifest_list_manager.write, delta_manifest_list, [])
+                    index_manifest = self._combine_indexes(previous_index_manifest, index_adds, index_deletes)
+                    base_manifest_list_size = base.result()
+                    delta_manifest_list_size = delta.result()
+            else:
+                new_manifest_file_metas = self._write_manifest_files(commit_entries, new_manifest_file)
+                delta_manifest_list_size = self.manifest_list_manager.write(
+                    delta_manifest_list, new_manifest_file_metas)
 
-            # Manifest compaction is handled by external maintenance.
-            existing_manifests = []
-            total_record_count = 0
-            if latest_snapshot:
-                existing_manifests = self.manifest_list_manager.read_all(
-                    latest_snapshot)
-                previous_record_count = latest_snapshot.total_record_count
-                if previous_record_count:
-                    total_record_count += previous_record_count
+                # Write changelog manifest if changelog entries exist
+                if changelog_entries:
+                    changelog_manifest_file = f"manifest-{str(uuid.uuid4())}-changelog"
+                    changelog_manifest_file_metas = self._write_manifest_files(
+                        changelog_entries, changelog_manifest_file)
+                    changelog_manifest_list_name = f"manifest-list-{unique_id}-changelog"
+                    changelog_manifest_list_size = self.manifest_list_manager.write(
+                        changelog_manifest_list_name, changelog_manifest_file_metas)
+                    # kind==0 means ADD; pypaimon producers only support additions currently
+                    changelog_record_count = sum(
+                        entry.file.row_count for entry in changelog_entries if entry.kind == 0)
 
-            base_manifest_list_size = self.manifest_list_manager.write(
-                base_manifest_list, existing_manifests)
+                base_manifest_list_size = self._write_base_list(base_manifest_list, latest_snapshot)
+                if index_entries:
+                    index_manifest = self._combine_indexes(previous_index_manifest, index_adds, index_deletes)
 
+            total_record_count = (latest_snapshot.total_record_count or 0) if latest_snapshot else 0
             delta_record_count = 0
             for entry in commit_entries:
                 if entry.kind == 0:
@@ -677,14 +683,6 @@ class FileStoreCommit:
                     delta_record_count -= entry.file.row_count
 
             total_record_count += delta_record_count
-            index_manifest = latest_snapshot.index_manifest if latest_snapshot else None
-            if index_deletes or index_adds:
-                from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-                previous_index_manifest = index_manifest
-                index_manifest = IndexManifestFile(self.table).combine_changes(
-                    previous_index_manifest, index_adds or [], index_deletes or [])
-                if index_manifest != previous_index_manifest:
-                    new_index_manifest = index_manifest
 
             # Each internal CAS retry can observe a newer schema. Validate the
             # staged IDs against the exact schema recorded by this attempt,
@@ -726,7 +724,8 @@ class FileStoreCommit:
             try:
                 self._clean_up_tmp_manifests(
                     base_manifest_list, delta_manifest_list,
-                    changelog_manifest_list_name, new_index_manifest)
+                    changelog_manifest_list_name,
+                    index_manifest if index_manifest != previous_index_manifest else None)
             except Exception as cleanup_err:
                 logger.warning(f"Failed to clean up temporary files: {cleanup_err}",
                                exc_info=True)
@@ -827,6 +826,20 @@ class FileStoreCommit:
             raise RuntimeError(
                 "{} {}".format(conflict_exception, rewrite_error)
             ) from conflict_exception
+
+    def _can_parallelize_index_manifests(self):
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+        return (type(self.table.file_io) is OssFileIO
+                and not self.table.options.query_auth_enabled
+                and self.table.catalog_environment.rest_table_response is None)
+
+    def _write_base_list(self, name, latest_snapshot):
+        existing = self.manifest_list_manager.read_all(latest_snapshot) if latest_snapshot else []
+        return self.manifest_list_manager.write(name, existing)
+
+    def _combine_indexes(self, previous, adds, deletes):
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+        return IndexManifestFile(self.table).combine_changes(previous, adds or [], deletes or [])
 
     def _write_manifest_files(self, commit_entries, base_name):
         return self.manifest_file_manager.rolling_write(

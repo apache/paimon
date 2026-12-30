@@ -953,6 +953,74 @@ class TestFileStoreCommit(unittest.TestCase):
         # Verify results
         self.assertEqual(len(statistics), 0)
 
+    def test_parallel_index_manifests_require_direct_oss(
+            self, mock_manifest_list_manager, mock_manifest_file_manager):
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+
+        commit = self._create_file_store_commit()
+        self.mock_table.catalog_environment.rest_table_response = None
+        self.assertFalse(commit._can_parallelize_index_manifests())
+        self.mock_table.file_io = object.__new__(OssFileIO)
+        self.mock_table.options = CoreOptions.from_dict({'query-auth.enabled': 'true'})
+        self.assertFalse(commit._can_parallelize_index_manifests())
+        self.mock_table.options = CoreOptions.from_dict({})
+        self.mock_table.catalog_environment.rest_table_response = '{}'
+        self.assertFalse(commit._can_parallelize_index_manifests())
+
+    def test_oss_index_commit_joins_manifest_writers_before_publish_or_cleanup(
+            self, mock_manifest_list_manager, mock_manifest_file_manager):
+        from threading import Barrier
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+
+        self.mock_table.table_path = 'oss://bucket/table'
+        self.mock_table.file_io = object.__new__(OssFileIO)
+        self.mock_table.catalog_environment.rest_table_response = None
+        latest = Mock(id=3, uuid='prior', total_record_count=10, index_manifest='old', watermark=None)
+        for failure in (None, 'base', 'delta', 'index'):
+            with self.subTest(failure=failure):
+                commit = self._create_file_store_commit()
+                commit.snapshot_commit = MagicMock()
+                commit._clean_up_tmp_manifests = Mock()
+                commit.manifest_list_manager.read_all.return_value = ['prior-data']
+                commit.manifest_file_manager.rolling_write.return_value = []
+                barrier = Barrier(3, timeout=5)
+                written = []
+
+                def write(name, rows):
+                    barrier.wait()
+                    written.append(name)
+                    if failure == ('base' if rows else 'delta'):
+                        raise OSError(failure)
+                    return 33 if rows else 20
+
+                def combine(*args):
+                    barrier.wait()
+                    if failure == 'index':
+                        raise OSError(failure)
+                    return 'new-index'
+
+                commit.manifest_list_manager.write.side_effect = write
+                with patch.object(IndexManifestFile, 'combine_changes', side_effect=combine):
+                    args = dict(retry_result=None, commit_kind='APPEND', commit_entries=[], changelog_entries=[],
+                                commit_identifier=11, latest_snapshot=latest, index_adds=[Mock()])
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, 'Failed to prepare snapshot: ' + failure):
+                            commit._try_commit_once(**args)
+                        commit.snapshot_commit.commit.assert_not_called()
+                        cleanup = commit._clean_up_tmp_manifests.call_args[0]
+                        self.assertCountEqual(cleanup[:2], written)
+                        self.assertEqual(cleanup[-1], None if failure == 'index' else 'new-index')
+                    else:
+                        self.assertTrue(commit._try_commit_once(**args).is_success())
+                        snapshot = commit.snapshot_commit.commit.call_args[0][1]
+                        self.assertEqual('new-index', snapshot.index_manifest)
+                        self.assertEqual(33, snapshot.base_manifest_list_size)
+                        self.assertEqual(20, snapshot.delta_manifest_list_size)
+                        self.assertEqual(10, snapshot.total_record_count)
+                        self.assertEqual(0, snapshot.delta_record_count)
+                        commit._clean_up_tmp_manifests.assert_not_called()
+
     def test_append_commit_inherits_index_manifest(
             self, mock_manifest_list_manager, mock_manifest_file_manager):
         file_store_commit = self._create_file_store_commit()
