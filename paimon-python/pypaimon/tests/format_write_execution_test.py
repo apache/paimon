@@ -260,6 +260,23 @@ def test_legacy_text_marker_is_a_literal_in_python_writer_files(tmp_path):
         assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['data'].to_pylist() == expected
 
 
+def test_binary_partition_equality_keeps_both_directory_encodings(tmp_path):
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.binary())])
+    table = _table(tmp_path, pa_schema=schema)
+    directory = Path(table.location()) / 'pt=abc'
+    directory.mkdir(parents=True)
+    pq.write_table(pa.table({'id': pa.array([1], pa.int32())}), directory / 'data.parquet')
+
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'id': [2, 3], 'pt': [b'abc', b'xyz']}, schema=schema))
+    writer.close()
+
+    predicate = parse_where_clause("pt = 'abc'", table.fields)
+    reader = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    splits = reader.new_scan().plan().splits()
+    assert sorted(reader.new_read().to_arrow(splits)['id'].to_pylist()) == [1, 2]
+
+
 @pytest.mark.parametrize('dtype,value', [(pa.binary(), b'abc'), (pa.time64('ns'), 123456789)])
 def test_format_partition_directory_filter_round_trip(tmp_path, dtype, value):
     if sys.platform == 'win32' and pa.types.is_time(dtype):
