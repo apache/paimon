@@ -192,7 +192,7 @@ def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_pa
     with pytest.raises(AttributeError):
         split.total_buckets = 17
     routing = pickle.loads(pickle.dumps(capture_row_id_plan(table, plan)))
-    (_, _, restored), = routing.groups
+    (_, _, restored), = routing.groups()
     assert restored.total_buckets() == split.total_buckets()
     assert split_partition(restored).values == [day, None]
     assert split_partition(restored).to_dict() == {"dt": day, "pt": None}

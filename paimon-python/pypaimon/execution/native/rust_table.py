@@ -19,7 +19,6 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
-from functools import cached_property
 
 from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
@@ -222,7 +221,8 @@ class RustTable(Table):
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
         if pinned:
-            self._copy_read_state(view)
+            view._read_snapshot = self._read_snapshot
+            view._read_full_scan = getattr(self, '_read_full_scan', False)
         return view
 
     def bucket_mode(self):
@@ -323,15 +323,6 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
-    def is_snapshot_pinned(self):
-        return '_native_read_snapshot' in vars(self) or super().is_snapshot_pinned()
-
-    @cached_property
-    def _read_snapshot(self):
-        # Row-ID workers can pass the captured SDK snapshot straight to Rust.
-        # Only expose a mutable Python copy when a caller inspects the snapshot.
-        return _snapshot(self._native_read_snapshot)
-
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
@@ -361,20 +352,6 @@ class RustTable(Table):
         view._read_full_scan = False
         _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
-
-    def _with_captured_head(self, head):
-        view = copy(self)
-        if not self.is_snapshot_pinned():
-            view._native_read_snapshot = head
-        view._read_full_scan = False
-        return view
-
-    def _copy_read_state(self, view):
-        if '_read_snapshot' in vars(self):
-            view._read_snapshot = self._read_snapshot
-        else:
-            view._native_read_snapshot = self._native_read_snapshot
-        view._read_full_scan = getattr(self, '_read_full_scan', False)
 
     def _copy_with_snapshot(self, snapshot):
         # Explicit metadata reads select the complete state without rewriting options.

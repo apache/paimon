@@ -76,8 +76,6 @@ def _with_snapshot(table, builder, *, search=None):
     if '_read_snapshot' in vars(table):
         from pypaimon.execution.native.metadata import _native_snapshot
         return builder.with_snapshot(_native_snapshot(table._read_snapshot))
-    if '_native_read_snapshot' in vars(table):
-        return builder.with_snapshot(table._native_read_snapshot)
     return builder
 
 

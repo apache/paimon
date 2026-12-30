@@ -30,6 +30,7 @@ import pytest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write import builder as python_write
+from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -58,12 +59,7 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     table._write = python_write
     table.options.get.return_value = None
     table.catalog_environment.table_query_auth.return_value = None
-    files_info = mock.Mock(
-        snapshot_id=42,
-        first_row_ids=[0],
-        first_row_id_index={},
-        valid_row_id_ranges=[],
-    )
+    files_info = RowIdFileIndex(snapshot_id=42, first_row_ids=[0])
 
     builder = StreamWriteBuilder(table) if stream else BatchWriteBuilder(table)
     update = builder.new_update()
@@ -77,7 +73,7 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
     assert updater.commit_identifier == commit_identifier
-    assert updater._execution.snapshot_id == 42
+    assert updater.snapshot_id == files_info.snapshot_id
     table.new_read_builder.assert_not_called()
 
 
@@ -112,7 +108,8 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
 def test_batch_row_id_update_batches_reuse_file_index():
     table = mock.MagicMock()
     table._write = python_write
-    table.field_names = ["value"]
+    table.field_dict = {"value": mock.Mock()}
+    table.field_names = list(table.field_dict)
     batches = [
         pa.table({"_ROW_ID": [0], "value": [10]}),
         pa.table({"_ROW_ID": [1], "value": [20]}),
@@ -143,10 +140,9 @@ def test_batch_row_id_update_batches_reuse_file_index():
 
 
 def test_batch_row_id_update_detects_overlap_before_write():
-    updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-    updater.table = mock.Mock(field_names=['age'])
-    updater.commit_messages = []
-    updater._updated_first_row_ids_by_column = {}
+    updater = PythonTableUpdateByRowId(
+        mock.Mock(field_names=['age']), 'writer', BATCH_COMMIT_IDENTIFIER,
+        RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
 
     def route(data):
         return data.append_column(
@@ -1875,10 +1871,9 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
             len(chunk.values) for chunk in result.chunks
         ))
 
-        updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-        updater.table = mock.Mock(field_names=['payload'])
-        updater.commit_messages = []
-        updater._updated_first_row_ids_by_column = {}
+        updater = PythonTableUpdateByRowId(
+            mock.Mock(field_names=['payload']), 'writer', BATCH_COMMIT_IDENTIFIER,
+            RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
         updates = pa.Table.from_arrays(
             [pa.array([1, 0], type=pa.int64()), result],
             names=['_ROW_ID', 'payload'],
