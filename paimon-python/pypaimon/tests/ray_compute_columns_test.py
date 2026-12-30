@@ -265,12 +265,13 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     drained = []
     ray_get = ray.get
 
-    def pause_before_writing(context, splits):
-        from pypaimon.ray.compute_columns import _prepare_shard
-
-        (tmp_path / ("worker-%s" % splits.splits()[0].files[0].first_row_id)).touch()
-        time.sleep(3)
-        return _prepare_shard(context, splits)
+    def pause_before_writing(context, plan):
+        (tmp_path / ("worker-%s" % ray.get_runtime_context().get_task_id())).touch()
+        # Keep the CPU slot occupied until cancellation, even on a busy driver.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise AssertionError("running shard was not cancelled")
 
     def interrupt_after_worker_starts(refs):
         if isinstance(refs, list):
