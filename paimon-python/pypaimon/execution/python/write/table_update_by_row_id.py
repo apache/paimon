@@ -23,7 +23,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.split import DataSplit
@@ -60,10 +62,10 @@ def _supports_parquet_row_id_update(table):
     return (not table.is_primary_key_table
             and options.file_format(CoreOptions.FILE_FORMAT_PARQUET)
             == CoreOptions.FILE_FORMAT_PARQUET
-            and not options.variant_shredding_schema()
-            and not options.data_evolution_row_sidecar_enabled(False)
+            and not py_options.variant_shredding_schema(options)
+            and not options.get(py_options.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, False)
             and not options.with_vector_format()
-            and options.changelog_producer() == ChangelogProducer.NONE
+            and options.get(CoreOptions.CHANGELOG_PRODUCER) == ChangelogProducer.NONE
             and not any(is_blob_file_field(f) for f in table.fields))
 
 
@@ -75,13 +77,13 @@ class _RowIdUpdateFileWriter:
     @staticmethod
     def supports_table(table):
         return (_supports_parquet_row_id_update(table)
-                and not any(table.options.map_storage_layout(f.name) == 'shared-shredding'
+                and not any(map_storage_layout(table.options, f.name) == 'shared-shredding'
                             for f in table.fields))
 
     def __init__(self, table, partition, column_names):
         if not self.supports_table(table):
             raise ValueError('Row-id update file writer requires plain Parquet without sidecars')
-        configured = table.options.file_block_size()
+        configured = table.options.get(py_options.FILE_BLOCK_SIZE)
         self._target_bytes = (configured.get_bytes() if configured is not None
                               else _DEFAULT_PARQUET_BLOCK_SIZE)
         if self._target_bytes <= 0:
@@ -139,7 +141,7 @@ class _RowIdUpdateFileWriter:
         """Write one file while keeping input and output row groups bounded."""
         writer = self._data_writer
         file_name = '{}{}-0.parquet'.format(
-            writer.options.data_file_prefix(), uuid.uuid4())
+            writer.options.get(py_options.DATA_FILE_PREFIX), uuid.uuid4())
         file_path = writer._generate_file_path(file_name)
         groups = self._row_groups(batches)
         file_writer = None

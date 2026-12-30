@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import (
     TagNotExistException,
 )
 from pypaimon.catalog.catalog_utils import get_table_if_exists
-from pypaimon.common.native_support import is_native_catalog_error
+from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.common.identifier import Identifier
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range

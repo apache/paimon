@@ -28,6 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
@@ -1727,6 +1728,49 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])
         self.assertEqual("VECTOR<FLOAT, 3>", types_by_name["embedding"])
 
+    def test_blob_store_column_updates_use_the_target_snapshot(self):
+        from unittest.mock import patch
+
+        table = self.conn.create_table(
+            "objects", schema=_schema({"key": pa.string(), "image": pa.large_binary(),
+                                       "note": pa.string(), "owner": pa.string()}),
+            options=_PARQUET_OPTIONS)
+        store = table.blobs(column="image")
+        store.put_objects([{"key": key, "body": key.encode(), "columns": {"note": "old", "owner": "old"}}
+                           for key in ("a", "b")])
+        updates = [{"key": "b", "columns": {"note": "new"}},
+                   {"key": "a", "columns": {"owner": "new"}}]
+        read_targets = store._read_update_targets
+
+        def concurrent_update(*args):
+            targets = read_targets(*args)
+            table.blobs(column="image").update_object_columns("a", {"note": "concurrent"})
+            return targets
+
+        with patch.object(store, "_read_update_targets", side_effect=concurrent_update):
+            with self.assertRaisesRegex(ValueError, "captured snapshot"):
+                store.update_objects_columns(updates)
+        self.assertEqual({"note": "concurrent", "owner": "old"}, store.head_object("a").columns)
+        self.assertEqual("old", store.head_object("b").columns["note"])
+        with patch.object(store, "_read_rows", wraps=store._read_rows) as read_back:
+            results = store.update_objects_columns(updates)
+        read_back.assert_called_once()
+        self.assertEqual(["b", "a"], [obj.key for obj in results])
+        self.assertEqual({"note": "new", "owner": "old"}, results[0].columns)
+        self.assertEqual({"note": "concurrent", "owner": "new"}, results[1].columns)
+        self.assertEqual(results[1].columns, store.head_object(pa.scalar("a")).columns)
+
+        def concurrent_delete(*args):
+            targets = read_targets(*args)
+            table.blobs(column="image").delete_object("a")
+            return targets
+
+        with patch.object(store, "_read_update_targets", side_effect=concurrent_delete):
+            with self.assertRaisesRegex(ValueError, "captured snapshot"):
+                store.update_objects_columns([{"key": "b", "columns": {"note": "lost"}},
+                                              {"key": "a", "columns": {"owner": "lost"}}])
+        self.assertEqual("new", store.head_object("b").columns["note"])
+
     def test_blob_store_put_objects_get_list_and_delete(self):
         table = self.conn.create_table(
             "objects",
@@ -1910,7 +1954,7 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual(["images/a"], [obj.key for obj in listed])
             self.assertEqual({"owner": "alice"}, listed[0].columns)
             self.assertEqual(4, listed[0].size)
-            self.assertEqual([2, 2], batches)
+            self.assertEqual([1], batches)
             self.assertEqual([True], closed)
 
             batches.clear()
@@ -1931,6 +1975,18 @@ class MultimodalTableTest(unittest.TestCase):
                     self.fail("Expected invalid descriptor")
             self.assertEqual([], store.list_objects(prefix="absent/"))
             self.assertEqual(4, len(closed))
+
+    @pytest.mark.execution_defaults
+    def test_blob_store_string_prefix_with_nulls_and_limit(self):
+        table = self.conn.create_table(
+            "string_keys", schema=_schema({"key": pa.string(), "image": pa.large_binary()}),
+            options=_PARQUET_OPTIONS)
+        table.add([{"key": key, "image": b"body"} for key in ("other", None, "Note", "图/1", "图/2")])
+        store = table.blobs(column="image")
+        self.assertCountEqual([None, "Note"], [obj.key for obj in store.list_objects(prefix="No")])
+        self.assertEqual(["图/1"], [obj.key for obj in store.list_objects(prefix="图/", limit=1)])
+        self.assertEqual(5, len(store.list_objects(prefix="")))
+        self.assertEqual([], store.list_objects(prefix="None/"))
 
     def test_blob_store_list_preserves_non_string_prefix_semantics(self):
         table = self.conn.create_table(
@@ -2739,6 +2795,9 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(3, docs.take_batch([2, 0, 2], columns=[]).num_rows)
 
         docs.delete(where="id = 1")
+        with self.assertRaises(KeyError) as error:
+            docs.take_batch([99, 1, 2, 99, 77, 1], columns="id")
+        self.assertEqual("Row IDs not found: [99, 1, 77]", error.exception.args[0])
         for row_ids in ([2, 1, 2], [99], [99, 1, 99]):
             with self.subTest(row_ids=row_ids):
                 with self.assertRaisesRegex(KeyError, "Row IDs not found"):
@@ -2815,14 +2874,8 @@ class MultimodalTableTest(unittest.TestCase):
             .select(["id"])
             .to_list(),
         )
-        self.assertEqual(
-            snapshot_id,
-            docs.search(
-                [1.0, 0.0, 0.0],
-                column="embedding",
-                snapshot_id=snapshot_id,
-            )._table.options.scan_snapshot_id(),
-        )
+        search = docs.search([1.0, 0.0, 0.0], column='embedding', snapshot_id=snapshot_id)
+        self.assertEqual(snapshot_id, search._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
 
     def test_time_travel_rejects_snapshot_id_and_tag_name_together(self):
         docs = self.conn.create_table(
@@ -3864,6 +3917,8 @@ class MultimodalTableTest(unittest.TestCase):
             if started_ray:
                 ray.shutdown()
 
+    @pytest.mark.execution_defaults
+    @unittest.skipIf(ray is None, "requires Ray")
     def test_scan_to_ray_nested_projection_output_names(self):
         obs = self.conn.create_table(
             "ray_nested_obs",
@@ -3876,14 +3931,17 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS,
         )
 
-        _, _, visible_columns = (
-            obs.scan()
-            .where("tag = 'keep'")
-            .select(["id", "payload.a"])
-            ._blob_descriptor_query_read_builder()
-        )
+        from types import SimpleNamespace
+        obs.add([{"id": i, "tag": tag, "payload": {"a": i * 3, "b": "b"}, "image": b"x"}
+                 for i, tag in enumerate(("drop", "keep"))])
 
-        self.assertEqual(["id", "payload_a"], visible_columns)
+        def run_tasks(source, **kwargs):
+            rows = [row for task in source.get_read_tasks(1) for block in task() for row in block.to_pylist()]
+            return SimpleNamespace(rows=rows)
+
+        with patch("ray.data.read_datasource", run_tasks):
+            result = obs.scan().where("tag = 'keep'").select(["id", "payload.a"]).to_ray()
+        self.assertEqual([{"id": 1, "payload_a": 3}], result.rows)
 
     def test_fetch_bodies_decodes_descriptor_inline_and_null(self):
         # Cells may be descriptor bytes (incl. -1 read-to-EOF), inline bytes, or null.

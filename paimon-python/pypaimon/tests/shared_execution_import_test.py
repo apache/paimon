@@ -41,7 +41,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 handle = Mock()
 handle.branch.return_value = 'main'
@@ -58,7 +58,7 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     class ForkSafetyError(RuntimeError):
         pass
@@ -78,7 +78,7 @@ def test_loaded_fork_error_is_propagated_without_loading_native(link):
 
 
 def test_loaded_fork_error_check_terminates_on_cyclic_exception_chain():
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     sdk = ModuleType('pypaimon_rust')
     sdk.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
@@ -152,9 +152,7 @@ assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type)
     {'values': [1, None]}, None]
 
 factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['file:///external/a', 'file:///external/b'],
-    external_path_strategy='entropy-inject', index_file_in_data_file_dir=True,
+    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', False, index_file_in_data_file_dir=True,
     partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
 table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))

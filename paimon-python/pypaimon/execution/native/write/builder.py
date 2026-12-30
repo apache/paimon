@@ -17,7 +17,7 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from pypaimon.common.native_support import propagate_fork_safety_error, unsupported_native
+from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 

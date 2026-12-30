@@ -28,7 +28,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.search_types import FullTextScanPlan, VectorSearchScanPlan
 
 
@@ -350,6 +350,7 @@ def _native_builder(family):
     reader = SimpleNamespace(read_plan=Mock(return_value=result), read_batch_plan=Mock(return_value=[result, result]))
     scan = SimpleNamespace(scan=Mock(return_value=plan))
     builder = Mock()
+    builder.is_primary_key_search.return_value = False
     builder.new_full_text_scan.return_value = scan
     builder.new_vector_search_scan.return_value = scan
     builder.new_full_text_read.return_value = reader
@@ -903,6 +904,9 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
     error = OSError('Native execution started')
 
     class ExecuteOnlyBuilder:
+        def is_primary_key_search(self):
+            return False
+
         def __init__(self):
             self.execute = Mock(side_effect=error if failure else None,
                                 return_value=[expected, expected] if family == 'batch' else expected)

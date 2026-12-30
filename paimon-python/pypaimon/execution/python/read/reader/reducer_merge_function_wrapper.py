@@ -18,7 +18,7 @@
 
 from typing import Optional
 
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 
 
 class ReducerMergeFunctionWrapper:

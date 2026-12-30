@@ -21,6 +21,7 @@ from typing import Dict, List, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
@@ -49,7 +50,7 @@ class FileStoreWrite:
     def __init__(self, table, commit_user):
         from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.common.options.core_options import MergeEngine
-        from pypaimon.read.merge_engine_support import check_sequence_field_supported
+        from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported
 
         # TableWrite constructs this before the row-key extractor, whose
         # dynamic bucket index must not retain hashes for rejected writes.
@@ -75,25 +76,25 @@ class FileStoreWrite:
         self.blob_consumer = None
         self.blob_uri_reader_factory = None
         self.commit_identifier = 0
-        self.options = CoreOptions.copy(table.options)
-        self.changelog_producer = self.options.changelog_producer()
+        self.options = CoreOptions(table.options.options.copy())
+        self.changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER)
         self._configure_data_file_prefix(commit_user)
 
     def _configure_data_file_prefix(self, commit_user):
         if self.table.bucket_mode() == BucketMode.POSTPONE_MODE:
-            self.options.set(CoreOptions.DATA_FILE_PREFIX,
-                             (f"{self.options.data_file_prefix()}-u-{commit_user}"
+            self.options.set(py_options.DATA_FILE_PREFIX,
+                             (f"{self.options.get(py_options.DATA_FILE_PREFIX)}-u-{commit_user}"
                               f"-s-{random.randint(0, 2 ** 31 - 2)}-w-"))
 
     def disable_rolling(self):
         """Disable size- and row-based file rolling."""
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         self.options.set(
-            CoreOptions.TARGET_FILE_SIZE, str(max_value))
+            py_options.TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.VECTOR_TARGET_FILE_SIZE, str(max_value))
+            py_options.VECTOR_TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.TARGET_FILE_ROW_NUM, str(max_value))
+            py_options.TARGET_FILE_ROW_NUM, str(max_value))
 
     def write(
         self,
@@ -224,8 +225,8 @@ class FileStoreWrite:
                 part_info, expected, previous))
 
     def _create_data_writer(self, partition: Tuple, bucket: int, options: CoreOptions) -> DataWriter:
-        row_limit = options.target_file_row_num()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        row_limit = options.get(py_options.TARGET_FILE_ROW_NUM)
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         if row_limit < 1:
             raise ValueError(
                 "target-file-row-num should be at least 1")

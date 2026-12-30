@@ -30,9 +30,9 @@ from pypaimon.execution.python.read.scanner.split_generator import AbstractSplit
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def _null_safe_partition_key(partition_values) -> tuple:

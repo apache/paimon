@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 
 
@@ -126,7 +126,7 @@ from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.execution.native.read import native_search_plan
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
 catalog.create_database('default', True)
@@ -204,29 +204,13 @@ def test_python_row_key_factory_preserves_per_row_contract(tmp_path, bucket, pri
         assert buckets == [-2 if bucket == '-2' else 0] * 2
 
 
-def test_shared_merge_condition_helpers_do_not_load_execution():
-    if sys.version_info < (3, 10):
-        pytest.skip('Python MERGE conditions require Python 3.10')
+def test_python_merge_condition_filters_preserve_schema():
     pytest.importorskip('datafusion')
-    source = r'''
-import importlib.abc
-import sys
-import pyarrow as pa
+    import pyarrow as pa
+    from pypaimon.execution.python.write.merge_condition import apply_condition, filter_batch, rewrite_condition
 
-class RejectExecution(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust')):
-            raise AssertionError('Shared condition helper selected execution: ' + fullname)
-
-sys.meta_path.insert(0, RejectExecution())
-from pypaimon.ray.merge_condition import apply_condition, filter_batch, rewrite_condition
-rows = pa.table({'s.id': pa.chunked_array([[1, 2], [3]]), 't.id': [2, 1, 2]})
-assert filter_batch(rows, 's.id > t.id').column('s.id').to_pylist() == [2, 3]
-schema = pa.schema([('s.id', pa.int64())])
-empty = apply_condition(rows, rewrite_condition('s.id < 0'), schema)
-assert empty.num_rows == 0 and empty.schema == schema
-assert not any(name.startswith(('pypaimon.execution', 'pypaimon_rust')) for name in sys.modules)
-'''
-    result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
+    rows = pa.table({'s.id': pa.chunked_array([[1, 2], [3]]), 't.id': [2, 1, 2]})
+    assert filter_batch(rows, 's.id > t.id').column('s.id').to_pylist() == [2, 3]
+    schema = pa.schema([('s.id', pa.int64())])
+    empty = apply_condition(rows, rewrite_condition('s.id < 0'), schema)
+    assert empty.num_rows == 0 and empty.schema == schema

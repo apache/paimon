@@ -23,7 +23,7 @@ from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import urlparse
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 
 
 _HDFS_SCHEMES = {'hdfs', 'viewfs'}

@@ -19,6 +19,7 @@ from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, SemanticView, SemanticViewDefinition
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableResponse
 from pypaimon.execution.python.rest.model import CreateModelRequest
@@ -29,8 +30,10 @@ from pypaimon.execution.python.rest.rest_exception import (
 )
 from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
 from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
-from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
@@ -46,7 +49,6 @@ from pypaimon.catalog.catalog_exception import (
 )
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, IllegalStateError
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
 from pypaimon.catalog.property_change import PropertyChange
@@ -70,20 +72,20 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table import table_factory
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.table import Table
 
 
 ICEBERG_TABLE_TYPE = "iceberg-table"
 
 
-class RESTCatalog(Catalog):
+class RESTCatalog(PythonCatalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.rest_api = RESTApi(context.options, config_required)
-        self.context = context.with_options(self.rest_api.options)
+        self.context = PythonCatalogContext(self.rest_api.options, context)
         self.warehouse = self.context.options.get(CatalogOptions.WAREHOUSE)
         self.data_token_enabled = self.context.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
@@ -184,7 +186,7 @@ class RESTCatalog(Catalog):
         try:
             response = self.rest_api.get_database(name)
             options = response.options
-            options[Catalog.DB_LOCATION_PROP] = response.location
+            options[self.DB_LOCATION_PROP] = response.location
             response.put_audit_options_to(options)
             if response is not None:
                 return Database(name, options)
@@ -301,7 +303,7 @@ class RESTCatalog(Catalog):
 
     def _infer_schema_if_external_paimon_table(self, schema: Schema) -> Schema:
         table_type = schema.options.get(CoreOptions.TYPE.key(), 'table').strip().lower()
-        path = schema.options.get(CoreOptions.PATH.key())
+        path = schema.options.get(py_options.PATH.key())
         if table_type != 'table' or path is None:
             return schema
 
@@ -313,7 +315,7 @@ class RESTCatalog(Catalog):
         SchemaManager.check_schema_for_external_table(existing, schema)
         if schema.options.get(self.OWNER_PROP) is not None:
             existing.options[self.OWNER_PROP] = schema.options[self.OWNER_PROP]
-        existing.options[CoreOptions.PATH.key()] = path
+        existing.options[py_options.PATH.key()] = path
         return existing
 
     def rename_table(self, source_identifier: Union[str, Identifier],
@@ -409,8 +411,6 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
         except NotImplementedException:
-            from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
             table = self.get_table(identifier)
             if isinstance(table, (ObjectTable, IcebergTable)):
                 raise
@@ -842,7 +842,7 @@ class RESTCatalog(Catalog):
     def to_table_metadata(self, db: str, response: GetTableResponse) -> TableMetadata:
         schema = TableSchema.from_schema(response.schema_id, response.get_schema())
         options: Dict[str, str] = dict(schema.options)
-        options[CoreOptions.PATH.key()] = response.get_path()
+        options[py_options.PATH.key()] = response.get_path()
         response.put_audit_options_to(options)
 
         return TableMetadata(
@@ -901,7 +901,7 @@ class RESTCatalog(Catalog):
             catalog_context=self.context
         )
         # Use the path from server response directly (do not trim scheme)
-        table_path = schema.options.get(CoreOptions.PATH.key())
+        table_path = schema.options.get(py_options.PATH.key())
         table = self.create(data_file_io(table_path),
                             table_path,
                             schema,
@@ -915,7 +915,7 @@ class RESTCatalog(Catalog):
                              external_file_io: Callable[[str], Any],
                              ) -> FormatTable:
         schema = metadata.schema
-        location = schema.options.get(CoreOptions.PATH.key())
+        location = schema.options.get(py_options.PATH.key())
         if not location:
             raise ValueError("Format table schema must have path option")
         data_file_io = external_file_io if metadata.is_external else internal_file_io
@@ -939,7 +939,7 @@ class RESTCatalog(Catalog):
                               file_io: Callable[[str], Any],
                               ) -> IcebergTable:
         schema = metadata.schema
-        location = schema.options.get(CoreOptions.PATH.key())
+        location = schema.options.get(py_options.PATH.key())
         file_io = file_io(location)
         return IcebergTable(
             file_io=file_io,
@@ -957,7 +957,7 @@ class RESTCatalog(Catalog):
                              file_io: Callable[[str], Any],
                              ) -> ObjectTable:
         schema = metadata.schema
-        location = schema.options.get(CoreOptions.PATH.key())
+        location = schema.options.get(py_options.PATH.key())
         file_io = file_io(location)
         return ObjectTable(
             file_io=file_io,

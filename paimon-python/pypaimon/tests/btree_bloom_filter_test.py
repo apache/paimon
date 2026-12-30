@@ -22,7 +22,7 @@ import os
 import tempfile
 import unittest
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.globalindex.btree.bloom_filter import (
@@ -77,12 +77,9 @@ class BTreeBloomFilterTest(unittest.TestCase):
         self.assertEqual("ea2299", bloom_filter.to_bytes().hex())
 
     def test_bloom_filter_option_defaults_to_disabled(self):
-        self.assertFalse(
-            CoreOptions(Options({})).btree_index_bloom_filter_enabled())
-        self.assertTrue(
-            CoreOptions(Options({
-                "btree-index.bloom-filter.enabled": "true",
-            })).btree_index_bloom_filter_enabled())
+        option = py_options.BTREE_INDEX_BLOOM_FILTER_ENABLED
+        self.assertFalse(Options({}).get(option))
+        self.assertTrue(Options({'btree-index.bloom-filter.enabled': 'true'}).get(option))
 
         data, _ = self._write_index(False, 10)
         footer = BTreeFileFooter.read_footer(

@@ -21,7 +21,9 @@ from typing import Callable, Dict, List, Optional
 
 
 logger = logging.getLogger(__name__)
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
+from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_manager import SnapshotPaths
 
@@ -30,6 +32,11 @@ EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM = 300
 
 class SnapshotManager(SnapshotPaths):
     """Manager for snapshot files using unified FileIO."""
+
+    def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None,
+                 snapshot_loader: Optional[SnapshotLoader] = None):
+        super().__init__(file_io, table_path, branch)
+        self.snapshot_loader = snapshot_loader
 
     def copy_with_branch(self, branch_name: str) -> 'SnapshotManager':
         # Mirrors Java SnapshotManager.copyWithBranch: the new manager

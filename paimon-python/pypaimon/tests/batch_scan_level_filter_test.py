@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
@@ -95,6 +95,15 @@ def test_batch_scan_level_filter_and_value_predicate(tmp_path, engine, dv, mor, 
     _write(table, [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}], 200)
     expected = ([{'id': 1, 'v': 'base'}] if skip_l0 else
                 [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}])
+    scanner = table.new_read_builder().new_scan().file_scanner
+    levels = [1] if skip_l0 else [0, 1]
+    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
+    scanner.only_read_real_buckets = True
+    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
+    scanner.skip_level0 = not skip_l0
+    assert sorted(entry.file.level for entry in scanner.plan_files()) == ([0, 1] if skip_l0 else [1])
+    scanner.skip_level0 = None
+    assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
     plan, rows = _read(table)
     assert rows == expected
     assert plan.snapshot_id == 2
@@ -116,6 +125,8 @@ def test_write_and_incremental_scans_keep_l0(tmp_path, engine, dv):
     assert sum(len(split.files) for split in scan.plan_all().splits()) == 2
     assert sum(len(split.files) for split in scan.plan().splits()) == 1
     incremental = table.copy({'incremental-between-timestamp': '100,200'})
+    scanner = incremental.new_read_builder().new_scan().file_scanner
+    assert [entry.file.level for entry in scanner.plan_files()] == [0]
     assert _read(incremental)[1] == [{'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'new'}]
 
 

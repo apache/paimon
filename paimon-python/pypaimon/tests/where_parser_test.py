@@ -183,6 +183,14 @@ class WhereParserParseTest(unittest.TestCase):
             DataField(5, 'active', AtomicType('BOOLEAN')),
         ]
 
+    def test_large_in_list_followed_by_negated_range(self):
+        values = list(range(4000))
+        clause = 'id IN (' + ','.join(map(str, values)) + ') AND age NOT BETWEEN NULL AND 20'
+        predicate = parse_where_clause(clause, self.fields)
+        self.assertEqual(predicate.method, 'and')
+        self.assertEqual(predicate.literals[0], Predicate('in', 0, 'id', values))
+        self.assertEqual(predicate.literals[1], Predicate('greaterThan', 2, 'age', [20]))
+
     def test_empty_string(self):
         result = parse_where_clause('', self.fields)
         self.assertIsNone(result)

@@ -47,6 +47,11 @@ class Plan:
         captured = self._captured_plan()
         return captured if captured is not None else self.splits()
 
+    def _explain_splits(self):
+        if self._captured_plan() is not None:
+            return self._splits.explain_splits()
+        return self.splits()
+
     def _row_id_input(self, table):
         # A captured plan is usable until the mutable list escapes. Restricted
         # reads need the per-split grants to validate the requested index keys.

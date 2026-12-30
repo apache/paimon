@@ -21,7 +21,7 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.table import _native_table
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
 

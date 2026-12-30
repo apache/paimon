@@ -22,7 +22,7 @@ from itertools import chain
 
 import pyarrow as pa
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
 )

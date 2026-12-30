@@ -18,6 +18,7 @@
 """On-demand, position-aligned reads for a simple Data Evolution layout."""
 from concurrent.futures import ThreadPoolExecutor
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.split import DataSplit
@@ -36,7 +37,7 @@ def _range_session(dataset):
     if session is not None and session.pid == pid:
         return session
 
-    from pypaimon.common import range_read_session
+    from pypaimon.execution.python.common import range_read_session
     with range_read_session.SESSION_INIT_LOCK:
         session = getattr(dataset, '_io_session', None)
         if session is None or session.pid != pid:
@@ -88,7 +89,7 @@ def _references(table, name, file, ranges):
 
 
 def _payloads(read, files, name, parallelism, session):
-    from pypaimon.common.file_io import FileIO
+    from pypaimon.execution.python.file_io import PythonFileIO
 
     table = read.table
     budget = session.capacity
@@ -99,7 +100,7 @@ def _payloads(read, files, name, parallelism, session):
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
         fetch_blobs = table.file_io.read_blobs_concurrent
-        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+        if getattr(fetch_blobs, '__func__', None) is PythonFileIO.read_blobs_concurrent:
             values = fetch_blobs(blobs, limit, _session=session)
         else:
             values = fetch_blobs(blobs, limit)
@@ -131,7 +132,7 @@ def _scalar_rows(dataset, read, splits, files, key):
     # The range session has already reset inherited state after a fork.
     # Concurrent first requests must share a single cache and byte budget.
     if dataset._scalar_cache is None:
-        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.common import range_read_session
 
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.
@@ -177,7 +178,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
-    if (options.query_auth_enabled or options.read_parallelism() is not None
+    if (options.query_auth_enabled or options.get(CoreOptions.READ_PARALLELISM) is not None
             or read.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None

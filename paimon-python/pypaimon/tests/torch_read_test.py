@@ -47,7 +47,7 @@ from pypaimon.read.datasource.torch_dataset import (
     _resolve_distributed_context,
 )
 from pypaimon.read.table_read import TableRead
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
 
 
@@ -724,7 +724,7 @@ class TorchReadTest(unittest.TestCase):
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
     @parameterized.expand([(True,), (False,)])
-    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    @patch('pypaimon.execution.python.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_concurrent_first_range_reads(self, shared):
         from concurrent.futures import ThreadPoolExecutor
         from io import BytesIO
@@ -904,6 +904,19 @@ class TorchReadTest(unittest.TestCase):
                                 table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
                 with self.assertRaises(ValueError):
                     unsupported.to_torch(splits, cache_blob_descriptors=True)
+
+    def test_missing_row_id_fails_before_reading_valid_rows(self):
+        from pathlib import Path
+
+        table, _ = self._create_blob_table("membership")
+        builder = table.new_read_builder().with_projection(["id"])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan())
+        files = list(Path(self.warehouse, "default.db", table.identifier.get_object_name()).rglob("*.parquet"))
+        self.assertTrue(files)
+        for path in files:
+            path.rename(path.with_suffix(".hidden"))
+        with self.assertRaises(KeyError):
+            dataset.get_by_row_ids([0, 9])
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread

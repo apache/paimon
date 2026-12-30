@@ -28,7 +28,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
-from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
+from pypaimon.execution.python.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -57,13 +57,12 @@ def _variant_read_type_json(read_type, options):
         read_type, options)).to_dict())
 
 
-def _rust_loader(context=None):
-    context = context or CatalogContext.create_from_options({})
-    return RustCatalogLoader(context, Mock(options=context.options.to_map))
+def _rust_loader(options=None):
+    return RustCatalogLoader(Mock(options=lambda: dict(options or {})))
 
 
 def _rust_plan_table():
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     loader = _rust_loader()
     table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), catalog_loader=loader)
     table.current_branch = Mock(return_value='main')
@@ -79,7 +78,6 @@ def _scan(planner, file_scanner):
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
     scan.table.options.query_auth_enabled = False
-    scan.table.options.data_file_path_directory.return_value = None  # no relocated dir
     scan.table.current_branch.return_value = 'main'
     scan.table.is_primary_key_table = False        # not a pk table
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
@@ -316,8 +314,8 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(Options({"native.enabled": "false"}).get(CatalogOptions.NATIVE_ENABLED))
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
         properties = Options({'s3.path-style-access': True, 's3.endpoint': 'http://localhost:9000'})
         # No storage connection is needed to check the resolved context transfer.
@@ -342,7 +340,7 @@ class PlanTest(unittest.TestCase):
 
     def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))
-        pred = Mock()
+        pred = Predicate('alwaysFalse', None, None)
         fs = Mock(partition_key_predicate=pred)
         scan = _scan(NativeTableScan, file_scanner=fs)
         scan.partition_predicate = pred
@@ -351,7 +349,6 @@ class PlanTest(unittest.TestCase):
             plan = scan.plan()
 
         np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
-        pred.test.assert_not_called()
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [keep])
 
@@ -438,14 +435,9 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "global-index result"):
             to_native_index_result(Mock(), object())
 
-    def test_unrelated_io_context_does_not_affect_scan_selection(self):
-        # These context markers are not consumed by Python FileIO either.
-        for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
-            fs = Mock(partition_key_predicate=None)
-            scan = _scan(NativeTableScan, fs)
-            context = CatalogContext.create_from_options({})
-            setattr(context, attr, object())
-            scan.table.catalog_loader = _rust_loader(context)
+    def test_native_scan_does_not_load_catalog_context(self):
+        scan = _scan(NativeTableScan, Mock(partition_key_predicate=None))
+        with patch.object(scan.table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
             self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
 
     def test_planning_supports_creation_time_scans(self):
@@ -566,7 +558,7 @@ class PlanTest(unittest.TestCase):
                 scan.plan()
         fs.scan.assert_not_called()
 
-    def test_jdbc_catalog_does_not_use_native_planning(self):
+    def test_python_jdbc_catalog_keeps_python_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(PythonTableScan, file_scanner=fs)
         scan.table.catalog_loader = JdbcCatalogLoader(
@@ -602,14 +594,14 @@ class PlanTest(unittest.TestCase):
             options = {'warehouse': 'oss://bucket/warehouse', 'native.enabled': 'true'}
             if impl is not None:
                 options['fs.oss.impl'] = impl
-            with patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
+            with patch('pypaimon.execution.python.common.jindo.JINDO_AVAILABLE', True), \
                     patch('pypaimon_rust.datafusion.PaimonCatalog') as create:
                 create.return_value.options.return_value = options
                 CatalogFactory.create(options)
             create.assert_called_once_with(options)
 
     def test_cpp_options_survive_python_backend_selection(self):
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
         options = Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
                            'fs.oss.cpp.library.path': '/test/libbridge.so',
@@ -617,7 +609,7 @@ class PlanTest(unittest.TestCase):
         for metastore in ('filesystem', 'rest'):
             options.data['metastore'] = metastore
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
-                    'pypaimon.common.jindo.JINDO_AVAILABLE', True):
+                    'pypaimon.execution.python.common.jindo.JINDO_AVAILABLE', True):
                 OssFileIO('oss://bucket/table', options)
                 native_options = _options_to_native(options.to_map())
             for key, value in options.to_map().items():
@@ -703,7 +695,7 @@ class PlanTest(unittest.TestCase):
 
     def test_rest_catalog_retains_response_for_native_reads(self):
         from pypaimon.execution.python.rest.api_response import GetTableResponse
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         from pypaimon.common.identifier import Identifier
         from pypaimon.schema.schema import Schema
 
@@ -727,11 +719,11 @@ class PlanTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.execution.native.read.builder import _native_read_builder
 
-        loader = _rust_loader(CatalogContext.create_from_options({
+        loader = _rust_loader({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
-            'fs.oss.cpp.library.path': '/test/libbridge.so'}))
-        from pypaimon.table.rust_table import RustTable
+            'fs.oss.cpp.library.path': '/test/libbridge.so'})
+        from pypaimon.execution.native.rust_table import RustTable
 
         identifier = Identifier('db', 't', branch='dev')
         from pypaimon.execution.native.file_io import RustFileIO
@@ -824,9 +816,9 @@ class PlanTest(unittest.TestCase):
                 table.options = CoreOptions(Options(table.table_schema.options))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())
-                context = CatalogContext.create_from_options({'metastore': metastore})
-                catalog = SimpleNamespace(options=context.options.to_map, get_table=lambda _: incomplete_table)
-                table.catalog_loader = RustCatalogLoader(context, catalog)
+                catalog = SimpleNamespace(options=lambda: {'metastore': metastore},
+                                          get_table=lambda _: incomplete_table)
+                table.catalog_loader = RustCatalogLoader(catalog)
                 with self.assertRaises(AttributeError):
                     _native_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()
@@ -938,7 +930,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = False
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'false'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         # A file-name shard may own files from any bucket; never filter the
@@ -956,7 +948,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = True
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'true'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         scan.predicate = Mock()

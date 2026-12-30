@@ -23,12 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
@@ -47,7 +47,8 @@ def requires_native(test):
 def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     options = {'warehouse': str(tmp_path / 'warehouse')}
     if backend == 'jdbc':
-        options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
+        options.update({'metastore': 'jdbc',
+                        'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
     if catalog is None:
         catalog = CatalogFactory.create(options)
         catalog.create_database('default', True)
@@ -64,8 +65,6 @@ def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     if backend == 'path':
         from pypaimon.table.table import Table
         table = Table.from_path(table.table_path)
-    if backend == 'jdbc':
-        catalog.close()
     return table
 
 
@@ -160,6 +159,9 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     native = Mock(wraps=NativeMessage.deserialize(body))
     native.serialize.side_effect = AssertionError('reading metadata should not serialize the message')
     converted, = from_native_commit_messages(table, [native])
+    from pypaimon.execution.native.write.native_commit import to_native_commit_messages
+    assert converted._added_index_count() == converted._deleted_index_count() == 1
+    assert to_native_commit_messages(table, [converted])[0] is native
     assert converted.index_adds == message.index_adds
     assert converted.compact_index_deletes == message.compact_index_deletes
     assert serialize_commit_message(converted, []) == body
@@ -377,7 +379,7 @@ def test_empty_overwrite_records_java_snapshot(tmp_path, rest_client, case):
 @requires_native
 @pytest.mark.parametrize('mode', ['batch', 'stream'])
 @pytest.mark.parametrize('ignore', [True, False])
-def test_empty_commit_preserves_python_option(
+def test_only_batch_commits_honor_ignore_empty(
         tmp_path, rest_client, mode, ignore):
     table = _table(tmp_path, catalog=rest_client).copy({
         'snapshot.ignore-empty-commit': str(ignore).lower()})
@@ -389,7 +391,7 @@ def test_empty_commit_preserves_python_option(
             else:
                 commit.commit([], 7)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        if ignore:
+        if mode == 'batch' and ignore:
             assert snapshot is None
         else:
             assert snapshot.commit_identifier == (BATCH_COMMIT_IDENTIFIER if mode == 'batch' else 7)
@@ -656,17 +658,15 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
-@pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
-def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    context = rest_client.catalog_loader().context()
-    unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
-    setattr(context, option, unused)
-    table = _table(tmp_path, catalog=CatalogFactory.create_from_context(context))
-    assert getattr(table.catalog_loader.context(), option) is unused
-    commit = table.new_batch_write_builder().new_commit()
-    commit.commit([])
-    commit.close()
-    unused.assert_not_called()
+@requires_native
+def test_native_commit_does_not_load_catalog_context(tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
+    with patch.object(table.catalog_loader, 'context', side_effect=AssertionError('loaded context')):
+        builder = table.new_batch_write_builder()
+        commit = builder.new_commit()
+        with _must_not_fallback(commit):
+            commit.commit(_prepare(builder, [{'id': 1, 'pt': 'a'}]))
+        commit.close()
 
 
 @pytest.mark.parametrize('write_cols', [None, ['id']])

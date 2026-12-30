@@ -20,7 +20,7 @@ import tempfile
 import unittest
 import io
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.uri_reader import UriReaderFactory, HttpUriReader, FileUriReader, UriReader
+from pypaimon.common.uri_reader import UriReaderFactory, HttpUriReader, FileUriReader
 
 
 class MockFileIO:
@@ -105,28 +105,43 @@ class UriReaderFactoryTest(unittest.TestCase):
 
     def test_cache_size_tracking(self):
         """Test that cache size is tracked correctly."""
-        initial_size = self.factory.get_cache_size()
+        initial_size = len(self.factory._readers)
 
         # Create readers with different schemes/authorities
         self.factory.create("http://example.com/file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 1)
+        self.assertEqual(len(self.factory._readers), initial_size + 1)
 
         self.factory.create("https://example.com/file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 2)
+        self.assertEqual(len(self.factory._readers), initial_size + 2)
 
         self.factory.create(f"file://{self.temp_file}")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 3)
+        self.assertEqual(len(self.factory._readers), initial_size + 3)
 
         # Same scheme/authority should not increase cache size
         self.factory.create("http://example.com/another_file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 3)
+        self.assertEqual(len(self.factory._readers), initial_size + 3)
 
     def test_clear_cache_releases_owned_file_ios(self):
         self.factory.create(f"file://{self.temp_file}")
         self.assertEqual(len(self.factory._owned_file_ios), 1)
         self.factory.clear_cache()
-        self.assertEqual(self.factory.get_cache_size(), 0)
+        self.assertEqual(len(self.factory._readers), 0)
         self.assertEqual(self.factory._owned_file_ios, [])
+
+    def test_close_releases_all_owned_file_ios_even_after_a_failure(self):
+        from unittest.mock import Mock, patch
+
+        first, second = Mock(), Mock()
+        first.close.side_effect = IOError('close failed')
+        with patch.object(FileIO, 'get', side_effect=[first, second]):
+            self.factory.create("file:///one")
+            self.factory.create("oss://bucket/two")
+        with self.assertRaisesRegex(IOError, 'close failed'):
+            self.factory.close()
+        self.factory.close()
+        first.close.assert_called_once_with()
+        second.close.assert_called_once_with()
+        self.assertEqual(len(self.factory._readers), 0)
 
     def test_lru_eviction_keeps_owned_file_ios_until_close(self):
         from cachetools import LRUCache
@@ -145,7 +160,7 @@ class UriReaderFactoryTest(unittest.TestCase):
 
         self.factory.create(f"file://{self.temp_file}")
         restored = pickle.loads(pickle.dumps(self.factory))
-        self.assertEqual(restored.get_cache_size(), 0)
+        self.assertEqual(len(restored._readers), 0)
         self.assertEqual(restored._owned_file_ios, [])
 
     def test_uri_reader_functionality(self):
@@ -240,17 +255,6 @@ class UriReaderFactoryTest(unittest.TestCase):
         reader3 = self.factory.create(f"file://{self.temp_dir}/another_file.txt")
         self.assertIs(reader2, reader3)  # Same file:// scheme
 
-    def test_get_file_path_with_file_uri(self):
-        file_uri = f"file://{self.temp_file}"
-        path = UriReader.get_file_path(file_uri)
-        self.assertEqual(str(path), self.temp_file)
-        oss_file_path = "bucket/tmp/another_file.txt"
-        file_uri = f"oss://{oss_file_path}"
-        path = UriReader.get_file_path(file_uri)
-        self.assertEqual(str(path), oss_file_path)
-        path = UriReader.get_file_path(self.temp_file)
-        self.assertEqual(str(path), self.temp_file)
-
     def test_from_file_io_reuses_provided_file_io_for_non_http(self):
         data = b"token-scoped blob"
 
@@ -264,55 +268,43 @@ class UriReaderFactoryTest(unittest.TestCase):
 
         file_io = TokenFileIO()
         factory = UriReaderFactory.from_file_io(file_io)
-        self.assertIs(factory, UriReaderFactory.from_file_io(file_io))
         self.assertIsInstance(factory.create("https://example.com/blob.bin"), HttpUriReader)
         reader = factory.create("file-backed/blob.bin")
         self.assertIsInstance(reader, FileUriReader)
         self.assertEqual(reader.new_input_stream("file-backed/blob.bin").read(), data)
         self.assertEqual(file_io.opened_paths, ["file-backed/blob.bin"])
 
-    def test_from_file_io_cache_does_not_pin_file_io(self):
+    def test_provided_file_io_lives_as_long_as_its_reader(self):
         import gc
         import weakref
 
-        class TokenFileIO:
-            def new_input_stream(self, path):
-                return io.BytesIO(b"x")
-
-        file_io = TokenFileIO()
+        file_io = FileIO.get(self.temp_dir)
+        ref = weakref.ref(file_io)
         factory = UriReaderFactory.from_file_io(file_io)
-        factory.create("file:///tmp/blob.bin")
-        factory.create("https://example.com/blob.bin")
-        self.assertIs(factory, UriReaderFactory.from_file_io(file_io))
-        self.assertEqual(factory.get_cache_size(), 1)
-        file_io_ref = weakref.ref(file_io)
         del file_io
         gc.collect()
-        self.assertIsNone(file_io_ref())
+        reader = factory.create(self.temp_file)
+        self.assertIs(reader.file_io, ref())
+        self.assertIs(reader, factory.create("another/path"))
+        self.assertIsNot(reader, UriReaderFactory.from_file_io(ref()).create(self.temp_file))
+        factory.close()
+        with reader.new_input_stream(self.temp_file) as stream:
+            self.assertEqual(stream.read(), b"test content")
+        del reader, factory
+        gc.collect()
+        self.assertIsNone(ref())
 
-    def test_from_file_io_factory_is_pickleable(self):
+    def test_from_file_io_factory_is_pickleable_on_its_own(self):
         import pickle
-        import weakref
 
-        file_io = FileIO.get(self.temp_dir)
-        factory = UriReaderFactory.from_file_io(file_io)
-        factory.create(f"file://{self.temp_file}")
+        factory = UriReaderFactory.from_file_io(FileIO.get(self.temp_dir))
         factory.create("https://example.com/blob.bin")
-        # The factory only weakly refs FileIO, so FileIO must be in the pickle
-        # graph (as it is on a table / ResolvingFileIO).
-        restored_file_io, restored = pickle.loads(pickle.dumps((file_io, factory)))
-        self.assertEqual(restored.get_cache_size(), 0)
-        self.assertIsInstance(restored._provided_file_io, weakref.ref)
-        self.assertIs(restored._provided_file_io(), restored_file_io)
-        reader = restored.create(f"file://{self.temp_file}")
+        restored = pickle.loads(pickle.dumps(factory))
+        reader = restored.create(self.temp_file)
         self.assertIsInstance(reader, FileUriReader)
-        stream = reader.new_input_stream(self.temp_file)
-        try:
-            self.assertEqual(stream.read().decode('utf-8'), "test content")
-        finally:
-            stream.close()
-        self.assertIsInstance(
-            restored.create("https://example.com/blob.bin"), HttpUriReader)
+        with reader.new_input_stream(self.temp_file) as stream:
+            self.assertEqual(stream.read(), b"test content")
+        self.assertIsInstance(restored.create("https://example.com/blob.bin"), HttpUriReader)
 
 
 if __name__ == '__main__':

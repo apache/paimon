@@ -29,10 +29,11 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 from pyarrow import RecordBatch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.data.map_shared_shredding import (
     is_map_selected_keys_field,
     is_shared_shredding,
@@ -52,7 +53,7 @@ from pypaimon.data.variant_shredding import (
     is_shredded_variant,
 )
 from pypaimon.execution.python.read.variant_shredding import assemble_shredded_column
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -642,7 +643,7 @@ class FormatPyArrowReader(RecordBatchReader):
                 columns = self._row_group_read_columns()
                 if (self._selected_parquet_row_groups is not None
                         and options is not None
-                        and options.parquet_column_index_enabled()):
+                        and options.get(py_options.PARQUET_COLUMN_INDEX_ENABLED)):
                     cache_leaves = []
                     if self._row_group_cache is not None:
                         cache_columns = set(columns)

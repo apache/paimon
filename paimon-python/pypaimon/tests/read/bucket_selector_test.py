@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read.scan_stats_test import _append, _create
@@ -157,7 +157,8 @@ def test_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explic
     scan = reader.new_scan()
     if configure_scanner:
         scan.file_scanner.limit = 2
-    with patch('pypaimon.common.predicate.Predicate.test', side_effect=AssertionError('Python partition test')), \
+    with patch('pypaimon.execution.python.read.scanner.file_scanner.evaluate',
+               side_effect=AssertionError('Python partition test')), \
             patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                   side_effect=AssertionError('Python replanning')):
         split, = scan.plan().splits()

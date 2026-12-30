@@ -18,23 +18,29 @@
 """Python range scheduling and file format conversions."""
 
 import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import pyarrow
+from packaging.version import parse
 
-from pypaimon.common.file_io import FileIO, _coalesce_ranges, pread, supports_pread
+from pypaimon.common.file_io import (
+    FileIO, _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION, _coalesce_ranges, create_temp_path, pread, supports_pread)
+from pypaimon.common.options import Options
+from pypaimon.execution.python.common.options import FileIOOptions
 
 _LOG = logging.getLogger(__name__)
 _RANGE_REQUEST_WEIGHT = 1 << 20
 
 
-def _read_arrow_ranges(file_io, ranges, parallelism):
-    items = [None if row is None else (row["file"], row["offset"], row["length"])
-             for row in ranges.to_pylist()]
-    return pyarrow.array(file_io.read_ranges_coalesced_views(items, parallelism), type=pyarrow.binary())
+def _pyarrow_lt_7():
+    return parse(pyarrow.__version__) < parse("7.0.0")
 
 
-def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_limit,
+def _read_ranges_coalesced(file_io, ranges, parallelism, max_gap, max_span, lane_limit,
                            max_retained_amplification, return_views, session=None):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -53,8 +59,7 @@ def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_li
             coalescible.append((index, path, offset, length))
 
     if session is not None and session.auto_oss and min(parallelism, lane_limit) > 1:
-        from pypaimon.common.options.config import FileIOOptions
-        if (not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_BLOCK)
+        if (not file_io.properties.contains(FileIOOptions.READ_COALESCE_MAX_BLOCK)
                 and len(coalescible) > 1 and sum(item[3] for item in coalescible) <= max_span):
             # Keep small adjacent batches parallel. The coalescer never
             # splits an individual payload, even when it exceeds this cap.
@@ -74,8 +79,7 @@ def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_li
 
     workers = max(1, min(parallelism, task_count))
     if session is not None and session.auto_oss:
-        from pypaimon.common.options.config import FileIOOptions
-        if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH):
+        if not file_io.properties.contains(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH):
             # Let the weighted scheduler give a hot object unused lanes
             # without increasing the total number of workers.
             lane_limit = min(workers, session.capacity)
@@ -231,7 +235,7 @@ def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_li
                 memoryview(result) if return_views else result)
 
     def _run_lane(lane):
-        reader = _RangeLane(self)
+        reader = _RangeLane(file_io)
         read_error = None
         try:
             for task in lane:
@@ -269,62 +273,6 @@ def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_li
     return results
 
 
-def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
-    """Read a list of Blobs concurrently, coalescing same-file ranged reads.
-
-    Exact ``BlobRef`` values (not subclasses) with a file-backed UriReader
-    are coalesced through that FileIO so table-scoped credentials are
-    preserved. Subclasses may override ``new_input_stream()`` and must not
-    be bypassed. Other readers (for example HTTP) read through the Blob.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from pypaimon.common.uri_reader import FileUriReader
-    from pypaimon.table.row.blob import BlobData, BlobRef
-
-    results: List[Optional[bytes]] = [None] * len(blobs)
-    file_groups = {}
-    other_blobs = []
-    for index, blob in enumerate(blobs):
-        if blob is None:
-            continue
-        if isinstance(blob, BlobData):
-            results[index] = blob.to_data()
-        elif type(blob) is BlobRef and isinstance(
-                blob.uri_reader, FileUriReader):
-            descriptor = blob.to_descriptor()
-            source_file_io = blob.uri_reader.file_io
-            group = file_groups.setdefault(
-                id(source_file_io), (source_file_io, []))[1]
-            group.append((index, (
-                descriptor.uri, descriptor.offset, descriptor.length)))
-        else:
-            other_blobs.append((index, blob))
-
-    for source_file_io, indexed_ranges in file_groups.values():
-        ranges = [value for _, value in indexed_ranges]
-        read_ranges = source_file_io.read_ranges_coalesced
-        if (_session is not None and source_file_io is self
-                and getattr(read_ranges, '__func__', None) is FileIO.read_ranges_coalesced):
-            values = read_ranges(ranges, parallelism, _session=_session)
-        else:
-            values = read_ranges(ranges, parallelism)
-        for (index, _), value in zip(indexed_ranges, values):
-            results[index] = value
-
-    if other_blobs:
-        workers = max(1, min(parallelism, len(other_blobs)))
-
-        def _read_blob(indexed_blob):
-            return indexed_blob[1].to_data()
-
-        with ThreadPoolExecutor(workers) as pool:
-            values = pool.map(_read_blob, other_blobs)
-            for (index, _), value in zip(other_blobs, values):
-                results[index] = value
-    return results
-
-
 def _cast_time_columns_for_orc(data):
     """Cast time32 columns to int32 before writing ORC.
 
@@ -352,3 +300,256 @@ def _cast_time_columns_for_orc(data):
         for f in data.schema
     ])
     return pyarrow.table(columns, schema=orc_schema)
+
+
+def normalize_naive_datetimes(value):
+    """Recursively attach UTC to naive datetimes, including ones nested inside
+    ROW (dict) and ARRAY/MAP (list/tuple) values.
+
+    fastavro converts a naive datetime using the host timezone, which corrupts
+    the stored instant on a non-UTC host; Paimon timestamps are UTC-based. The
+    Avro ``write_avro`` paths must normalize nested timestamps, not just
+    top-level column values, so a naive datetime inside a struct or list is not
+    written shifted by the host offset.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    if isinstance(value, dict):
+        return {key: normalize_naive_datetimes(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(normalize_naive_datetimes(val) for val in value)
+    return value
+
+
+class PythonFileIO(FileIO):
+    """FileIO defaults for Python storage, range scheduling and format writers."""
+
+    @staticmethod
+    def parse_location(location: str):
+        uri = urlparse(location)
+        if not uri.scheme:
+            return "file", uri.netloc, os.path.abspath(location)
+        elif uri.scheme in ("hdfs", "viewfs"):
+            return uri.scheme, uri.netloc, uri.path
+        else:
+            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
+
+    def _read_arrow_ranges(self, ranges, parallelism):
+        items = [None if row is None else (row["file"], row["offset"], row["length"])
+                 for row in ranges.to_pylist()]
+        return pyarrow.array(self.read_ranges_coalesced_views(items, parallelism), type=pyarrow.binary())
+
+    def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
+        """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
+        bytes in the same order. Same-file nearby ranges are merged into one read
+        to cut round trips, then sliced. Each worker lane reuses one exclusive
+        stream for consecutive spans of the same path. Known-length ranges
+        must be read in full. Negative length (read to EOF) is read on its
+        own, never merged.
+
+        A failed read propagates and aborts the whole batch (unlike a per-row
+        ``file.open()`` loop that fails one row at a time).
+        """
+        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
+        if _session is not None and _session.auto_oss:
+            if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_GAP):
+                # Avoid fetching large gaps between sparse, small payloads.
+                sizes = [r[2] for r in ranges if r is not None and None not in r and r[2] > 0]
+                if sizes:
+                    max_gap = min(max_gap, sum(sizes) // len(sizes))
+        return _read_ranges_coalesced(
+            self, ranges, parallelism, max_gap, max_span, lane_limit,
+            max_retained_amplification=0, return_views=False, session=_session)
+
+    def read_ranges_coalesced_views(self, ranges, parallelism, *,
+                                    max_retained_amplification=_COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION):
+        """Read coalesced ranges as zero-copy ``memoryview`` slices.
+
+        Member ranges from the same merged span share the span's backing buffer
+        instead of allocating one ``bytes`` object per member. Callers must
+        accept the Python buffer protocol. Use :meth:`read_ranges_coalesced`
+        when concrete ``bytes`` results are required. Each view keeps its backing
+        buffer alive. Sparse spans use independent views so they do not retain
+        excessive gap bytes; set ``max_retained_amplification`` to a non-positive
+        value to always share the merged buffer.
+        """
+        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
+        return _read_ranges_coalesced(
+            self, ranges, parallelism, max_gap, max_span, lane_limit, max_retained_amplification,
+            return_views=True)
+
+    def _resolve_coalesce_limits(self):
+        properties = getattr(self, "properties", None)
+        if not isinstance(properties, Options):
+            properties = Options({})
+        lane_limit = properties.get(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH)
+        if lane_limit < 1:
+            raise ValueError("file-io.read-coalesce.max-lanes-per-path must be positive")
+        return (
+            properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
+            properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
+            lane_limit,
+        )
+
+    def _open_blob(self, descriptor, table_root=None):
+        from pypaimon.multimodal.blob_store import _resolve_blob_ref
+        return _resolve_blob_ref(self, table_root, descriptor).new_input_stream()
+
+    def _open_video(self, descriptor, cache=None):
+        from pypaimon.execution.python.video import open_video
+        return open_video(self, descriptor, cache)
+
+    @staticmethod
+    def _blob_codec():
+        from pypaimon.execution.python.read import blob_batch
+        return blob_batch
+
+    def _read_blob_batch(self, arrays, parallelism):
+        return self._blob_codec().read_batch(self, arrays, parallelism)
+
+    def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
+        """Read a list of Blobs concurrently, coalescing same-file ranged reads.
+
+        Exact ``BlobRef`` values (not subclasses) with a file-backed UriReader
+        are coalesced through that FileIO so table-scoped credentials are
+        preserved. Subclasses may override ``new_input_stream()`` and must not
+        be bypassed. Other readers (for example HTTP) read through the Blob.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pypaimon.common.uri_reader import FileUriReader
+        from pypaimon.table.row.blob import BlobData, BlobRef
+
+        results: List[Optional[bytes]] = [None] * len(blobs)
+        file_groups = {}
+        other_blobs = []
+        for index, blob in enumerate(blobs):
+            if blob is None:
+                continue
+            if isinstance(blob, BlobData):
+                results[index] = blob.to_data()
+            elif type(blob) is BlobRef and isinstance(
+                    blob.uri_reader, FileUriReader):
+                descriptor = blob.to_descriptor()
+                source_file_io = blob.uri_reader.file_io
+                group = file_groups.setdefault(
+                    id(source_file_io), (source_file_io, []))[1]
+                group.append((index, (
+                    descriptor.uri, descriptor.offset, descriptor.length)))
+            else:
+                other_blobs.append((index, blob))
+
+        for source_file_io, indexed_ranges in file_groups.values():
+            ranges = [value for _, value in indexed_ranges]
+            read_ranges = source_file_io.read_ranges_coalesced
+            if (_session is not None and source_file_io is self
+                    and getattr(read_ranges, '__func__', None) is PythonFileIO.read_ranges_coalesced):
+                values = read_ranges(ranges, parallelism, _session=_session)
+            else:
+                values = read_ranges(ranges, parallelism)
+            for (index, _), value in zip(indexed_ranges, values):
+                results[index] = value
+
+        if other_blobs:
+            workers = max(1, min(parallelism, len(other_blobs)))
+
+            def _read_blob(indexed_blob):
+                return indexed_blob[1].to_data()
+
+            with ThreadPoolExecutor(workers) as pool:
+                values = pool.map(_read_blob, other_blobs)
+                for (index, _), value in zip(other_blobs, values):
+                    results[index] = value
+        return results
+
+    def try_to_write_atomic(self, path: str, content: str) -> bool:
+        if self.exists(path):
+            if self.is_dir(path):
+                return False
+
+        temp_path = create_temp_path(path)
+        success = False
+        try:
+            self.write_file(temp_path, content, False)
+            success = self.rename(temp_path, path)
+        finally:
+            if not success:
+                self.delete_quietly(temp_path)
+        return success
+
+    def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
+        if not overwrite and self.exists(target_path):
+            raise FileExistsError(f"Target file {target_path} already exists and overwrite=False")
+
+        target_str = self.to_filesystem_path(target_path)
+        target_parent = Path(target_str).parent
+
+        if str(target_parent) and not self.exists(str(target_parent)):
+            self.mkdirs(str(target_parent))
+
+        with self.new_input_stream(source_path) as input_stream:
+            with self.new_output_stream(target_path) as output_stream:
+                output_stream.write(input_stream.read())
+
+    def _arrow_output_stream(self, path):
+        return self.new_output_stream(path)
+
+    def write_parquet(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
+                      zstd_level: int = 1, **kwargs):
+        try:
+            import pyarrow.parquet as pq
+            if compression.lower() == 'zstd':
+                kwargs['compression_level'] = zstd_level
+            with self._arrow_output_stream(path) as stream:
+                pq.write_table(data, stream, compression=compression, **kwargs)
+        except Exception as e:
+            self.delete_quietly(path)
+            raise RuntimeError(f"Failed to write Parquet file {path}: {e}") from e
+
+    def write_orc(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
+                  zstd_level: int = 1, **kwargs):
+        try:
+            import pyarrow.orc as orc
+            data = _cast_time_columns_for_orc(data)
+            # PyArrow 6 does not accept an ORC compression argument.
+            if not _pyarrow_lt_7():
+                kwargs['compression'] = compression
+            with self._arrow_output_stream(path) as stream:
+                orc.write_table(data, stream, **kwargs)
+        except Exception as e:
+            self.delete_quietly(path)
+            raise RuntimeError(f"Failed to write ORC file {path}: {e}") from e
+
+    def write_avro(self, path: str, data: pyarrow.Table, avro_schema=None,
+                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
+        import fastavro
+        if avro_schema is None:
+            from pypaimon.schema.data_types import PyarrowFieldParser
+            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
+
+        codec = compression.lower()
+        codecs = ('bzip2', 'deflate', 'null', 'snappy', 'xz', 'zstandard', 'zstd')
+        if codec not in codecs:
+            raise ValueError(
+                f"Unsupported compression '{compression}' for Avro format. "
+                f"Supported compressions: {', '.join(codecs)}.")
+        if codec in ('zstd', 'zstandard'):
+            codec = 'zstandard'
+            kwargs['codec_compression_level'] = zstd_level
+
+        columns = data.to_pydict()
+        records = ({name: normalize_naive_datetimes(values[i]) for name, values in columns.items()}
+                   for i in range(data.num_rows))
+        with self.new_output_stream(path) as stream:
+            fastavro.writer(stream, avro_schema, records, codec=codec, **kwargs)
+
+    def write_mosaic(self, path: str, data: pyarrow.Table, **kwargs):
+        try:
+            import mosaic
+            with self.new_output_stream(path) as stream:
+                mosaic.write_table(data, stream, options=kwargs.get("options"))
+        except Exception as e:
+            self.delete_quietly(path)
+            raise RuntimeError(f"Failed to write Mosaic file {path}: {e}") from e

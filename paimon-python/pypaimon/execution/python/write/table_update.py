@@ -30,6 +30,7 @@ from pypaimon.common.options.core_options import (
 )
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -45,7 +46,7 @@ from pypaimon.read.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
@@ -382,7 +383,7 @@ class PythonTableUpdate:
         return [
             entry for entry in IndexManifestFile(context.table).read(
                 snapshot.index_manifest)
-            if partition_filter.test(entry.partition)
+            if evaluate(partition_filter, entry.partition)
         ]
 
     def _partition_only_delete_filter(

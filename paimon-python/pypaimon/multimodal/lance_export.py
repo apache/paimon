@@ -22,7 +22,8 @@ from copy import copy
 
 import pyarrow as pa
 
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
@@ -144,14 +145,14 @@ def _blob_reference_columns(table, fields, splits, materialized):
     descriptor_fields = table.options.blob_descriptor_fields()
     video_fields = table.options.video_frame_fields()
     unresolved_views = (table.options.blob_view_fields()
-                        if (not table.options.blob_view_resolve_enabled()
+                        if (not table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                             or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
     policies = {id(getattr(split, "auth_result", None)): getattr(split, "auth_result", None) for split in splits}
     result = None
     for policy in list(policies.values()) or [None]:
-        masks = policy.parsed_column_masking() if policy is not None else {}
+        masks = parse_column_masking(policy.column_masking) if policy is not None else {}
         blobs, descriptors, views = [], [], []
         for field in fields:
             if not is_blob_file_type(field.type):

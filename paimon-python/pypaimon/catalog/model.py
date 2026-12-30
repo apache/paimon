@@ -40,12 +40,6 @@ class ModelField:
             value["modality"] = self.modality
         return value
 
-    def to_wire(self) -> Dict[str, Any]:
-        value = {"name": self.name, "dataType": self.data_type}
-        if self.modality is not None:
-            value["modality"] = self.modality
-        return value
-
 
 class ModelDefinition:
     """Base class for extensible model definitions."""
@@ -55,9 +49,6 @@ class ModelDefinition:
         raise NotImplementedError
 
     def to_dict(self) -> Dict[str, Any]:
-        raise NotImplementedError
-
-    def to_wire(self) -> Dict[str, Any]:
         raise NotImplementedError
 
 
@@ -104,18 +95,6 @@ class ProviderModelDefinition(ModelDefinition):
             result["outputs"] = [value.to_dict() for value in self.outputs]
         return result
 
-    def to_wire(self) -> Dict[str, Any]:
-        result = {
-            "type": self.type,
-            "provider": self.provider,
-            "providerModel": self.provider_model,
-            "inputs": [value.to_wire() for value in self.inputs],
-            "options": dict(self.options),
-        }
-        if self.outputs is not None:
-            result["outputs"] = [value.to_wire() for value in self.outputs]
-        return result
-
 
 @dataclass
 class Model:
@@ -155,7 +134,6 @@ class Model:
 
 def model_definition_from_dict(
         value: Union[ModelDefinition, Dict[str, Any]],
-        wire: bool = False,
 ) -> ModelDefinition:
     if isinstance(value, ModelDefinition):
         return value
@@ -165,34 +143,24 @@ def model_definition_from_dict(
     if definition_type != ProviderModelDefinition.TYPE:
         raise ValueError("unsupported model definition type: {}".format(
             definition_type))
-    provider_model_key = "providerModel" if wire else "provider_model"
     return ProviderModelDefinition(
         provider=value.get("provider"),
-        provider_model=value.get(provider_model_key),
-        inputs=[
-            _field_from_dict(field_value, wire)
-            for field_value in (value.get("inputs") or [])
-        ],
-        outputs=(
-            None if value.get("outputs") is None else [
-                _field_from_dict(field_value, wire)
-                for field_value in value.get("outputs")
-            ]
-        ),
+        provider_model=value.get("provider_model"),
+        inputs=value.get("inputs"),
+        outputs=value.get("outputs"),
         options=value.get("options") or {},
     )
 
 
-def _field_from_dict(value: Any, wire: bool) -> ModelField:
+def _field_from_dict(value: Any) -> ModelField:
     if isinstance(value, ModelField):
         return value
     if not isinstance(value, dict):
         raise ValueError(
             "model fields must be ModelField instances or mappings")
-    data_type_key = "dataType" if wire else "data_type"
     return ModelField(
         name=value.get("name"),
-        data_type=value.get(data_type_key),
+        data_type=value.get("data_type"),
         modality=value.get("modality"),
     )
 
@@ -207,7 +175,7 @@ def _copy_fields(values, name, required):
     result = []
     names = set()
     for value in values:
-        field_value = _field_from_dict(value, False)
+        field_value = _field_from_dict(value)
         if field_value.name in names:
             raise ValueError(
                 "{} contains duplicate field '{}'".format(

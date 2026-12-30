@@ -29,6 +29,23 @@ from pypaimon.tag.tag_manager import TAG_PREFIX, TagManager
 logger = logging.getLogger(__name__)
 
 
+def duration_to_iso8601(td: timedelta) -> str:
+    """Format non-negative tag retention like Java Duration.toString()."""
+    if td.days < 0:
+        return "PT0S"
+    hours, remainder = divmod(td.days * 86_400 + td.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = ["PT"]
+    if hours:
+        parts.append(f"{hours}H")
+    if minutes:
+        parts.append(f"{minutes}M")
+    if seconds or td.microseconds or not (hours or minutes):
+        fraction = f".{td.microseconds:06d}".rstrip("0") if td.microseconds else ""
+        parts.append(f"{seconds}{fraction}S")
+    return "".join(parts)
+
+
 class PythonTagManager(TagManager):
     """
     Manager for Tag files.

@@ -28,6 +28,7 @@ import pyarrow.dataset as ds
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.execution.python.read.predicate import evaluate, predicate_to_arrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -35,7 +36,7 @@ from pypaimon.table.row.offset_row import OffsetRow
 
 
 def _filter_batch_arrow(batch, predicate):
-    expr = predicate.to_arrow()
+    expr = predicate_to_arrow(predicate)
     table = ds.InMemoryDataset(pa.Table.from_batches([batch])).scanner(filter=expr).to_table()
     if table.num_rows == 0:
         return batch.slice(0, 0)
@@ -57,7 +58,7 @@ def _filter_batch_row_by_row(batch, predicate, ncols):
             row_tuple[j] = batch.column(j)[i].as_py()
         offset_row.replace(tuple(row_tuple))
         try:
-            mask.append(predicate.test(offset_row))
+            mask.append(evaluate(predicate, offset_row))
         except (TypeError, ValueError):
             mask.append(False)
     if not any(mask):
@@ -890,7 +891,7 @@ class DataEvolutionTest(unittest.TestCase):
             row_tuple[2] = c_col[i].as_py()
             offset_row.replace(tuple(row_tuple))
             try:
-                mask.append(pred.test(offset_row))
+                mask.append(evaluate(pred, offset_row))
             except (TypeError, ValueError):
                 mask.append(False)
         rows_passing_wrong_layout = sum(mask)
@@ -909,7 +910,7 @@ class DataEvolutionTest(unittest.TestCase):
             row_tuple_right[1] = id_col[i].as_py()
             offset_row_right.replace(tuple(row_tuple_right))
             try:
-                mask_right.append(pred.test(offset_row_right))
+                mask_right.append(evaluate(pred, offset_row_right))
             except (TypeError, ValueError):
                 mask_right.append(False)
         rows_passing_right_layout = sum(mask_right)

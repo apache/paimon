@@ -19,17 +19,17 @@ import re
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.config_options import ConfigOptions
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 
 
-_DENSE_STORE = ConfigOptions.key('metadata.stats-dense-store').boolean_type().default_value(True)
-_KEEP_FIRST = ConfigOptions.key('metadata.stats-keep-first-n-columns').int_type().default_value(-1)
+_DENSE_STORE = ConfigOption('metadata.stats-dense-store', bool, default_value=True)
+_KEEP_FIRST = ConfigOption('metadata.stats-keep-first-n-columns', int, default_value=-1)
 _PER_LEVEL = 'metadata.stats-mode.per.level'
-_CHANGELOG_MODE = ConfigOptions.key('changelog-file.stats-mode').string_type().no_default_value()
+_CHANGELOG_MODE = ConfigOption('changelog-file.stats-mode', str)
 _TRUNCATE = re.compile(r'truncate\(([0-9]+)\)')
 
 
@@ -182,7 +182,7 @@ class ValueStatsCollector:
                  table_mode=None, file_format=None):
         options = options.options
         raw_options = options.to_map()
-        mode = table_mode if table_mode is not None else options.get(CoreOptions.METADATA_STATS_MODE)
+        mode = table_mode if table_mode is not None else options.get(py_options.METADATA_STATS_MODE)
         if level is not None:
             level_mode = _mode_at_level(raw_options, level)
             if level_mode is not None:
@@ -202,7 +202,7 @@ class ValueStatsCollector:
                 field_mode = ('none', None)
             else:
                 field_mode = default_mode
-            if (file_format == CoreOptions.FILE_FORMAT_ROW and field_mode[0] in ('full', 'truncate')
+            if (file_format == py_options.FILE_FORMAT_ROW and field_mode[0] in ('full', 'truncate')
                     and isinstance(field.type, AtomicType)
                     and field.type.type.upper().startswith('TIMESTAMP')
                     and PyarrowFieldParser.from_paimon_type(field.type).unit == 'ns'):

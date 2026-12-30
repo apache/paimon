@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.common.options import CoreOptions
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.table_update_by_row_id import (
     PythonTableUpdateByRowId as TableUpdateByRowId,
@@ -56,15 +56,10 @@ class TableUpdateByRowIdChunkedTest(unittest.TestCase):
         table = mock.Mock()
         table.is_primary_key_table = False
         table.fields = []
-        options = table.options
-        options.file_format.return_value = 'parquet'
-        options.variant_shredding_schema.return_value = None
-        options.data_evolution_row_sidecar_enabled.return_value = False
-        options.with_vector_format.return_value = False
-        options.changelog_producer.return_value = ChangelogProducer.NONE
+        table.options = CoreOptions.from_dict({})
         self.assertTrue(_RowIdUpdateFileWriter.supports_table(table))
 
-        options.data_evolution_row_sidecar_enabled.return_value = True
+        table.options = CoreOptions.from_dict({'data-evolution.row-sidecar.enabled': 'true'})
         with self.assertRaisesRegex(ValueError, 'requires plain Parquet'):
             _RowIdUpdateFileWriter(table, (), ['id'])
         table.file_io.new_output_stream.assert_not_called()
@@ -75,13 +70,7 @@ class TableUpdateByRowIdChunkedTest(unittest.TestCase):
         field = mock.Mock()
         field.name = 'metrics'
         table.fields = [field]
-        options = table.options
-        options.file_format.return_value = 'parquet'
-        options.variant_shredding_schema.return_value = None
-        options.data_evolution_row_sidecar_enabled.return_value = False
-        options.with_vector_format.return_value = False
-        options.changelog_producer.return_value = ChangelogProducer.NONE
-        options.map_storage_layout.return_value = 'shared-shredding'
+        table.options = CoreOptions.from_dict({'fields.metrics.map.storage-layout': 'shared-shredding'})
 
         with self.assertRaisesRegex(ValueError, 'requires plain Parquet'):
             _RowIdUpdateFileWriter(table, (), ['metrics'])

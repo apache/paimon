@@ -29,7 +29,10 @@ from pypaimon.utils.arrow_utils import as_array
 
 def blob_codec(source):
     """Use the table's codec. Standalone Python readers can also supply just read_ranges_coalesced."""
-    return source._blob_codec() if isinstance(source, FileIO) else FileIO._blob_codec()
+    if isinstance(source, FileIO):
+        return source._blob_codec()
+    from pypaimon.execution.python.read import blob_batch
+    return blob_batch
 
 
 def map_entries(column):
@@ -117,8 +120,10 @@ def binary_array(column):
 def read_payloads(source, columns, parallelism):
     """Read all leaf arrays together, then restore the column boundaries."""
     arrays = list(columns.values())
-    values = (source._read_blob_batch(arrays, parallelism) if isinstance(source, FileIO)
-              else FileIO._read_blob_batch(source, arrays, parallelism))
+    if isinstance(source, FileIO):
+        values = source._read_blob_batch(arrays, parallelism)
+    else:
+        values = blob_codec(source).read_batch(source, arrays, parallelism)
     bodies, start = {}, 0
     for name, column in columns.items():
         bodies[name] = values[start:start + len(column)]
