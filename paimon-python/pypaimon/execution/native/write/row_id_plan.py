@@ -75,8 +75,8 @@ class NativeRowIdPlan:
     def __init__(self, table, plan, *, native=None):
         self.table = table
         self._native = native if native is not None else create_native_row_id_plan(table, plan)
-        # Keep only the planning counters. Asking a selected plan for stats here
-        # would materialize its Python splits just to count the output files.
+        # Preserve the original planning work even when the worker receives
+        # a single group. Rust supplies the output counters for each selection.
         self._template = replace(plan, _splits=[])
 
     @property

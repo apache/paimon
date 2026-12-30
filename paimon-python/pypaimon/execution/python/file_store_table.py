@@ -89,21 +89,22 @@ class PythonReadBuilder(ReadBuilder):
         return PythonTableRead
 
     @staticmethod
+    def _partition_selector(table, selector):
+        if isinstance(selector, dict):
+            from pypaimon.execution.python.partition_spec import partition_spec_filter
+            return partition_spec_filter(table, selector)
+        return ReadBuilder._partition_selector(table, selector)
+
+    @staticmethod
     def configure_scan(scan):
-        from dataclasses import replace
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         from pypaimon.execution.python.read.auth_support import table_query_auth
-        from pypaimon.read.scan_request import scan_partition_predicate
         validate_scan_options(scan.table)
         scan._query_auth_fn = table_query_auth(scan.table)
+        # A shared ReadBuilder or a direct TableScan can supply a raw spec.
         if isinstance(scan.partition_predicate, dict):
-            from pypaimon.execution.python.partition_spec import partition_spec_filter
-            scan.partition_predicate = partition_spec_filter(scan.table, scan.partition_predicate)
-        if scan.partition_predicate is not None or scan.predicate is not None:
-            scan._scan_configuration = replace(
-                scan._scan_configuration,
-                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, scan.partition_predicate))
+            scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
         return PythonTableScan
 
     @staticmethod

@@ -73,13 +73,6 @@ def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
     return runtime
 
 
-def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
-    """Reduce per-split concurrency toward the budget, keeping at least one."""
-    if blob_parallelism <= 1 or workers * blob_parallelism <= cls._MAX_TOTAL_BLOB_WORKERS:
-        return blob_parallelism
-    return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)
-
-
 def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
     columns_data = zip(*row_tuples)
     pydict = {name: list(column) for name, column in zip(schema.names, columns_data)}

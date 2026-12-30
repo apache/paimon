@@ -15,12 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
+"""Predicate pruning and Arrow filter eligibility for Python readers."""
+
 from datetime import datetime
-from typing import Dict, List, Optional, Sequence, Set, Union
+from typing import Dict, List, Optional, Set, Union
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import _get_all_fields, _split_and, predicate_matches_physical_names
+from pypaimon.read.push_down_utils import _split_and, predicate_field_names
+
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'startsWith',
@@ -54,16 +57,6 @@ def extract_partition_spec_from_predicate(
     return None
 
 
-def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
-    """Mirror Java ``SnapshotReaderImpl.hasNonPartitionFilter``."""
-    if predicate is None:
-        return False
-    if not predicate_matches_physical_names(predicate):
-        return True
-    partition_keys = set(partition_keys or [])
-    return not _get_all_fields(predicate).issubset(partition_keys)
-
-
 def has_array_predicate(predicate):
     if predicate is None:
         return False
@@ -73,11 +66,11 @@ def has_array_predicate(predicate):
 
 
 def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
-    """Whether ``predicate.to_arrow()`` is safe for batch filtering.
+    """Whether the Arrow expression is safe for batch filtering.
 
     PyArrow 6 accepts dataset expressions for comparisons, null checks, and
     isin, but string match compute functions do not accept dataset expressions.
-    Predicate.to_arrow() currently falls back to a truthy expression or None for
+    The Python converter can return a truthy expression or None for
     those methods, which is safe for file pruning but not for final row filters.
     NOT LIKE and IS_NAN are evaluated by the row reader.
     """
@@ -110,7 +103,7 @@ def remove_row_id_filter(predicate: Predicate) -> Optional[Predicate]:
         parts = _split_and(predicate)
         non_row_id = [
             p for p in parts
-            if _get_all_fields(p) != {SpecialFields.ROW_ID.name}
+            if predicate_field_names(p) != {SpecialFields.ROW_ID.name}
         ]
         if not non_row_id:
             return None
@@ -122,7 +115,7 @@ def remove_row_id_filter(predicate: Predicate) -> Optional[Predicate]:
             filtered.append(r)
         return PredicateBuilder.and_predicates(filtered)
     if predicate.method == "or":
-        fields = _get_all_fields(predicate)
+        fields = predicate_field_names(predicate)
         if (
             SpecialFields.ROW_ID.name in fields
             and fields != {SpecialFields.ROW_ID.name}
@@ -154,6 +147,6 @@ def exclude_predicate_with_fields(predicate: Optional[Predicate], fields: Set[st
                 kept.append(r)
         return PredicateBuilder.and_predicates(kept) if kept else None
     # leaf or OR: drop the whole thing if it touches any field (OR isn't split apart)
-    if _get_all_fields(predicate) & fields:
+    if predicate_field_names(predicate) & fields:
         return None
     return predicate

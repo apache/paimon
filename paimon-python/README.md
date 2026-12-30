@@ -529,12 +529,11 @@ explanation = builder.explain()
 print(explanation.native_planned)
 ```
 
-For file-store tables, pass the plan directly to `to_arrow()` or
-`to_arrow_batch_reader()`. Native execution can then read and pickle the plan
-without building a Python object for each split. The existing
-`to_arrow(plan.splits())` and `to_arrow_batch_reader(plan.splits())` calls
-remain supported. If you change the returned list or narrow an indexed
-split's row ranges, subsequent reads use those selections.
+For file-store tables, pass the plan directly to `to_arrow()`,
+`to_arrow_batch_reader()` or `to_iterator()`. Native execution can then read
+and pickle the plan without building a Python object for each split.
+All three methods also accept `plan.splits()`. If you change the returned list
+or narrow an indexed split's row ranges, subsequent reads use those selections.
 
 The catalog selects the planner. A native planning error propagates to the caller.
 Native plans preserve `plan.snapshot_id`
@@ -564,7 +563,7 @@ Use the same table for planning and reading.
 ```python
 builder = table.new_read_builder().with_projection(["id", "name"])
 plan = builder.new_scan().plan()
-rows = builder.new_read().to_arrow(plan.splits())
+rows = builder.new_read().to_arrow(plan)
 ```
 
 Native reads return PyArrow batches through the Arrow C Data interface.

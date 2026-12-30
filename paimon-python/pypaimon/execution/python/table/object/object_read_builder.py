@@ -36,7 +36,7 @@ class ObjectReadBuilder(ReadBuilder):
         self._limit: Optional[int] = None
 
     def with_filter(self, predicate: Predicate) -> "ObjectReadBuilder":
-        from pypaimon.execution.python.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
         if not predicate_supports_arrow_filter(predicate):
             raise NotImplementedError("Object table filter cannot be evaluated by Arrow.")
         self._predicate = predicate

@@ -26,7 +26,6 @@ from typing import Callable, Dict, List, Optional, Set, Union, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.read_builder import ReadBuilder, _normalize_filter
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import DataField
 
@@ -54,7 +53,6 @@ class StreamReadBuilder:
     def __init__(self, table: "Table"):
         """Initialize the StreamReadBuilder."""
         self.table = table
-        self._predicate: Optional[Predicate] = None
         self._read_builder = table.new_read_builder()
         self._poll_interval_ms: int = 1000
         self._include_row_kind: bool = False
@@ -67,8 +65,7 @@ class StreamReadBuilder:
         Strings are parsed against the table schema, as in
         :meth:`pypaimon.read.read_builder.ReadBuilder.with_filter`.
         """
-        self._predicate = _normalize_filter(predicate, self.table.fields)
-        self._read_builder.with_filter(self._predicate)
+        self._read_builder.with_filter(predicate)
         return self
 
     def with_projection(
@@ -129,38 +126,26 @@ class StreamReadBuilder:
 
     def new_streaming_scan(self) -> Union["AsyncStreamingTableScan", "StreamTableScan"]:
         """Create a stateful streaming scan using the configured backend."""
-        projection = self._projection_builder()
+        projection = self._read_builder
         projection._validate_map_key_filter()
         from pypaimon.read.streaming_table_scan import StreamTableScan
         return StreamTableScan(
-            self.table, predicate=self._predicate, read_type=projection.read_type(),
+            self.table, predicate=projection._predicate, read_type=projection.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)
 
     def new_read(self) -> TableRead:
         """Create a new TableRead with this builder's settings."""
-        projection = self._projection_builder()
-        projection._validate_map_key_filter()
-        return TableRead(
-            table=self.table,
-            predicate=self._predicate,
-            read_type=projection.read_type(),
-            output_projection=projection._output_projection,
-            include_row_kind=self._include_row_kind
-        )
+        return self._read_builder._new_read(include_row_kind=self._include_row_kind)
 
     def new_predicate_builder(self) -> PredicateBuilder:
         """Create a PredicateBuilder for building filter predicates."""
-        return self._projection_builder().new_predicate_builder()
+        return self._read_builder.new_predicate_builder()
 
     def read_type(self) -> List[DataField]:
         """Get the read schema fields, applying projection if set."""
-        return self._projection_builder().read_type()
+        return self._read_builder.read_type()
 
     def _nested_name_paths(self) -> Optional[List[List[str]]]:
         """Return nested paths resolved with the batch read-builder rules."""
-        return self._projection_builder()._nested_name_paths()
-
-    def _projection_builder(self) -> ReadBuilder:
-        """Share projection and validation semantics with batch reads."""
-        return self._read_builder
+        return self._read_builder._nested_name_paths()
