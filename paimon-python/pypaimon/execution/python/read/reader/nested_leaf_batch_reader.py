@@ -27,7 +27,7 @@ from pypaimon.execution.python.read.reader.data_file_batch_reader import \
     cast_array_for_schema_evolution
 from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices, vector_field_indices)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data
 

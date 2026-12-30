@@ -27,13 +27,11 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.fs as pafs
 
-from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
-from pypaimon.filesystem.local_file_io import _file_uri_path
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.common.uri_utils import _file_uri_path
+from pypaimon.common.file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.source_utils import (
-    _SourceFileIO,
     _normalize_source_path,
     _qualified_status_path,
     _source_path_text,
@@ -45,7 +43,6 @@ from pypaimon.write.commit_callback import CommitCallback
 
 
 _HDF5_SUFFIXES = (".h5", ".hdf5")
-_Hdf5SourceFileIO = _SourceFileIO
 
 
 @dataclass(frozen=True)
@@ -131,7 +128,7 @@ def load_from_hdf5(
     validated_options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, validated_options)
-    source_file_io = _Hdf5SourceFileIO(Options(validated_options))
+    source_file_io = table.catalog._source_file_io(validated_options)
     try:
         files = _discover_hdf5_files(path_values, source_file_io)
         if not files:

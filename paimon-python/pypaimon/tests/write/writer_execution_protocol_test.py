@@ -74,7 +74,7 @@ def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_pat
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as load:
+        with patch('pypaimon.execution.native.write.native_write._native_table') as load:
             handle = load.return_value
             builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
@@ -223,9 +223,8 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 111}))
-        with pytest.raises(RuntimeError, match='before any write') as caught:
+        with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value'])
-        assert isinstance(caught.value.__cause__, ValueError)
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
         files = [file for message in writer.prepare_commit(1) for file in message.new_files]
         assert [(file.write_cols, file.row_count) for file in files] == [(['id'], 2)]

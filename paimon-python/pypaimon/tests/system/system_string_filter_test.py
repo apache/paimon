@@ -406,7 +406,8 @@ def test_nested_predicate_never_uses_lossy_arrow_conversion(table):
         pb.or_predicates([pb.contains("name", "parquet"), pb.is_null("name")]),
         pb.greater_than("id", 3),
     ])
-    with patch.object(Predicate, "to_arrow", side_effect=AssertionError("Unsafe Arrow conversion")):
+    with patch("pypaimon.execution.python.read.system.reader.predicate_to_arrow",
+               side_effect=AssertionError("Unsafe Arrow conversion")):
         result = _read(builder.with_filter(predicate))
     assert result.column("id").to_pylist() == [4, 5, 7, 9]
 

@@ -41,7 +41,7 @@ def search_table(tmp_path):
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     table = catalog.get_table('default.search')
     return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
 
@@ -104,7 +104,7 @@ def test_routes_keep_public_builders_and_captured_metadata(search_table, capture
     native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: native_snapshot) for _ in range(2)]
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_builder',
                return_value=(search_table, native)), \
-            patch('pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
+            patch('pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
                   side_effect=AssertionError('Resolved a captured snapshot again')):
         routes = native_hybrid_routes(builder)
     assert [route.route for route in routes] == builder._routes

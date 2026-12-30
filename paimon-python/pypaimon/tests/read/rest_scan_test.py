@@ -21,8 +21,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
@@ -191,7 +191,7 @@ def test_rest_dotted_database_and_table_keep_identity(rest_catalog, branch, by_i
     table = catalog.get_table(identifier)
     _write(table, [{'id': 1, 'value': 'old'}])
     if by_id:
-        table = catalog.get_table_by_id(table.catalog_environment.uuid)
+        table = catalog.get_table_by_id(table.uuid())
     if branch:
         catalog.create_tag(identifier, 'first', 1)
         catalog.create_branch(identifier, branch, tag_name='first')
@@ -404,7 +404,7 @@ def test_rest_blob_view_dependency_read_via(rest_blob_views, nested):
     _, server, _, middle, root = rest_blob_views
     root = root if nested else middle
     guard, requests = _require_blob_view_read_via(server, root.identifier)
-    with guard, ExitStack() as stack:
+    with guard as route, ExitStack() as stack:
         if isinstance(root, RustTable):
             stack.enter_context(patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                                       side_effect=AssertionError('native Blob view read fell back')))
@@ -415,6 +415,7 @@ def test_rest_blob_view_dependency_read_via(rest_blob_views, nested):
         values = descriptors.new_read().to_arrow(descriptors.new_scan().plan().splits()).sort_by('id')
         assert BlobDescriptor.is_blob_descriptor(values.column('payload')[0].as_py())
         assert values.column('payload')[1].as_py() is None
+    assert not any(args[1].startswith(server.resource_paths.config()) for args, _ in route.call_args_list)
     assert requests and all(identifier == root.identifier for _, identifier in requests)
 
 

@@ -36,12 +36,10 @@ from pypaimon.tag.tag_manager import TagManager
 def _snapshot(value):
     if value is None:
         return None
-    from copy import copy
-    from dataclasses import replace
+    from copy import deepcopy
     snapshot = JSON.from_json(value._to_json(), Snapshot)
-    # Only the two maps are mutable. Keep an independent copy for the handle check.
-    original = replace(snapshot, properties=copy(snapshot.properties), log_offsets=copy(snapshot.log_offsets))
-    snapshot._source = (value, original)
+    # Nested refresh state belongs to the caller just like properties and log offsets.
+    snapshot._source = (value, deepcopy(snapshot))
     return snapshot
 
 
@@ -63,6 +61,9 @@ class _SnapshotCommit(SnapshotCommit):
 
 
 class RustTableMetadata(TableMetadataReader):
+    def data_file_path(self, entry):
+        return entry.file.external_path or entry.file.logical_path or entry.file.file_path
+
     def load_system_table(self, name):
         from pypaimon.execution.native.read.system_table import RustSystemTable
         return RustSystemTable(self._table, name)

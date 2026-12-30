@@ -121,17 +121,13 @@ class SplitOrderTest(unittest.TestCase):
     class _Options:
         options = {}
 
-        def data_file_path_directory(self, default=None):
-            return default
-
     class _Table:
         table_path = '/table'
         options = None
 
         def path_factory(self):
             return FileStorePathFactory(
-                self.table_path, [], '__DEFAULT_PARTITION__', 'parquet',
-                'data-', 'changelog-', False, False, 'zstd')
+                self.table_path, [], '__DEFAULT_PARTITION__', False)
 
     _Table.options = _Options()
 

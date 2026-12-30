@@ -48,7 +48,7 @@ def native_vector_search(builder, queries, batch=False):
     table = builder._table
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
-    primary_key = builder._is_primary_key_vector_search()
+    primary_key = native.is_primary_key_search()
     if batch:
         return [_result(table, item, primary_key) for item in result]
     return _result(table, result, primary_key)

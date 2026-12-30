@@ -23,14 +23,16 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.format import Format, FormatTable
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
-from pypaimon.table.object import ObjectTable
+from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.sink import BatchTableCommit, BatchTableWrite, BatchWriteBuilder
 from pypaimon.table.source import ReadBuilder, TableRead, TableScan
 
@@ -98,7 +100,7 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert copied.location() == table.location()
     assert copied.file_io is table.file_io
     assert copied.options()["read.parallelism"] == "3"
-    assert copied.options.read_parallelism() == 3
+    assert copied.options.get(CoreOptions.READ_PARALLELISM) == 3
     assert "read.parallelism" not in table.options()
     assert "read.parallelism" not in copied.copy({"read.parallelism": None}).options()
     if kind == "iceberg":

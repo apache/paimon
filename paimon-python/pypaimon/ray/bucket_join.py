@@ -58,23 +58,14 @@ def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total
     """
     table = _get_table(table_id, catalog_options)  # fresh, latest schema
     schema_id = table.schema().id
-    # Pin the guard and the split plan to one snapshot, else a commit between the two
-    # manifest reads could slip stale-bucket files past the guard.
-    if pin_latest_snapshot(table) is None:
+    table = pin_latest_snapshot(table)
+    if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    # Guard against a rescaled table (old files under a different total_buckets, which
-    # splits -- bucket only -- can't tell apart); read the entries once for it.
-    fs = scan.file_scanner
-    entries = fs.plan_files()
-    stale = {e.total_buckets for e in entries if e.total_buckets != expected_total_buckets}
-    if stale:
-        raise ValueError(
-            f"bucket_join needs {table_id} fully in bucket count {expected_total_buckets}, "
-            f"but files exist under {sorted(stale)} (rescale in progress); rewrite first.")
+    plan = scan._planner().plan_for_bucket_join(expected_total_buckets)
     by_bucket = {}
-    for s in scan.plan().splits():
+    for s in plan.splits():
         by_bucket.setdefault(s.bucket, []).append(s)
     return by_bucket, schema_id
 

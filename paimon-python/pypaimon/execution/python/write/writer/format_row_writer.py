@@ -23,7 +23,7 @@ from typing import Any, List
 
 import pyarrow as pa
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.schema.data_types import (
     ArrayType, AtomicType, DataField, MapType, MultisetType, RowType, VectorType
 )

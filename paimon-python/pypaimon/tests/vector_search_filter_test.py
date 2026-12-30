@@ -27,11 +27,12 @@ import struct
 import sys
 import types
 import unittest
-from typing import Iterator, List, Optional, Tuple
+from typing import List, Optional
 from unittest import mock
 
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -47,7 +48,7 @@ from pypaimon.globalindex.vector_search_result import ScoredGlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -226,10 +227,9 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
                 "_ROW_ID": pa.array(row_ids, type=pa.int64()),
             })
 
-        def _new_arrow_batch_reader(self, splits):
+        def _to_managed_arrow_batch_reader(self, splits):
             table = self.to_arrow(splits)
-            batches = (batch for batch in table.to_batches(max_chunksize=2))
-            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+            return table.to_reader(max_chunksize=2)
 
     class _Builder:
         def with_partition_filter(self, predicate):
@@ -340,7 +340,7 @@ def _patch_snapshot(testcase, entries, snapshot=None):
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(
-        "pypaimon.snapshot.time_travel_util.TimeTravelUtil.try_travel_to_snapshot",
+        "pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot",
         return_value=snapshot)
     testcase._travel_patch.start()
 
@@ -1786,7 +1786,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                 self.assertEqual([Range(5, 9)], ranges)
                 scanner.unindexed_ranges.assert_called_once_with(
                     predicate, search_mode=GlobalIndexSearchMode(mode), contributing_field_ids=frozenset([0]))
-                self.assertEqual(GlobalIndexSearchMode.FAST, table.options.scalar_index_search_mode())
+                self.assertEqual(GlobalIndexSearchMode.FAST, py_options.scalar_index_search_mode(table.options))
 
     def test_raw_vector_pre_filter_keeps_full_fallback_as_ranges(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
@@ -3098,12 +3098,11 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
                 return 1
 
-            def _new_arrow_batch_reader(
+            def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]
-            ) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+            ) -> pa.RecordBatchReader:
                 table = self.to_arrow(splits)
-                batches = iter(table.to_batches())
-                return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+                return table.to_reader()
 
         class _Builder:
             def with_partition_filter(self_inner, predicate):

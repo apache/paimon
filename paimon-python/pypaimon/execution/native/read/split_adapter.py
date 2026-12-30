@@ -213,9 +213,20 @@ class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon_rust import RowIdReadIndex
-        self._index = RowIdReadIndex([read_split(split, True) for split in splits])
+        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
+
+        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        if not isinstance(plan, NativePlan):
+            plan = [read_split(split, True) for split in plan]
+        self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
+
+    @staticmethod
+    def take_indices(found, requested):
+        from pypaimon.utils.arrow_utils import as_array
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
 
     def __contains__(self, row_id):
         return row_id in self._index
@@ -232,11 +243,12 @@ class NativeRowIdReadIndex:
     def preload_blob_descriptors(self, read, max_bytes):
         return read.preload_blob_descriptors(self._index, max_bytes)
 
-    def take_indices(self, found, requested):
+    def read(self, read, row_ids, *, blob_parallelism=None):
         import pyarrow as pa
-        return self._index.take_indices(found.combine_chunks(), pa.array(requested, type=pa.int64()))
+        from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
 
-    def select(self, row_ids):
-        import pyarrow as pa
-        selected = self._index.select(pa.array(row_ids, type=pa.int64()))
-        return [_with_auth(split, split) for split in selected]
+        reader = _table_reader(read, blob_parallelism).read_row_ids(
+            self._index, pa.array(row_ids, type=pa.int64()),
+            parallelism=read._resolve_parallelism(None))
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            return batches.read_all()

@@ -43,16 +43,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 6aa7a9af9ccd369a3d3e8c06c543d6bc1cf4db89  # paimon-rust #1938
+          ref: cbe1a2ada5c2cc2b7fd723fdc60de8368e9251f7  # paimon-rust #2021
           persist-credentials: false
-      - name: Apply pending paimon-rust changes
-        shell: bash
-        run: |
-          commits=(
-            11c253d1e08b60372e62186c0e02619cb21ab7fb  # paimon-rust #1945
-          )
-          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
-          git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
@@ -335,8 +327,12 @@ jobs:
           python -m pytest -q pypaimon/tests/s3_delete_compatibility_test.py \
             pypaimon/tests/s3_client_compatibility_test.py pypaimon/tests/oss_legacy_mode_test.py \
             pypaimon/tests/file_io_test.py pypaimon/tests/filesystem_catalog_test.py \
-            pypaimon/tests/table_update_arrow_compatibility_test.py
+            pypaimon/tests/table_update_arrow_compatibility_test.py \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_map_with_blobs_accepts_encoded_binary \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_fetch_bodies_keeps_inline_batch_without_gathering
           PYPAIMON_TEST_EXECUTION=python python -m pytest -q \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_row_id_fetch_keeps_exact_ranges \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_python_alignment_does_not_invoke_native_kernel \
             pypaimon/tests/format_write_execution_test.py::test_format_task_casts_map_after_take \
             pypaimon/tests/write/upsert_layout_test.py::test_upsert_large_strings_in_keys_partitions_and_nested_values
 

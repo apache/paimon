@@ -17,7 +17,7 @@
 
 """Native MAP shared-shredding writes must preserve Java's physical contract."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import nullcontext

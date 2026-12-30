@@ -18,12 +18,12 @@
 
 import unittest
 
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.execution.python.read.reader.sort_merge_reader import (SortMergeReaderWithMinHeap)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 

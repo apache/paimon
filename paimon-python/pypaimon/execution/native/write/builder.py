@@ -17,7 +17,7 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from pypaimon.common.native_support import propagate_fork_safety_error, unsupported_native
+from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
@@ -94,6 +94,20 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
     return prepare_native(create_native_shard_updator, table, commit_user,
                           projection, columns, shard, count, plan=plan)
+
+
+def update_columns_by_row_id(operation, table, source, columns):
+    from pypaimon.multimodal.columns import _InvalidRowId
+
+    try:
+        return operation.write_columns(table, source, columns)
+    except ValueError as error:
+        code = getattr(error, 'paimon_error_code', None)
+        if code == 'PAIMON_INVALID_ROW_ID':
+            raise _InvalidRowId(str(error)) from error
+        if code == 'PAIMON_ROW_ID_NOT_FOUND':
+            operation.phase = "validate"
+        raise
 
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):

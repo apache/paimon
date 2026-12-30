@@ -22,7 +22,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.format.format_table import Format, FormatTable
+from pypaimon.execution.python.table.format.format_table import Format, FormatTable
 from pypaimon.execution.python.write.table_update_by_row_id import (
     _RowIdUpdateFileWriter,
 )
@@ -185,7 +185,7 @@ def test_format_overwrite_checks_support_before_deleting(tmp_path):
     _write(table, 'format_table', _data())
     paths = {path: path.read_bytes() for path in tmp_path.rglob('*.parquet')}
     table.options()[OPTION] = 'true'
-    from pypaimon.table.format.format_table_write import FormatTableWrite
+    from pypaimon.execution.python.table.format.format_table_write import FormatTableWrite
     with patch.object(pa, '__version__', '12.0.1'):
         with pytest.raises(ValueError, match='PyArrow >= 13'):
             FormatTableWrite(table, overwrite=True).write_arrow(_data())

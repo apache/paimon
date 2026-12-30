@@ -20,9 +20,10 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key)
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
@@ -105,7 +106,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         return _top_k(indexed_candidate_iter(), indexed_limit)
 
     def _prepare_exact_search(self, plan):
-        if self._table.options.vector_index_search_mode() == GlobalIndexSearchMode.FAST:
+        if py_options.vector_index_search_mode(self._table.options) == GlobalIndexSearchMode.FAST:
             return None
 
         # When all index searches were filtered out, validate the persisted

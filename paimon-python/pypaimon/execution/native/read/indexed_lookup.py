@@ -31,9 +31,9 @@ class LookupIndex:
         self.table = table
         self.lookup = _native_read_builder(table).new_indexed_lookup(key)
 
-    def plan(self, builder, predicate):
+    def plan(self, builder, keys):
         from pypaimon.execution.native.read.plan import _from_native_plan
-        return _from_native_plan(self.table, self.lookup.plan(predicate.literals))
+        return _from_native_plan(self.table, self.lookup.plan(keys))
 
     def close(self):
         self.lookup = None

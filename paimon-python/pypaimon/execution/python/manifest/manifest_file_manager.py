@@ -22,6 +22,8 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.reader import ManifestFileReader
 
 try:
@@ -34,7 +36,7 @@ except ImportError:  # pragma: no cover - supported fastavro versions provide th
 
 from datetime import datetime, timezone
 
-from pypaimon.filesystem.caching_file_io import (
+from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
 from pypaimon.execution.python.manifest.manifest_sidecar import (
     Query, read_sidecar, read_selected_bytes,
@@ -127,7 +129,7 @@ def _read_manifest_records(buffer, early_entry_filter, partition_filter,
             if partition_filter is not None:
                 partition = GenericRowDeserializer.from_bytes(
                     partition_bytes, partition_fields)
-                if not partition_filter.test(partition):
+                if not evaluate(partition_filter, partition):
                     _skip_record(stream, file_schema, named_schemas)
                     continue
 
@@ -157,7 +159,7 @@ class ManifestFileManager(ManifestFileReader):
         self.primary_keys_fields = self.table.primary_keys_fields
         self.trimmed_primary_keys_fields = self.table.trimmed_primary_keys_fields
         from pypaimon.manifest import avro_codec
-        self._codec = avro_codec(table.options.manifest_compression())
+        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
         manifests = self.table.manifest_list_reader().read_all(snapshot)
@@ -171,7 +173,7 @@ class ManifestFileManager(ManifestFileReader):
                               row_ranges=None,
                               ) -> List[ManifestEntry]:
 
-        enabled = self.table.options.manifest_sidecar_enabled()
+        enabled = py_options.manifest_sidecar_enabled(self.table.options)
         query = Query(row_ranges) if enabled and row_ranges is not None else None
 
         def _process_single_manifest(manifest_file: ManifestFileMeta):
@@ -277,7 +279,7 @@ class ManifestFileManager(ManifestFileReader):
             if partition_filter is not None and partition is None:
                 partition = GenericRowDeserializer.from_bytes(
                     record['_PARTITION'], self.partition_keys_fields)
-                if not partition_filter.test(partition):
+                if not evaluate(partition_filter, partition):
                     continue
             file_dict = dict(record['_FILE'])
             key_dict = dict(file_dict['_KEY_STATS'])

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional
 
@@ -56,6 +56,8 @@ class DataFileMeta:
     # Current DataFileMeta v9 field. Kept after the historical constructor
     # fields so positional callers retain their existing argument mapping.
     write_cols_sequences: Optional[List[int]] = None
+    # The manifest URI for display can differ from the local FileIO path.
+    logical_path: Optional[str] = field(default=None, repr=False, compare=False)
 
     def row_id_range(self) -> Optional[Range]:
         if self.first_row_id is None:
@@ -203,7 +205,7 @@ class DataFileMeta:
             first_row_id=self.first_row_id,
             write_cols=self.write_cols,
             write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path
+            file_path=self.file_path, logical_path=self.logical_path
         )
 
     @staticmethod
@@ -238,7 +240,7 @@ class DataFileMeta:
             first_row_id=first_row_id,
             write_cols=self.write_cols,
             write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path
+            file_path=self.file_path, logical_path=self.logical_path
         )
 
     def assign_sequence_number(self, min_sequence_number: int, max_sequence_number: int) -> 'DataFileMeta':
@@ -265,7 +267,7 @@ class DataFileMeta:
             first_row_id=self.first_row_id,
             write_cols=self.write_cols,
             write_cols_sequences=self.write_cols_sequences,
-            file_path=self.file_path
+            file_path=self.file_path, logical_path=self.logical_path
         )
 
 

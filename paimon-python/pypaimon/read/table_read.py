@@ -20,11 +20,11 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING,
 import pandas
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
@@ -57,9 +57,6 @@ class TableRead(source.TableRead):
         output_projection=None,
         limit: Optional[int] = None,
     ):
-        from pypaimon.read.merge_engine_support import check_sequence_field_valid
-        if table.is_primary_key_table:
-            check_sequence_field_valid(table)
         self.table: "Table" = table
         self.predicate = predicate
         self.read_type = read_type
@@ -67,7 +64,7 @@ class TableRead(source.TableRead):
         self.include_row_kind = include_row_kind
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
-        self._read_parallelism = self.table.options.read_parallelism()
+        self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type = table._read_builder_type.reader_type(self)
 
     def to_iterator(self, splits: List[Split]) -> Iterator:
@@ -100,51 +97,24 @@ class TableRead(source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+        return self._reader_type(self).to_arrow_batch_reader(
+            self._arrow_input(splits), parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
             splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
-        """Return a closeable batch reader supporting context management.
-
-        PyArrow readers do not close the Python iterator passed to
-        ``from_batches``. Retain it explicitly so native reads release their
-        resources when a caller ends the read early, including serial reads.
-        """
-        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism, managed=True)
+        """Close the input on early exit, including retained Python generators."""
+        return self._reader_type(self).managed_arrow_batch_reader(
+            self._arrow_input(splits), parallelism, blob_parallelism)
 
     def _arrow_input(self, splits):
         if isinstance(splits, Plan):
-            # Authorization masks can change field nullability.
-            if not self.table.options.query_auth_enabled:
-                captured = self._reader_type.plan_input(splits)
-                if captured is not None:
-                    return captured, self._arrow_schema(None)
-            splits = splits.splits()
-        return splits, self._arrow_schema(splits)
-
-    def _new_arrow_batch_reader(
-            self,
-            splits: Union[Plan, List[Split]],
-            blob_parallelism: Optional[int] = None,
-            parallelism: Optional[int] = None):
-        splits, schema = self._arrow_input(splits)
-        batches = self._reader_type(self).read_batches(
-            splits, schema, parallelism=parallelism, blob_parallelism=blob_parallelism)
-        iterator = iter(batches)
-        return pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator
-
-    def _arrow_schema(self, splits):
-        schema = self._output_arrow_schema(splits)
-        return self._add_row_kind_to_schema(schema) if self.include_row_kind else schema
+            splits = splits._read_input()
+        return splits
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
-
-    @staticmethod
-    def _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast=False):
-        return read_support._try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
 
     def to_arrow(
         self,
@@ -182,8 +152,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        splits, schema = self._arrow_input(splits)
-        return self._reader_type(self)._materialize(splits, schema, parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(self._arrow_input(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -192,29 +161,9 @@ class TableRead(source.TableRead):
         paths = [path for _, path in self.output_projection.columns]
         return paths if any(len(path) > 1 for path in paths) else None
 
-    def _output_arrow_schema(self, splits=None, *, schema=None):
-        """Apply authorization and projection to the supplied or default read schema."""
-        if schema is None:
-            schema = self._schema_for_read(self.read_type)
-        masks = set()
-        if splits:
-            for split in splits:
-                if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
-                    masks.update(split.auth_result.column_masking or {})
-        elif self.table.options.query_auth_enabled:
-            # Before a plan or for an empty plan, the grant is unknown. Masks
-            # may null any top-level column, including a declared NOT NULL one.
-            masks.update(schema.names)
-        if masks:
-            schema = pyarrow.schema([
-                field.with_nullable(True) if field.name in masks else field
-                for field in schema
-            ], metadata=schema.metadata)
-        return output_schema(schema, self.output_projection)
-
-    @staticmethod
-    def _apply_output_projection_to_schema(schema, projection):
-        return output_schema(schema, projection)
+    def _output_arrow_schema(self):
+        """Describe the logical projection without opening a reader."""
+        return output_schema(self._schema_for_read(self.read_type), self.output_projection)
 
     _resolve_parallelism = read_support._resolve_parallelism
     _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
@@ -271,7 +220,7 @@ class TableRead(source.TableRead):
         """
         import ray
 
-        if not splits:
+        if not self._arrow_input(splits):
             schema = self._output_arrow_schema()
             if self.include_row_kind:
                 schema = self._add_row_kind_to_schema(schema)
@@ -314,7 +263,7 @@ class TableRead(source.TableRead):
 
     def to_torch(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,
@@ -354,10 +303,10 @@ class TableRead(source.TableRead):
                 limit raises MemoryError during Dataset construction.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
-                columns, nested paths and float32 VARIANT extractions. Named
-                nested paths and VARIANT extractions materialize through Arrow
-                with its existing read restrictions. VARIANT extractions require
-                native reading in both map-style and streaming row formats.
+                columns, nested paths and float32 VARIANT extractions. Native
+                reads on row-tracked Data Evolution tables can load these
+                projections on demand. VARIANT extraction requires native
+                reading in both map-style and streaming row formats.
             batch_size: Rows per batch; ``None`` preserves reader batches when
                 unshuffled, or emits shuffle blocks of at most buffer_size rows.
             to_tensor_fn: Optional RecordBatch converter for Torch batches.
@@ -366,6 +315,8 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
+        if isinstance(splits, Plan):
+            splits = splits._read_input() if streaming else splits._row_id_input(self.table)
         if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
             raise ValueError("BLOB descriptor caching requires streaming=False")
         if streaming and blob_parallelism is not None:

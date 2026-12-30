@@ -15,23 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.table.format.format import Format
 from pypaimon.table.format.format_data_split import FormatDataSplit
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.format.format_read_builder import FormatReadBuilder
-from pypaimon.table.format.format_table_scan import FormatTableScan
-from pypaimon.table.format.format_table_read import FormatTableRead
-from pypaimon.table.format.format_batch_write_builder import FormatBatchWriteBuilder
-from pypaimon.table.format.format_table_write import FormatTableWrite
-from pypaimon.table.format.format_table_commit import FormatTableCommit
 
-__all__ = [
-    "FormatDataSplit",
-    "FormatTable",
-    "Format",
-    "FormatReadBuilder",
-    "FormatTableScan",
-    "FormatTableRead",
-    "FormatBatchWriteBuilder",
-    "FormatTableWrite",
-    "FormatTableCommit",
-]
+__all__ = ["Format", "FormatDataSplit"]

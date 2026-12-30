@@ -70,7 +70,7 @@ def test_batch_lookup_matches_individual_queries(docs, projection, with_row_id):
     reads = []
 
     def read(table_read, splits, *args, **kwargs):
-        reads.append(len(splits))
+        reads.append(splits)
         return original(table_read, splits, *args, **kwargs)
 
     with patch.object(TableRead, "to_arrow", read):

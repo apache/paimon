@@ -31,13 +31,14 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pyarrow.fs as pafs
 
+from pypaimon.multimodal import video_options
 from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 from pypaimon.multimodal.video import VideoFrameCollator, _VideoDecodePool
 from pypaimon.table.row.blob import BlobDescriptor, VideoFrameDescriptor
 
@@ -561,14 +562,14 @@ class VideoDecodeParallelismTest(unittest.TestCase):
             collator.close()
 
     def test_codec_thread_option(self):
-        self.assertEqual(1, CoreOptions(Options({})).read_video_codec_threads())
+        option = video_options.READ_VIDEO_CODEC_THREADS
+        self.assertEqual(1, video_options.decoder_limit(CoreOptions.from_dict({}), option))
         for value in (0, 1, 4, "1"):
-            self.assertEqual(int(value), CoreOptions(Options({
-                "read.video.codec-threads": value})).read_video_codec_threads())
+            options = CoreOptions.from_dict({option.key(): value})
+            self.assertEqual(int(value), video_options.decoder_limit(options, option))
         for value in (-1, True, 1.5, "bad"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                CoreOptions(Options({"read.video.codec-threads": value})) \
-                    .read_video_codec_threads()
+                video_options.decoder_limit(CoreOptions.from_dict({option.key(): value}), option)
 
     def test_codec_threads_preserve_real_indexed_and_scan_frames(self):
         try:
@@ -830,19 +831,12 @@ class VideoDecodeParallelismTest(unittest.TestCase):
             self.assertTrue(first.closed and third.closed)
 
     def test_options(self):
-        self.assertEqual(CoreOptions(Options({})).read_video_decoders_per_payload(), 4)
-        self.assertEqual(CoreOptions(Options({"read.video.decoders-per-payload": "1"}))
-                         .read_video_decoders_per_payload(), 1)
-        for value in (0, -1, True, 1.5, "no", "1.5"):
-            with self.subTest(replicas=value), self.assertRaises(ValueError):
-                CoreOptions(Options({"read.video.decoders-per-payload": value})) \
-                    .read_video_decoders_per_payload()
-        self.assertEqual(CoreOptions(Options({})).read_video_decode_parallelism(), 16)
-        self.assertEqual(CoreOptions(Options({"read.video.decode-parallelism": "1"}))
-                         .read_video_decode_parallelism(), 1)
-        self.assertEqual(CoreOptions(Options({"read.video.decode-parallelism": "4"}))
-                         .read_video_decode_parallelism(), 4)
-        for value in (0, -1, True, 1.5, "no", "1.5"):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                CoreOptions(Options({"read.video.decode-parallelism": value})) \
-                    .read_video_decode_parallelism()
+        for option, default in ((video_options.READ_VIDEO_DECODERS_PER_PAYLOAD, 4),
+                                (video_options.READ_VIDEO_DECODE_PARALLELISM, 16)):
+            self.assertEqual(video_options.decoder_limit(CoreOptions.from_dict({}), option), default)
+            for value in ("1", "4"):
+                options = CoreOptions.from_dict({option.key(): value})
+                self.assertEqual(video_options.decoder_limit(options, option), int(value))
+            for value in (0, -1, True, 1.5, "no", "1.5"):
+                with self.subTest(option=option.key(), value=value), self.assertRaises(ValueError):
+                    video_options.decoder_limit(CoreOptions.from_dict({option.key(): value}), option)

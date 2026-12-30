@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 class TableMetadataReader:
     def __init__(self, table: "Table"):
         self._table = table
-        self.options = table.options
         self._paths = None
 
     def schema(self, schema_id: int) -> Optional["TableSchema"]:
@@ -90,10 +89,6 @@ class TableMetadataReader:
         if self._paths is None:
             self._paths = FileStorePathFactory.from_table(self._table)
         return self._paths
-
-    def _create_external_paths(self) -> List[str]:
-        from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-        return FileStorePathFactory.external_paths_for(self.options)
 
     def check_manifest_exists(self, name: str) -> None:
         self._table.file_io.get_file_status(f"{self.path_factory().manifest_path()}/{name}")

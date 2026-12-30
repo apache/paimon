@@ -24,9 +24,9 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.table.format import FormatTable
-from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 
 pytestmark = pytest.mark.execution_defaults
@@ -72,7 +72,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert type(table) is RustTable
         base = _native_table(table)
         assert table.table_type is base.table_type() is TableType.FORMAT_TABLE
-        assert base is _native_table(table, for_write=True)
+        assert base is table._native
         with pytest.raises(ValueError, match='metastore.partitioned-table'):
             table.copy({'metastore.partitioned-table': None if managed else 'true'})
         assert _native_table(table) is base

@@ -31,6 +31,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
@@ -38,7 +39,6 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -332,7 +332,7 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
     def test_fast_forward_rejects_fallback_branch(self):
         catalog = CatalogFactory.create({
             "warehouse": os.path.join(self.temp_dir, "warehouse"),
-            CoreOptions.SCAN_FALLBACK_BRANCH.key(): "b1",
+            py_options.SCAN_FALLBACK_BRANCH.key(): "b1",
         })
         with self.assertRaisesRegex(ValueError, "Unsupported CoreOption"):
             catalog.fast_forward(self.identifier, "b1")

@@ -15,102 +15,32 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from collections.abc import MutableMapping
 from typing import Dict
 
-from pypaimon.common.options import Options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 
 
-class _CatalogRegistry(MutableMapping):
-    """Resolve built-in backends on lookup while exposing actual catalog classes."""
-
-    def __init__(self):
-        self._lazy = object()
-        self._entries = dict.fromkeys(("filesystem", "jdbc", "rest"), self._lazy)
-
-    def __getitem__(self, key):
-        entry = self._entries[key]
-        return self._builtin(key) if entry is self._lazy else entry
-
-    @staticmethod
-    def _builtin(key):
-        if key == "filesystem":
-            from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
-            return FileSystemCatalog
-        if key == "jdbc":
-            from pypaimon.catalog.jdbc_catalog import JdbcCatalog
-            return JdbcCatalog
-        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
-        return RESTCatalog
-
-    def __setitem__(self, key, value):
-        # Restoring the registry from a copy must also restore native selection.
-        if key in ("filesystem", "rest") and value is self._builtin(key):
-            value = self._lazy
-        self._entries[key] = value
-
-    def is_builtin(self, key):
-        return self._entries[key] is self._lazy
-
-    def __delitem__(self, key):
-        del self._entries[key]
-
-    def __contains__(self, key):
-        return key in self._entries
-
-    def __iter__(self):
-        return iter(self._entries)
-
-    def __len__(self):
-        return len(self._entries)
-
-    def copy(self):
-        return dict(self)
-
-    __copy__ = copy
-
-
 class CatalogFactory:
-
-    CATALOG_REGISTRY = _CatalogRegistry()
+    # Custom registrations take precedence over either built-in backend.
+    CATALOG_REGISTRY = {}
 
     @staticmethod
     def create(catalog_options: Dict) -> Catalog:
-        options = Options(catalog_options)
-        return CatalogFactory._create(options, None, True)
+        return CatalogFactory._create(Options(catalog_options))
 
     @staticmethod
-    def create_from_context(
-            context: CatalogContext,
-            config_required: bool = True
-    ) -> Catalog:
-        return CatalogFactory._create(context.options, context, config_required)
+    def create_from_context(context: CatalogContext) -> Catalog:
+        return CatalogFactory._create(context.options, context)
 
     @staticmethod
-    def _create(options, context, config_required):
-        registry = CatalogFactory.CATALOG_REGISTRY
-        identifier = options.get(CatalogOptions.METASTORE)
-        if identifier not in registry:
-            raise ValueError(
-                "Unknown catalog identifier: {}. Available types: {}".format(identifier, list(registry)))
-
-        # Choose Rust before resolving a lazy Python catalog class. Custom
-        # registrations always use their own constructors.
-        if (identifier in ("filesystem", "rest") and registry.is_builtin(identifier)
-                and options.get(CatalogOptions.NATIVE_ENABLED)):
+    def _create(options, context=None):
+        metastore = options.get(CatalogOptions.METASTORE)
+        if metastore not in CatalogFactory.CATALOG_REGISTRY and options.get(CatalogOptions.NATIVE_ENABLED):
             from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-            return RustCatalog.create(context or CatalogContext.create_from_options(options), config_required)
+            return RustCatalog.create(options)
 
-        catalog_class = registry[identifier]
-        if context is None:
-            if identifier in ("rest", "jdbc"):
-                return catalog_class(CatalogContext.create_from_options(options))
-            return catalog_class(options)
-        if identifier == "filesystem":
-            return catalog_class(options, context)
-        if identifier == "rest":
-            return catalog_class(context, config_required=config_required)
-        return catalog_class(context)
+        from pypaimon.execution.python.catalog.catalog_factory import create_catalog
+        return create_catalog(options, context)

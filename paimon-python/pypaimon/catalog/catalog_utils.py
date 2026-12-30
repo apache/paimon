@@ -21,9 +21,7 @@ import re
 from typing import Optional
 
 from pypaimon.catalog.catalog import Catalog
-from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.common.identifier import Identifier
-from pypaimon.table.table import Table
 
 
 def is_valid_function_name(name: str) -> bool:
@@ -39,7 +37,7 @@ def check_function_name(name: str) -> None:
 def get_table_if_exists(catalog, identifier):
     """Return None only when the requested table or its database is missing."""
     from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
-    from pypaimon.common.native_support import is_native_catalog_error
+    from pypaimon.catalog.catalog_exception import is_native_catalog_error
     try:
         return catalog.get_table(identifier)
     except (DatabaseNotExistException, TableNotExistException):
@@ -48,27 +46,6 @@ def get_table_if_exists(catalog, identifier):
         if is_native_catalog_error(error, 404, 'TABLE', 'DATABASE'):
             return None
         raise
-
-
-def load_table(identifier, load_data_table) -> Table:
-    """Resolve a system table against the selected backend's base table and branch."""
-    if not isinstance(identifier, Identifier):
-        identifier = Identifier.from_string(identifier)
-    if not identifier.is_system_table():
-        return load_data_table(identifier)
-
-    from pypaimon.catalog.catalog_exception import TableNotExistException
-    from pypaimon.table.system import system_table_loader
-    base = load_data_table(Identifier.create(
-        identifier.get_database_name(), identifier.get_table_name(), branch=identifier.get_branch_name()))
-    try:
-        base.metadata_reader()
-    except NotImplementedError:
-        raise TableNotExistException(identifier) from None
-    table = system_table_loader.load(identifier.get_system_table_name(), base)
-    if table is None:
-        raise TableNotExistException(identifier)
-    return table
 
 
 def encoded_branch_name(identifier: Identifier) -> Optional[str]:
@@ -107,20 +84,3 @@ def check_not_system_table(identifier: Identifier, method: str) -> None:
         raise ValueError(
             "Cannot '{}' for system table '{}', please use data table."
             .format(method, identifier.get_full_name()))
-
-
-def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
-    """Convert the selected scan's partition entries to a single catalog page.
-
-    Mirrors Java CatalogUtils.listPartitionsFromFileSystem for file stores and format tables.
-    """
-    scan = table.new_read_builder().new_scan()
-    # Include partitions whose files are all at level zero, even with deletion vectors.
-    if table.options.batch_scan_skip_level0():
-        scan.file_scanner.skip_level0 = False
-    return PagedList(elements=[
-        Partition(spec=entry.spec, record_count=entry.record_count, file_size_in_bytes=entry.file_size_in_bytes,
-                  file_count=entry.file_count, last_file_creation_time=entry.last_file_creation_time,
-                  total_buckets=entry.total_buckets)
-        for entry in scan.list_partition_entries()
-    ])

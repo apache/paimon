@@ -25,12 +25,12 @@ from pyarrow import RecordBatch
 from pypaimon.execution.python.read.reader.field_bunch import FieldBunch
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data, zero_column_batch
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
-from pypaimon.read.read_support import _MAX_ARROW_OFFSET, _batch_offset_usage
+from pypaimon.execution.python.read.batches import _MAX_ARROW_OFFSET, _batch_offset_usage
 
 
 class _BlobFileState:

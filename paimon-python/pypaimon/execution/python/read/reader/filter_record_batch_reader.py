@@ -25,9 +25,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
+from pypaimon.execution.python.read.predicate import (
+    TESTERS, _timestamp_literal_in_field_units, evaluate, predicate_to_arrow, timestamp_ticks)
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
-from pypaimon.read.reader.iface.record_batch_reader import (
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,
     _polars_arrow_table,
@@ -105,7 +107,7 @@ def _prepare_timestamp_predicate(predicate, timestamp_fields):
         literals = []
         try:
             if isinstance(current.literals, TimestampLiterals):
-                ticks = current.literals.in_units(field_type.unit, field_type.tz is not None)
+                ticks = timestamp_ticks(current.literals, field_type.unit, field_type.tz is not None)
                 if ticks is None:
                     del timestamp_types[current.field]
                     continue
@@ -196,7 +198,7 @@ class FilterRecordBatchReader(RecordBatchReader):
             return batch.filter(self.predicate_mask(self.predicate, filter_batch))
         if not self._use_arrow_filter:
             return self._filter_batch_by_row(batch, filter_batch)
-        expr = self.predicate.to_arrow(filter_batch.schema)
+        expr = predicate_to_arrow(self.predicate, filter_batch.schema)
         if expr is None:
             return self._filter_batch_by_row(batch, filter_batch)
         if filter_batch is not batch:
@@ -230,14 +232,14 @@ class FilterRecordBatchReader(RecordBatchReader):
         """Evaluate supported subtrees in Arrow and combine them with per-value tests."""
         if predicate_supports_arrow_filter(predicate):
             # Preserve Arrow comparisons for scalar conditions combined with array membership.
-            expr = predicate.to_arrow(batch.schema)
+            expr = predicate_to_arrow(predicate, batch.schema)
             if expr is not None:
                 dataset = ds.InMemoryDataset(pa.Table.from_batches([batch]))
                 return dataset.to_table(columns={'match': expr}).column(0).combine_chunks()
         if predicate.method in ('and', 'or'):
             combine = pc.and_kleene if predicate.method == 'and' else pc.or_kleene
             return reduce(combine, (cls.predicate_mask(child, batch) for child in predicate.literals))
-        tester = Predicate.testers[predicate.method]
+        tester = TESTERS[predicate.method]
         column = batch.column(predicate.field)
         if (predicate.method in ARRAY_METHODS
                 and isinstance(column, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray))
@@ -296,7 +298,7 @@ class FilterRecordBatchReader(RecordBatchReader):
         selected = []
         pos = 0
         for row in iter(iterator.next, None):
-            if predicate.test(row):
+            if evaluate(predicate, row):
                 selected.append(pos)
             pos += 1
         if not selected:

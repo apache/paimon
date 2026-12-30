@@ -537,7 +537,7 @@ def test_merge_checks_sampled_image_statistics_against_episodes(tmp_path, incomp
 
 def test_merge_failure_preserves_commit_after_empty_snapshot_check(tmp_path):
     from pypaimon.multimodal.lerobot.metadata import _append_arrow
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     conn, _, _ = stored(tmp_path)
     row = rows(conn, "stored_frames").slice(0, 1)

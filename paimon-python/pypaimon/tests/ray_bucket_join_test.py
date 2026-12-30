@@ -37,6 +37,31 @@ from pypaimon.ray import bucket_join
 bjmod = importlib.import_module("pypaimon.ray.bucket_join")
 
 
+def test_projected_bucket_join_requires_unrestricted_layout(rest_catalog):
+    from pypaimon.catalog.catalog_exception import TableNoPermissionException
+    from pypaimon.tests.write import authorized_update_test as auth
+
+    catalog, server = rest_catalog
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        auth._SCHEMA, primary_keys=['id'], options={'query-auth.enabled': 'true', 'bucket': '2'}), False)
+    table = catalog.get_table('default.t')
+    auth._append(table, auth._ROWS)
+
+    def plan(columns):
+        builder = table.new_read_builder().with_projection(columns)
+        return builder, builder.new_scan()._planner().plan_for_bucket_join(2)
+
+    for columns in (['id'], auth._SCHEMA.names):
+        builder, splits = plan(columns)
+        rows = builder.new_read().to_arrow(splits)
+        assert rows.column_names == columns
+        assert sorted(rows['id'].to_pylist()) == [1, 2, 3]
+    for policy in ('filter', 'mask'):
+        with auth._restricted(server, table, policy), pytest.raises(
+                (TableNoPermissionException, NotImplementedError, PermissionError)):
+            plan(['id'])
+
+
 class RayBucketJoinTest(unittest.TestCase):
     """Bucket-aligned join between two HASH_FIXED tables must equal a global join,
     with each bucket joined only against the same bucket (no cross-bucket shuffle)."""
@@ -308,17 +333,12 @@ class RayBucketJoinTest(unittest.TestCase):
     def test_rejects_rescaled_mixed_buckets(self):
         # Files left under an old bucket count (rescale not yet rewritten) would carry a
         # different total_buckets; the same bucket id must not be treated as co-located.
-        import types
-        from pypaimon.read.file_scanner import FileScanner
+        from pypaimon.ray.bucket_join import _plan_splits_by_bucket
         sch = pa.schema([("url", pa.string())])
         self._bucketed_table("default.rs_a", sch, "url",
                              pa.Table.from_pydict({"url": ["u0", "u1"]}, schema=sch))
-        self._bucketed_table("default.rs_b", sch, "url",
-                             pa.Table.from_pydict({"url": ["u0"]}, schema=sch))
-        stale = [types.SimpleNamespace(total_buckets=4)]  # a file from a 4-bucket era
-        with mock.patch.object(FileScanner, "plan_files", return_value=stale):
-            with self.assertRaises(ValueError):
-                bucket_join("default.rs_a", "default.rs_b", self.catalog_options, on="url")
+        with self.assertRaisesRegex(ValueError, "rescale in progress"):
+            _plan_splits_by_bucket("default.rs_a", self.catalog_options, None, 99)
 
     def test_rejects_partitioned_table(self):
         # Bucket ids are per-partition, so bucket-only grouping would join across

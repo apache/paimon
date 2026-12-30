@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
 from pypaimon.table.source.search_execution import SearchTaskExecutor

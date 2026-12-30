@@ -25,62 +25,23 @@ class Description:
 
     text: str
 
-    @staticmethod
-    def builder() -> 'DescriptionBuilder':
-        """Create a description builder."""
-        return DescriptionBuilder()
-
-
-class DescriptionBuilder:
-    """Builder for Description objects."""
-
-    def __init__(self):
-        self._text = ""
-
-    def text(self, text: str) -> 'DescriptionBuilder':
-        """Set the description text."""
-        self._text = text
-        return self
-
-    def build(self) -> Description:
-        """Build the Description object."""
-        return Description(text=self._text)
-
 
 T = TypeVar('T')
 
 
 class ConfigOption(Generic[T]):
-    """
-    A ConfigOption describes a configuration parameter. It encapsulates the configuration
-    key, deprecated older versions of the key, and an optional default value for the configuration
-    parameter.
+    """A configuration key with a value type, description and optional default."""
 
-    ConfigOptions are built via the ConfigOptions class. Once created, a config
-    option is immutable.
-    """
+    EMPTY_DESCRIPTION = Description("")
 
-    EMPTY_DESCRIPTION = Description(text="")
-
-    def __init__(self,
-                 key: str,
-                 clazz: Type,
-                 description: Optional[Description] = None,
-                 default_value: Any = None):
-        """
-        Creates a new config option with fallback keys.
-
-        Args:
-            key: The current key for that config option
-            clazz: Type of the ConfigOption value
-            description: Description for that option
-            default_value: The default value for this option
-        """
+    def __init__(self, key: str, clazz: Type,
+                 description: Optional[Union[str, Description]] = None, default_value: Any = None):
         if not key:
             raise ValueError("Key must not be null.")
-
         self._key = key
         self._clazz = clazz
+        if isinstance(description, str):
+            description = Description(description)
         self._description = description or self.EMPTY_DESCRIPTION
         self._default_value = default_value
 
@@ -105,25 +66,7 @@ class ConfigOption(Generic[T]):
         return self._default_value
 
     def with_description(self, description: Union[str, Description]) -> 'ConfigOption':
-        """
-        Creates a new config option, using this option's key and default value, and adding the given
-        description. The given description is used when generation the configuration documentation.
-        Args:
-            description: The description for this option.
-        Returns:
-            A new config option, with given description.
-        """
-        if isinstance(description, str):
-            desc = Description.builder().text(description).build()
-        else:
-            desc = description
-
-        return ConfigOption(
-            key=self._key,
-            clazz=self._clazz,
-            description=desc,
-            default_value=self._default_value,
-        )
+        return ConfigOption(self._key, self._clazz, description, self._default_value)
 
     def __eq__(self, other) -> bool:
         """Check equality with another ConfigOption."""

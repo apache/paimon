@@ -83,7 +83,7 @@ def write_blob_file(file_io, path, data):
 
 def write_vortex_file(file_io, path, data, compact=False, edition=None, *, cleanup_on_failure=True):
     try:
-        from pypaimon.filesystem import vortex_utils
+        from pypaimon.execution.python.filesystem import vortex_utils
         vortex_utils.write_vortex_file(file_io, path, data, compact=compact, edition=edition)
     except Exception as error:
         if cleanup_on_failure:

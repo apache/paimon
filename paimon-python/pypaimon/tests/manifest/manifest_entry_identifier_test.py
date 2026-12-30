@@ -19,7 +19,7 @@ import shutil
 import tempfile
 import unittest
 
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
