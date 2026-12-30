@@ -29,8 +29,9 @@ from pypaimon.execution.python.rest.rest_exception import (
 )
 from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
 from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
-from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
 from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
@@ -47,7 +48,6 @@ from pypaimon.catalog.catalog_exception import (
 )
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, IllegalStateError
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
 from pypaimon.catalog.property_change import PropertyChange
@@ -81,7 +81,7 @@ from pypaimon.table.table import Table
 ICEBERG_TABLE_TYPE = "iceberg-table"
 
 
-class RESTCatalog(Catalog):
+class RESTCatalog(PythonCatalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.rest_api = RESTApi(context.options, config_required)
         self.context = PythonCatalogContext(self.rest_api.options, context)
@@ -185,7 +185,7 @@ class RESTCatalog(Catalog):
         try:
             response = self.rest_api.get_database(name)
             options = response.options
-            options[Catalog.DB_LOCATION_PROP] = response.location
+            options[self.DB_LOCATION_PROP] = response.location
             response.put_audit_options_to(options)
             if response is not None:
                 return Database(name, options)
@@ -410,8 +410,6 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
         except NotImplementedException:
-            from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
             table = self.get_table(identifier)
             if isinstance(table, (ObjectTable, IcebergTable)):
                 raise

@@ -476,7 +476,7 @@ for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog'
 
         from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
         from pypaimon.catalog.catalog import Catalog
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+        from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
         from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
         for cls in (Catalog, FileSystemCatalog):

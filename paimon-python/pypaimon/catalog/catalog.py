@@ -140,11 +140,6 @@ class Catalog(ABC):
             "get_table_by_id is not supported by this catalog."
         )
 
-    def _validate_table_schema(self, schema: Schema) -> None:
-        """Validate a proposed table without creating it, including dry runs."""
-        from pypaimon.execution.python.schema_manager import validate_table_schema
-        validate_table_schema(schema)
-
     @abstractmethod
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         """Create table with schema."""

@@ -21,8 +21,8 @@ from contextlib import closing, contextmanager
 from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
-from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.python.catalog.catalog import PythonCatalog
 from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_utils import (
@@ -241,7 +241,7 @@ class _DbApiConnection:
         return "postgresql", "%s", connection
 
 
-class JdbcCatalog(Catalog):
+class JdbcCatalog(PythonCatalog):
     CATALOG_TABLE_NAME = "paimon_tables"
     DATABASE_PROPERTIES_TABLE_NAME = "paimon_database_properties"
     TABLE_PROPERTIES_TABLE_NAME = "paimon_table_properties"
@@ -319,8 +319,8 @@ class JdbcCatalog(Catalog):
         if not self._database_exists(name):
             raise DatabaseNotExistException(name)
         properties = self._fetch_database_properties(name)
-        if Catalog.DB_LOCATION_PROP not in properties:
-            properties[Catalog.DB_LOCATION_PROP] = self.get_database_path(name)
+        if self.DB_LOCATION_PROP not in properties:
+            properties[self.DB_LOCATION_PROP] = self.get_database_path(name)
         properties.pop(self.DATABASE_EXISTS_PROPERTY, None)
         return Database(name, properties)
 
@@ -334,8 +334,8 @@ class JdbcCatalog(Catalog):
         create_props = {self.DATABASE_EXISTS_PROPERTY: "true"}
         if properties:
             create_props.update(properties)
-        if Catalog.DB_LOCATION_PROP not in create_props:
-            create_props[Catalog.DB_LOCATION_PROP] = self.get_database_path(name)
+        if self.DB_LOCATION_PROP not in create_props:
+            create_props[self.DB_LOCATION_PROP] = self.get_database_path(name)
         with self.connection.transaction():
             self._insert_database_properties(name, create_props)
 
@@ -561,7 +561,7 @@ class JdbcCatalog(Catalog):
 
     def get_database_path(self, name: str) -> str:
         warehouse = self.warehouse.rstrip('/')
-        return f"{warehouse}/{name}{Catalog.DB_SUFFIX}"
+        return f"{warehouse}/{name}{self.DB_SUFFIX}"
 
     def get_table_path(self, identifier: Identifier) -> str:
         db_path = self.get_database_path(identifier.get_database_name())

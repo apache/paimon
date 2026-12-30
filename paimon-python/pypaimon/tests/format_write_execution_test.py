@@ -99,7 +99,7 @@ if sys.version_info >= (3, 7):
 
 @pytest.mark.parametrize('only_value', [False, True])
 def test_format_partition_entries_include_empty_directories(tmp_path, only_value):
-    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
 
     table = _table(tmp_path, {'format-table.partition-path-only-value': str(only_value).lower()})
     for value in ('a', 'b'):

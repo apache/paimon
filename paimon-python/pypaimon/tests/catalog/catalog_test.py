@@ -501,7 +501,9 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
     assert native is not None
     server.requests.clear()
     model = ProviderModelDefinition('vendor', 'v1', [ModelField('photo', 'BLOB')])
-    stored = {'name': 'classifier', 'definition': model.to_wire()}
+    stored = {'name': 'classifier', 'definition': {
+        'type': 'provider', 'provider': 'vendor', 'providerModel': 'v1',
+        'inputs': [{'name': 'photo', 'dataType': 'BLOB'}], 'options': {}}}
     view = {'name': 'saved', 'definition': {'format': 'yaml', 'content': 'stored'}}
     responses = iter([
         {'functions': [{'database': 'db', 'object': 'fn'}]},
@@ -641,7 +643,7 @@ def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
 
 @pytest.mark.parametrize('native', [True, False])
 def test_filesystem_partition_listing_uses_selected_snapshot(tmp_path, native):
-    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     cat.create_database('default', True)
@@ -732,6 +734,6 @@ def test_filesystem_fast_forward_reuses_native_table(tmp_path):
         cat.fast_forward('default.t', 'dev')
     assert _native_table(main) is handle
     assert _read(main) == [1, 2]
-    with patch('pypaimon.catalog.catalog_utils.list_partitions_from_file_system',
+    with patch('pypaimon.execution.python.catalog.catalog.list_partitions_from_file_system',
                side_effect=AssertionError('unexpected Python manifest scan')):
         assert sum(p.record_count for p in cat.list_partitions_paged('default.t').elements) == 2

@@ -42,7 +42,8 @@ for name in (
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils', 'pypaimon.ray.merge_condition',
-    'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog_branch_manager',
+    'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
+    'pypaimon.execution.common.catalog_branch_manager',
 ):
     importlib.import_module(name)
 import pypaimon.globalindex as indexes

@@ -17,9 +17,10 @@
 
 from typing import Dict, List, Optional, Union
 
-from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
 from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
@@ -31,7 +32,6 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -53,7 +53,7 @@ from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
-class FileSystemCatalog(Catalog):
+class FileSystemCatalog(PythonCatalog):
     def __init__(self, catalog_options: Options,
                  catalog_context: Optional[CatalogContext] = None):
         if not catalog_options.contains(CatalogOptions.WAREHOUSE):
@@ -72,7 +72,7 @@ class FileSystemCatalog(Catalog):
 
     def get_database_path(self, name) -> str:
         warehouse = self.warehouse.rstrip('/')
-        return f"{warehouse}/{name}{Catalog.DB_SUFFIX}"
+        return f"{warehouse}/{name}{self.DB_SUFFIX}"
 
     def get_table_path(self, identifier: Identifier) -> str:
         db_path = self.get_database_path(identifier.get_database_name())
@@ -88,8 +88,8 @@ class FileSystemCatalog(Catalog):
             import pyarrow.fs as pafs
             is_directory = hasattr(status, 'type') and status.type == pafs.FileType.Directory
             name = status.base_name if hasattr(status, 'base_name') else ""
-            if is_directory and name and name.endswith(Catalog.DB_SUFFIX):
-                database_names.append(name[:-len(Catalog.DB_SUFFIX)])
+            if is_directory and name and name.endswith(self.DB_SUFFIX):
+                database_names.append(name[:-len(self.DB_SUFFIX)])
         return sorted(database_names)
 
     def get_database(self, name: str) -> Database:
@@ -106,7 +106,7 @@ class FileSystemCatalog(Catalog):
             if not ignore_if_exists:
                 raise DatabaseAlreadyExistException(name)
         except DatabaseNotExistException:
-            if properties and Catalog.DB_LOCATION_PROP in properties:
+            if properties and self.DB_LOCATION_PROP in properties:
                 raise ValueError("Cannot specify location for a database when using fileSystem catalog.")
             path = self.get_database_path(name)
             self.file_io.mkdirs(path)
@@ -333,13 +333,6 @@ class FileSystemCatalog(Catalog):
         """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
         if partition_name_pattern is not None:
             raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        return self._list_partitions(identifier)
-
-    def _list_partitions(self, identifier: Identifier) -> 'PagedList[Partition]':
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
         return list_partitions_from_file_system(self.get_table(identifier))
 
     # ===================== Tag CRUD =====================

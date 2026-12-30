@@ -105,6 +105,7 @@ from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
 schema = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('embedding', pa.list_(pa.float32(), 2))])
+db.catalog._validate_table_schema(Schema.from_pyarrow_schema(schema))
 docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
     'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full'})
 docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))

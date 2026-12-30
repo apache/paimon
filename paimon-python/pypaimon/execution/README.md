@@ -47,6 +47,7 @@ pypaimon/
   common/
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
+    query_auth_projection.py    Check projections and resolve fields required by access rules
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
@@ -65,6 +66,7 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
+      catalog.py                Load data and system tables on the selected branch
       catalog_branch_manager.py Catalog-managed branches for Python and Native tables
     python/
       filesystem_branch_manager.py Filesystem branches for Python tables
@@ -112,10 +114,11 @@ paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
 The factory selects the built-in filesystem or REST catalog before importing
-its concrete implementation. Both backends share filesystem paths, system
-table routing, REST response conversion and error mapping. Each backend owns
-its table construction, partition operations and external schema resolution.
-JDBC and custom catalog registrations keep their own constructors.
+its concrete implementation. Both backends share system table routing and
+catalog-managed branch operations. Each backend owns schema validation, table
+construction, partition operations and conversion between catalog models and
+its transport types. JDBC and custom catalog registrations keep their own
+constructors.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK

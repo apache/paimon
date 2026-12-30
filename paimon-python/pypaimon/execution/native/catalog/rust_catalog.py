@@ -28,11 +28,12 @@ from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.catalog.catalog_utils import (
     check_function_name, check_not_branch, check_not_system_database, check_not_system_table,
-    is_valid_function_name, load_table,
+    is_valid_function_name,
 )
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.common.catalog import load_table
 from pypaimon.execution.native.catalog import records
 from pypaimon.execution.native.catalog.records import native_identifier
 from pypaimon.execution.native.file_io import RustFileIO
