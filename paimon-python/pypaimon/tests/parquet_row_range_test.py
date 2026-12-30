@@ -27,7 +27,9 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader, _DecodedRowGroupCache)
+from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
+    FormatPyArrowReader, _DecodedRowGroupCache, _PointLookupCache, _RowRunSlicer,
+)
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -123,6 +125,44 @@ class ToRunsTest(unittest.TestCase):
         )
 
 
+class RowRunSlicerTest(unittest.TestCase):
+
+    def test_gather_preserves_nulls_and_non_contiguous_row_groups(self):
+        # One input batch can cross into another selected row group.
+        schema = pa.schema([pa.field("id", pa.int64(), metadata={"key": "true"}),
+                            pa.field("label", pa.int32())], metadata={"source": "test"})
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array(list(range(10, 18)) + list(range(20, 28))),
+             pa.array([None if i % 3 == 0 else i for i in range(16)], type=pa.int32())], schema=schema)
+        selected = [10, 12, 14, 16, 20, 22, 24, 26]
+        slicer = _RowRunSlicer([(10, 8), (20, 8)], [(i, i) for i in selected])
+        batches = iter([batch])
+        out = slicer.next_batch(batches)
+        self.assertTrue(out.schema.equals(schema, check_metadata=True))
+        self.assertEqual({"id": selected, "label": [None, 2, 4, None, 8, 10, None, 14]}, out.to_pydict())
+        self.assertIsNone(slicer.next_batch(batches))
+
+    def test_few_or_long_runs_and_large_or_wide_batches_still_slice(self):
+        values = pa.array(range(256))
+        short = [(i, i) for i in range(0, 16, 2)]
+        for columns, runs in [
+            ([values], [(1, 7)]),
+            ([values], short[:-1]),
+            ([values], [(i, i + 20) for i in range(0, 256, 32)]),
+            ([values, pa.array(["x"] * 256)], short),
+            ([values] * 5, short),
+            ([pa.array(range(4097))], short),
+        ]:
+            batch = pa.RecordBatch.from_arrays(columns, names=[str(i) for i in range(len(columns))])
+            slicer = _RowRunSlicer([(0, batch.num_rows)], runs)
+            source = iter([batch])
+            for start, end in runs:
+                out = slicer.next_batch(source)
+                self.assertEqual(list(range(start, end + 1)), out.column(0).to_pylist())
+                self.assertEqual(columns[0].buffers()[1].address, out.column(0).buffers()[1].address)
+            self.assertIsNone(slicer.next_batch(source))
+
+
 class RowIdRangeCursorTest(unittest.TestCase):
 
     def test_generates_offsets_across_batches_and_ranges(self):
@@ -206,6 +246,28 @@ class ParquetRowRangeTest(unittest.TestCase):
             reader._selected_parquet_row_groups,
             [1, 2],
         )
+
+    def test_sparse_integer_runs_share_a_batch_on_disk_and_cache_hits(self):
+        cache = _PointLookupCache()
+        io = _LocalFileIO()
+        selected = (list(range(0, 30, 3)) + [31, 32, 33] + list(range(35, 64, 2))
+                    + list(range(128, 190, 2)))
+        for cached in (False, True):
+            reader = FormatPyArrowReader(
+                io, "parquet", self.data_file, [DataField(0, "value", AtomicType("INT"))],
+                None, batch_size=32, row_group_cache=cache, row_indices=selected)
+            self.assertEqual(cached, reader._parquet_file is None)
+            batches = [batch.column(0).to_pylist() for batch in iter(reader.read_arrow_batch, None)]
+            self.assertEqual(selected, [value for batch in batches for value in batch])
+            self.assertEqual(4, len(batches))
+
+    def test_sparse_integer_runs_keep_blob_and_row_ids_aligned(self):
+        selected = list(range(1, 64, 2)) + list(range(128, 192, 3))
+        result = self._read(lambda builder: builder.is_in("_ROW_ID", selected),
+                            columns=("value", "payload", "_ROW_ID"))
+        self.assertEqual(result.column("_ROW_ID").to_pylist(), selected)
+        self.assertEqual(result.column("value").to_pylist(), selected)
+        self.assertEqual(result.column("payload").to_pylist(), [bytes([i]) * 64 for i in selected])
 
     def test_direct_row_indices_are_sorted_and_deduplicated(self):
         reader = FormatPyArrowReader(
