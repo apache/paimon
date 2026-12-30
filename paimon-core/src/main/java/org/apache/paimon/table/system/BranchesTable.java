@@ -291,8 +291,16 @@ public class BranchesTable implements ReadonlyTable {
                 // Handle CompoundPredicate (OR case for IN filter)
                 if (predicate instanceof CompoundPredicate
                         && ((CompoundPredicate) predicate).function() instanceof Or) {
+                    // If a null was skipped, match the listed names via the original filter.
+                    // A path lookup can succeed for a name that is not listed (e.g. "a/").
                     Optional<List<Object>> inElements =
-                            InPredicateVisitor.extractInElements(predicate, BRANCH_NAME);
+                            InPredicateVisitor.extractInElements(predicate, BRANCH_NAME)
+                                    .filter(
+                                            values ->
+                                                    values.size()
+                                                            == ((CompoundPredicate) predicate)
+                                                                    .children()
+                                                                    .size());
                     if (inElements.isPresent()) {
                         for (Object element : inElements.get()) {
                             String branchName = element.toString();
