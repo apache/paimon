@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_bucket, split_ranges
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.tests.table_utils import python_table
@@ -102,11 +103,11 @@ def test_scan_version_resolves_java_selectors(catalog, version, expected):
         table.file_io.write_file(path, json.dumps(metadata), overwrite=True)
     table.create_tag('base', 1)
     plan, rows = read(table.copy({'scan.version': version}))
-    assert plan.snapshot_id == expected
+    assert plan_snapshot_id(plan) == expected
     assert sorted(row['id'] for row in rows) == list(range(1, expected + 1))
     # A numeric tag wins over the snapshot with the same name, as in Java.
     table.create_tag('2', 1)
-    assert read(table.copy({'scan.version': '2'}))[0].snapshot_id == 1
+    assert plan_snapshot_id(read(table.copy({'scan.version': '2'}))[0]) == 1
 
 
 @pytest.mark.parametrize('options', [
@@ -149,7 +150,7 @@ def test_postpone_reads_only_real_buckets(catalog):
                             and (predicate is None or evaluate(
                                 predicate, GenericRow(list(row.values()), table.fields)))]
                 assert all(split_bucket(split) >= 0 for split in plan.splits())
-                assert plan.snapshot_id == 1
+                assert plan_snapshot_id(plan) == 1
                 expected_count = min(len(expected), limit) if limit is not None else len(expected)
                 assert len(actual) == expected_count
                 assert all(row in expected for row in actual)
@@ -193,7 +194,7 @@ def test_scored_de_preserves_score_mapping_and_selection(catalog, dv):
             assert all(row in actual for row in limited)
     assert {row['id'] for row in read(table, result=result)[1]} == ({3, 5} if dv else {1, 3, 5})
     empty, rows = read(table, result=DictBasedScoredIndexResult({}))
-    assert rows == [] and empty.snapshot_id == (3 if dv else 2)
+    assert rows == [] and plan_snapshot_id(empty) == (3 if dv else 2)
     with pytest.raises(ValueError, match='mutually exclusive'):
         read(table, result=result, ranges=[Range(0, 0)])
 
@@ -237,7 +238,7 @@ def test_python_pk_sorted_index_refines_splits_at_selected_snapshot(catalog, cov
                   return_value=lambda *args: _Reader([Range(1, 1)])):
         plan, rows = read(table.copy({'scan.version': '1'}), predicate)
     assert rows == [{'id': 2, 'v': 20}]
-    assert plan.snapshot_id == 1
+    assert plan_snapshot_id(plan) == 1
     assert scan_index.call_args[0][0].id == 1
     assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == covered
     # The latest snapshot includes a newer version. Index pruning must not
@@ -274,7 +275,7 @@ def test_scan_version_restores_historical_schema(catalog, version):
     historical = table.copy({'scan.version': version})
     assert historical.field_names == ['id', 'old_value']
     plan, rows = read(historical)
-    assert plan.snapshot_id == 1
+    assert plan_snapshot_id(plan) == 1
     assert rows == [{'id': 1, 'old_value': 'historic'}]
     assert table.field_names == ['id']
 

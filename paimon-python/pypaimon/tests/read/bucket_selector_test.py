@@ -57,7 +57,10 @@ def _selected(table, predicate, stats=True, partition_filter=None, limit=None):
             ))
         if stats:
             plan, counters = scan.scan_with_stats()
-            assert plan.stats() is counters
+            if isinstance(table, RustTable):
+                assert plan.stats().to_dict() == counters.planning_counters
+            else:
+                assert plan.stats() is counters
         else:
             plan, counters = scan.plan(), None
         rows = reader.new_read().to_arrow(plan.splits()).to_pylist()

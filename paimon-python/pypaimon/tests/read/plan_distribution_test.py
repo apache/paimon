@@ -17,6 +17,7 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_bucket
 from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
@@ -144,7 +145,7 @@ class _DistributionFixture:
         plans = []
         for view in (python_table(table), table):
             plan, rows = self._read(view, **options)
-            self.assertEqual(plan.snapshot_id, snapshot_id)
+            self.assertEqual(plan_snapshot_id(plan), snapshot_id)
             if ordered:
                 self.assertEqual(rows, expected)
             else:

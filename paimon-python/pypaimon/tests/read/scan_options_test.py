@@ -17,6 +17,7 @@
 
 """Native/Python planner parity on persisted snapshots and data files."""
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions, split_ranges
 from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
@@ -148,7 +149,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
             with read_guard:
                 rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             self.assertEqual(sorted(rows, key=lambda row: row['k']), expected_rows)
-            self.assertEqual(plan.snapshot_id, snapshot_id)
+            self.assertEqual(plan_snapshot_id(plan), snapshot_id)
             plans.append(plan)
         self.assertEqual(self._split_metadata(plans[0]),
                          self._split_metadata(plans[1]))

@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.format.format_table import Format
 

@@ -174,7 +174,7 @@ def _plan_with_internal_row_id(
 
         scan._query_auth_fn = capture_auth
     plan = _checked_plan(scan, expected_snapshot_id)
-    splits = plan._row_id_input(builder.table)
+    splits = plan.splits()
     auth_results.extend(
         split.auth_result for split in splits
         if isinstance(split, QueryAuthSplit)

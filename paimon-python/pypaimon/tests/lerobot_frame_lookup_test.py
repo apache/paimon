@@ -84,7 +84,7 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
                 assert result.column_names == ["value", "index"]
                 assert sorted(result["index"].to_pylist()) == expected
             assert len(native_plans) == 3
-            assert all(plan.snapshot_id == current.snapshot_id for plan in native_plans)
+            assert all(plan.snapshot_id() == current.snapshot_id for plan in native_plans)
     finally:
         current.close()
 

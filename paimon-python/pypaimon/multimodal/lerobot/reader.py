@@ -17,6 +17,7 @@
 
 """Indexed frame-row reader used by :class:`PaimonDatasetReader`."""
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
 from pypaimon.read.split import is_native_split
@@ -96,9 +97,10 @@ def _indexed_read_table(raw_table, projection):
         raise ValueError(
             "PaimonLeRobotDataset does not support query authorization "
             "filters or column masking.")
-    if plan.snapshot_id is None:
+    snapshot_id = plan_snapshot_id(plan)
+    if snapshot_id is None:
         raise ValueError("Paimon LeRobot frames table has no snapshot.")
-    if plan.snapshot_id != snapshot.id:
+    if snapshot_id != snapshot.id:
         raise ValueError("LeRobot frame snapshot changed after planning.")
     return read_table, snapshot, splits
 

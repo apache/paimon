@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import plan_snapshot_id, is_native_plan
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -60,7 +60,7 @@ def _append(table, rows):
         commit.close()
 
 
-def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
+def test_iterator_uses_an_explicit_split_selection(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
@@ -68,8 +68,11 @@ def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
     with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError('materialized the captured plan')):
         assert sorted(row.get_field(0) for row in reader.to_iterator(plan)) == [1, 2]
-    plan.splits().clear()
-    assert list(reader.to_iterator(plan)) == []
+    splits = plan.splits()
+    splits.clear()
+    assert list(reader.to_iterator(splits)) == []
+    if is_native_plan(plan):
+        assert sorted(row.get_field(0) for row in reader.to_iterator(plan)) == [1, 2]
 
 
 @pytest.mark.execution_defaults
@@ -101,8 +104,9 @@ def test_public_file_scanner_does_not_initialize_python(table, method):
         scan = table.new_read_builder().new_scan()
         facade = scan.file_scanner
         assert facade is scan.file_scanner
+        from pypaimon_rust import Plan as NativePlan
         native = stack.enter_context(patch('pypaimon.execution.native.read.plan.native_plan',
-                                           return_value=Plan([], 7)))
+                                           return_value=NativePlan(7, [])))
         files = stack.enter_context(patch.object(NativeTableScan, 'plan_files', return_value=(['file'], 7)))
         result = getattr(facade, method)()
     if method == 'plan_files':
@@ -110,7 +114,7 @@ def test_public_file_scanner_does_not_initialize_python(table, method):
         files.assert_called_once_with()
         native.assert_not_called()
     else:
-        assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 7
+        assert (result[0] if method == 'scan_with_stats' else result).snapshot_id() == 7
         native.assert_called_once()
         files.assert_not_called()
 
@@ -220,7 +224,7 @@ def test_inspecting_file_scanner_preserves_live_scan_settings(table):
 def test_file_filters_are_forwarded_only_after_explicit_configuration(table):
     scan = table.new_read_builder().new_scan()
     facade = scan.file_scanner
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
+    with patch('pypaimon.execution.native.read.plan.native_plan') as native:
         NativeTableScan(scan).plan()
         request = native.call_args[0][1]
         assert request.skip_level0 is None and request.only_read_real_buckets is None
@@ -240,7 +244,7 @@ def test_changed_file_predicate_is_used_by_native_planning(table, assign_directl
         scanner.predicate = predicate
     else:
         scanner._set_predicate(predicate)
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
+    with patch('pypaimon.execution.native.read.plan.native_plan') as native:
         NativeTableScan(scan).plan()
     assert native.call_args[0][1].read_predicate is predicate
 
@@ -357,9 +361,9 @@ def test_raw_file_partition_selection_overrides_the_derived_filter(
             'method': 'equal', 'field': 'pt', 'literals': ['b']})
     raw.plan_files.assert_called_once_with()
 
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 1)) as plan:
+    with patch('pypaimon.execution.native.read.plan.native_plan') as plan:
         result = NativeTableScan(scan).plan()
-    assert result.snapshot_id == 1
+    assert result is plan.return_value
     assert plan.call_args[0][1].read_predicate == predicate
     if selected_partition is not None:
         assert plan.call_args[0][1].partition_filter == scanner.partition_key_predicate
@@ -417,7 +421,7 @@ def test_python_file_scanner_configuration_can_change_after_first_plan(table):
     entries = scanner.plan_files()
     assert len(entries) == 1 and entries[0].partition.values == ['a']
     assert len(scanner.scan().splits()) == 1
-    assert scanner.scan_with_stats()[0].snapshot_id == 2
+    assert plan_snapshot_id(scanner.scan_with_stats()[0]) == 2
 
 
 def test_raw_file_planning_preserves_all_files_before_limit_and_shard(table):

@@ -67,7 +67,9 @@ def _append(table, rows, schema, overwrite=False):
 
 def _native_explain(builder, verbose=False):
     with patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
-               side_effect=AssertionError('explain fell back to Python')):
+               side_effect=AssertionError('explain fell back to Python')), \
+            patch('pypaimon.read.scan_stats.ScanStats.from_native',
+                  side_effect=AssertionError('explain converted SDK counters to Python ScanStats')):
         result = builder.explain(verbose)
     assert result.native_planned
     assert 'pruning not tracked' not in str(result)
@@ -162,9 +164,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
             patch('pypaimon.read.scan_stats.ScanStats.from_native',
                   side_effect=AssertionError('planning eagerly converted Native statistics')):
         plan = scan.plan()
-    stats = plan.stats()
-    assert stats.native_planned
-    counters = stats.planning_counters
+    counters = plan.stats().to_dict()
     assert counters['manifest_entries_read'] == counters['split_candidates_built'] == 3
     assert counters['splits_before_limit'] == 3
     assert counters['final_splits'] == counters['splits_after_limit'] == len(plan.splits()) == limit
@@ -172,8 +172,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
     assert counters['planned_data_file_bytes'] == sum(split.total_size() for split in plan.splits())
     assert counters['limit'] == limit
     assert not counters['limit_early_stopped']  # All candidates are needed to assign positions.
-    assert plan.stats() is stats
-    assert pickle.loads(pickle.dumps(plan)).stats() == stats
+    assert pickle.loads(pickle.dumps(plan)).stats().to_dict() == counters
     assert len(reader.new_read().to_arrow(plan.splits())) == limit
 
 
@@ -195,13 +194,13 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
             side_effect=AssertionError('Python stats ran')):
         plan, stats = scan.scan_with_stats()
     assert plan.splits() == []
-    assert plan.snapshot_id is None
+    assert plan.snapshot_id() is None
     assert stats.native_planned
-    expected = plan.stats().planning_counters
+    expected = plan.stats().to_dict()
     reference = table._copy_with_snapshot(None).new_read_builder()
     if limit is not None:
         reference.with_limit(limit)
-    assert expected == reference.new_scan().plan().stats().planning_counters
+    assert expected == reference.new_scan().plan().stats().to_dict()
     assert expected['final_files'] == expected['manifest_entries_read'] == 0
     assert expected['limit'] == limit
     assert expected['limit_early_stopped'] is False
@@ -212,7 +211,7 @@ def test_empty_incremental_window_has_zero_statistics(rest_catalog, window, limi
     explanation = _native_explain(reader)
     assert explanation.planning_counters == expected
     assert 'Native planning counters' in str(explanation)
-    assert pickle.loads(pickle.dumps(plan)).stats() == stats
+    assert pickle.loads(pickle.dumps(plan)).stats().to_dict() == expected
 
 
 def test_explain_records_cross_schema_overwrite_netting(rest_catalog):
@@ -292,14 +291,10 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     with patch('pypaimon.read.scan_stats.ScanStats.from_native',
                side_effect=AssertionError('ordinary plan requested statistics')):
         ordinary = table.new_read_builder().new_scan().plan()
-        assert ordinary.snapshot_id == 1
-    converted = ordinary.stats()
-    assert converted.planning_counters['manifest_entries_read'] == 1
-    assert converted.planning_counters['final_files'] == 1
-    assert ordinary.stats() is converted
-    # An untouched Native handle must be converted during serialization too.
-    restored = pickle.loads(pickle.dumps(table.new_read_builder().new_scan().plan()))
-    assert restored.stats() == converted
+        assert ordinary.snapshot_id() == 1
+        assert isinstance(ordinary, type(plan))
+        restored = pickle.loads(pickle.dumps(ordinary))
+    assert restored.stats().to_dict() == stats.to_dict()
 
 
 @pytest.mark.parametrize('changelog', [False, True])
@@ -326,7 +321,7 @@ def test_incremental_explain_reports_only_the_selected_window(rest_catalog, chan
         plan, stats = scan.scan_with_stats()
     assert stats.native_planned
     assert stats.planning_counters['manifest_entries_read'] == stats.planning_counters['final_files'] == 2
-    assert plan.snapshot_id == 3
+    assert plan.snapshot_id() == 3
     assert all(split.is_streaming() for split in plan.splits())
     assert all(file.file_name.startswith('changelog-') == changelog
                for split in plan.splits() for file in split.data_files())

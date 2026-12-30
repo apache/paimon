@@ -367,7 +367,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
         assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
         with reader.to_arrow_batch_reader(restored) as batches:
             assert next(batches)["id"].to_pylist() == [10, 20]
-    assert restored.stats() == plan.stats()
+    assert restored.stats().to_dict() == plan.stats().to_dict()
     splits = restored.splits()
     from pypaimon.read.datasource.split_provider import estimate_split_size
     assert estimate_split_size(splits[0]) == (2 * splits[0].total_size() + 2) // 3
@@ -376,8 +376,8 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     splits[:] = builder.new_scan().with_row_ranges([Range(1, 1)]).plan().splits()
     assert splits[0].row_count() == 1
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
-    assert reader.to_arrow(restored)["id"].to_pylist() == [20]
-    assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
+    assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
+    assert reader.to_arrow(pickle.loads(pickle.dumps(splits)))["id"].to_pylist() == [20]
     index = NativeRowIdReadIndex(splits)
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',

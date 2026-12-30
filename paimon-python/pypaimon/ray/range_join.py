@@ -23,6 +23,7 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.read.split import is_native_split, split_files
 from pypaimon.ray.join_common import (
     OnSpec,
@@ -141,7 +142,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
     # Merges or masking can move values beyond stored bounds.
     if not _range_stats_trusted(table, splits, range_col):
         return [(s, None, None) for s in splits], schema_id
-    files = table.metadata_reader().bind_split_stats(splits, plan.snapshot_id)
+    files = table.metadata_reader().bind_split_stats(splits, plan_snapshot_id(plan))
     manifest_stats = _manifest_stats_by_file(files, key_field_id, key_type)
     return [(split, *_split_key_range(split, key_field_id, key_type, manifest_stats))
             for split in splits], schema_id

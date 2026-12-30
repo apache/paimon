@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
@@ -108,7 +109,7 @@ def test_batch_scan_level_filter_and_value_predicate(tmp_path, engine, dv, mor, 
     assert sorted(entry.file.level for entry in scanner.plan_files()) == levels
     plan, rows = _read(table)
     assert rows == expected
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     assert sum(len(split_files(split)) for split in plan.splits()) == (1 if skip_l0 else 2)
     pb = table.new_read_builder().new_predicate_builder()
     for value in ('base', 'updated', 'absent'):

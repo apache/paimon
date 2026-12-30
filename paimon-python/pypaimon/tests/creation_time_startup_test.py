@@ -25,6 +25,7 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
@@ -173,7 +174,7 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
     })
 
     assert rows == [{'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']
 
 
 @pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
@@ -293,7 +294,7 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
         'scan.creation-time-millis': str(staged['first_snapshot_time']),
     })
     assert rows == [{'id': 1, 'v': 'first'}]
-    assert plan.snapshot_id == staged['first_id']
+    assert plan_snapshot_id(plan) == staged['first_id']
 
     plan, rows = _read(catalog, {
         'scan.mode': 'from-creation-timestamp',
@@ -301,7 +302,7 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
             (staged['first_snapshot_time'] + staged['second_snapshot_time']) // 2),
     })
     assert rows == [{'id': 1, 'v': 'first'}, {'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']
 
 
 def test_creation_time_option_selects_a_new_read_view(catalog):
@@ -324,4 +325,4 @@ def test_from_creation_timestamp_falls_back_to_file_creation_time(catalog, stage
         'scan.creation-time-millis': str(threshold),
     })
     assert rows == [{'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']

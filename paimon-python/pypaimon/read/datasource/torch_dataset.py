@@ -35,7 +35,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import is_native_plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking, split_auth
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
@@ -230,7 +230,7 @@ class TorchDataset(Dataset):
         reader_type = getattr(self.table_read, "_reader_type", None)
         if reader_type is None or not reader_type.supports_row_id_projection(self.table_read):
             return False
-        return isinstance(self.splits, Plan) or all(
+        return is_native_plan(self.splits) or all(
             self._supports_indexed_split(split) for split in self.splits)
 
     @staticmethod
@@ -247,7 +247,7 @@ class TorchDataset(Dataset):
         if self.table_read.predicate is not None:
             return None
         self._has_auth_splits = False
-        if isinstance(self.splits, Plan):
+        if is_native_plan(self.splits):
             return self._row_id_index.positions()
         for split in self.splits:
             auth = split_auth(split)

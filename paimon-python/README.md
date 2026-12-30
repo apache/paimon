@@ -67,8 +67,7 @@ a concrete implementation can import it from `pypaimon.execution.python` or
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
 For row-ID updates, pass the scan plan directly to reuse the captured Rust splits.
-Calling `plan.splits()` still returns a mutable list and subsequent operations
-respect changes to that list.
+A Native plan is immutable. To read an edited list, pass that list to the reader.
 
 # Build
 
@@ -299,8 +298,9 @@ Python execution, create a separate catalog with `native.enabled=false`.
 
 Use the same read builder for all three table types. Pass the plan directly to
 the reader or call `plan.splits()` to distribute work across readers.
-All native scans return read-only `pypaimon_rust.Split` objects. Python
-execution continues to use Python split objects.
+Native scans return a `pypaimon_rust.Plan` containing read-only
+`pypaimon_rust.Split` objects. Python scans return
+`pypaimon.execution.python.read.plan.Plan` with Python splits.
 
 - For file-store tables, use `split.files()` for paths and sizes,
   `split.data_files()` for full metadata and `split.row_ranges()` for inclusive
@@ -552,26 +552,20 @@ print(explanation.native_planned)
 Pass the plan directly to `to_arrow()`, `to_arrow_batch_reader()` or
 `to_iterator()`. Native execution can then read and pickle the plan without
 building a Python object for each split. All three methods also accept
-`plan.splits()`. Changes to the returned list apply to subsequent reads of
-that plan. For row-range selection on file-store tables, use
-`with_row_ranges()` before planning.
+`plan.splits()`. On Native, each call returns a fresh list. Use `plan[:1]` to
+read the first split, or pass an edited list directly to the reader. For
+row-range selection on file-store tables, use `with_row_ranges()` before planning.
 
-The catalog selects the planner. A native planning error propagates to the caller.
-Native plans preserve `plan.snapshot_id`
-even when pruning removes every split. Native explain output includes snapshot
-and split metadata plus counters for actual Native planning work, available in
-`explanation.planning_counters`. Statistics collection retains early manifest,
-sidecar and LIMIT optimizations. The Python scanner's before/after pruning funnel
-is unavailable for Native plans because skipped entries are not decoded.
-Rust prunes partitions and applies LIMIT after shard or slice selection.
-The returned plan uses the final split, file and byte totals from Rust.
-Selecting a subset of splits for a row-ID update changes only the output
-totals and preserves the original planning counters.
-Every Native plan includes lightweight counters. Use
-`plan = builder.new_scan().plan()` followed by `plan.stats()`; conversion to
-Python counters is deferred until this getter is called. The existing
-`plan, stats = builder.new_scan().scan_with_stats()` API remains available
-for both planners. Snapshot metadata is available separately as `plan.snapshot_id`.
+Native plans preserve `plan.snapshot_id()` even when pruning removes every
+split. Python plans keep the `plan.snapshot_id` attribute and their mutable
+split list. Both planners support `plan, stats = builder.new_scan().scan_with_stats()`.
+
+Use `plan.stats().to_dict()` for the Rust planning counters. The same counters
+are available through `explanation.planning_counters`. Rust retains early
+manifest, sidecar and LIMIT optimizations and applies LIMIT after shard or
+slice selection. Slicing a plan, balancing work with `plan.split_by_size(n)`
+and selecting row-ID groups preserve the original planning work and snapshot.
+Split, file and byte totals reflect each selection.
 
 Fixed-bucket Native planning also handles ORs of equality/IN predicates,
 intersects repeated key constraints, and specializes predicates per partition.

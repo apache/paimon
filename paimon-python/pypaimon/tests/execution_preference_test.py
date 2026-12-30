@@ -22,8 +22,8 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.read.plan import Plan
-from pypaimon.write.row_id_plan import create_row_id_plan_execution
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.write.row_id_plan import capture_row_id_plan
 
 
 @pytest.mark.execution_defaults
@@ -60,12 +60,13 @@ def test_python_write_preference_keeps_row_id_routing_in_python():
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
     from pypaimon.execution.python.write import builder
-    table = SimpleNamespace(_write=builder)
-    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
+    table = SimpleNamespace(_write=builder, resolve_snapshot=lambda: SimpleNamespace(id=7))
+    table.copy_with_snapshot = lambda snapshot: table
+    with patch('pypaimon.execution.native.write.builder.create_row_id_plan',
                side_effect=AssertionError('Python write preference selected Native row-ID routing')):
-        execution = create_row_id_plan_execution(table, Plan([], 7))
-    assert isinstance(execution, PythonRowIdPlan)
-    assert not execution.groups
+        captured = capture_row_id_plan(table, Plan([], 7))
+    assert isinstance(captured._execution, PythonRowIdPlan)
+    assert not captured.groups
 
 
 @pytest.mark.execution_defaults
@@ -75,7 +76,6 @@ def test_table_bound_operations_reject_mixed_backends(tmp_path, native_target):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.table.data_evolution_merge_into import merge_into
     from pypaimon.write.table_delete import create_row_id_delete_execution
-    from pypaimon.write.row_id_plan import capture_row_id_plan
 
     pytest.importorskip('pypaimon_rust.datafusion')
     native = CatalogFactory.create({'warehouse': str(tmp_path)})

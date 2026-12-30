@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.read.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
@@ -2056,7 +2057,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         import subprocess
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_before = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_before = plan_snapshot_id(table.new_read_builder().new_scan().plan())
 
         wb = table.new_batch_write_builder()
         table_update = wb.new_update().with_update_type(['f2'])
@@ -2082,7 +2083,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                          f"Java compact failed:\n{result.stdout}\n{result.stderr}")
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_after = plan_snapshot_id(table.new_read_builder().new_scan().plan())
         self.assertGreater(snapshot_after, snapshot_before)
 
         # Java accepts a dedicated BLOB range contained in the compacted data

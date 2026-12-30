@@ -18,13 +18,15 @@
 
 """Serializable routing metadata for a captured row-ID mutation plan.
 
-Ray transports Python metadata; file grouping belongs to the selected backend.
+The selected backend groups files before Ray distributes the work.
 Workers reuse complete logical groups and the original snapshot.
 """
 
 from dataclasses import dataclass, field
 
 import pyarrow as pa
+
+from pypaimon.read.plan import plan_snapshot_id
 
 
 @dataclass(frozen=True)
@@ -34,22 +36,22 @@ class CapturedRowIdPlan:
 
     @property
     def plan(self):
-        return self._execution.plan
+        return self._execution.plan()
 
     def __len__(self):
         return len(self._execution)
 
     @property
     def bucket_count(self):
-        return self._execution.bucket_count
+        return self._execution.bucket_count()
 
     @property
     def groups(self):
-        return self._execution.groups
+        return self._execution.groups()
 
     @property
     def snapshot_id(self):
-        snapshot_id = self._execution.snapshot_id
+        snapshot_id = self._execution.snapshot_id()
         return snapshot_id if snapshot_id is not None else -1
 
     @property
@@ -67,6 +69,10 @@ class CapturedRowIdPlan:
     def select(self, row_ids):
         """Select absolute row IDs while retaining complete captured groups."""
         return self._execution.select(_row_id_array(row_ids))
+
+    def plan_for_groups(self, start, end):
+        """Capture complete groups for a worker in row-ID order."""
+        return self._execution.plan_for_groups(start, end)
 
     def iter_groups(self):
         """Yield self-contained worker plans without exposing the driver's mutable splits."""
@@ -100,17 +106,12 @@ def _row_id_array(row_ids):
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
     snapshot = table.resolve_snapshot()
-    if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
+    if plan is not None and (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
         raise ValueError('Row-ID plan does not belong to the captured snapshot')
     table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
-    return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
-
-
-def create_row_id_plan_execution(table, plan):
-    """Select pure routing once; execution errors never replay another backend."""
-    return table._write.create_row_id_plan_execution(table, plan)
+    return CapturedRowIdPlan(table, table._write.create_row_id_plan(plan))
 
 
 def _validate_captured_row_id_plan(table, captured):

@@ -19,6 +19,7 @@
 
 from collections import Counter
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.explain import ExplainResult, ExplainSplitInfo
 from pypaimon.read.explain_render import render_predicate
@@ -29,6 +30,7 @@ from pypaimon.table.bucket_mode import BucketMode
 def explain(builder, verbose: bool = False) -> ExplainResult:
     table = builder.table
     plan, summary = builder.new_scan()._planner().explain()
+    snapshot_id = plan_snapshot_id(plan)
     projection = builder.output_projection()
     return ExplainResult(
         table_identifier=str(table.identifier.get_full_name()),
@@ -36,12 +38,12 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
         bucket_mode=_safe_bucket_mode(table),
         deletion_vectors_enabled=bool(table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)),
         data_evolution_enabled=bool(table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)),
-        snapshot_id=plan.snapshot_id,
-        schema_id=table.schema().id if plan.snapshot_id is not None else None,
+        snapshot_id=snapshot_id,
+        schema_id=table.schema().id if snapshot_id is not None else None,
         predicate=render_predicate(builder._predicate) if builder._predicate is not None else None,
         projection=[alias for alias, _ in projection.columns] if projection and projection.columns else None,
         limit=builder._limit,
-        splits=[_split_info(split, table) for split in plan._explain_splits()] if verbose else None,
+        splits=[_split_info(split, table) for split in plan.splits()] if verbose else None,
         **summary,
     )
 

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.read.split import split_partition
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
@@ -284,13 +285,13 @@ class AoReaderTest(unittest.TestCase):
         table = self.catalog.get_table('default.test_plan_snapshot_id')
 
         empty_plan = table.new_read_builder().new_scan().plan()
-        self.assertIsNone(empty_plan.snapshot_id)
+        self.assertIsNone(plan_snapshot_id(empty_plan))
         self.assertEqual(len(empty_plan.splits()), 0)
 
         self._write_test_table(table)
 
         plan = table.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, 2)
+        self.assertEqual(plan_snapshot_id(plan), 2)
         self.assertGreater(len(plan.splits()), 0)
 
     def test_incremental_timestamp_empty_range_keeps_end_snapshot_id(self):
@@ -320,7 +321,7 @@ class AoReaderTest(unittest.TestCase):
         })
 
         plan = table_inc.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, snapshot.id)
+        self.assertEqual(plan_snapshot_id(plan), snapshot.id)
         self.assertEqual(len(plan.splits()), 0)
 
     @unittest.skipIf(sys.version_info < (3, 11), "vortex-data requires Python >= 3.11")

@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.read.split import is_native_split
 from pypaimon.common.identifier import Identifier
@@ -101,7 +102,7 @@ def _read(table, descriptors=False, predicate=None):
                   side_effect=AssertionError('native reading fell back')):
         plan = builder.new_scan().plan()
         rows = builder.new_read().to_arrow(plan.splits()).sort_by('id').to_pylist()
-    return plan.snapshot_id, rows
+    return plan_snapshot_id(plan), rows
 
 
 @native_required

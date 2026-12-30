@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket, split_snapshot, split_streaming
 from pypaimon.read.split import is_native_split, split_files, split_partition
@@ -143,7 +144,7 @@ def test_changelog_shards_cover_all_events_and_pack_the_whole_window(catalog, bu
         seen_files, union = set(), []
         for index in range(count):
             plan, rows = _read(table, shard=(index, count))
-            assert plan.snapshot_id == 3
+            assert plan_snapshot_id(plan) == 3
             assert all(split_streaming(split) and split_snapshot(split) == 3 for split in plan.splits())
             names = {file.file_name for split in plan.splits() for file in split_files(split)}
             assert seen_files.isdisjoint(names)
@@ -167,7 +168,7 @@ def test_changelog_keeps_all_row_kinds_and_snapshot_boundaries(catalog):
     for index, kind in enumerate(kinds):
         _write(table, (index + 1) * 100, [dict(key=1, value=index)], kind=kind)
     plan, rows = _read(table, window=(100, 400))
-    assert plan.snapshot_id == 4
+    assert plan_snapshot_id(plan) == 4
     assert len(plan.splits()) == 1
     assert sorted((row['_row_kind'], row['key'], row['value']) for row in rows) == [
         ('+U', 1, 1), ('-D', 1, 3), ('-U', 1, 2)]
@@ -183,7 +184,7 @@ def test_changelog_limit_is_applied_to_the_batch_once(catalog, limit):
     for key in range(4):
         _write(table, (key + 1) * 100, [dict(key=key, value=key * 10)])
     plan, rows = _read(table, window=(0, 400), limit=limit)
-    assert plan.snapshot_id == 4
+    assert plan_snapshot_id(plan) == 4
     assert len(rows) == min(limit, 4)
     if limit:
         assert len(plan.splits()) == min(limit, 4)
@@ -219,11 +220,11 @@ def test_changelog_skips_overwrite_but_includes_compact_and_keeps_empty_end_meta
     _patch_snapshot(table, 3, commitKind='OVERWRITE')
     _patch_snapshot(table, 4, changelogManifestList=None)
     plan, rows = _read(table, window=(0, 400), with_stats=True)
-    assert plan.snapshot_id == 4
+    assert plan_snapshot_id(plan) == 4
     assert sorted((row['key'], row['value']) for row in rows) == [(0, 0), (1, 1)]
     assert all(split_snapshot(split) == 4 for split in plan.splits())
     plan, rows = _read(table, window=(200, 400), shard=(0, 2))
-    assert plan.snapshot_id == 4
+    assert plan_snapshot_id(plan) == 4
     assert plan.splits() == []
     assert rows == []
 
@@ -242,7 +243,7 @@ def test_changelog_partition_filter_and_nested_projection_remain_native(catalog)
     for index in range(3):
         plan, rows = _read(table, shard=(index, 3), predicate=predicate,
                            projection=['payload.score'])
-        assert plan.snapshot_id == 3
+        assert plan_snapshot_id(plan) == 3
         assert all(split_partition(split).get_field(0) == 'keep' for split in plan.splits())
         union.extend(row['payload_score'] for row in rows)
         assert all(row['_row_kind'] == '+I' for row in rows)

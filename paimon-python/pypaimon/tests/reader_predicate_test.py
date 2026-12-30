@@ -200,14 +200,14 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     for id_, expected in [(0, [0]), (1, []), (2, [2])]:
         read = table.new_read_builder()
         read.with_filter(read.new_predicate_builder().equal('id', id_))
-        plan = read.new_scan().plan()
+        splits = read.new_scan().plan().splits()
         if mode in ('pk-merge', 'first-row'):
             # A single unique L0 file can be planned raw; exercise the merge
             # reader explicitly as overlapping runs and PK indexes do.
-            plan.splits()[:] = [python_split(s) for s in plan.splits()]
-            for split in plan.splits():
+            splits = [python_split(s) for s in splits]
+            for split in splits:
                 split.raw_convertible = False
-        assert read.new_read().to_arrow(plan.splits()).column('id').to_pylist() == expected
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
     if mode != 'append':
         from copy import copy
         from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -535,7 +535,7 @@ class ReaderPredicateTest(unittest.TestCase):
             read = self.table.new_read_builder()
             getattr(read, method)(predicate)
             splits = read.new_scan().plan().splits()
-            self.assertEqual([s.partition.to_dict()['pt'] for s in splits], [1003])
+            self.assertEqual([split_partition(s).to_dict()['pt'] for s in splits], [1003])
             self.assertEqual(read.new_read().to_arrow(splits).column('a').to_pylist(), [3])
         self.assertIs(predicate.literals[0], scalar)
 

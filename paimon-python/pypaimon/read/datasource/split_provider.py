@@ -33,7 +33,7 @@ from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
-from pypaimon.read.plan import Plan, resolve_read_input
+from pypaimon.read.plan import ScanPlan, is_native_plan, resolve_read_input
 from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
@@ -276,7 +276,7 @@ class CatalogSplitProvider(SplitProvider):
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
         plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
-        self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
+        self._splits_cached = resolve_read_input(plan)
 
     @property
     def table_identifier(self) -> str:
@@ -288,11 +288,11 @@ class CatalogSplitProvider(SplitProvider):
     def splits(self) -> List[PlannedSplit]:
         self._ensure_planned()
         splits = self._splits_cached
-        return splits.splits() if isinstance(splits, Plan) else splits
+        return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
         self._ensure_planned()
-        return resolve_read_input(self._splits_cached)
+        return self._splits_cached
 
     def read_type(self):
         self._ensure_planned()
@@ -337,11 +337,11 @@ class PreResolvedSplitProvider(SplitProvider):
         return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
                    output_projection=read.output_projection, include_row_kind=read.include_row_kind)
 
-    def __init__(self, table, splits: Union[Plan, List[PlannedSplit]], read_type, predicate=None,
+    def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
         self._table = table
-        self._splits = splits
+        self._splits = resolve_read_input(splits)
         self._read_type = read_type
         self._predicate = predicate
         self._limit = limit
@@ -353,10 +353,10 @@ class PreResolvedSplitProvider(SplitProvider):
 
     def splits(self) -> List[PlannedSplit]:
         splits = self._splits
-        return splits.splits() if isinstance(splits, Plan) else splits
+        return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
-        return resolve_read_input(self._splits)
+        return self._splits
 
     def read_type(self):
         return self._read_type

@@ -20,7 +20,7 @@ from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import ScanPlan
 from pypaimon.read.file_scanner import FileScanner
 from pypaimon.read.scan_request import ScanRequest, capture_row_ranges
 from pypaimon.read.scan_stats import ScanStats
@@ -85,7 +85,7 @@ class TableScan(source.TableScan):
             self._execution = self._planner_type(self)
         return self._execution
 
-    def plan(self) -> Plan:
+    def plan(self) -> ScanPlan:
         return self._planner().plan()
 
     def list_partition_entries(self):
@@ -95,7 +95,7 @@ class TableScan(source.TableScan):
         """List overlapping row-ID ranges before projection, row selection and LIMIT."""
         return self._planner().file_group_ranges()
 
-    def plan_all(self) -> Plan:
+    def plan_all(self) -> ScanPlan:
         """Plan splits including L0 and all matching data-evolution column files.
 
         Existing filters and limits still apply. Query authorization must be
@@ -103,12 +103,11 @@ class TableScan(source.TableScan):
         """
         return self._planner().plan_all()
 
-    def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
+    def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
-        Only used by :meth:`ReadBuilder.explain`; the regular read path
-        keeps going through :meth:`plan`. Native scans always collect lightweight
-        counters in the same core planning pass, without opening data files.
+        Native scans collect counters during planning. This method also
+        returns the shared ScanStats representation for both backends.
         """
         return self._planner().scan_with_stats()
 

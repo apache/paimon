@@ -114,7 +114,7 @@ def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_
 
 
 @pytest.mark.execution_defaults
-def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
+def test_task_preserves_captured_plan_after_public_split_access(catalog_options):
     provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
     source = RayDatasource(provider)
     with patch("pypaimon_rust.Plan.splits",
@@ -128,9 +128,13 @@ def test_task_preserves_captured_plan_until_public_split_access(catalog_options)
     split, = provider.splits()
     assert isinstance(split, Split)
     assert source.estimate_inmemory_data_size() == task.metadata.size_bytes == split.total_size()
-    provider.splits().clear()
-    assert source.estimate_inmemory_data_size() == 0
-    assert source.get_read_tasks(1) == []
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    splits = provider.splits()
+    splits.clear()
+    assert source.estimate_inmemory_data_size() == split.total_size()
+    selected = RayDatasource(PreResolvedSplitProvider(provider.table(), splits, provider.read_type()))
+    assert selected.estimate_inmemory_data_size() == 0
+    assert selected.get_read_tasks(1) == []
 
 
 @pytest.mark.parametrize("resolved", [False, True])

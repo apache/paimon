@@ -27,6 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
@@ -818,7 +819,14 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        arrow = self._row_id_index.read(self._read, row_ids)
+        try:
+            arrow = self._row_id_index.read(self._read, row_ids)
+        except KeyError as error:
+            # Temporal keys already came from this snapshot. A missing payload
+            # row is a consistency error, unlike an arbitrary point lookup.
+            if not error.args or not str(error.args[0]).startswith(("Row IDs not found:", "Row ID outside Dataset:")):
+                raise
+            raise RuntimeError("Row id disappeared during temporal lookup: %s" % error.args[0]) from error
         return pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,
@@ -837,10 +845,11 @@ def _arrow_rows(table):
 
 def _checked_plan(scan, expected_snapshot_id):
     plan = scan.plan()
-    if plan.snapshot_id != expected_snapshot_id:
+    snapshot_id = plan_snapshot_id(plan)
+    if snapshot_id != expected_snapshot_id:
         raise RuntimeError(
             "Temporal input changed from snapshot %r to %r during planning."
-            % (expected_snapshot_id, plan.snapshot_id)
+            % (expected_snapshot_id, snapshot_id)
         )
     return plan
 

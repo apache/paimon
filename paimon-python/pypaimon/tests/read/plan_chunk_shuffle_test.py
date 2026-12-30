@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_bucket, split_deletions, split_rows, split_snapshot, split_streaming
 from pypaimon.read.split import is_native_split, split_files, split_partition
 from pypaimon.table.table_factory import is_rust_table
@@ -145,7 +146,7 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
     if projection is not None:
         read_builder.with_projection(projection)
     assert all(
-        split_snapshot(split) == plan.snapshot_id for split in plan.splits())
+        split_snapshot(split) == plan_snapshot_id(plan) for split in plan.splits())
     chunks = []
     for split in plan.splits():
         if table.options.contains_key('incremental-between-timestamp'):
@@ -169,7 +170,7 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
         if rows and 'p' in rows[0]:
             assert len({row['p'] for row in rows}) == 1
         chunks.append(sorted(rows, key=lambda row: row['id']))
-    return plan.snapshot_id, chunks
+    return plan_snapshot_id(plan), chunks
 
 
 def test_row_tracking_append_chunks(row_tracking_append_table):

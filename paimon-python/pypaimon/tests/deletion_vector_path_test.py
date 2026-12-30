@@ -17,6 +17,7 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -105,7 +106,7 @@ def _read(table, planner, snapshot_id, expected):
     builder = table.new_read_builder()
     # Direct invocation makes a native planning error fail rather than fall back.
     plan = native_plan(table) if planner == 'native' else builder.new_scan().plan()
-    assert plan.snapshot_id == snapshot_id
+    assert plan_snapshot_id(plan) == snapshot_id
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('k').to_pylist()) == expected
     return plan
 

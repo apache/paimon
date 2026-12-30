@@ -30,7 +30,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 
 pytestmark = pytest.mark.execution_defaults
@@ -173,12 +173,13 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
 def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(table, method):
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
+    from pypaimon_rust import Plan as NativePlan
     scan.limit = 1
-    expected = Plan([], 9)
+    expected = NativePlan(9, [])
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected) as native, \
             patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
-    assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 9
+    assert (result[0] if method == 'scan_with_stats' else result) is expected
     assert native.call_args[0][1].read_limit == 1
     assert bool(native.call_args[1].get('all_files')) is (method == 'plan_all')
     assert scan._file_scanner is None

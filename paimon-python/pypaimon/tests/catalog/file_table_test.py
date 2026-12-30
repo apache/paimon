@@ -159,6 +159,8 @@ def test_table_types_share_builders(tmp_path):
 
 
 def test_filesystem_format_table_uses_native_splits(tmp_path):
+    from pypaimon_rust import Plan
+
     schema = pa.schema([('id', pa.int64())])
     table = _format_table(tmp_path, schema)
     batch = table.new_batch_write_builder()
@@ -167,6 +169,7 @@ def test_filesystem_format_table_uses_native_splits(tmp_path):
     plan = builder.new_scan().plan()
     with patch.object(RustTable, '__getstate__', side_effect=AssertionError('plan retained its table')):
         plan = pickle.loads(pickle.dumps(plan))
+    assert isinstance(plan, Plan)
     assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [4]}
     split, = plan.splits()
     assert is_native_split(split)
@@ -213,7 +216,7 @@ def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # n
 
 
 def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
-    from pypaimon_rust import ReadBuilder
+    from pypaimon_rust import Plan, ReadBuilder
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
@@ -232,6 +235,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     plan = builder.new_scan().plan()
     with patch.object(type(table.file_io), '__getstate__', side_effect=AssertionError('plan retained FileIO')):
         plan = pickle.loads(pickle.dumps(plan))
+    assert isinstance(plan, Plan)
     worker, splits = pickle.loads(pickle.dumps((builder, plan.splits())))
     assert len(splits) == 1 and is_native_split(splits[0])
     assert _native_table(worker.table) is not native
@@ -240,6 +244,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     (root / 'a').write_bytes(b'text')
     (root / 'b').write_bytes(b'abc')
     with patch.object(ReadBuilder, 'new_scan', side_effect=AssertionError('worker replanned splits')):
+        assert worker.new_read().to_arrow(plan).to_pydict() == {'name': ['b']}
         assert worker.new_read().to_arrow(splits).to_pydict() == {'name': ['b']}
         assert worker.with_limit(0).new_read().to_arrow(splits).column_names == ['name']
 

@@ -19,7 +19,7 @@
 
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.plan import Plan
+from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import ScanRequest
 
 
@@ -43,7 +43,7 @@ def _new_scan(builder, request, *, batch_files=False):
     return scan
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None) -> Plan:
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -72,8 +72,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
     if bucket_count is not None:
-        return _from_native_plan(scan._plan_for_bucket_join(bucket_count))
-    return _from_native_plan(scan.plan_all() if all_files else scan.plan())
+        return scan._plan_for_bucket_join(bucket_count)
+    return scan.plan_all() if all_files else scan.plan()
 
 
 def plan_for_merge(builder):
@@ -82,7 +82,7 @@ def plan_for_merge(builder):
     native = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
         read_type=builder.read_type())
-    return _from_native_plan(native.new_scan()._plan_for_merge())
+    return native.new_scan()._plan_for_merge()
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -95,10 +95,6 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
     if consumer_id is not None:
         scan.with_consumer_id(consumer_id)
     return scan
-
-
-def _from_native_plan(rust_plan) -> Plan:
-    return Plan(rust_plan, snapshot_id=rust_plan.snapshot_id(), _native_stats=rust_plan.stats())
 
 
 class NativeTableScan:
@@ -164,15 +160,15 @@ class NativeTableScan:
     def scan_with_stats(self):
         # Core records counters in the same planning pass.
         plan = self.plan()
-        return plan, plan.stats()
+        return plan, ScanStats.from_native(plan.stats())
 
     def explain(self):
-        plan, stats = self.scan_with_stats()
-        summary = plan._captured_plan().summary().to_dict()
-        summary.update(native_planned=True, planning_counters=stats.planning_counters)
+        plan = self.plan()
+        summary = plan.summary().to_dict()
+        summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
         return plan, summary
 
-    def _plan(self, all_files=False) -> Plan:
+    def _plan(self, all_files=False):
         try:
             return native_plan(self._scan.table, self._scan_request(), all_files=all_files)
         except Exception as e:

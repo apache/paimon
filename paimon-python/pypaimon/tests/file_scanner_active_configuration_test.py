@@ -20,6 +20,7 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.read.file_scanner import FileScanner
 
@@ -48,7 +49,7 @@ def two_file_table(tmp_path):
 
 
 def _assert_limited_snapshot(table, plan):
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     assert len(plan.splits()) == 1
     assert sum(len(split.files) for split in plan.splits()) == 1
     read = table.new_read_builder().with_limit(1).new_read()

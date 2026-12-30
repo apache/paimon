@@ -159,15 +159,14 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
     return assigner
 
 
-def create_row_id_plan_execution(table, plan):
-    from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan
-    return create_native_row_id_plan(table, plan)
+def create_row_id_plan(plan):
+    from pypaimon_rust import RowIdPlan
+    return RowIdPlan(plan)
 
 
 def plan_row_id_rewrite(table, messages, snapshot):
     from contextlib import closing
     from pypaimon.execution.native.metadata import _native_snapshot
-    from pypaimon.execution.native.read.plan import _from_native_plan
     from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
     from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
 
@@ -176,8 +175,7 @@ def plan_row_id_rewrite(table, messages, snapshot):
         plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
     if plan is None:
         return None
-    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(group.staged),
-                                _from_native_plan(group.current)) for group in plan.groups]
+    groups = [RowIdRewriteGroup(group.columns, group.staged, group.current) for group in plan.groups]
     return RowIdRewritePlan(plan.remaining_messages, plan.rewritten_file_count, groups)
 
 

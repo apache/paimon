@@ -110,7 +110,7 @@ class NativeTableRead:
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
-        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan
         from pypaimon.read.split import DataSplit, is_native_split
         from pypaimon.schema.data_types import is_blob_type
 

@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
@@ -212,9 +213,9 @@ def test_pin_uses_the_same_timestamp_view_as_the_scan(catalog):
     view = table.copy({"scan.timestamp-millis": str(int(time.time() * 1000) + 60000)})
     _write(table)
     assert table.resolve_snapshot().id == 2
-    selected = view.new_read_builder().new_scan().plan().snapshot_id
+    selected = plan_snapshot_id(view.new_read_builder().new_scan().plan())
     assert view.resolve_snapshot().id == selected
-    assert view.pin_read_view().new_read_builder().new_scan().plan().snapshot_id == selected
+    assert plan_snapshot_id(view.pin_read_view().new_read_builder().new_scan().plan()) == selected
     if is_rust_table(view):
         assert selected == 1
 

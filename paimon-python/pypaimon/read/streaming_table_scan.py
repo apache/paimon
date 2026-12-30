@@ -21,7 +21,7 @@ import asyncio
 from typing import AsyncGenerator, Callable, Iterator, Optional
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import ScanPlan
 
 
 class _StreamingScan:
@@ -88,7 +88,7 @@ class _StreamingScan:
             self._pending_consumer_snapshot = None
             self._pending_consumer_owner = None
 
-    async def stream(self) -> AsyncGenerator[Plan, None]:
+    async def stream(self) -> AsyncGenerator[ScanPlan, None]:
         """Poll public controls and acknowledge a yielded frame on resume."""
         owner = object()
         try:
@@ -114,7 +114,7 @@ class _StreamingScan:
                 self._execution.cancel_prefetch()
             raise
 
-    def stream_sync(self) -> Iterator[Plan]:
+    def stream_sync(self) -> Iterator[ScanPlan]:
         """Synchronously poll this scan and close its asynchronous iterator."""
         loop = asyncio.new_event_loop()
         iterator = self.stream()

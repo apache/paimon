@@ -26,7 +26,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
-from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
@@ -86,12 +85,12 @@ def test_request_captures_mutable_ranges_and_keeps_authorization_changes_on_cust
 def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
     with patch.object(NativeTableScan, '_has_scanner_hooks', return_value=False), \
-            patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
-        assert NativeTableScan(scan).plan().snapshot_id == 7
+            patch('pypaimon.execution.native.read.plan.native_plan') as native:
+        assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []
         scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 3
-        assert NativeTableScan(scan).plan().snapshot_id == 7
+        assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ()
         request = native.call_args[0][1]
         assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
@@ -109,7 +108,7 @@ def test_planner_receives_limit_with_shard_and_keeps_the_result():
         def _scan_request(self):
             return ScanRequest(read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
 
-    result = Plan([_Split(2), _Split(8)], 7)
+    result = object()
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:
         plan = NativeTableScan(Scan()).plan()
     assert plan is result

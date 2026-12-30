@@ -28,6 +28,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_ranges
 from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
@@ -97,7 +98,7 @@ class PlanIntegrationTest(unittest.TestCase):
             from pypaimon.execution.native.read.plan import NativeTableScan
             self.assertFalse(isinstance(scan._execution, NativeTableScan))
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
-        return plan.snapshot_id, sorted(rows, key=lambda r: r['k'])
+        return plan_snapshot_id(plan), sorted(rows, key=lambda r: r['k'])
 
     def _assert_matches(self, name, expect_native=True):
         sid_n, rows_n = self._plan_and_read(name, native=False)
@@ -170,7 +171,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')):
             plan = scan.plan()
-        self.assertEqual(plan.snapshot_id, 2)
+        self.assertEqual(plan_snapshot_id(plan), 2)
         self.assertEqual(sorted(builder.new_read().to_arrow(plan.splits()).to_pylist(),
                                 key=lambda row: row['k']),
                          [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
@@ -753,7 +754,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 plan = scan.plan()
             # Parallel reads with a limit can return any subset; compare planned order serially.
             rows = builder.new_read().to_arrow(plan.splits(), parallelism=1).to_pylist()
-            return plan.snapshot_id, sorted(rows, key=lambda row: (row['k'], row['v'], row['p']))
+            return plan_snapshot_id(plan), sorted(rows, key=lambda row: (row['k'], row['v'], row['p']))
 
         selections = [{'shard': (i, 3)} for i in range(3)] + [
             {'slice_': (0, 6)}, {'slice_': (4, 10)}, {'slice_': (10, 18)},
@@ -1413,7 +1414,7 @@ class PlanIntegrationTest(unittest.TestCase):
         native_rows = native_builder.new_read().to_arrow(
             native_plan.splits()).to_pylist()
 
-        self.assertEqual(native_plan.snapshot_id, 1)
+        self.assertEqual(plan_snapshot_id(native_plan), 1)
         self.assertEqual(native_rows, normal_rows)
         self.assertEqual(native_rows, [{'k': 1, 'v': 'a'}])
         self.assertTrue(native_builder.explain().native_planned)

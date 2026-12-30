@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.read.split import is_native_split
 from pypaimon.common.identifier import Identifier
@@ -106,7 +107,7 @@ def _read(table, native, predicate=None, projection=None):
         read_guard = ExitStack()
     with read_guard:
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
-    return plan.snapshot_id, sorted(rows, key=lambda row: row['id'])
+    return plan_snapshot_id(plan), sorted(rows, key=lambda row: row['id'])
 
 
 def _assert_parity(table, expected, snapshot_id, **kwargs):

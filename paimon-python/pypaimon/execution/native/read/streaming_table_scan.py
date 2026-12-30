@@ -17,13 +17,11 @@
 
 """Polling adapters for Native stateful streaming scans."""
 
-from copy import copy
-
-from pypaimon.execution.native.read.plan import native_stream_scan, _from_native_plan
+from pypaimon.execution.native.read.plan import native_stream_scan
 
 
 class StreamTableScan:
-    """Adapt a single Rust planning step and roll it back if conversion fails."""
+    """Poll a single Rust plan and guard concurrent close or restore."""
 
     def __init__(self, table, predicate=None, read_type=None, poll_interval_ms=1000,
                  bucket_filter=None, consumer_id=None):
@@ -58,22 +56,10 @@ class StreamTableScan:
 
     def plan(self):
         self._require_open()
-        # Decode before returning or acknowledging progress. A failed conversion
-        # must leave the selected frame available for retry.
-        previous = copy(self._scan)
         generation = self._generation
-        native_plan = self._scan.plan()
+        plan = self._scan.plan()
         self._check_generation(generation)
-        if native_plan is None:
-            return None
-        try:
-            plan = _from_native_plan(native_plan)
-            self._check_generation(generation)
-            return plan
-        except Exception:
-            if not self._closed and generation == self._generation:
-                self._scan = previous
-            raise
+        return plan
 
     def _require_open(self):
         if self._closed:

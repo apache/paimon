@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions, split_raw
 from pypaimon.read.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
@@ -118,7 +119,7 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
                 rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             wanted = expected if predicate is None else ([] if predicate.field == 'id' else [expected[1]])
             assert sorted(rows, key=lambda row: row['id']) == wanted
-            assert plan.snapshot_id == 3
+            assert plan_snapshot_id(plan) == 3
             if predicate is None:
                 assert len(plan.splits()) == (2 if target_size == '1b' else 1)
 
@@ -203,7 +204,7 @@ def test_first_row_level_zero_merges_before_filtering(tmp_path, target_size, com
                     plan = scan.plan()
             else:
                 plan = scan.plan()
-            assert plan.snapshot_id == len(batches) + 1
+            assert plan_snapshot_id(plan) == len(batches) + 1
             if view is table:
                 assert all(is_native_split(split)
                            for split in plan.splits())

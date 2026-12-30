@@ -44,8 +44,7 @@ def create_native_update(table, commit_user, columns):
 
 def _apply_row_id_plan(update, table, plan=None):
     if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        update.with_plan(native_plan(plan.table, plan.plan))
+        update.with_plan(plan.plan)
     else:
         _with_snapshot(table, update)
 
@@ -74,8 +73,7 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
                native_table.new_batch_write_builder().with_commit_user(commit_user))
     update = builder.new_update()
     if plan is not None:
-        from pypaimon.execution.native.write.row_id_plan import native_plan
-        update.with_plan(native_plan(table, plan))
+        update.with_plan(plan)
     else:
         _apply_row_id_plan(update, table)
     read_builder = table.new_read_builder()

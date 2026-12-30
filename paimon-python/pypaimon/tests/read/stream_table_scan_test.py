@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket, split_streaming
 from pypaimon.read.split import is_native_split, split_files
@@ -96,7 +97,7 @@ def _frame(table, snapshot, mode, bucket_filter=None, projection=None, predicate
                     side_effect=AssertionError('Python read')
                 ))
             rows = reader.to_arrow(plan.splits()).to_pylist()
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         if isinstance(table, RustTable):
             assert all(is_native_split(split) for split in plan.splits())
         return plan, sorted(rows, key=lambda row: (row.get('id', 0), repr(row)))
@@ -167,7 +168,7 @@ def test_empty_selection_retains_snapshot_and_reader_schema(tmp_path, mode):
     table = _table(tmp_path, producer='input', buckets=4)
     snapshot = _write(table, [{'id': 1, 'value': 10}])
     plan, rows = _frame(table, snapshot, mode, bucket_filter=lambda bucket: False, projection=['value'])
-    assert (plan is None and mode != 'initial') or plan.snapshot_id == snapshot.id
+    assert (plan is None and mode != 'initial') or plan_snapshot_id(plan) == snapshot.id
     assert rows == []
 
 
@@ -294,7 +295,7 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
         try:
             plan = await retry.__anext__()
             expected_id = 2 if initial else 1
-            assert plan.snapshot_id == expected_id
+            assert plan_snapshot_id(plan) == expected_id
             builder = table.new_stream_read_builder().with_include_row_kind()
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             expected = [{'_row_kind': '+I', 'id': 1, 'value': 10}]
@@ -349,7 +350,7 @@ def test_large_gap_keeps_all_native_changelog_frames(tmp_path):
     scan.restore(1)
     for value in range(12):
         plan = scan.plan()
-        assert plan.snapshot_id == value + 1
+        assert plan_snapshot_id(plan) == value + 1
         assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [
             {'_row_kind': '+I', 'id': 1, 'value': value}]
     assert scan.plan() is None

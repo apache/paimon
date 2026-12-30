@@ -40,7 +40,7 @@ from pypaimon.read.table_scan import TableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.execution.python.read.auth_support import validate_auth_rules
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.special_fields import SpecialFields
