@@ -90,6 +90,14 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             self._row_id_fetcher([]).fetch(np.array([], dtype=np.int64)).num_rows, 0)
 
+    def test_row_id_fetch_preserves_unrelated_key_errors(self):
+        fetcher = self._row_id_fetcher([1])
+        error = KeyError("missing column")
+        fetcher._read.to_arrow.side_effect = error
+        with self.assertRaises(KeyError) as caught:
+            fetcher.fetch([1])
+        self.assertIs(caught.exception, error)
+
     @staticmethod
     def _row_id_fetcher(ids):
         fetcher = temporal._RowIdFetcher.__new__(temporal._RowIdFetcher)

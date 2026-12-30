@@ -49,7 +49,7 @@ def test_projected_bucket_join_requires_unrestricted_layout(rest_catalog):
 
     def plan(columns):
         builder = table.new_read_builder().with_projection(columns)
-        return builder, builder.new_scan()._planner().plan_for_bucket_join(2)
+        return builder, builder.new_scan()._execution.plan_for_bucket_join(2)
 
     for columns in (['id'], auth._SCHEMA.names):
         builder, splits = plan(columns)

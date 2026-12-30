@@ -27,6 +27,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.projection import extract_array, reader_adapter
 from pypaimon.read.read_type import OutputProjection, project_read_type
 from pypaimon.read.variant_read_type import with_variant_extractions
@@ -40,7 +41,7 @@ class _Split:
 
 def _table_read(limit=None):
     read = TableRead.__new__(TableRead)
-    read._reader_type = NativeTableRead
+    read._execution = Mock(reader_type=NativeTableRead)
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.get.side_effect = CoreOptions.from_dict({}).get
@@ -202,8 +203,7 @@ def test_variant_fields_never_silently_falls_back_to_python():
     read._scan_read_type = read._adapter_read_type
     read._output_column_names = ['payload']
     read.output_projection = OutputProjection([('ratio', ['payload', '0'])], True)
-    from pypaimon.execution.python.read.table_read import PythonTableRead
-    read._reader_type = PythonTableRead
+    read._execution = PythonReadBuilder.prepare_read(read)
 
     with pytest.raises(RuntimeError, match='native.enabled is false'):
         read.to_arrow([_Split()])
@@ -469,7 +469,7 @@ def test_python_batch_reader_closes_retained_batch_iterator():
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
     read = _table_read()
-    read._reader_type = PythonTableRead
+    read._execution = PythonReadBuilder.prepare_read(read)
     read._read_parallelism = 2
     closed = []
 
@@ -619,8 +619,7 @@ def test_read_transports_blob_parallelism_for_one_core_read(
 def test_default_blob_parallelism_stays_serial_on_python(method_name, parallelism):
     read = _table_read()
     read._read_parallelism = None
-    from pypaimon.execution.python.read.table_read import PythonTableRead
-    read._reader_type = PythonTableRead
+    read._execution = PythonReadBuilder.prepare_read(read)
     split = _Split()
     split._native_split = object()
     schema = pa.schema([('id', pa.int32())])
@@ -666,8 +665,7 @@ def test_empty_read_preserves_native_schema_without_polling_for_a_batch(method_n
 
 def test_python_batch_reader_preserves_blob_worker_cap():
     read = _table_read()
-    from pypaimon.execution.python.read.table_read import PythonTableRead
-    read._reader_type = PythonTableRead
+    read._execution = PythonReadBuilder.prepare_read(read)
     splits = [_Split() for _ in range(16)]
     schema = pa.schema([('id', pa.int32())])
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator',

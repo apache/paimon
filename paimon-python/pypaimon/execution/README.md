@@ -52,6 +52,9 @@ pypaimon/
     predicate.py                Predicate tree and literal validation
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
+    projection_parser.py        Column paths, aliases and projection expressions
+    read_type.py                Reader layout, result projection and typed field indices
+    scan_request.py             Scan options shared by TableScan and FileScanner
     query_auth_split.py         Split and captured authorization result
     split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
@@ -183,18 +186,26 @@ the table's execution mode. The public builders share this behavior with
 direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
-Each scan retains its selected executor until its configuration changes. The
-Python executor owns its private file scanner and applies public file-level
-configuration. Installing, replacing or removing scanner execution hooks
-invalidates that executor. Explicit instance and subclass hooks require a
-Python table and run after authorization.
-The Python executor also compares captured requests before reusing its scanner,
-so in-place changes to range containers refresh planning without selecting a
-different backend or retaining an earlier authorization scope.
+
+`TableRead` keeps the requested projection. Each backend prepares its reader
+and Arrow schema mapping once. Python also prepares the file layout and caches,
+then binds live options and authorization for each read. Only Python collects
+partition and bucket identities. The native adapter converts Rust counters
+when a caller requests statistics or serializes the plan. A split selection
+preserves the original planning work and updates the output counts on demand.
+
+`TableScan` and its file scanner share one request. A scan that borrows another
+scanner keeps its own projection. Each scan retains its executor across changes.
+A shallow copy binds a new executor and copies its own mutable ranges.
+The Python executor compares captured requests before reusing its private file scanner,
+so in-place changes to range containers refresh planning. Instance and subclass
+hooks require a Python table. The executor binds them after authorization and
+restores the scanner's methods when the operation finishes. Statistics are
+collected for one scan, including when the scanner is reused.
 Scanner hooks delegate base calls to the current Python scanner, preserving its
 snapshot and statistics when nested hooks change configuration. Unchanged query
 scopes reuse their grant and wrap the plan once. Adding protected filter fields
-requires a new grant; explicit raw-file calls still require whole-table permission.
+requires a new grant. Explicit raw-file calls still require whole-table permission.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
@@ -349,12 +360,12 @@ Message conversion happens during preparation; publication uses the selected
 executor's prepared messages. Batch/stream binding details stay in the Native
 adapter, and overwrite details stay in each backend.
 
-Both batch scanners expose `plan(auth_result=None)`, `plan_all()` and
-`scan_with_stats(auth_result=None)`. Both readers expose `read_rows(splits)` and
-`read_batches(splits, schema, parallelism=None, blob_parallelism=1,
-ordered=False)`. Output materialization and Python parallel-read helpers are
-separate from this execution protocol. Native read adaptation calls its own
-helpers directly; TableRead does not mirror private Native methods.
+Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
+Each backend obtains the authorization for its own scan. Both readers expose
+`read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
+blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
+batch arguments. The public streaming scans and the Python scanner share
+polling, cancellation and checkpoint acknowledgement.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;

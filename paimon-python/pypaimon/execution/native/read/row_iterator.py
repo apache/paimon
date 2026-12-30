@@ -18,7 +18,7 @@
 """Adapt already filtered native batches to the existing InternalRow view."""
 
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
-from pypaimon.read.reader.field_indices import (
+from pypaimon.read.read_type import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow

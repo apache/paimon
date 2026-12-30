@@ -104,31 +104,16 @@ class DataSplit(Split):
         return self._files
 
     def filter_file(self, func: Callable[[DataFileMeta], bool]) -> Optional['DataSplit']:
-        """
-        Filter files based on a predicate function and create a new DataSplit.
-        
-        Args:
-            func: A function that takes a DataFileMeta and returns True if the file should be kept
-        
-        Returns:
-            A new DataSplit with filtered files, adjusted data_deletion_files
-        """
-        # Filter files based on the predicate
-        filtered_files = [f for f in self._files if func(f)]
-        
-        # If no files match, return None
+        """Evaluate each file once and keep its deletion vector at the same position."""
+        filtered_files = []
+        filtered_data_deletion_files = [] if self.data_deletion_files is not None else None
+        for i, file in enumerate(self._files):
+            if func(file):
+                filtered_files.append(file)
+                if filtered_data_deletion_files is not None:
+                    filtered_data_deletion_files.append(self.data_deletion_files[i])
         if not filtered_files:
             return None
-        
-        # Find indices of filtered files to adjust data_deletion_files
-        filtered_indices = [i for i, f in enumerate(self._files) if func(f)]
-        
-        # Filter data_deletion_files to match filtered files
-        filtered_data_deletion_files = None
-        if self.data_deletion_files is not None:
-            filtered_data_deletion_files = [self.data_deletion_files[i] for i in filtered_indices]
-        
-        # Create new DataSplit with filtered data
         return DataSplit(
             files=filtered_files,
             partition=self._partition,

@@ -284,7 +284,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
 
     def init_with_auth(scan, *args, **kwargs):
         original_init(scan, *args, **kwargs)
-        scan._query_auth_fn = authorize
+        scan._execution._query_auth_fn = authorize
 
     with patch.object(TableScan, "__init__", init_with_auth):
         current = reader(table)
