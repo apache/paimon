@@ -16,7 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
@@ -32,8 +32,7 @@ class Plan:
     """A scan result whose public splits may be materialized on first access."""
     _splits: Union[List[Split], Callable[[], List[Split]]]
     snapshot_id: Optional[int] = field(default=None)
-    _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
-    _native_stats: Any = field(default=None, repr=False, compare=False)
+    _scan_stats: Optional[Union[ScanStats, Callable[[], ScanStats]]] = field(default=None, repr=False, compare=False)
     _splits_replaced: bool = field(default=False, repr=False, compare=False)
 
     def __eq__(self, other):
@@ -70,43 +69,23 @@ class Plan:
         return self._splits
 
     def stats(self) -> Optional[ScanStats]:
-        """Planning counters, converted from Native only when requested."""
+        """Resolve planning statistics lazily, including any split selection."""
         self._materialize_scan_stats()
-        if self._splits_replaced:
-            self._update_split_counters()
+        if self._splits_replaced and self._scan_stats is not None:
+            self._scan_stats = self._scan_stats._for_splits(self)
             self._splits_replaced = False
         return self._scan_stats
 
     def _materialize_scan_stats(self):
-        if self._native_stats is not None:
-            self._scan_stats = ScanStats.from_native(self._native_stats)
-            self._native_stats = None
-
-    def _update_split_counters(self):
-        # Keep the actual planning work while describing the returned splits.
-        if self._scan_stats is None or self._scan_stats.planning_counters is None:
-            return
-        splits = self._captured_plan()
-        if splits is not None:
-            # Core refreshes the output counters when selecting row IDs.
-            stats = splits.stats()
-            files, data_bytes = stats.final_files, stats.planned_data_file_bytes
-        else:
-            files, data_bytes = 0, 0
-            splits = self.splits()
-            for split in splits:
-                for file in split.files:
-                    files += 1
-                    data_bytes += max(0, file.file_size)
-        counters = self._scan_stats.planning_counters
-        counters.update(final_splits=len(splits), splits_after_limit=len(splits),
-                        final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
+        if callable(self._scan_stats):
+            self._scan_stats = self._scan_stats()
 
     def _with_splits(self, splits):
+        # Snapshot any counters already visible to the caller. Lazy statistics
+        # and the selected files stay untouched until stats() is requested.
         stats = self._scan_stats
-        if stats is not None:
-            counters = stats.planning_counters
-            stats = replace(stats, planning_counters=None if counters is None else dict(counters))
+        if isinstance(stats, ScanStats):
+            stats = stats._snapshot()
         return replace(self, _splits=splits if callable(splits) else list(splits),
                        _scan_stats=stats, _splits_replaced=True)
 

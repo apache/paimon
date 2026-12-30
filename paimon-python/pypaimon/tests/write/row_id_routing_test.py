@@ -19,13 +19,13 @@
 
 from dataclasses import replace
 import pickle
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.native.read.plan import NativeScanStats
 from pypaimon.execution.native.write.row_id_plan import NativeRowIdPlan
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -225,13 +225,14 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
 def test_selected_plan_stats_keep_work_and_update_output_without_mutating_original(captured, state, selected_ids):
     counters = dict(manifest_files_before_partition_pruning=2, manifest_files_after_partition_pruning=1,
                     manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
-    captured.plan._scan_stats = None
-    captured.plan._native_stats = SimpleNamespace(to_dict=counters.copy)
+    captured.plan._scan_stats = lambda: NativeScanStats(native_planned=True, planning_counters=counters.copy())
     if state == 'materialized':
         captured.plan.stats()
     elif state == 'pickled':
         captured = pickle.loads(pickle.dumps(captured))
     selected = captured.select(pa.array(selected_ids, type=pa.int64()))
+    if state == 'materialized':
+        captured.plan.stats().planning_counters['manifest_entries_read'] += 1
     source = dict(captured.plan.stats().planning_counters)
     selected_stats = selected.stats().planning_counters
     assert selected_stats['manifest_entries_read'] == 99

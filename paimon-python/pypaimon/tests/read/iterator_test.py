@@ -27,6 +27,7 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -180,7 +181,7 @@ class _Batches:
 
 def _batch(read, ids, kinds=None):
     # The SDK stream has already applied the output projection and aliases.
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     return pa.record_batch([
         pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], schema=schema)
 

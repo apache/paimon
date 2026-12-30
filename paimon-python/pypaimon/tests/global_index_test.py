@@ -371,17 +371,17 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             )
 
             baseline_scan = read_builder.new_scan()
-            baseline_scanner = baseline_scan._planner()._file_scanner()
+            baseline_scanner = baseline_scan._execution._file_scanner()
             baseline_scanner._global_index_result = index_plan
             baseline_scanner.predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
             scan = read_builder.new_scan()
-            scan._planner()._file_scanner()._global_index_result = index_plan
+            scan._execution._file_scanner()._global_index_result = index_plan
             plan = scan.plan()
 
             stats_scan = read_builder.new_scan()
-            stats_scan._planner()._file_scanner()._global_index_result = index_plan
+            stats_scan._execution._file_scanner()._global_index_result = index_plan
             stats_plan, stats = stats_scan.scan_with_stats()
 
             self.assertEqual(

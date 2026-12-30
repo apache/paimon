@@ -46,13 +46,12 @@ from pypaimon.execution.python.read.blob_read_support import deferred_blob_field
 from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
-from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
 from pypaimon.read.push_down_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
-    rewrite_predicate_indices,
-    trim_predicate_by_fields)
+    rewrite_predicate_indices)
 from pypaimon.execution.python.read.reader.concat_batch_reader import (
     BlobFallbackBatchReader, ConcatBatchReader,
     MergeAllBatchReader, DataEvolutionMergeReader, DataEvolutionRangeMergeReader)
@@ -65,7 +64,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import \
 from pypaimon.execution.python.read.reader.drop_delete_reader import DropDeleteRecordReader
 from pypaimon.execution.python.read.reader.empty_record_reader import EmptyFileRecordReader
 from pypaimon.execution.python.read.reader.field_bunch import BlobBunch, DataBunch, FieldBunch, VectorBunch
-from pypaimon.read.reader.field_indices import (
+from pypaimon.read.read_type import (
     blob_field_indices, descriptor_field_indices_for_table,
     descriptor_field_names_for_table, vector_field_indices)
 from pypaimon.execution.python.read.reader.filter_record_reader import FilterRecordReader
