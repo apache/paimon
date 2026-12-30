@@ -28,6 +28,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -876,7 +877,7 @@ class PlanIntegrationTest(unittest.TestCase):
             schema=pa.schema([('f0', pa.int32()), ('f1', pa.string())])))
         right.write_arrow(pa.Table.from_pydict(
             {'f2': ['y']}, schema=pa.schema([('f2', pa.string())])))
-        messages = left.prepare_commit() + right.prepare_commit()
+        messages = python_messages(left.prepare_commit() + right.prepare_commit())
         for message in messages:
             for data_file in message.new_files:
                 data_file.first_row_id = 2

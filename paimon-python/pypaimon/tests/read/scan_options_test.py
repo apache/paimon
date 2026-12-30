@@ -17,6 +17,7 @@
 
 """Native/Python planner parity on persisted snapshots and data files."""
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
@@ -291,7 +292,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist(rows, schema=self.schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             # A single sorted PK run needs no rewrite during compaction;
             # promote its metadata because DV scans intentionally skip L0.
             for message in messages:
@@ -338,7 +339,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
                     try:
                         writer.write_arrow(pa.Table.from_pylist(
                             [expected[key - 1] for key in keys], schema=self.schema))
-                        messages = writer.prepare_commit()
+                        messages = python_messages(writer.prepare_commit())
                         # Each run already contains unique first rows. Their
                         # ranges overlap, but their actual keys are disjoint.
                         for message in messages:

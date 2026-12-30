@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
+from pypaimon.tests.commit_utils import message_files, python_message
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -1086,12 +1087,12 @@ class TestFileStoreCommit(unittest.TestCase):
     def _to_entries(self, commit_messages):
         commit_entries = []
         for msg in commit_messages:
-            partition = GenericRow(list(msg.partition), self.mock_table.partition_keys_fields)
-            for file in msg.new_files:
+            partition = GenericRow(list(python_message(msg).partition), self.mock_table.partition_keys_fields)
+            for file in message_files(msg):
                 commit_entries.append(ManifestEntry(
                     kind=0,
                     partition=partition,
-                    bucket=msg.bucket,
+                    bucket=python_message(msg).bucket,
                     total_buckets=None,
                     file=file
                 ))

@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
@@ -68,7 +69,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
                 'value': [f'v{j}' for j in range(cls.ROWS_PER_COMMIT)],
             }, schema=pa_schema)
             tw.write_arrow(data)
-            cmts = tw.prepare_commit()
+            cmts = python_messages(tw.prepare_commit())
             for msg in cmts:
                 for nf in msg.new_files:
                     nf.first_row_id = start_id
@@ -144,7 +145,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tw, tc = wb.new_write(), wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(10)), 'value': ['old'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -158,7 +159,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(10)), 'value': ['new'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -170,7 +171,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
         tw, tc = wb.new_write(), wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'id': list(range(100, 110)), 'value': ['other'] * 10}, schema=pa_schema))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 100

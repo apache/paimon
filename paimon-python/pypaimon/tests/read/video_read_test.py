@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -134,7 +135,7 @@ def test_update_of_normal_columns_keeps_packed_video_frames(tmp_path, rest_clien
             pa.table({'_ROW_ID': [0], 'id': [20]}, schema=pa.schema([('_ROW_ID', pa.int64()), ('id', pa.int32())]))]))
     commit = builder.new_commit()
     try:
-        assert any(file.first_row_id is not None for message in messages for file in message.new_files)
+        assert any(file.first_row_id is not None for message in messages for file in message_files(message))
         with patch('pypaimon.execution.python.write.table_commit.create_python_commit',
                    side_effect=AssertionError('unexpected Python publication')):
             commit.commit(messages)

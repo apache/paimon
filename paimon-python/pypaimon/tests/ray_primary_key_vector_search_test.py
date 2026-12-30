@@ -25,6 +25,7 @@ import pytest
 
 ray = pytest.importorskip("ray")
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
@@ -274,7 +275,7 @@ def _append_vector(table, key, level=0):
     with closing(write_builder.new_write()) as writer, closing(write_builder.new_commit()) as commit:
         writer.write_arrow(pa.table({"id": pa.array([key], type=pa.int32()),
                                      "embedding": pa.array([QUERIES[0]], type=pa.list_(pa.float32(), 4))}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if level > 0:
             # A metadata-only upgrade keeps the file's APPEND source.
             for message in messages:

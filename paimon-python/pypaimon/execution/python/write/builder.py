@@ -133,7 +133,7 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
 def create_row_id_delete(table, precomputed):
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
     _authorize_update(table)
-    return PythonTableDeleteByRowId(table, precomputed)
+    return PythonTableDeleteByRowId(table, precomputed).delete
 
 
 def upsert(request, data, upsert_keys, update_cols):

@@ -446,6 +446,13 @@ files roll by payload size, independently of the normal Parquet files. The
 native writer accepts Python Blob objects via the row API and supports custom
 streams and URI readers.
 
+For file-store tables, native writers and update operations return read-only
+`pypaimon_rust.CommitMessage` objects. Pass them directly to `commit()` or
+`abort()`. They can also be pickled for transfer between workers. Use
+`message.written_files()` for file names, row counts and sizes, or
+`message.new_files_increment().new_files()` for full native file metadata.
+Python execution continues to produce mutable Python commit messages.
+
 A successful `prepare_commit()` transfers file ownership to the caller.
 Writer `abort()` and `close()` preserve those prepared files and may clean only
 outputs still owned by the writer. Explicit `commit.abort(messages)` deletes

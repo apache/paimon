@@ -23,7 +23,6 @@ from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import validate_write_columns
 
 if TYPE_CHECKING:
@@ -127,7 +126,7 @@ class BatchTableWrite(TableWrite, sink.BatchTableWrite):
         super().__init__(table, commit_user, static_partition,
                          restore_snapshot_id=restore_snapshot_id)
 
-    def prepare_commit(self) -> List[CommitMessage]:
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
         if isinstance(self._execution, sink.BatchTableWrite):
             return self._execution.prepare_commit()
         if self._batch_committed:
@@ -142,7 +141,7 @@ class StreamTableWrite(TableWrite):
         initialize_write(self, table, commit_user, stream=True,
                          restore_snapshot_id=restore_snapshot_id)
 
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
         return self._prepare_commit(validate_commit_identifier(commit_identifier))
 
 

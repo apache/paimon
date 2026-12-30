@@ -22,7 +22,7 @@ from pypaimon.table import Table, sink
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 
 
 class TableCommit:
@@ -53,7 +53,7 @@ class TableCommit:
 
     def _commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Publish prepared messages while preserving files on any failure."""
@@ -70,7 +70,7 @@ class TableCommit:
     def _prepare(self, messages):
         return self.table._write.prepare_commit(self, messages)
 
-    def abort(self, commit_messages: List[CommitMessage]):
+    def abort(self, commit_messages: List[BatchCommitMessage]):
         """Delete explicitly abandoned, known-uncommitted files.
 
         Never call after a commit whose outcome is unknown. Publication may
@@ -104,7 +104,7 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
 
     def commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit once, attaching optional properties to the snapshot."""
         self._check_committed()
@@ -140,7 +140,7 @@ class StreamTableCommit(TableCommit):
 
     def commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             commit_identifier: int,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit a stream checkpoint with optional snapshot properties."""

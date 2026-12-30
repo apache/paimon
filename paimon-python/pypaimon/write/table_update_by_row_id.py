@@ -19,7 +19,7 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.row_input import RowIdUpdateInputMixin
 
@@ -42,7 +42,7 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
         """Messages accumulated by the selected row-ID execution backend."""
         return self._execution.commit_messages
 
-    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[CommitMessage]:
+    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage column updates from an Arrow table containing ``_ROW_ID``."""
         return self._execution.update_columns(data, column_names)
 

@@ -39,6 +39,7 @@ daft = pytest.importorskip("daft")
 from daft import col
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon
 from pypaimon.daft.daft_compat import has_file_range_reads
 from pypaimon.daft.daft_datasource import (
@@ -317,7 +318,7 @@ class DaftBlobSchemaEvolutionReadTest(unittest.TestCase):
         w.write_arrow(pa.Table.from_pydict(
             {"id": list(range(4)), "content": [os.urandom(16) for _ in range(4)]},
             schema=pa.schema([("id", pa.int32()), ("content", pa.large_binary())])))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -331,7 +332,7 @@ class DaftBlobSchemaEvolutionReadTest(unittest.TestCase):
         w.write_arrow(pa.Table.from_pydict(
             {"id": list(range(4, 8)), "name": [f"n{i}" for i in range(4, 8)],
              "content": [os.urandom(16) for _ in range(4)]}, schema=self.pa_schema))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 4

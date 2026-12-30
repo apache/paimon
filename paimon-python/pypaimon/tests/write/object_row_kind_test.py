@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
@@ -97,7 +98,7 @@ def physical_rows(table, messages):
     return [
         row
         for message in messages
-        for file in message.new_files
+        for file in message_files(message)
         for row in pq.ParquetFile(file.file_path).read().to_pylist()
     ]
 
@@ -287,7 +288,7 @@ def test_arrow_filter_preserves_sliced_chunk_order_and_null_values(tmp_path, nat
         ]
         assert [row['_SEQUENCE_NUMBER'] for row in rows] == [0, 1, 2]
         assert all(
-            file.delete_row_count == 0 for msg in messages for file in msg.new_files
+            file.delete_row_count == 0 for msg in messages for file in message_files(msg)
         )
     finally:
         writer.close()

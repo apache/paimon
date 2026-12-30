@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from contextlib import ExitStack
@@ -59,7 +60,7 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist([expected[key - 1] for key in keys], schema=schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             for message in messages:
                 rewritten = []
                 for file in message.new_files:
@@ -165,7 +166,7 @@ def test_first_row_level_zero_merges_before_filtering(tmp_path, target_size, com
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist(rows))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             for message in messages:
                 message.new_files = [replace(file, level=level) for file in message.new_files]
                 if first_file is None:
@@ -241,7 +242,7 @@ def test_pk_merge_engines_read_deletion_vectors_natively(tmp_path, engine, merge
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             for message in messages:
                 message.new_files = [replace(file, level=level)
                                      for file in message.new_files]
@@ -317,7 +318,7 @@ def test_first_row_sorted_materialized_and_l0_merge_natively(tmp_path, batch_siz
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             for message in messages:
                 message.new_files = [replace(file, level=level) for file in message.new_files]
             commit.commit(messages)

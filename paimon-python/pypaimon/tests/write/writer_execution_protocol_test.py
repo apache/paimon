@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
@@ -206,8 +207,8 @@ def test_named_row_writes_selected_columns_and_leaves_unused_blob_untouched(row_
             values.update(unused=blob, value=333)
         writer.write_row(_named_row(row_table, values))
         messages = writer.prepare_commit(1)
-        assert [tuple(message.partition) for message in messages] == [(1,)]
-        assert [file.write_cols for message in messages for file in message.new_files] == [columns]
+        assert [message.partition for message in python_messages(messages)] == [(1,)]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [columns]
         commit.commit(messages, 1)
         blob.new_input_stream.assert_not_called()
         blob.to_descriptor.assert_not_called()
@@ -226,7 +227,7 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
         with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value'])
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
-        files = [file for message in writer.prepare_commit(1) for file in message.new_files]
+        files = [file for message in writer.prepare_commit(1) for file in message_files(message)]
         assert [(file.write_cols, file.row_count) for file in files] == [(['id'], 2)]
     finally:
         writer.close()

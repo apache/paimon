@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
@@ -1166,7 +1167,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that commit messages contain .vector.vortex files
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(vector_files), 0, "Should have .vector.vortex files")
         for vf in vector_files:
@@ -1266,7 +1267,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # All vector columns should be in the same .vector.vortex file
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertEqual(len(vector_files), 1, "All vector columns should be in a single file")
         self.assertEqual(sorted(vector_files[0].write_cols), ['embed1', 'embed2'])
@@ -2189,7 +2190,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'f2': [f'b{i}' for i in range(5)],
         }, schema=pa.schema([('f2', pa.utf8())]))
         table_write.write_arrow(data1)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         cmts[0].new_files[0].first_row_id = 0
         table_commit.commit(cmts)
         table_write.close()

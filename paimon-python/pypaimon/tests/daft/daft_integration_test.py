@@ -32,6 +32,7 @@ daft = pytest.importorskip("daft")
 
 from daft import col
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon, write_paimon
 from pypaimon.daft.daft_paimon import _timestamp_scan_option
 from pypaimon.schema.data_types import AtomicType
@@ -143,7 +144,7 @@ def test_read_paimon_data_evolution_merges_column_fragments(catalog_options):
         score_write.write_arrow(pa.table({
             "score": pa.array([1.1, 2.2, 3.3], pa.float64()),
         }))
-        commit_messages = id_name_write.prepare_commit() + score_write.prepare_commit()
+        commit_messages = python_messages(id_name_write.prepare_commit() + score_write.prepare_commit())
         # Both files are column fragments for the same logical row range.
         for message in commit_messages:
             for data_file in message.new_files:

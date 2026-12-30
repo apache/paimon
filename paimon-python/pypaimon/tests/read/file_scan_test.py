@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -428,11 +429,11 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     entry_message = messages[0]
     decoded, = table.new_read_builder().new_scan().file_scanner.plan_files()
     assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
-    assert decoded.file.file_name == entry_message.new_files[0].file_name
+    assert decoded.file.file_name == entry_message.written_files()[0].file_name
     if isinstance(table, RustTable):
-        assert decoded.file.file_path == entry_message.new_files[0].file_path
-    assert decoded.file.max_sequence_number == entry_message.new_files[0].max_sequence_number
-    assert decoded.file.schema_id == entry_message.new_files[0].schema_id
+        assert decoded.file.file_path == message_files(entry_message)[0].file_path
+    assert decoded.file.max_sequence_number == message_files(entry_message)[0].max_sequence_number
+    assert decoded.file.schema_id == message_files(entry_message)[0].schema_id
 
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):

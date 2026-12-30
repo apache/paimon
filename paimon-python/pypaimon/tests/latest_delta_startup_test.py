@@ -20,6 +20,7 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -163,7 +164,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
         writer, commit = builder.new_write().with_write_type(columns), builder.new_commit()
         try:
             writer.write_arrow(data.select(columns))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if 'id' not in columns:
                 for message in messages:
                     for file in message.new_files:

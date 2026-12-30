@@ -174,6 +174,8 @@ def _read_list(reader: BinaryReader, decode):
 def serialize_commit_message(message: CommitMessage,
                              partition_fields: List[DataField]) -> bytes:
     """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
+    if not isinstance(message, CommitMessage):
+        return message.serialize()
     if len(message.partition) != len(partition_fields):
         raise ValueError('partition arity does not match partition fields')
     writer = BinaryWriter()

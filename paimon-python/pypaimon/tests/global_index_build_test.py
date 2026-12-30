@@ -31,6 +31,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
@@ -404,8 +405,7 @@ class GlobalIndexBuildTest(
                 native.build.return_value = []
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                        patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
-                        patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
+                        patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
                     self.assertEqual([], request.build())
                 captured = bridge.call_args[0][0]
                 self.assertTrue(hasattr(captured, '_read_snapshot'))
@@ -468,9 +468,7 @@ class GlobalIndexBuildTest(
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
-                patch.object(native_index_build, 'from_native_commit_messages',
-                             side_effect=lambda table, messages: messages):
+                patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
             self.assertEqual([], request.build())
         self._captured_native_table = bridge.call_args[0][0]
         from pypaimon.execution.native.table import _resolved_schema_json
@@ -717,7 +715,7 @@ class GlobalIndexBuildTest(
             'id',
             options={'sorted-index.records-per-range': '2'},
         ).build()
-        self.assertGreater(sum(len(message.index_adds) for message in messages), 0)
+        self.assertGreater(sum(message.added_index_count() for message in messages), 0)
 
         overwrite_wb = table.new_batch_write_builder().overwrite({})
         overwrite_write = overwrite_wb.new_write()
@@ -1990,7 +1988,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.assertEqual(2, max_active)
         self.assertEqual(
             [(0,), (10,), (20,), (30,)],
-            [message.partition for message in messages],
+            [message.partition for message in python_messages(messages)],
         )
         calls = self.builder._build_generic_shard.call_args_list
         allocated = [call.args[-1] for call in sorted(calls, key=lambda call: call.args[1].from_)]

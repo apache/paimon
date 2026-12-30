@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
@@ -136,7 +137,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
                     side_effect=AssertionError('automatic routing')))
             writer.write_arrow(pa.table({'id': pa.array([17], pa.int32()), 'value': ['explicit']}), bucket=3)
             messages = writer.prepare_commit()
-            assert [message.bucket for message in messages] == [3]
+            assert [message.bucket for message in python_messages(messages)] == [3]
             commit.commit(messages)
     finally:
         writer.close()

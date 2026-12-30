@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -116,7 +116,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         commit = builder.new_commit()
         try:
             writer.write_arrow(current)
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             self.assertEqual(len(messages), 1)
             self.assertEqual(len(messages[0].new_files), 1)
             messages[0].new_files = [messages[0].new_files[0].assign_first_row_id(first_row_id)]
@@ -189,7 +189,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before_snapshot)
                     self.assertEqual(self._read_sorted(target), before_rows)
                     for message in messages:
-                        for file in message.new_files:
+                        for file in message_files(message):
                             self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_nested_update_accepts_compatible_and_unrelated_ddl(self):
@@ -257,7 +257,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                         self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before)
                         self.assertEqual(self._read_sorted(target)['age'], [None] * (3 if append else 2))
                         for message in messages:
-                            for file in message.new_files:
+                            for file in message_files(message):
                                 self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_staged_commit_preserves_compatible_ddl_without_a_new_snapshot(self):
@@ -473,7 +473,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self.assertEqual(self._read_sorted(target)['name'], ['x', 'x' if expire else 'new', 'x', 'x'])
         self.assertTrue(rewritten)
         for message in messages + rewritten:
-            for file in message.new_files:
+            for file in message_files(message):
                 self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_recovery_checks_java_nested_partial_write_history(self):
@@ -548,7 +548,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 values.update({'nest': [{'a': 999}]} if update_row else {'age': [999]})
                 messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(pa.table(values))
                 self.assertTrue(all(file.write_cols == ['nest' if update_row else 'age']
-                                    for msg in messages for file in msg.new_files))
+                                    for msg in messages for file in message_files(msg)))
 
                 for name, contents in pending.items():
                     (directory / name).write_bytes(contents)
@@ -571,7 +571,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self.assertEqual([value['a'] for value in rows['nest']], [100, 200, 300, 400])
                 self.assertEqual([value['b'] for value in rows['nest']], ['preserve-1', 'preserve-2', None, None])
                 for message in messages:
-                    for file in message.new_files:
+                    for file in message_files(message):
                         self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_inner_snapshot_retry_revalidates_update_fields(self):
@@ -656,7 +656,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     self.assertEqual(rows['id'], [1, 3, 4] if with_delete else [1, 2, 3, 4])
                     self.assertEqual(rows[column], [99, 10, 10] if with_delete else [99, 10, 10, 10])
                 for message in messages:
-                    for file in message.new_files:
+                    for file in message_files(message):
                         self.assertTrue(table.file_io.exists(file.file_path))
 
     def test_retry_rechecks_fields_after_ddl_without_snapshot_progress(self):

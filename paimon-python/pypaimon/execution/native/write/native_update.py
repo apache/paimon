@@ -26,7 +26,6 @@ from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_utils import row_to_named_values
 
@@ -40,7 +39,7 @@ def create_native_update(table, commit_user, columns):
     if columns is not None:
         writer.with_update_type(columns)
     _apply_row_id_plan(writer, table)
-    return NativeBatchTableUpdate(table, writer)
+    return writer
 
 
 def _apply_row_id_plan(update, table, plan=None):
@@ -88,14 +87,13 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     read_type = runtime_read_type(RowType(True, read_builder.read_type()))
     writer = update.new_shard_updator(
         shard, shard_count, read_type=json.dumps(read_type.to_dict()))
-    return NativeShardTableUpdator(table, read, writer)
+    return NativeShardTableUpdator(read, writer)
 
 
 class NativeShardTableUpdator:
     """Transport Arrow batches and commit messages for a core shard updater."""
 
-    def __init__(self, table, read, writer):
-        self._table = table
+    def __init__(self, read, writer):
         self._writer = writer
         self._read = read
 
@@ -108,7 +106,7 @@ class NativeShardTableUpdator:
         self._writer.update_by_arrow_batch(data)
 
     def prepare_commit(self):
-        return from_native_commit_messages(self._table, self._writer.prepare_commit())
+        return self._writer.prepare_commit()
 
     def close(self):
         self._writer.close()
@@ -127,7 +125,7 @@ def create_native_predicate_update(table, commit_user, predicate):
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
     writer = (_native_table(table).new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
-    return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
+    return NativePredicateTableUpdate(_with_snapshot(table, writer), native_predicate)
 
 
 def create_native_delete(table, commit_user, plan=None):
@@ -137,36 +135,12 @@ def create_native_delete(table, commit_user, plan=None):
               .with_commit_user(commit_user)
               .new_update())
     _apply_row_id_plan(writer, table, plan)
-    return NativeBatchTableUpdate(table, writer)
+    return writer
 
 
 def create_native_row_id_delete(table, plan=None):
     """Adapt the direct deletion API to the existing core table updater."""
-    operation = create_native_delete(table, table.new_batch_write_builder().commit_user, plan)
-    return operation
-
-
-class NativeBatchTableUpdate:
-    """Wrap public core operations and decode their commit messages."""
-
-    def __init__(self, table, writer):
-        self.table = table
-        self.writer = writer
-
-    def update_by_arrow_with_row_id(self, data: pa.Table):
-        messages = self.writer.update_by_arrow_with_row_id(data)
-        return from_native_commit_messages(self.table, messages)
-
-    def update_by_arrow_batches_with_row_id(self, tables):
-        messages = self.writer.update_by_arrow_batches_with_row_id(tables)
-        return from_native_commit_messages(self.table, messages)
-
-    def delete(self, row_ids):
-        return self.delete_by_row_id(row_ids)
-
-    def delete_by_row_id(self, row_ids):
-        messages = self.writer.delete_by_row_id(row_ids)
-        return from_native_commit_messages(self.table, messages)
+    return create_native_delete(table, table.new_batch_write_builder().commit_user, plan)
 
 
 class NativeTableUpdateByRowId(TableUpdateByRowId):
@@ -180,11 +154,10 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
 
     @property
     def commit_messages(self):
-        return from_native_commit_messages(self.table, self.writer.commit_messages)
+        return self.writer.commit_messages
 
     def update_columns(self, data, column_names):
-        messages = self.writer.update_columns(data, column_names)
-        return from_native_commit_messages(self.table, messages)
+        return self.writer.update_columns(data, column_names)
 
     def _write_row_columns(self, data, column_names, blob_object_columns):
         # Row input normalization happens in the public Python API; physical
@@ -236,27 +209,22 @@ class NativeTableUpsert:
                 blobs.encode_rows(self.table, data, fields)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
-            messages = prepare_native(self.writer.upsert_by_key, data, self.keys)
+            return prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
             if blobs:
                 blobs.clear()
-        return from_native_commit_messages(self.table, messages)
 
 
 class NativePredicateTableUpdate:
-    """Convert operation inputs and commit messages around the core updater."""
+    """Convert predicate update inputs for the core updater."""
 
-    def __init__(self, table, writer, predicate):
-        self.table = table
+    def __init__(self, writer, predicate):
         self.writer = writer
         self.predicate = predicate
 
     def update(self, assignments, read_columns):
-        return from_native_commit_messages(
-            self.table,
-            self.writer.update_by_predicate(
-                self.predicate, dict(assignments), list(read_columns or ())))
+        return self.writer.update_by_predicate(
+            self.predicate, dict(assignments), list(read_columns or ()))
 
     def delete(self):
-        return from_native_commit_messages(
-            self.table, self.writer.delete_by_predicate(self.predicate))
+        return self.writer.delete_by_predicate(self.predicate)

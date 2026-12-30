@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -169,7 +170,7 @@ class ContiguousWindowPlanTest(unittest.TestCase):
                 {"value": [100, 200, 300, 400]},
                 schema=pa.schema([self.schema.field("value")]),
             ))
-            messages = keys.prepare_commit() + values.prepare_commit()
+            messages = python_messages(keys.prepare_commit() + values.prepare_commit())
             for message in messages:
                 for file in message.new_files:
                     file.first_row_id = 0

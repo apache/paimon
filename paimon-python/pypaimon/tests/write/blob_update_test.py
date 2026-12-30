@@ -17,6 +17,8 @@
 
 """Native updates share the Java Blob placeholder and row-id layout."""
 
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
@@ -183,7 +185,7 @@ def test_blob_table_delete_preserves_remaining_rows(tmp_path, stream, predicate_
             row_ids = [ids[0], ids[2], ids[0]]
             messages = (update.delete_by_row_id(row_ids, 7) if stream
                         else update.delete_by_row_id(row_ids))
-    assert messages and all(not message.new_files for message in messages)
+    assert messages and all(not message_files(message) for message in messages)
     _commit(builder, messages, stream)
     assert _read(table, descriptors=True) == [before[1], before[3]]
     assert [row['payload'] for row in _read(table)] == [None, b'last']
@@ -200,7 +202,7 @@ def test_normal_column_update_does_not_open_dedicated_blobs(tmp_path):
             '_ROW_ID': [row['_ROW_ID'] for row in ids],
             'value': pa.array([100, 101, 102, 103], type=pa.int32()),
         }))
-    assert all(file.write_cols == ['value'] for message in messages for file in message.new_files)
+    assert all(file.write_cols == ['value'] for message in messages for file in message_files(message))
     _commit(builder, messages, False)
     assert _read(table, projection=['id', 'value']) == [
         {'id': index, 'value': 100 + index} for index in range(4)]
@@ -272,7 +274,7 @@ def test_inline_blob_updates_preserve_references(
             messages = (update.upsert_by_key(source, ['id'], 7) if stream
                         else update.upsert_by_key(source, ['id']))
     assert all(file.file_name.endswith('.parquet') and file.write_cols == ['payload']
-               for message in messages for file in message.new_files)
+               for message in messages for file in message_files(message))
     _commit(builder, messages, stream)
     rows = _read(table, descriptors=True, resolve_views=False)
     assert [row['payload'] for row in rows] == [references[0], replacement, None, references[3]]
@@ -299,7 +301,7 @@ def test_raw_blob_incremental_updater_keeps_one_implementation(tmp_path):
         }), ['payload'])
         messages = updater.commit_messages
     assert {file.file_name.rsplit('.', 1)[-1]
-            for message in messages for file in message.new_files} == {'parquet', 'blob'}
+            for message in messages for file in message.written_files()} == {'parquet', 'blob'}
     _commit(table.new_stream_write_builder(), messages, True)
     rows = _read(table)
     assert [row['value'] for row in rows] == [10, 111, 12, 13]
@@ -376,7 +378,7 @@ def test_raw_blob_updates_across_existing_update_apis(tmp_path, kind, stream, op
     assert messages
     assert all(file.file_name.endswith('.blob') and file.write_cols == ['payload']
                and file.min_sequence_number == file.max_sequence_number == 0
-               for message in messages for file in message.new_files)
+               for message in messages for file in message_files(message))
     _commit(builder, messages, stream)
     assert [row['payload'] for row in _read(table)] == [original[0], replacement, original[2], None]
     assert [row['value'] for row in _read(table)] == [10, 11, 12, 13]
@@ -434,7 +436,7 @@ def test_blob_no_baseline_emits_null_for_unchanged_rows(tmp_path, kind):
         messages = builder.new_update().update_by_arrow_with_row_id(pa.table({
             '_ROW_ID': [row_id], 'extra': pa.array([replacement], type=schema.field('extra').type)}))
     assert all(file.write_cols == ['extra'] and file.row_count == 2
-               for message in messages for file in message.new_files)
+               for message in messages for file in message_files(message))
     _commit(builder, messages, False)
     assert [row['extra'] for row in _read(table)] == [None, replacement, None, None]
 
@@ -452,7 +454,7 @@ def test_blob_drop_and_add_same_name_does_not_reuse_old_field_baseline(tmp_path)
     with _native_only():
         messages = builder.new_update().update_by_arrow_with_row_id(pa.table({
             '_ROW_ID': [row_id], 'payload': pa.array([b'new column'], type=pa.large_binary())}))
-    assert all(file.row_count == 2 for message in messages for file in message.new_files)
+    assert all(file.row_count == 2 for message in messages for file in message.written_files())
     _commit(builder, messages, False)
     assert [row['payload'] for row in _read(table)] == [None, b'new column', None, None]
 
@@ -478,9 +480,9 @@ def test_independent_blob_columns_share_a_pinned_update_snapshot(tmp_path):
                                             'payload': pa.array([b'again'], type=pa.large_binary())}), ['payload'])
         assert set(tmp_path.rglob('*.blob')) == paths
         messages = updater.commit_messages
-    assert {tuple(file.write_cols) for message in messages for file in message.new_files} == {
+    assert {tuple(file.write_cols) for message in messages for file in message_files(message)} == {
         ('payload',), ('items',)}
-    assert {message.check_from_snapshot for message in messages} == {1}
+    assert {message_snapshot(message) for message in messages} == {1}
     _commit(builder, messages, False)
     rows = _read(table)
     assert [row['items'] for row in rows] == [None, [b'array', None], None, None]
@@ -561,8 +563,8 @@ def test_blob_row_failure_preserves_prepared_columns_and_can_retry(tmp_path):
         with pytest.raises(OSError, match='row stream failed'):
             updater.update_row_columns(GenericRow([0, 'a', 99, FailingBlob(b'bad')], table.fields),
                                        [row_id], ['payload'])
-        assert [file.file_name for message in updater.commit_messages for file in message.new_files] == [
-            file.file_name for message in prepared for file in message.new_files]
+        assert [file.file_name for message in updater.commit_messages for file in message.written_files()] == [
+            file.file_name for message in prepared for file in message.written_files()]
         assert set(tmp_path.rglob('*.parquet')) == paths
         updater.update_row_columns(GenericRow([0, 'a', 99, _StreamingOnlyBlob(b'retry')], table.fields),
                                    [row_id], ['payload'])
@@ -591,7 +593,7 @@ def test_row_blob_maps_write_java_null_key_records(tmp_path, stream, blob_object
                                    [row_id], ['payload'])
         messages = updater.commit_messages
     _commit(builder, messages, stream)
-    file = messages[0].new_files[0]
+    file = message_files(messages[0])[0]
     reader = FormatBlobReader(table.file_io, file.file_path, ['payload'], [table.field_dict['payload']],
                               None, False)
     try:

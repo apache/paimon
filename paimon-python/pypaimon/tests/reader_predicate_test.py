@@ -26,6 +26,7 @@ import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -60,7 +61,7 @@ def test_array_predicate_read(tmp_path, mode, monkeypatch):
             if columns:
                 writer.with_write_type(columns)
             writer.write_arrow(rows)
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if columns:
                 for message in messages:
                     for file in message.new_files:
@@ -177,7 +178,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict({'id': [0, 1, 2]}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if mode == 'pk-raw':
             for message in messages:
                 message.new_files = [replace(file, level=1) for file in message.new_files]

@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.row_utils import (inline_blob_value, require_columns, row_to_named_values, value_for_arrow)
 
 
@@ -57,7 +57,7 @@ class RowIdUpdateInputMixin:
             row,
             row_ids: List[int],
             column_names: List[str],
-    ) -> List[CommitMessage]:
+    ) -> List[BatchCommitMessage]:
         return self.update_rows_columns([row], [row_ids], column_names)
 
     def update_rows_columns(
@@ -65,7 +65,7 @@ class RowIdUpdateInputMixin:
             rows: List,
             row_ids_by_row: List[List[int]],
             column_names: List[str],
-    ) -> List[CommitMessage]:
+    ) -> List[BatchCommitMessage]:
         if not column_names:
             raise ValueError("column_names cannot be empty")
         column_names = list(dict.fromkeys(column_names))

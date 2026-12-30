@@ -22,6 +22,7 @@ import tarfile
 
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -115,7 +116,7 @@ def _append_unindexed_vector(table):
             "id": pa.array([5], pa.int32()),
             "embedding": pa.array([[0., 1., 0., 0.]], pa.list_(pa.float32(), 4)),
         }))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # Simulate an uncovered compacted file alongside the Java IP index.
         messages[0].new_files[0].level = 1
         messages[0].new_files[0].file_source = 1

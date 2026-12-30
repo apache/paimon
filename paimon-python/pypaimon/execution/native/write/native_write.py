@@ -21,11 +21,9 @@ from typing import List
 import pyarrow as pa
 
 from pypaimon.table import sink
-from pypaimon.write.commit_message import CommitMessage
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.row_utils import row_to_named_values, validate_write_columns
 
 
@@ -180,7 +178,7 @@ class NativeTableWrite:
 class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
     _batch_committed = False
 
-    def prepare_commit(self) -> List[CommitMessage]:
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
         if self._batch_committed:
             raise RuntimeError('BatchTableWrite only supports one-time committing.')
         self._batch_committed = True
@@ -189,13 +187,16 @@ class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
         finally:
             if self._blob_rows is not None:
                 self._blob_rows.clear()
-        return from_native_commit_messages(self.table, messages)
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_messages
+            return format_messages(messages)
+        return messages
 
 
 class NativeStreamTableWrite(NativeTableWrite):
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
-        messages = self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
-        return from_native_commit_messages(self.table, messages)
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
+        return self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
 
 
 class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):

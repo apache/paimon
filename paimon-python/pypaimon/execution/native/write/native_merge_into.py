@@ -19,7 +19,6 @@
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
@@ -57,14 +56,13 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))
     writer = _with_snapshot(table, builder.new_update())
-    return NativeTableMergeInto(table, writer, native_source if native_source is not None else source,
+    return NativeTableMergeInto(writer, native_source if native_source is not None else source,
                                 list(zip(target_keys, source_keys)),
                                 encoded_matched, encoded_not_matched, commit_identifier)
 
 
 class NativeTableMergeInto:
-    def __init__(self, table, writer, source, on, matched, not_matched, commit_identifier):
-        self.table = table
+    def __init__(self, writer, source, on, matched, not_matched, commit_identifier):
         self.writer = writer
         self.source = source
         self.on = on
@@ -77,5 +75,5 @@ class NativeTableMergeInto:
         # Never retry via Python after it starts or delete prepared messages on failure.
         kwargs = ({} if self.commit_identifier == BATCH_COMMIT_IDENTIFIER else
                   dict(commit_identifier=self.commit_identifier))
-        return from_native_commit_messages(self.table, self.writer.merge_into(
-            self.source, on=self.on, when_matched=self.matched, when_not_matched=self.not_matched, **kwargs))
+        return self.writer.merge_into(
+            self.source, on=self.on, when_matched=self.matched, when_not_matched=self.not_matched, **kwargs)

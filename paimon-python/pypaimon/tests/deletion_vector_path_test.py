@@ -17,6 +17,7 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import os
 import subprocess
@@ -211,7 +212,7 @@ def test_explicit_abort_removes_uncommitted_dv_from_its_actual_directory(tmp_pat
     _delete(table, [0])
     builder = table.new_batch_write_builder()
     messages = builder.new_update().delete_by_row_id([1])
-    uncommitted = [entry for message in messages for entry in message.index_adds]
+    uncommitted = [entry for message in python_messages(messages) for entry in message.index_adds]
     assert uncommitted
     files_before = set(tmp_path.rglob('index-*'))
     builder.new_commit().abort(messages)

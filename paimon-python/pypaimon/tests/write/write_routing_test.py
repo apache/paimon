@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -297,7 +298,8 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
         writer.write_arrow(pa.Table.from_pylist([dict(id=2, pt='a', value='latest')], schema=SCHEMA), bucket=1)
         messages = writer.prepare_commit(2)
-        new_bucket = [file for message in messages if message.bucket == 1 for file in message.new_files]
+        new_bucket = [file for message in python_messages(messages)
+                      if message.bucket == 1 for file in message.new_files]
         assert len(new_bucket) == 1
         assert new_bucket[0].min_sequence_number == 3
         commit.commit(messages, 2)
@@ -306,7 +308,7 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
         # Refreshing restore state must not reset an already-open bucket's counter.
         writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='a', value='retained')], schema=SCHEMA), bucket=0)
         messages = writer.prepare_commit(3)
-        assert messages[0].new_files[0].min_sequence_number == 1
+        assert message_files(messages[0])[0].min_sequence_number == 1
         commit.commit(messages, 3)
         assert _rows(table) == [dict(id=1, pt='a', value='retained'), dict(id=2, pt='a', value='latest')]
     finally:
@@ -410,8 +412,8 @@ def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, 
             writer.write_arrow(pa.Table.from_pylist([
                 {'id': 1, 'pt': 'a', 'value': 'restored'}, {'id': 3, 'pt': 'a', 'value': 'another'}], schema=SCHEMA))
             messages = writer.prepare_commit()
-            assert {message.bucket for message in messages} == {0, 1}
-            files = {message.bucket: message.new_files[0] for message in messages}
+            assert {message.bucket for message in python_messages(messages)} == {0, 1}
+            files = {message.bucket: message.new_files[0] for message in python_messages(messages)}
             assert files[0].min_sequence_number == restore_id
             assert files[1].min_sequence_number == 0
             # These messages are explicitly abandoned, never submitted for

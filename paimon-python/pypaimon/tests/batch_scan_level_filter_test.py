@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
@@ -52,7 +53,7 @@ def _write(table, rows, timestamp, level=0, overwrite=False):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=SCHEMA))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # A unique-key file marked L1 models the output of Java compaction.
         # Subsequent unmerged updates stay at L0.
         for message in messages:

@@ -26,6 +26,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.data.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
@@ -69,7 +70,7 @@ def test_defaults_read_python_physical_map_files(tmp_path, layout, selected):
     table = _table(tmp_path, layout)
     messages = _write(CatalogFactory.create(
         {'warehouse': str(tmp_path), 'native.enabled': False}).get_table('default.t'))
-    physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
+    physical = pq.read_schema(message_files(messages[0])[0].file_path).field('metrics')
     assert is_shared_shredding(physical) == (layout == 'shared-shredding')
     builder = table.new_read_builder()
     if selected:
@@ -89,7 +90,7 @@ def test_defaults_read_python_physical_map_files(tmp_path, layout, selected):
 def test_default_writer_preserves_configured_map_layout(tmp_path, layout):
     table = _table(tmp_path, layout)
     messages = _write(table)
-    physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
+    physical = pq.read_schema(message_files(messages[0])[0].file_path).field('metrics')
     assert is_shared_shredding(physical) == (layout == 'shared-shredding')
 
 
@@ -102,7 +103,7 @@ def test_default_update_preserves_shared_shredding_map_layout(tmp_path):
     messages = builder.new_update().with_update_type(['metrics']).update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': pa.array([0], type=pa.int64()),
                   'metrics': pa.array([[('hot', 99)]], type=_SCHEMA.field('metrics').type)}))
-    physical = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
+    physical = pq.read_schema(message_files(messages[0])[0].file_path).field('metrics')
     assert is_shared_shredding(physical)
     commit = builder.new_commit()
     try:
@@ -142,7 +143,7 @@ def test_default_bucketed_append_restores_advancing_sequence_ranges(rest_client,
             writer.write_arrow(pa.Table.from_pydict({'id': [1], 'seq': [seq]}, schema=schema))
             messages = writer.prepare_commit(seq) if stream else writer.prepare_commit()
             ranges.extend((f.min_sequence_number, f.max_sequence_number)
-                          for message in messages for f in message.new_files)
+                          for message in messages for f in message_files(message))
             commit.commit(messages, seq) if stream else commit.commit(messages)
             assert commit._execution is not None
         finally:
@@ -208,7 +209,7 @@ def test_default_shredded_variant_retains_java_field_ids(tmp_path, option):
             if pa.types.is_struct(field.type):
                 check_ids(field.type)
 
-    physical = pq.read_schema(messages[0].new_files[0].file_path).field('payload')
+    physical = pq.read_schema(message_files(messages[0])[0].file_path).field('payload')
     assert 'typed_value' in physical.type.names
     check_ids(physical.type)
     reader = table.new_read_builder()

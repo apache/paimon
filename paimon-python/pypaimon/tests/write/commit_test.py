@@ -29,6 +29,7 @@ from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
@@ -91,8 +92,9 @@ def _must_not_fallback(commit, method='commit'):
 
 
 @requires_native
-def test_commit_keeps_prepared_messages_until_access(tmp_path):
+def test_commit_passes_native_messages_through_pickle_and_publication(tmp_path):
     import pickle
+    from pypaimon_rust import CommitMessage as NativeMessage
     from pypaimon.execution.native.write import native_commit
 
     table = _table(tmp_path)
@@ -102,16 +104,17 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
         with patch.object(native_commit, 'serialize_commit_message', side_effect=AssertionError('serialized')), \
                 patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
                       side_effect=AssertionError('decoded')):
-            assert messages[0].partition == ('a',)
-            assert messages[0].bucket == 0
+            assert type(messages[0]) is NativeMessage
+            assert messages[0].bucket() == 0
+            assert [field['name'] for field in messages[0].partition_fields()] == ['pt']
             assert not messages[0].is_empty()
             assert messages[0].written_files()
             transported = pickle.loads(pickle.dumps(messages))
             for batch in (messages, transported):
                 message, = batch
-                assert set(vars(message)) == {'_native'}
-                assert message._native is not None
-                assert native_commit.to_native_commit_messages(table, batch) == [message._native]
+                assert type(message) is NativeMessage
+                assert message.serialize() == messages[0].serialize()
+                assert native_commit.to_native_commit_messages(table, batch)[0] is message
             target = _table(tmp_path / 'other')
             for batch in (messages, transported):
                 other = target.new_batch_write_builder().new_commit()
@@ -124,10 +127,9 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     finally:
         commit.close()
 
-    message = pickle.loads(pickle.dumps(messages[0]))
-    assert message.partition == messages[0].partition
+    message = python_message(messages[0])
+    assert message.partition == ('a',)
     assert message.new_files[0].row_count == 1
-    assert message._native is None
     message.new_files[0].file_path = '/wrong/path'
     message = pickle.loads(pickle.dumps(message))
     assert message.new_files[0].file_path == '/wrong/path'
@@ -149,10 +151,10 @@ def test_prepared_partition_and_key_bounds_survive_pickle(tmp_path):
     builder = table.new_batch_write_builder()
     message, = _prepare(builder, rows)
     restored = pickle.loads(pickle.dumps(message))
-    assert restored.partition == ('a/b%',)
-    assert set(vars(restored)) == {'_native'}
-    assert restored._native.serialize() == message._native.serialize()
-    file, = restored.new_files
+    from pypaimon.execution.native.file_metadata import partition_row
+    assert partition_row(restored.partition(), restored.partition_fields()).values == ['a/b%']
+    assert restored.serialize() == message.serialize()
+    file, = message_files(restored)
     assert file.min_key.values == [7]
     assert file.max_key.values == [9]
     assert [field.name for field in file.min_key.fields] == ['id']
@@ -170,14 +172,12 @@ def test_prepared_partition_and_key_bounds_survive_pickle(tmp_path):
 def test_commit_increment_metadata_matches_v14(tmp_path):
     from dataclasses import replace
     from pypaimon_rust import CommitMessage as NativeMessage
-    from pypaimon.execution.native.write.native_commit import from_native_commit_messages
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
     from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
-    source = prepared._native
-    file, = prepared.new_files
+    file, = message_files(prepared)
     message = deserialize_commit_message(_JAVA_RICH_INDEXED, [])
     for field in ('new_files', 'deleted_files', 'changelog_files',
                   'compact_before', 'compact_after', 'compact_changelog_files'):
@@ -188,17 +188,13 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
         setattr(message, field, [replace(entry, kind=int(field.endswith('deletes')), index_file=index)])
 
     body = serialize_commit_message(message, [])
-    # Java bodies have no partition schema or bucket directory.
-    native = Mock(wraps=NativeMessage.deserialize(body),
-                  partition_fields=source.partition_fields, bucket_path=source.bucket_path)
-    native.serialize.side_effect = AssertionError('reading metadata should not serialize the message')
-    converted, = from_native_commit_messages(table, [native])
+    native = NativeMessage.deserialize(body)
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
-    assert converted._added_index_count() == converted._deleted_index_count() == 1
-    assert to_native_commit_messages(table, [converted])[0] is native
-    assert converted.index_adds == message.index_adds
-    assert converted.compact_index_deletes == message.compact_index_deletes
-    assert serialize_commit_message(converted, []) == body
+    assert native.added_index_count() == native.deleted_index_count() == 1
+    assert to_native_commit_messages(table, [native])[0] is native
+    assert native.new_files_increment().new_index_files()[0].file_name() == entry.index_file.file_name
+    assert native.compact_increment().deleted_index_files()[0].file_name() == 'compact_index_deletes'
+    assert serialize_commit_message(native, []) == body
 
 
 def _seed(table):
@@ -465,13 +461,13 @@ def test_python_written_escaped_partition_supports_native_abort(
     table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 1, 'pt': 'a/b'}])
-    file = messages[0].new_files[0]
+    file = message_files(messages[0])[0]
     assert table.file_io.exists(file.file_path)
     assert '/pt=a%2Fb/' in file.file_path
     if serialized:
         messages = [deserialize_commit_message(serialize_commit_message(message, table.partition_keys_fields),
                                                table.partition_keys_fields) for message in messages]
-    validate_file_store_messages(table, messages)
+        validate_file_store_messages(table, messages)
 
     commit = builder.new_commit()
     try:
@@ -709,7 +705,7 @@ def test_preassigned_row_id_messages_use_native_publication(
     table = _table(tmp_path, 'de', catalog=rest_client)
     validate_file_store_messages(table, [CommitMessage((), 0, [])])
     validate_file_store_messages(table, [CommitMessage((), 0, [], check_from_snapshot=7)])
-    messages = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    messages = python_messages(_prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}]))
     messages[0].new_files[0].first_row_id = 1
     messages[0].new_files[0].write_cols = write_cols
     messages[0].check_from_snapshot = 7
@@ -792,7 +788,7 @@ def test_callbacks_keep_python_context_and_allow_native_read(
     commit.add_commit_callback(follower)
     rows = [{'id': 9, 'pt': 'a/b%'}]
     messages = _prepare(builder, rows)
-    paths = [file.file_path for message in messages for file in message.new_files]
+    paths = [file.file_path for message in messages for file in message_files(message)]
     try:
         with _must_not_fallback(commit, 'overwrite' if overwrite else 'commit'):
             commit.commit(messages, snapshot_properties={'source': 'callback-test'})
@@ -835,7 +831,7 @@ def test_callback_recovery_and_error_preserve_files(
     table = table.copy({'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms'})
     builder = table.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 1, 'pt': 'a/b%'}])
-    paths = [file.file_path for message in messages for file in message.new_files]
+    paths = [file.file_path for message in messages for file in message_files(message)]
     commit = builder.new_commit()
     callback = Mock()
     if callback_fails:

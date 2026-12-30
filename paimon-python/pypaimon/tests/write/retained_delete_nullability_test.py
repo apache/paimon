@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
@@ -133,7 +134,7 @@ def test_internal_row_delete_preserves_input_changelog_nulls(tmp_path, native):
         try:
             _write(writer, table, schema, [dict(id=1, seq=seq, value=value, op=kind)], 'row')
             messages = writer.prepare_commit()
-            files = [file for message in messages for file in message.changelog_files]
+            files = [file for message in python_messages(messages) for file in message.changelog_files]
             assert len(files) == 1
             path = next(Path(tmp_path).rglob(files[0].file_name))
             assert pq.read_table(path, columns=['_VALUE_KIND', 'value']).to_pydict() == {

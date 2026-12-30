@@ -37,7 +37,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.tests.write import authorized_update_test as auth_test
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.ray import (
     WhenMatched, WhenNotMatched, merge_into, read_paimon,
     source_col, target_col, lit,
@@ -148,7 +148,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         write_builder = table.new_batch_write_builder()
         writer = write_builder.new_write()
         writer.write_arrow(current)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].new_files), 1)
         messages[0].new_files = [
@@ -2611,7 +2611,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             stale_paths.extend(
                 file.file_path
                 for message in result[0]
-                for file in message.new_files
+                for file in message_files(message)
             )
             self._compact_all_data_files(table)
             return result
@@ -2940,7 +2940,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             staging_paths.extend(
                 file.external_path or file.file_path
                 for message in result[0]
-                for file in message.new_files
+                for file in message_files(message)
             )
             replacement = pa.Table.from_pydict(
                 {

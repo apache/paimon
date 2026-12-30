@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
 
@@ -66,7 +67,7 @@ def _write(catalog, rows, creation_millis):
     files = []
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=SCHEMA))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         for message in messages:
             message.new_files = [
                 replace(file, creation_time=Timestamp.from_epoch_millis(creation_millis))
@@ -195,7 +196,7 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(data)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # Both timestamps predate the first snapshot. Only the BLOB and
         # vector files meet the inclusive cutoff, as in Java's file filter.
         for message in messages:
@@ -239,7 +240,7 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
     with closing(builder.new_commit()) as commit:
         messages = builder.new_update().new_update_by_row_id().update_columns(
             pa.table({'_ROW_ID': [0, 1], 'v': ['x', 'y']}), ['v'])
-        cutoff = messages[0].new_files[0].creation_time_epoch_millis()
+        cutoff = message_files(messages[0])[0].creation_time_epoch_millis()
         commit.commit(messages)
     if delete:
         builder = table.new_batch_write_builder()

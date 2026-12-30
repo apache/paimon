@@ -32,6 +32,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -1184,7 +1185,7 @@ class DataEvolutionChunkShuffleEndToEndTest(unittest.TestCase):
         table_commit.close()
 
     def _assert_commit_has_main_and_multiple_blob_files(self, commit_messages):
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         main_files = [f for f in all_files if not DataFileMeta.is_blob_file(f.file_name)]
         blob_files = [f for f in all_files if DataFileMeta.is_blob_file(f.file_name)]
         self.assertGreaterEqual(len(main_files), 1)

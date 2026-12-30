@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.rust_table import RustTable
@@ -366,7 +367,7 @@ def test_branch_blob_append_and_overwrite_leave_shared_payloads_readable(tmp_pat
     builder = branch.new_batch_write_builder()
     added = {'id': 2, 'value': b'branch', 'p': 'a'}
     messages = _prepare(builder, pa.Table.from_pylist([added], schema=schema))
-    assert any(file.file_name.endswith('.blob') for message in messages for file in message.new_files)
+    assert any(file.file_name.endswith('.blob') for message in messages for file in message.written_files())
     _commit(builder, messages)
     assert _rows(main) == [seed]
     assert _rows(branch) == [seed, added]
@@ -385,7 +386,7 @@ def test_branch_abort_removes_only_unpublished_output(tmp_path, rest_client, res
     branch = _branch(catalog, main)
     builder = branch.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 2, 'value': 20, 'p': 'a'}])
-    paths = [file.file_path for message in messages for file in message.new_files]
+    paths = [file.file_path for message in messages for file in message_files(message)]
     assert paths and all(branch.file_io.exists(path) for path in paths)
     commit = builder.new_commit()
     try:

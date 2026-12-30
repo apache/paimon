@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.vector import Vector
@@ -265,7 +266,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         # Verify file names: should have both normal files and .vector.vortex
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
 
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
@@ -327,7 +328,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         writer.write_arrow(initial)
         messages = writer.prepare_commit()
         self.assertEqual([['embedding', 'embedding_v2']], [
-            file.write_cols for message in messages for file in message.new_files
+            file.write_cols for message in messages for file in message_files(message)
             if DataFileMeta.is_vector_file(file.file_name)
         ])
         commit = builder.new_commit()
@@ -347,7 +348,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         updater = builder.new_update().with_update_type(['embedding'])
         messages = updater.update_by_arrow_with_row_id(updates)
         self.assertEqual([['embedding']], [
-            file.write_cols for message in messages for file in message.new_files
+            file.write_cols for message in messages for file in message_files(message)
             if DataFileMeta.is_vector_file(file.file_name)
         ])
         commit = builder.new_commit()
@@ -371,7 +372,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         builder = table.new_batch_write_builder()
         writer = builder.new_write().with_write_type(['embedding'])
         writer.write_arrow(pa.table({'embedding': pa.array([None], type=vector_type)}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         files = [file for message in messages for file in message.new_files]
         self.assertEqual(1, len(files))
         self.assertTrue(DataFileMeta.is_vector_file(files[0].file_name))
@@ -664,7 +665,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             writer = writer.with_write_type(data.column_names)
         for batch in data.to_batches(max_chunksize=rows_per_batch):
             writer.write_arrow(pa.Table.from_batches([batch]))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if first_row_id is not None:
             # Stage a replacement for each rolled vector range.
             for message in messages:
@@ -705,7 +706,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         ))
         initial_messages = w.prepare_commit()
         initial_files = [
-            file for message in initial_messages for file in message.new_files
+            file for message in initial_messages for file in message_files(message)
         ]
         normal_file = next(
             file for file in initial_files
@@ -870,7 +871,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
             ))
         commit_messages = w.prepare_commit()
         normal_files = [
-            f for msg in commit_messages for f in msg.new_files
+            f for msg in commit_messages for f in message_files(msg)
             if not DataFileMeta.is_vector_file(f.file_name)
         ]
         self.assertGreaterEqual(len(normal_files), 2)
@@ -893,7 +894,7 @@ class VectorTableWriteReadTest(unittest.TestCase):
         updater = update_builder.new_update().new_update_by_row_id()
         msgs = updater.update_columns(update_data, ['name'])
         update_normal_files = [
-            f for msg in msgs for f in msg.new_files
+            f for msg in msgs for f in message_files(msg)
             if not DataFileMeta.is_vector_file(f.file_name)
         ]
         self.assertGreaterEqual(len(update_normal_files), 2)

@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -264,7 +265,7 @@ def test_explain_does_not_open_data_files(rest_catalog):
     table, schema = _create(catalog)
     messages = _append(table, [{'id': 1, 'value': 10}], schema)
     with ExitStack() as cleanup:
-        for message in messages:
+        for message in python_messages(messages):
             for file in message.new_files:
                 path = LocalFileIO()._to_file(canonical_data_file_path(
                     table, message.partition, message.bucket, file.file_name))

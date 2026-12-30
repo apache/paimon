@@ -28,22 +28,22 @@ from typing import List, Optional, Sequence
 
 from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
+from pypaimon.table.sink import BatchCommitMessage
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class _RewriteResult:
-    update_messages: List[CommitMessage]
+    update_messages: List[BatchCommitMessage]
     rewritten_file_count: int
 
 
 def commit_updates_with_compaction_retry(
         table,
-        update_messages: Sequence[CommitMessage],
-        other_messages: Sequence[CommitMessage],
+        update_messages: Sequence[BatchCommitMessage],
+        other_messages: Sequence[BatchCommitMessage],
         *,
         num_partitions: Optional[int],
         ray_remote_args=None,
@@ -182,7 +182,7 @@ def commit_updates_with_compaction_retry(
 
 def _rewrite_updates(
         table,
-        update_messages: List[CommitMessage],
+        update_messages: List[BatchCommitMessage],
         latest_snapshot,
         *,
         num_partitions: Optional[int],
@@ -204,13 +204,9 @@ def _rewrite_updates(
     return _RewriteResult(messages, plan.rewritten_file_count)
 
 
-def _base_snapshot_ids(update_messages: Sequence[CommitMessage]):
-    return {
-        message.check_from_snapshot
-        for message in update_messages
-        if message.check_from_snapshot is not None
-        and message.check_from_snapshot >= 0
-    }
+def _base_snapshot_ids(update_messages: Sequence[BatchCommitMessage]):
+    return {snapshot for snapshot in map(message_snapshot, update_messages)
+            if snapshot is not None and snapshot >= 0}
 
 
 def _check_commit_deadline(deadline):
@@ -227,7 +223,7 @@ def _rewrite_group(
         *,
         num_partitions: Optional[int],
         ray_remote_args=None,
-) -> List[CommitMessage]:
+) -> List[BatchCommitMessage]:
     import ray
 
     from pypaimon.ray.data_evolution_merge_join import (

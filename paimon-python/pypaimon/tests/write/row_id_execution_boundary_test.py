@@ -61,7 +61,8 @@ def test_direct_row_id_execution_error_never_initializes_python():
 
 def test_direct_delete_caches_executor_and_preserves_execution_error():
     execution = Mock()
-    with patch('pypaimon.write.table_delete.create_row_id_delete_execution', return_value=execution) as prepare, \
+    prepare_delete = 'pypaimon.write.table_delete.create_row_id_delete_execution'
+    with patch(prepare_delete, return_value=execution.delete) as prepare, \
             patch.object(PythonTableDeleteByRowId, '__init__', side_effect=AssertionError('Python initialized')):
         table = Mock()
         delete = TableDeleteByRowId(table)
@@ -134,7 +135,7 @@ class Execution:
     def update_columns(self, data, columns):
         assert data['_ROW_ID'].to_pylist() == [3] and columns == ['value']
         return self.commit_messages
-    def delete(self, row_ids):
+    def delete_by_row_id(self, row_ids):
         assert row_ids == [3]
         return self.commit_messages
 

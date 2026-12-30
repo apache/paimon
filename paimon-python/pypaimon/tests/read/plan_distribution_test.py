@@ -17,6 +17,7 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
@@ -62,7 +63,7 @@ class _DistributionFixture:
         try:
             writer.write_arrow(pa.Table.from_pylist(
                 rows, schema=self.schema if schema is None else schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if level is not None:
                 # Unique-key L1 files model materialized Java compaction output.
                 for message in messages:
