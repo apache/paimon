@@ -42,6 +42,7 @@ for name in (
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
+    'pypaimon.ray.recoverable_write', 'pypaimon.write.recoverable_write',
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
     'pypaimon.data.map_shared_shredding', 'pypaimon.data.variant_shredding',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',

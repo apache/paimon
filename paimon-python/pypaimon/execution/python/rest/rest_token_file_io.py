@@ -254,6 +254,9 @@ class RESTTokenFileIO(PythonFileIO):
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self.file_io().try_to_write_atomic(path, content)
 
+    def create_file_if_absent(self, path: str, content: str) -> bool:
+        return self.file_io().create_file_if_absent(path, content)
+
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
         if table_root != self.path:
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
