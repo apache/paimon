@@ -114,14 +114,21 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
         # Row 2 is a live NULL vector. It counts toward the filter's cardinality,
         # but cannot yield a hit; deleted rows 0 and 3 must never be returned.
         results = reader.search(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
-        selections = reader._search_local_results(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        selections = reader.search_scored(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        import pickle
+        from pypaimon_rust import ScoredRowIds
+        assert all(isinstance(result, ScoredRowIds) for result in selections)
+        selections = pickle.loads(pickle.dumps(selections))
         assert [result.row_ids() for result in selections] == results
+        assert selections[0].to_global(100).row_ids() == {k + 100: v for k, v in results[0].items()}
+        with pytest.raises(ValueError, match='int64'):
+            selections[0].to_global((1 << 63) - 1)
         reference = _reference_scores(kind, data, queries)
         assert [sorted(result) for result in results] == [[1, 4]] * len(queries)
         for result, scores in zip(results, reference):
             assert result == pytest.approx({row_id: scores[row_id] for row_id in [1, 4]})
         for selected in ([], [2]):
-            assert reader._search_local_results(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
+            assert reader.search_scored(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
             assert reader.search(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
@@ -168,8 +175,13 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
             else:
                 query = VectorSearch([1., 1.], 64, 'embedding', options=_options(kind))
                 results = [reader.visit_vector_search(query.with_include_row_ids(include)).result()]
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            from pypaimon_rust import GlobalIndexResult
             for result in results:
                 assert not result.is_empty()
+                first = to_native_scored_result(result.offset(0))
+                assert isinstance(first, GlobalIndexResult)
+                assert sorted(first.row_ids()) == [1, 4]
                 best = result.top_k(1)
                 assert result._bitmap is best._bitmap is None
                 assert "_id_to_scores" not in vars(result)
@@ -179,11 +191,20 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
 
             from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
             shard = OffsetGlobalIndexReader(reader, 100, 104)
+            shifted = (shard.visit_batch_vector_search(query).result()[0] if batch
+                       else shard.visit_vector_search(query).result())
+            best = shifted.top_k(1)
+            assert len(best._native_result) == 1
+            assert '_id_to_scores' not in vars(shifted)
+            assert list(best.results()) == [103]
             filtered = query.with_include_row_ids(_bitmap([103]))
             if batch:
                 matches = shard.visit_batch_vector_search(filtered).result()
             else:
                 matches = [shard.visit_vector_search(filtered).result()]
+            for hit in matches:
+                assert hit._native_result is not None and hit._bitmap is None
+                assert '_id_to_scores' not in vars(hit)
             assert [list(result.results()) for result in matches] == [[103]] * len(results)
             assert matches[0].score_getter()(103) == pytest.approx(reference[3])
         finally:

@@ -104,7 +104,7 @@ def select_indexed_splits(
 
 
 class PythonRowIdReadIndex:
-    def __init__(self, splits, *, table=None):
+    def __init__(self, splits):
         self.splits = splits
         self.ranges = [row_ranges_for_split(split) for split in splits]
         self.index = SplitRangeIndex(self.ranges)

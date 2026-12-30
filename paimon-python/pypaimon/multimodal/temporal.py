@@ -804,7 +804,7 @@ class _RowIdFetcher:
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema = table._temporal.payload_read(
             query, plan_builder, projection, new_read, self._schema, visible_paths)
-        self._row_id_index = table._read_builder_type.row_id_index(splits, table=table)
+        self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     @property
     def schema(self):

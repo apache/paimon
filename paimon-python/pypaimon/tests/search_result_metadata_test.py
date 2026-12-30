@@ -82,6 +82,22 @@ def test_metadata_only_skips_final_lookup(docs, batch, projection, indexed):
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
 
 
+def test_offset_preserves_native_ranking_and_restored_scores():
+    import pickle
+    GlobalIndexResult = pytest.importorskip('pypaimon_rust').GlobalIndexResult
+    from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
+
+    source = NativeScoredResult(GlobalIndexResult.from_scored_row_ids({1: 0.25, 3: 0.75, 4: 0.5}))
+    best = source.top_k(2).offset(100).top_k(1).offset(10)
+    assert best._bitmap is None and '_id_to_scores' not in vars(source)
+    assert best._native_result.row_ids() == {113: 0.75}
+    restored = pickle.loads(pickle.dumps(best))
+    restored.results().add(111)
+    assert restored.score_getter()(111) == 0.25
+    assert list(restored.offset(2).results()) == [113, 115]
+    assert source._bitmap is None
+
+
 def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
     single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
     hits = single._execute_vector(single)

@@ -333,7 +333,7 @@ def test_read_bridges_python_planned_split():
         result = list(NativeTableRead(read).read_batches([split]))
 
     assert result[0].column('id').to_pylist() == [1]
-    bridge.assert_called_once_with(split, native.return_value)
+    bridge.assert_called_once_with(split)
     native.assert_called_once_with(read, 1)
     native.return_value.read_arrow.assert_called_once_with([converted], parallelism=1, ordered=False)
 
@@ -361,7 +361,7 @@ def test_query_auth_transports_rules_for_core_authorization():
         native.return_value.read_arrow.return_value = _stream(_id_batch([2]))
         batches = list(NativeTableRead(read).read_batches([wrapped]))
     assert batches[0].column('id').to_pylist() == [2]
-    convert.assert_called_once_with(wrapped, native.return_value)
+    convert.assert_called_once_with(wrapped)
     assert native.return_value.read_arrow.call_args.args[0] == [converted]
 
 

@@ -171,8 +171,8 @@ def test_python_planned_append_slices_read_natively_without_changing_selected_ro
     # A Rust selection can be transported back to a Python reader.
     if not native_runtime_available():
         return
-    reader = _native_reader(tracked)
-    converted = [deserialize_split_v1(read_split(split, reader).serialize(), table.partition_keys_fields)
+    native_table = _native_table(tracked)
+    converted = [deserialize_split_v1(read_split(split).resolve(native_table).serialize(), table.partition_keys_fields)
                  for split in splits]
     assert _read(python_table(table), converted, columns).to_pylist() == rows
     assert converted[0].data_split().snapshot_id == splits[0].snapshot_id
@@ -199,7 +199,7 @@ def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, tra
     assert isinstance(adapted.split, IndexedSplit)
 
     if native_runtime_available():
-        adapted = read_split(splits[0], _native_reader(tracked))
+        adapted = read_split(splits[0]).resolve(_native_table(tracked))
         assert adapted.auth_result().filter == [rule]
         assert adapted.auth_result().column_masking == {'text': mask}
         assert adapted.row_ranges() is not None
@@ -224,12 +224,12 @@ def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, t
     assert _read(table, splits, ['id']).to_pylist() == [{'id': 8}, {'id': 9}]
 
 
-def _native_reader(tracked):
+def _native_table(tracked):
     from pypaimon_rust import Table
     schema = {'version': 3, 'id': 0, 'fields': [{'id': 0, 'name': 'id', 'type': 'INT'}],
               'highestFieldId': 0, 'primaryKeys': [], 'partitionKeys': [], 'timeMillis': 1,
               'options': {'row-tracking.enabled': str(tracked).lower()}}
-    return Table.from_resolved_schema('memory:/table', json.dumps(schema)).new_read_builder().new_read()
+    return Table.from_resolved_schema('memory:/table', json.dumps(schema))
 
 
 def _data_split():
@@ -270,11 +270,8 @@ def test_slice_conversion_intersects_an_existing_selector_and_preserves_authoriz
 
     if not native_runtime_available():
         return
-    from unittest.mock import Mock
-    reader = Mock(wraps=_native_reader(tracked))
     with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')):
-        result = read_split(QueryAuthSplit(split, rules), reader)
-    reader._select_split.assert_called_once()
+        result = read_split(QueryAuthSplit(split, rules)).resolve(_native_table(tracked))
     assert result.auth_result().column_masking == rules.column_masking
     assert result.snapshot_id() == 7
     assert result.row_ranges() == ([(101, 102), (201, 201)] if tracked else [(1, 2), (5, 5)])
@@ -298,8 +295,14 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
     data = from_native_split(Mock(partition_keys_fields=[], trimmed_primary_keys_fields=[]), native)
     sliced = SlicedSplit(data, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
     with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
-        assert read_split(sliced, _native_reader(False)).row_ranges() == [(5, 6)]
-        assert read_split(sliced, _native_reader(True)).row_ranges() == [(201, 202)]
+        deferred = read_split(sliced)
+        assert deferred.resolve(_native_table(False)).row_ranges() == [(5, 6)]
+        assert deferred.resolve(_native_table(True)).row_ranges() == [(201, 202)]
+    from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+    with patch('pypaimon.execution.native.read.builder._native_read_builder',
+               side_effect=AssertionError('constructed a table reader to build the index')):
+        index = NativeRowIdReadIndex([sliced])
+        assert index.take([0, 1]).to_pylist() == [201, 202]
     assert '_files' not in vars(data)
     assert native.row_ranges() is None
 
@@ -308,11 +311,11 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
 @pytest.mark.parametrize('tracked, expected', [
     (False, [(0, 7)]), (True, [(100, 103), (200, 203)])])
 def test_native_range_count_excludes_positions_outside_the_captured_files(tracked, expected):
-    reader = _native_reader(tracked)
-    split = read_split(IndexedSplit(_data_split(), [Range(-1, 204)]), reader)
+    native_table = _native_table(tracked)
+    split = read_split(IndexedSplit(_data_split(), [Range(-1, 204)])).resolve(native_table)
     assert split.row_ranges() == expected
     assert split.merged_row_count() == 8
-    assert read_split(IndexedSplit(_data_split(), []), reader).merged_row_count() == 0
+    assert read_split(IndexedSplit(_data_split(), [])).resolve(native_table).merged_row_count() == 0
 
 
 @pytest.mark.skipif(not native_runtime_available(), reason='requires native selection')
@@ -321,7 +324,7 @@ def test_repeated_native_selectors_intersect_instead_of_overwriting():
     split = SlicedSplit(split, {'second.parquet': (0, 1)})
     split = IndexedSplit(split, [Range(0, 7)])
     split = SlicedSplit(split, {'first.parquet': (0, 3)})
-    assert read_split(split, _native_reader(False)).row_ranges() == [(1, 2), (4, 4)]
+    assert read_split(split).resolve(_native_table(False)).row_ranges() == [(1, 2), (4, 4)]
 
 
 @pytest.mark.python_only

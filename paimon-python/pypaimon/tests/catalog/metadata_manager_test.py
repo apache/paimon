@@ -331,7 +331,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
     assert reader.to_arrow(restored)["id"].to_pylist() == [20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
-    index = NativeRowIdReadIndex(splits, table=table)
+    index = NativeRowIdReadIndex(splits)
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):

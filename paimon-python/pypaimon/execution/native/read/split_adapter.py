@@ -141,7 +141,7 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def native_split_from_python(split, reader):
+def native_split_from_python(split):
     """Send the physical split and its authorization once. Rust narrows the selection."""
     from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.read.sliced_split import SlicedSplit
@@ -172,34 +172,32 @@ def native_split_from_python(split, reader):
     # Reuse untouched native files. Scores stay on the original Python selection.
     native = plan_split(base)
     for selector in reversed(selectors):
-        native = reader._select_split(native, **selector)
+        native = native.with_selection(**selector)
     return native
 
 
-def read_split(split, reader):
+def read_split(split):
     # Inspecting files does not change a read selection. Re-encoding a native
     # diff as a Java DataSplit would discard the before-image of the bucket.
     native = _captured_split(split)
     if native is not None:
         return native
-    from pypaimon_rust import Split
-    if isinstance(split, Split):
+    from pypaimon_rust import Split, SplitSelection
+    if isinstance(split, (Split, SplitSelection)):
         return split
-    return native_split_from_python(split, reader)
+    return native_split_from_python(split)
 
 
 class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
-    def __init__(self, splits, *, table):
-        from pypaimon.execution.native.read.builder import _native_read_builder
+    def __init__(self, splits):
         from pypaimon.read.plan import resolve_read_input
         from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
 
         plan = resolve_read_input(splits)
         if not isinstance(plan, NativePlan):
-            reader = _native_read_builder(table).new_read()
-            plan = [read_split(split, reader) for split in plan]
+            plan = [read_split(split) for split in plan]
         self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 

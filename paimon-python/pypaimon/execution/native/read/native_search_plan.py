@@ -206,6 +206,7 @@ def _capture_builder(builder):
 
 class NativeScoredResult(DictBasedScoredIndexResult):
     _score_source = None
+    _score_offset = 0
 
     def __init__(self, native):
         self._native_result = native
@@ -220,13 +221,28 @@ class NativeScoredResult(DictBasedScoredIndexResult):
             score = self._id_to_scores.get(row_id)
             # A caller can add an original hit back to the mutable top-k bitmap.
             if score is None and self._score_source is not None:
-                return self._score_source._id_to_scores.get(row_id)
+                return self._score_source._id_to_scores.get(row_id - self._score_offset)
             return score
 
         return get_score
 
     def is_empty(self):
         return len(self._native_result) == 0 if self._native_result is not None else super().is_empty()
+
+    def offset(self, offset):
+        if not offset:
+            return self
+        if self._native_result is None or offset < 0:
+            return super().offset(offset)
+        from pypaimon_rust import ScoredRowIds
+
+        native = self._native_result
+        shifted = NativeScoredResult(native.to_global(offset) if isinstance(native, ScoredRowIds)
+                                     else native.offset(offset))
+        if self._score_source is not None:
+            shifted._score_source = self._score_source
+            shifted._score_offset = self._score_offset + offset
+        return shifted
 
     def top_k(self, k):
         if self._native_result is None or k < 0:
@@ -235,6 +251,7 @@ class NativeScoredResult(DictBasedScoredIndexResult):
             return self
         best = NativeScoredResult(self._native_result.top_k(k))
         best._score_source = self._score_source or self
+        best._score_offset = self._score_offset
         return best
 
     def results(self):
@@ -251,7 +268,9 @@ def to_native_scored_result(result, *, default_score=None):
     if isinstance(result, GlobalIndexResult):
         return result
     if isinstance(result, NativeScoredResult) and result._bitmap is None:
-        return result._native_result
+        from pypaimon_rust import ScoredRowIds
+        native = result._native_result
+        return native.to_global(0) if isinstance(native, ScoredRowIds) else native
 
     rows = result.results()
     scores = {}

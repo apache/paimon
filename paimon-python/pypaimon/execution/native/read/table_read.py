@@ -60,7 +60,7 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
 
     reader = _table_reader(read, blob_parallelism)
     if not isinstance(splits, Plan):
-        splits = [read_split(split, reader) for split in splits]
+        splits = [read_split(split) for split in splits]
     batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
     return project_reader(batches, read)
 

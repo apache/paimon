@@ -589,7 +589,7 @@ class ContiguousWindowDataset(Dataset):
         if not len(row_ids):
             return []
         if self._row_id_index is None:
-            self._row_id_index = self._table._read_builder_type.row_id_index(self._splits, table=self._table)
+            self._row_id_index = self._table._read_builder_type.row_id_index(self._splits)
         key = tuple(columns)
         if key not in self._reads:
             projection = [*columns, SpecialFields.ROW_ID.name]
