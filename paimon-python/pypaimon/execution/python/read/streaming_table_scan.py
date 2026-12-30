@@ -76,7 +76,7 @@ class AsyncStreamingTableScan(_StreamPolling):
         """Initialize the streaming table scan."""
         self.table = table
         self.predicate = predicate
-        self.poll_interval = poll_interval_ms / 1000.0
+        super().__init__(poll_interval_ms)
 
         # Bucket filter for parallel consumption
         self._bucket_filter = bucket_filter
@@ -114,21 +114,9 @@ class AsyncStreamingTableScan(_StreamPolling):
 
         # State tracking
         self._next_snapshot_id: Optional[int] = None
-        self._pending_consumer_snapshot: Optional[int] = None
-        self._pending_consumer_owner = None
         self._consumer_restored = False
         self._watermark: Optional[int] = None
-        self._closed = False
-        self._generation = 0
         self._missing_snapshot_polls = 0
-
-    @property
-    def next_snapshot_id(self):
-        return self.checkpoint()
-
-    @next_snapshot_id.setter
-    def next_snapshot_id(self, next_snapshot_id):
-        self.restore(next_snapshot_id)
 
     def checkpoint(self):
         """Return the next snapshot to consume, without acknowledging it."""
@@ -144,12 +132,10 @@ class AsyncStreamingTableScan(_StreamPolling):
         next_snapshot_id = self._snapshot_id(next_snapshot_id)
         if next_snapshot_id is not None and next_snapshot_id < 1:
             raise ValueError("next snapshot id must be positive")
-        self._generation += 1
+        self._reset_polling()
         self._discard_prefetch()
         self._next_snapshot_id = next_snapshot_id
         self._consumer_restored = next_snapshot_id is not None
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
         self._lookahead_skips = 0
         self._missing_snapshot_polls = 0
 
@@ -216,10 +202,6 @@ class AsyncStreamingTableScan(_StreamPolling):
             else:
                 self._missing_snapshot_polls = 0
 
-    def _require_open(self):
-        if self._closed:
-            raise RuntimeError("stream scan is closed")
-
     @staticmethod
     def _snapshot_id(value):
         if value is None:
@@ -228,11 +210,6 @@ class AsyncStreamingTableScan(_StreamPolling):
         if not -(1 << 63) <= value < (1 << 63):
             raise OverflowError("snapshot id is outside the signed 64-bit range")
         return value
-
-    def _check_generation(self, generation):
-        self._require_open()
-        if generation != self._generation:
-            raise RuntimeError("stream scan was restored during planning")
 
     def _check_missing_snapshot(self):
         # Java NextSnapshotFetcher and Rust periodically distinguish delayed
@@ -262,19 +239,13 @@ class AsyncStreamingTableScan(_StreamPolling):
         """Discard speculative work when a public polling iterator stops."""
         self._discard_prefetch()
 
-    def close(self):
+    def _close(self):
         """Discard speculative work without acknowledging pending rows.
 
         Running Python I/O cannot be interrupted. Its detached result cannot
         advance the checkpoint or be reused after close/restore.
         """
-        if self._closed:
-            return
-        self._closed = True
-        self._generation += 1
         self._discard_prefetch()
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=False)
 
