@@ -64,6 +64,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.FormatReaderMapping;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.PartitionPredicateHelper;
@@ -455,7 +456,9 @@ public class FilesTable implements ReadonlyTable {
                                     SimpleStatsEvolutions evolutions =
                                             new SimpleStatsEvolutions(
                                                     sid -> schemas.apply(sid).fields(),
-                                                    branchTable.schema().id());
+                                                    branchTable.schema().id(),
+                                                    FormatReaderMapping.Builder.mergeFieldIds(
+                                                            branchTable.schema()));
                                     return new BranchSchemaContext(schemas, evolutions);
                                 });
                 iteratorList.add(
