@@ -25,6 +25,7 @@ from typing import List, Optional, Union
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import (
     BTREE_IDENTIFIER,
     BTreeIndexWriter,
@@ -204,19 +205,19 @@ class PythonGlobalIndexBuilder:
             predicate=None,
             read_type=read_type,
         )
-        index_path_factory = self._table.path_factory().global_index_path_factory()
+        index_paths = IndexPathProvider(self._table)
 
         if self._index_type in _SORTED_INDEX_IDENTIFIERS:
             return self._build_sorted_index(
-                splits, unindexed_ranges, index_field, table_read, index_path_factory,
+                splits, unindexed_ranges, index_field, table_read, index_paths,
                 DataEvolutionIndexSourceMeta(snapshot.id).serialize() if snapshot else None)
         if execution == "ray":
             from pypaimon.execution.python.globalindex.ray_index_build import build_vector_index
             return build_vector_index(
                 self, splits, unindexed_ranges, index_field, table_read,
-                index_path_factory, concurrency, ray_remote_args)
+                index_paths, concurrency, ray_remote_args)
         return self._build_generic_index(
-            splits, unindexed_ranges, index_field, table_read, index_path_factory)
+            splits, unindexed_ranges, index_field, table_read, index_paths)
 
     def _snapshot_for_plan(self, plan):
         snapshot_id = getattr(plan, "snapshot_id", None)
@@ -226,7 +227,7 @@ class PythonGlobalIndexBuilder:
         return snapshot_manager.get_latest_snapshot()
 
     def _build_sorted_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_path_factory,
+        self, splits, unindexed_ranges, index_field, table_read, index_paths,
         source_meta=None,
     ) -> List[CommitMessage]:
         key_serializer = create_serializer(index_field.type)
@@ -257,7 +258,7 @@ class PythonGlobalIndexBuilder:
                 continue
             index_adds = []
             for chunk in _chunks(rows, records_per_range):
-                index_path = index_path_factory.new_root_path()
+                index_path = index_paths.new_root_path()
                 writer = self._create_sorted_index_writer(
                     index_path, key_serializer)
                 for key, row_id in chunk:
@@ -308,7 +309,7 @@ class PythonGlobalIndexBuilder:
         raise ValueError("Unsupported sorted global index type: %s" % self._index_type)
 
     def _build_generic_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_path_factory
+        self, splits, unindexed_ranges, index_field, table_read, index_paths
     ) -> List[CommitMessage]:
         rows_per_shard = self._core_options.global_index_row_count_per_shard()
         if rows_per_shard <= 0:
@@ -333,7 +334,7 @@ class PythonGlobalIndexBuilder:
                 for index_split, index_range in shards:
                     message = self._build_generic_shard(
                         index_split, index_range, index_field, table_read,
-                        index_path_factory.new_root_path())
+                        index_paths.new_root_path())
                     if message is not None:
                         messages.append(message)
                 return messages
@@ -367,7 +368,7 @@ class PythonGlobalIndexBuilder:
                     for index_split, index_range in shards:
                         futures.append(
                             executor.submit(build_shard, index_split, index_range,
-                                            index_path_factory.new_root_path()))
+                                            index_paths.new_root_path()))
                 except BaseException:
                     # Keep queued shards that have not started from building an
                     # index file this build is about to delete.

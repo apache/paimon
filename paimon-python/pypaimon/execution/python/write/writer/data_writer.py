@@ -25,7 +25,7 @@ from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file, write_row_file, write_vortex_file
 )
 from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
-from pypaimon.common.external_path_provider import ExternalPathProvider
+from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -104,10 +104,7 @@ class DataWriter(ABC):
         self.blob_view_fields = CoreOptions.blob_view_fields(self.options)
         self.blob_inline_fields = self.blob_descriptor_fields.union(self.blob_view_fields)
 
-        self.path_factory = self.table.path_factory()
-        self.external_path_provider: Optional[ExternalPathProvider] = self.path_factory.create_external_path_provider(
-            self.partition, self.bucket, canonical_partition=True
-        )
+        self.external_path_provider = ExternalPathProvider.for_bucket(self.table, self.partition, self.bucket)
         # Variant shredding (static mode) — col_name → (obj_fields, target_arrow_type)
         self._variant_shredding: Dict[str, Tuple] = {}
         if self.file_format == CoreOptions.FILE_FORMAT_PARQUET:

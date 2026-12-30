@@ -45,7 +45,6 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
-    external_path_provider.py   Shared external file placement strategies
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
@@ -77,6 +76,7 @@ pypaimon/
       filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
+        external_path_provider.py Placement of new data and index files
         options.py              Python storage, JDBC and per-field options
       schema/                   Type casts and field defaults
       snapshot/                 Snapshot loaders, time travel and publication
@@ -236,9 +236,12 @@ its filesystem and JDBC options, aggregate and MAP field settings, and the
 display format for tag retention. Both backends parse durations in nanoseconds.
 Only callers that ask for milliseconds round the result.
 
-External-path round-robin, weighted selection and entropy directories are shared
-path utilities in `common`. Shared path factories retain configuration and
-existing-file resolution, loading a provider when a caller allocates a new file.
+Shared path factories resolve existing files using their recorded locations.
+Python writers select external data and index paths in
+`execution/python/common/external_path_provider.py`. Each Python index build
+or bucket index writer owns its directory rotation. Native writes use Rust
+for file placement.
+
 MAP BLOB key serializers implement the physical file format and are
 shared within the Python backend.
 

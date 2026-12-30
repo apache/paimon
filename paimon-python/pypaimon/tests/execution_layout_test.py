@@ -82,14 +82,10 @@ assert not is_rust_table(object())
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
     '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['/external'], external_path_strategy='round-robin',
-    global_index_external_paths=['/a', '/b'])
+    False, False, 'zstd', global_index_external_paths=['/a', '/b'])
 indexes = factory.global_index_path_factory()
 assert indexes.to_path('existing') == factory.index_path() + '/existing'
-assert 'pypaimon.common.external_path_provider' not in sys.modules
-assert {indexes.new_root_path(), indexes.new_root_path()} == {'/a', '/b'}
-provider = factory.create_external_path_provider(('x',), 0, canonical_partition=True)
-assert provider.get_next_external_data_path('data.parquet') == '/external/p=x/bucket-0/data.parquet'
+assert factory.relative_bucket_path(('x',), 0, canonical_partition=True) == 'p=x/bucket-0'
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """
@@ -97,6 +93,26 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_python_writers_allocate_external_paths():
+    from types import SimpleNamespace
+
+    from pypaimon.common.options import CoreOptions
+    from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider, IndexPathProvider
+    from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+
+    factory = FileStorePathFactory(
+        '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
+        False, False, 'zstd', global_index_external_paths=['/a', '/b'])
+    table = SimpleNamespace(path_factory=lambda: factory, options=CoreOptions.from_dict({
+        'data-file.external-paths': 'file:///external',
+        'data-file.external-paths.strategy': 'round-robin',
+    }))
+    indexes = IndexPathProvider(table)
+    assert {indexes.new_root_path(), indexes.new_root_path()} == {'/a', '/b'}
+    provider = ExternalPathProvider.for_bucket(table, ('x',), 0)
+    assert provider.get_next_external_data_path('data.parquet').endswith('/external/p=x/bucket-0/data.parquet')
 
 
 def test_snapshot_loader_annotation_resolves():

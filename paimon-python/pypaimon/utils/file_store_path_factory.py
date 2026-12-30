@@ -17,7 +17,7 @@
 
 from datetime import date, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from pypaimon.utils.numeric_utils import java_floating_string
 from pypaimon.utils.row_to_string import cast_value_to_string, _format_timestamp, _is_unsupported
@@ -25,9 +25,6 @@ from pypaimon.utils.path import resolve_path, to_file_io_path
 from pypaimon.schema.data_types import DataType
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.row.generic_row import _is_ltz_type, _normalize_ltz, _parse_type_precision_scale
-
-if TYPE_CHECKING:
-    from pypaimon.common.external_path_provider import ExternalPathProvider
 
 
 def _is_null_or_whitespace_only(value) -> bool:
@@ -104,58 +101,9 @@ class FileStorePathFactory:
             file_suffix_include_compression=False,
             file_compression=options.file_compression(),
             data_file_path_directory=options.data_file_path_directory(),
-            external_paths=cls.external_paths_for(options),
-            external_path_strategy=options.data_file_external_paths_strategy(),
-            external_path_weights=options.data_file_external_paths_weights(),
             index_file_in_data_file_dir=options.index_file_in_data_file_dir(),
             global_index_external_paths=options.global_index_external_paths(),
         )
-
-    @staticmethod
-    def external_paths_for(options):
-        from urllib.parse import urlparse
-
-        from pypaimon.common.options.core_options import ExternalPathStrategy
-
-        external_paths_str = options.data_file_external_paths()
-        if not external_paths_str:
-            return []
-
-        strategy = options.data_file_external_paths_strategy()
-        if strategy == ExternalPathStrategy.NONE:
-            return []
-
-        specific_fs = options.data_file_external_paths_specific_fs()
-
-        paths = []
-        for path_string in external_paths_str:
-            if not path_string:
-                continue
-
-            # Parse and validate path
-            parsed = urlparse(path_string)
-            scheme = parsed.scheme
-            if not scheme:
-                raise ValueError(
-                    f"External path must have a scheme (e.g., oss://, s3://, file://): {path_string}"
-                )
-
-            # Filter by specific filesystem if strategy is specific-fs
-            if strategy == ExternalPathStrategy.SPECIFIC_FS:
-                if not specific_fs:
-                    raise ValueError(
-                        f"data-file.external-paths.specific-fs must be set when "
-                        f"strategy is {ExternalPathStrategy.SPECIFIC_FS}"
-                    )
-                if scheme.lower() != specific_fs.lower():
-                    continue  # Skip paths that don't match the specific filesystem
-
-            paths.append(path_string)
-
-        if not paths:
-            raise ValueError("No valid external paths found after filtering")
-
-        return paths
 
     MANIFEST_PATH = "manifest"
     MANIFEST_PREFIX = "manifest-"
@@ -182,9 +130,6 @@ class FileStorePathFactory:
         file_suffix_include_compression: bool,
         file_compression: str,
         data_file_path_directory: Optional[str] = None,
-        external_paths: Optional[List[str]] = None,
-        external_path_strategy: str = "round-robin",
-        external_path_weights: Optional[List[int]] = None,
         index_file_in_data_file_dir: bool = False,
         global_index_external_paths: Optional[List[str]] = None,
         partition_types: Optional[List[DataType]] = None,
@@ -201,9 +146,6 @@ class FileStorePathFactory:
         if data_file_path_directory == '':
             raise ValueError('data-file.path-directory must not be empty')
         self.data_file_path_directory = data_file_path_directory
-        self.external_paths = external_paths or []
-        self.external_path_strategy = external_path_strategy
-        self.external_path_weights = external_path_weights
         self.index_file_in_data_file_dir = index_file_in_data_file_dir
         self.legacy_partition_name = legacy_partition_name
         self._global_index_path_factory = IndexPathFactory(
@@ -314,37 +256,8 @@ class FileStorePathFactory:
         path = resolve_path(self._root, relative_path)
         return to_file_io_path(path) if self.data_file_path_directory is not None else path
 
-    def create_external_path_provider(
-        self, partition: Tuple, bucket: int, canonical_partition: bool = False
-    ) -> Optional['ExternalPathProvider']:
-        if not self.external_paths:
-            return None
-
-        from pypaimon.common.external_path_provider import ExternalPathProvider
-
-        relative_bucket_path = self.relative_bucket_path(partition, bucket, canonical_partition)
-        return ExternalPathProvider.create(
-            self.external_path_strategy,
-            self.external_paths,
-            relative_bucket_path,
-            self.external_path_weights,
-        )
-
     def global_index_path_factory(self) -> 'IndexPathFactory':
         return self._global_index_path_factory
-
-    def new_bucket_index_path(self, partition: Tuple, bucket: int, file_name: str) -> Tuple[str, bool]:
-        """Return a new bucket index's path and whether to persist its external location."""
-        if self.index_file_in_data_file_dir:
-            external = self.create_external_path_provider(partition, bucket, canonical_partition=True)
-            if external is not None:
-                return external.get_next_external_data_path(file_name), True
-            path = f"{self.bucket_path(partition, bucket, canonical_partition=True)}/{file_name}"
-            # Java IndexInDataFileDirPathFactory marks a path external only
-            # when a configured ExternalPathProvider selected it.
-            return to_file_io_path(path), False
-        factory = self.global_index_path_factory()
-        return factory.new_path_from_name(file_name), factory.is_external_path()
 
     def bucket_index_path(self, partition: Tuple, bucket: int, index_file) -> str:
         """Resolve a bucket index using Java partition paths and explicit locations."""
@@ -363,9 +276,7 @@ class IndexPathFactory:
         external_paths: Optional[List[str]] = None,
     ):
         self._index_path = index_path
-        self._external_paths = [path.rstrip('/') for path in external_paths or []]
-        self._provider = None
-        self._file_count = 0
+        self.external_paths = [path.rstrip('/') for path in external_paths or []]
 
     def index_path(self) -> str:
         """Return the default table index directory."""
@@ -373,31 +284,12 @@ class IndexPathFactory:
 
     def global_index_root_path(self) -> str:
         """Return the default root for the single-directory layout."""
-        return self._external_paths[0] if self._external_paths else self._index_path
-
-    def new_root_path(self) -> str:
-        """Allocate the directory for one new index file."""
-        if len(self._external_paths) < 2:
-            return self.global_index_root_path()
-        if self._provider is None:
-            from pypaimon.common.external_path_provider import RoundRobinExternalPathProvider
-            self._provider = RoundRobinExternalPathProvider(self._external_paths)
-        return self._provider.next_root()
-
-    def new_path_from_name(self, file_name: str) -> str:
-        return f"{self.new_root_path()}/{file_name}"
+        return self.external_paths[0] if self.external_paths else self._index_path
 
     def to_path(self, file_name: str) -> str:
         """Resolve an existing file whose metadata has no external path."""
         return f"{self._index_path}/{file_name}"
 
-    def new_path(self, prefix: str = "index-") -> str:
-        """Create a new unique index file path."""
-        import uuid
-        unique_id = str(uuid.uuid4())
-        self._file_count += 1
-        return self.new_path_from_name(f"{prefix}{unique_id}-{self._file_count}")
-
     def is_external_path(self) -> bool:
         """Return whether this is an external path."""
-        return bool(self._external_paths)
+        return bool(self.external_paths)

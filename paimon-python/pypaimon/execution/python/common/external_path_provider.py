@@ -15,16 +15,45 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared strategies for selecting the next external file location."""
+"""Select locations for new data and index files written by Python."""
 
 import ctypes
 import random
 import struct
 from abc import ABC, abstractmethod
 from itertools import accumulate
-from typing import List
+from typing import List, Tuple
+from urllib.parse import urlparse
 
+from pypaimon.common.options.core_options import ExternalPathStrategy
 from pypaimon.utils.path import resolve_path, to_file_io_path
+
+
+def external_data_paths(options) -> List[str]:
+    """Select the configured roots eligible for data file writes."""
+    paths = options.data_file_external_paths()
+    if not paths:
+        return []
+    strategy = options.data_file_external_paths_strategy()
+    if strategy == ExternalPathStrategy.NONE:
+        return []
+
+    specific_fs = None
+    if strategy == ExternalPathStrategy.SPECIFIC_FS:
+        specific_fs = options.data_file_external_paths_specific_fs()
+        if not specific_fs:
+            raise ValueError("data-file.external-paths.specific-fs must be set when strategy is specific-fs")
+
+    roots = []
+    for path in paths:
+        scheme = urlparse(path).scheme
+        if not scheme:
+            raise ValueError(f"External path must have a scheme (e.g., oss://, s3://, file://): {path}")
+        if not specific_fs or scheme.lower() == specific_fs.lower():
+            roots.append(path)
+    if not roots:
+        raise ValueError("No valid external paths found after filtering")
+    return roots
 
 
 class ExternalPathProvider(ABC):
@@ -35,9 +64,17 @@ class ExternalPathProvider(ABC):
         """Choose the external path for one new file."""
 
     @staticmethod
-    def create(strategy, external_table_paths, relative_bucket_path="", weights=None):
-        from pypaimon.common.options.core_options import ExternalPathStrategy
+    def for_bucket(table, partition: Tuple, bucket: int):
+        options = table.options
+        paths = external_data_paths(options)
+        if not paths:
+            return None
+        relative = table.path_factory().relative_bucket_path(partition, bucket, canonical_partition=True)
+        return ExternalPathProvider.create(
+            options.data_file_external_paths_strategy(), paths, relative, options.data_file_external_paths_weights())
 
+    @staticmethod
+    def create(strategy, external_table_paths, relative_bucket_path="", weights=None):
         if strategy is None or strategy == ExternalPathStrategy.NONE:
             return None
         strategy = ExternalPathStrategy(strategy)
@@ -105,6 +142,30 @@ class WeightedExternalPathProvider(ExternalPathProvider):
     def get_next_external_data_path(self, file_name: str) -> str:
         root = random.choices(self._external_table_paths, cum_weights=self._cumulative_weights)[0]
         return _data_path(root, self._relative_bucket_path, file_name)
+
+
+class IndexPathProvider:
+    """Keep index root rotation local to one Python writer or index build."""
+
+    def __init__(self, table):
+        self._table = table
+        self._paths = table.path_factory()
+        self._indexes = self._paths.global_index_path_factory()
+        roots = self._indexes.external_paths
+        self._rotation = RoundRobinExternalPathProvider(roots) if len(roots) > 1 else None
+
+    def new_root_path(self) -> str:
+        return self._rotation.next_root() if self._rotation else self._indexes.global_index_root_path()
+
+    def new_bucket_index_path(self, partition: Tuple, bucket: int, file_name: str) -> Tuple[str, bool]:
+        """Return the new path and whether it must be recorded in the manifest."""
+        if not self._paths.index_file_in_data_file_dir:
+            return f"{self.new_root_path()}/{file_name}", self._indexes.is_external_path()
+        external = ExternalPathProvider.for_bucket(self._table, partition, bucket)
+        if external is not None:
+            return external.get_next_external_data_path(file_name), True
+        directory = self._paths.bucket_path(partition, bucket, canonical_partition=True)
+        return to_file_io_path(f"{directory}/{file_name}"), False
 
 
 def _murmur3_32(data: bytes, seed: int = 0) -> int:

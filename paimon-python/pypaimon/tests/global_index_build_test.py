@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
@@ -1823,6 +1824,11 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.read.to_arrow.side_effect = AssertionError('Must not materialize a shard')
         self.events = []
 
+    def _index_paths(self, roots=None):
+        paths = self.builder._table.path_factory.return_value
+        paths.global_index_path_factory.return_value = IndexPathFactory('/unused', roots)
+        return IndexPathProvider(self.builder._table)
+
     def _batch(self, values, row_ids):
         return pa.RecordBatch.from_arrays([
             pa.array(values, type=self.schema.field(0).type),
@@ -1847,7 +1853,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
             (_FakeSplit([]), Range(10, 19)),
         ]), patch(module + '._to_index_manifest_entries', return_value=[]):
             return self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
     def test_batches_are_written_before_reading_the_next_batch(self):
         self.builder._index_type = 'lucene'
@@ -1990,7 +1996,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         roots = ['file:///a', 'file:///b']
         with patch(module + '._split_by_global_index_shard', return_value=shards):
             messages = self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused', roots))
+                [], [], Mock(), self.read, self._index_paths(roots))
 
         self.assertEqual(2, max_active)
         self.assertEqual(
@@ -2035,7 +2041,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         with patch(module + '._split_by_global_index_shard', return_value=shards), \
                 self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')
@@ -2087,7 +2093,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
                 patch.object(threading.Thread, 'start', failing_start), \
                 self.assertRaisesRegex(RuntimeError, "can't start new thread"):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         deleted = {
             call[0][0]
@@ -2128,7 +2134,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         with patch(module + '._split_by_global_index_shard', return_value=shards), \
                 self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')

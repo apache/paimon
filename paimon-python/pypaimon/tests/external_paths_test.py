@@ -24,11 +24,10 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog import Identifier
-from pypaimon.common.external_path_provider import (
+from pypaimon.common.options.core_options import CoreOptions, ExternalPathStrategy
+from pypaimon.execution.python.common.external_path_provider import (
     EntropyInjectExternalPathProvider, ExternalPathProvider,
-    RoundRobinExternalPathProvider, WeightedExternalPathProvider, _murmur3_32)
-from pypaimon.common.options.core_options import (CoreOptions,
-                                                  ExternalPathStrategy)
+    RoundRobinExternalPathProvider, WeightedExternalPathProvider, _murmur3_32, external_data_paths)
 
 
 class ExternalPathProviderTest(unittest.TestCase):
@@ -310,7 +309,7 @@ class WeightsParsingTest(unittest.TestCase):
 
 
 class ExternalPathsConfigTest(unittest.TestCase):
-    """Test external paths configuration parsing through FileStoreTable._create_external_paths()."""
+    """Test Python placement with the options obtained from a table."""
 
     @classmethod
     def setUpClass(cls):
@@ -350,7 +349,7 @@ class ExternalPathsConfigTest(unittest.TestCase):
             CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         table = self._create_table_with_options(options)
-        paths = table._create_external_paths()
+        paths = external_data_paths(table.options)
         self.assertEqual(len(paths), 3)
         self.assertEqual(str(paths[0]), "oss://bucket1/path1")
         self.assertEqual(str(paths[1]), "oss://bucket2/path2")
@@ -363,7 +362,7 @@ class ExternalPathsConfigTest(unittest.TestCase):
             CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(): "oss",
         }
         table2 = self._create_table_with_options(options2)
-        paths2 = table2._create_external_paths()
+        paths2 = external_data_paths(table2.options)
         self.assertEqual(len(paths2), 2)
         self.assertIn("oss://bucket1/path1", [str(p) for p in paths2])
         self.assertIn("oss://bucket3/path3", [str(p) for p in paths2])
@@ -375,7 +374,7 @@ class ExternalPathsConfigTest(unittest.TestCase):
             CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.NONE,
         }
         table3 = self._create_table_with_options(options3)
-        paths3 = table3._create_external_paths()
+        paths3 = external_data_paths(table3.options)
         self.assertEqual(len(paths3), 0)
 
     def test_external_paths_edge_cases(self):
@@ -386,12 +385,12 @@ class ExternalPathsConfigTest(unittest.TestCase):
             CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         table = self._create_table_with_options(options)
-        self.assertEqual(len(table._create_external_paths()), 0)
+        self.assertEqual(len(external_data_paths(table.options)), 0)
 
         # Test no external paths option
         options2 = {CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN}
         table2 = self._create_table_with_options(options2)
-        self.assertEqual(len(table2._create_external_paths()), 0)
+        self.assertEqual(len(external_data_paths(table2.options)), 0)
 
         # Test invalid scheme (no scheme)
         options3 = {
@@ -400,11 +399,11 @@ class ExternalPathsConfigTest(unittest.TestCase):
         }
         table3 = self._create_table_with_options(options3)
         with self.assertRaises(ValueError) as context:
-            table3._create_external_paths()
+            external_data_paths(table3.options)
         self.assertIn("scheme", str(context.exception))
 
     def test_create_external_path_provider(self):
-        """Test creating ExternalPathProvider from path factory."""
+        """Test creating ExternalPathProvider from table options."""
         table_name = "test_db.config_test"
         # Drop table if exists to ensure clean test environment
         try:
@@ -423,10 +422,9 @@ class ExternalPathsConfigTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=["dt"], options=options)
         self.catalog.create_table(table_name, schema, True)
         table = self.catalog.get_table(table_name)
-        path_factory = table.path_factory()
 
         # Test with external paths configured
-        provider = path_factory.create_external_path_provider(("value1",), 0)
+        provider = ExternalPathProvider.for_bucket(table, ("value1",), 0)
         self.assertIsNotNone(provider)
         self.assertIsInstance(provider, RoundRobinExternalPathProvider)
         path = provider.get_next_external_data_path("file.parquet")
@@ -453,7 +451,7 @@ class ExternalPathsConfigTest(unittest.TestCase):
             pass  # Table may not exist, ignore
         self.catalog.create_table(table_name2, schema2, True)
         table2 = self.catalog.get_table(table_name2)
-        provider2 = table2.path_factory().create_external_path_provider((), 0)
+        provider2 = ExternalPathProvider.for_bucket(table2, (), 0)
         self.assertIsNone(provider2)
 
         # Test without external paths config (should return None)
@@ -472,11 +470,11 @@ class ExternalPathsConfigTest(unittest.TestCase):
             pass  # Table may not exist, ignore
         self.catalog.create_table(table_name3, schema3, True)
         table3 = self.catalog.get_table(table_name3)
-        provider3 = table3.path_factory().create_external_path_provider((), 0)
+        provider3 = ExternalPathProvider.for_bucket(table3, (), 0)
         self.assertIsNone(provider3)
 
     def test_create_entropy_inject_provider(self):
-        """Test creating EntropyInject provider from path factory."""
+        """Test creating EntropyInject provider from table options."""
         table_name = "test_db.entropy_test"
         # Manually delete table directory if it exists
         try:
@@ -493,14 +491,13 @@ class ExternalPathsConfigTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(pa_schema, options=options)
         self.catalog.create_table(table_name, schema, True)
         table = self.catalog.get_table(table_name)
-        path_factory = table.path_factory()
 
-        provider = path_factory.create_external_path_provider((), 0)
+        provider = ExternalPathProvider.for_bucket(table, (), 0)
         self.assertIsNotNone(provider)
         self.assertIsInstance(provider, EntropyInjectExternalPathProvider)
 
     def test_create_weighted_provider(self):
-        """Test creating Weighted provider from path factory."""
+        """Test creating Weighted provider from table options."""
         table_name = "test_db.weighted_test"
         # Manually delete table directory if it exists
         try:
@@ -518,9 +515,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(pa_schema, options=options)
         self.catalog.create_table(table_name, schema, True)
         table = self.catalog.get_table(table_name)
-        path_factory = table.path_factory()
 
-        provider = path_factory.create_external_path_provider((), 0)
+        provider = ExternalPathProvider.for_bucket(table, (), 0)
         self.assertIsNotNone(provider)
         self.assertIsInstance(provider, WeightedExternalPathProvider)
 

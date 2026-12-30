@@ -44,6 +44,12 @@ Use a string or `Description(text)` for descriptions. Python filesystem and JDBC
 option classes now live in `pypaimon.execution.python.common.options` along with
 the `field_option` helper for aggregate and MAP settings.
 
+Python writers select new file locations in
+`pypaimon.execution.python.common.external_path_provider`. For direct use,
+call `ExternalPathProvider.for_bucket(table, partition, bucket)` for data files
+and `IndexPathProvider(table)` for indexes. The shared path factories resolve
+existing files.
+
 Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
 For direct Python evaluation, import `evaluate`, `matches_stats` and
 `predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.

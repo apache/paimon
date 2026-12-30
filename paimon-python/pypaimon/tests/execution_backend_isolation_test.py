@@ -86,6 +86,7 @@ def test_metadata_and_search_load_only_the_selected_backend(tmp_path, rest_catal
     source = r"""
 import importlib.abc
 import sys
+from pathlib import Path
 import pyarrow as pa
 
 native = sys.argv[2] == 'true'
@@ -106,10 +107,14 @@ from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
 schema = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('embedding', pa.list_(pa.float32(), 2))])
 db.catalog._validate_table_schema(Schema.from_pyarrow_schema(schema))
+external = Path(sys.argv[1]).parent / 'external'
 docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
-    'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full'})
+    'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full',
+    'data-file.external-paths': external.as_uri(), 'data-file.external-paths.strategy': 'round-robin',
+    'global-index.external-paths': ','.join((external / name).as_uri() for name in ('a', 'b'))})
 docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))
 table = docs.raw_table
+assert list(external.rglob('*.parquet'))
 assert is_rust_table(table) == native
 if native:
     from pypaimon.execution.native.rust_table import RustTable as expected

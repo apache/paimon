@@ -161,9 +161,6 @@ class Table(ABC):
     def path_factory(self):
         return self.metadata_reader().path_factory()
 
-    def _create_external_paths(self):
-        return self.metadata_reader()._create_external_paths()
-
     def _require_file_store(self, operation):
         raise self._unsupported(operation)
 
