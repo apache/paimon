@@ -22,7 +22,7 @@ import pyarrow as pa
 
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.column_directive_utils import VIDEO_FRAME_FIELD_DIRECTIVE
+from pypaimon.schema.schema import VIDEO_FRAME_FIELD_DIRECTIVE
 
 
 _SCALAR_DTYPES = {

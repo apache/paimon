@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -415,12 +416,12 @@ class PkReaderTest(unittest.TestCase):
         t1 = snapshot_manager.get_snapshot_by_id(1).time_millis
         t2 = snapshot_manager.get_snapshot_by_id(2).time_millis
         # test 1
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder)
         self.assertEqual(len(actual), 0)
         # The full incremental window retains both committed versions of user_id=2.
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by([
             ('user_id', 'ascending'), ('behavior', 'ascending')])
@@ -432,7 +433,7 @@ class PkReaderTest(unittest.TestCase):
         }, schema=read_arrow_schema(table.fields))
         self.assertEqual(expected, actual)
         # test 3
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         expected = pa.Table.from_pydict({
@@ -469,7 +470,7 @@ class PkReaderTest(unittest.TestCase):
         t10 = snapshot_manager.get_snapshot_by_id(10).time_millis
         t20 = snapshot_manager.get_snapshot_by_id(20).time_millis
 
-        table_inc = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
+        table_inc = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
         read_builder = table_inc.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
 

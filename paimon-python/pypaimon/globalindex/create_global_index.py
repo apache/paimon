@@ -111,7 +111,7 @@ class GlobalIndexBuilder(IndexRequest):
 def _vector_procedure_options(table, options):
     # A caller can echo the effective table options. Unchanged values keep
     # their precedence as schema options, as in the Rust vector builder.
-    table_values = table.options.options.to_map()
+    table_values = table.options.to_map()
     keys = {key for key, value in table_values.items()
             if value is not None and not key.startswith(('scan.', 'incremental-'))
             and (key not in options or options[key] is not None)}

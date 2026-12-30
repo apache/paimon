@@ -412,7 +412,7 @@ class NativeSearchRead:
         return [_result(self._table, result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
-        if self._primary_key or not self._table.options.data_evolution_enabled():
+        if self._primary_key:
             raise ValueError('Distributed search supports only data-evolution tables')
 
     def _split_plan(self, splits):
@@ -440,15 +440,14 @@ def _builder_to_native(builder, full_text, batch=False, scan=False):
     else:
         from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
         native = _native_vector_builder(builder, batch)
-        if not scan:
+        if not scan or getattr(builder, "_multi_vector", None) is not None:
             queries = builder._query_vectors if batch else builder._query_vector
             _set_native_query(native, builder, queries, batch)
     return native
 
 
 def native_vector_scan(builder, batch=False):
-    from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
-    native = _native_vector_builder(builder, batch)
+    native = _builder_to_native(builder, False, batch, scan=True)
     return NativeSearchScan(
         builder._table, native.new_vector_search_scan(), False,
         native.is_primary_key_search(), _capture_builder(builder), batch)

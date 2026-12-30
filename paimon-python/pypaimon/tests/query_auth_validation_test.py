@@ -93,24 +93,10 @@ class _FakeMetadataReader:
         return _FakeSchema(self._fields)
 
 
-class _FakeOptions:
-    def blob_descriptor_fields(self):
-        return set()
-
-    def blob_view_fields(self):
-        return set()
-
-    def data_evolution_enabled(self):
-        return False
-
-    def row_tracking_enabled(self):
-        return False
-
-
 class _FakeTable:
     def __init__(self, fields, latest_fields=None, latest_error=None):
         self.fields = fields
-        self.options = _FakeOptions()
+        self.options = CoreOptions.from_dict({})
         self._metadata = _FakeMetadataReader(
             fields if latest_fields is None else latest_fields, latest_error)
 

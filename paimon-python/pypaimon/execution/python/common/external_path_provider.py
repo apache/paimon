@@ -148,11 +148,11 @@ class WeightedExternalPathProvider(ExternalPathProvider):
 
 def global_index_external_paths(options) -> List[str]:
     """Return configured index roots, with a legacy single-URI fallback."""
-    if options.options.contains(py_options.GLOBAL_INDEX_EXTERNAL_PATHS):
-        values = (options.options.get(py_options.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
+    if options.contains(py_options.GLOBAL_INDEX_EXTERNAL_PATHS):
+        values = (options.get(py_options.GLOBAL_INDEX_EXTERNAL_PATHS) or '').split(',')
         return [path for path in map(str.strip, values) if path]
 
-    value = options.options.to_map().get("global-index.external-path")
+    value = options.to_map().get("global-index.external-path")
     if value is None:
         return []
     value = str(value).strip()

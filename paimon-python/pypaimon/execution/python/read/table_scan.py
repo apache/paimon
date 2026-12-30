@@ -19,9 +19,9 @@
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import ChangelogProducer, StartupMode
+from pypaimon.common.options.core_options import StartupMode
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
 from threading import local
@@ -65,7 +65,7 @@ class PythonTableScan:
 
     def _create_file_scanner(self) -> FileScanner:
         scan = self._scan
-        options = scan.table.options.options
+        options = scan.table.options
         snapshot_manager = scan.table.snapshot_manager()
         manifest_list_manager = ManifestListManager(scan.table)
 
@@ -113,7 +113,7 @@ class PythonTableScan:
                 raise NotImplementedError("incremental-between-scan-mode 'diff' is not supported in pypaimon.")
             changelog = (mode == IncrementalBetweenScanMode.CHANGELOG
                          or (mode == IncrementalBetweenScanMode.AUTO
-                             and scan.table.options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE))
+                             and scan.table.options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE))
 
             def incremental_manifest():
                 snapshots_in_range = []
@@ -147,9 +147,9 @@ class PythonTableScan:
                             StartupMode.FROM_CREATION_TIMESTAMP):
             starting_snapshot = None
             if startup_mode == StartupMode.FROM_FILE_CREATION_TIME:
-                creation_time_millis = scan.table.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS)
+                creation_time_millis = scan.table.options.get(py_options.SCAN_FILE_CREATION_TIME_MILLIS)
             else:
-                creation_time_millis = scan.table.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
+                creation_time_millis = scan.table.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
                 starting_snapshot = _resolve_creation_timestamp_snapshot(
                     scan.table, creation_time_millis)
 

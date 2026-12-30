@@ -21,9 +21,12 @@ from typing import Dict, List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.json_util import json_field
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser, VectorType
+
+
+VIDEO_FRAME_FIELD_DIRECTIVE = "__VIDEO_FRAME_FIELD"
 
 
 @dataclass
@@ -49,7 +52,7 @@ class Schema:
         self.options = options if options is not None else {}
         self.comment = comment
 
-        primary_key_nullable = CoreOptions.primary_key_nullable_from_dict(self.options)
+        primary_key_nullable = Options(self.options).get(CoreOptions.PRIMARY_KEY_NULLABLE)
         if primary_key_nullable and not self.primary_keys:
             raise ValueError(
                 "Option 'primary-key.nullable' can only be enabled for a table "
@@ -67,7 +70,7 @@ class Schema:
                 normalized_fields.append(field)
             self.fields = normalized_fields
 
-        changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER.key(), 'none')
+        changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER_KEY, 'none')
         if changelog_producer != 'none' and not self.primary_keys:
             raise ValueError(
                 f"Cannot set 'changelog-producer' to '{changelog_producer}' on a table without primary keys. "

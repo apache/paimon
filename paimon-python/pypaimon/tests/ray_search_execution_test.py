@@ -29,6 +29,7 @@ import pytest
 
 ray = pytest.importorskip("ray")
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.table.source.search_execution import SearchTask
 
@@ -214,14 +215,11 @@ def test_python_primary_key_full_text_rejects_unsupported_executor_explicitly():
 
 
 def test_python_primary_key_vector_read_accepts_executor():
-    from pypaimon.common.options.core_options import GlobalIndexSearchMode
-    from pypaimon.common.options.options import Options
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
     from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
-    table = SimpleNamespace(options=SimpleNamespace(
-        options=Options({'global-index.ivf-flat.index-columns': 'embedding'}),
-        vector_index_search_mode=lambda: GlobalIndexSearchMode.FAST))
+    table = SimpleNamespace(options=CoreOptions.from_dict({
+        'global-index.ivf-flat.index-columns': 'embedding', 'vector-index.search-mode': 'fast'}))
     reader = PrimaryKeyVectorRead(table, 1, SimpleNamespace(name='embedding'), [1.])
     result = reader.read_plan(PrimaryKeyVectorScanPlan(0, []), executor=RaySearchTaskExecutor(2))
     assert result.snapshot_id == 0
@@ -263,7 +261,7 @@ def test_concurrent_reader_queries_do_not_share_cancellation_but_share_budget():
     from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 
     base = RaySearchTaskExecutor(2)
-    table = SimpleNamespace(options=SimpleNamespace(data_evolution_enabled=lambda: True))
+    table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     reader = DataEvolutionVectorRead(table, 1, SimpleNamespace(name='embedding'), [1.])
     events = {name: Event() for name in ('cancelled', 'completed')}
     waiting = {name: Event() for name in events}

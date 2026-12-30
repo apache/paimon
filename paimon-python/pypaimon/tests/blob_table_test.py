@@ -25,6 +25,7 @@ import unittest
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.schema_change import SchemaChange
@@ -5606,7 +5607,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Exercise RawFileSplitRead and observe its Python split selection.
         raw_table = target_table.copy({'data-evolution.enabled': 'false'})
-        self.assertFalse(raw_table.options.data_evolution_enabled())
+        self.assertFalse(raw_table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
 
         read_builder = raw_table.new_read_builder()
         predicate = read_builder.new_predicate_builder().equal("id", 9)

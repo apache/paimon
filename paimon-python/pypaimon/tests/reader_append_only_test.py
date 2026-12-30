@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
@@ -32,7 +33,6 @@ import pytest
 from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -314,7 +314,7 @@ class AoReaderTest(unittest.TestCase):
         snapshot_manager = table.snapshot_manager()
         snapshot = snapshot_manager.get_latest_snapshot()
         table_inc = table.copy({
-            CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key():
+            py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key():
                 "{},{}".format(snapshot.time_millis, snapshot.time_millis + 1)
         })
 
@@ -706,17 +706,17 @@ class AoReaderTest(unittest.TestCase):
         t1 = snapshot_manager.get_snapshot_by_id(1).time_millis
         t2 = snapshot_manager.get_snapshot_by_id(2).time_millis
         # test 1
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder)
         self.assertEqual(len(actual), 0)
         # test 2
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(self.expected, actual)
         # test 3
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         expected = self.expected.slice(4, 4)
@@ -747,7 +747,7 @@ class AoReaderTest(unittest.TestCase):
         t10 = snapshot_manager.get_snapshot_by_id(10).time_millis
         t20 = snapshot_manager.get_snapshot_by_id(20).time_millis
 
-        table_inc = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
+        table_inc = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
         read_builder = table_inc.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
 

@@ -76,7 +76,7 @@ table = SimpleNamespace(
 )
 def copy_table(values):
     copied = SimpleNamespace(**vars(table))
-    copied.options = CoreOptions(Options(dict(table.options.options.to_map(), **values)))
+    copied.options = CoreOptions(Options(dict(table.options.to_map(), **values)))
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.

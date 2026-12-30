@@ -23,6 +23,7 @@ Ray task with no global shuffle -- the no-shuffle alternative to ``ray.data.join
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table as _shared_get_table,
@@ -40,7 +41,7 @@ __all__ = ["bucket_join"]
 def _bucketing(table):
     # Resolved bucket keys (a PK table without an explicit bucket-key buckets by its
     # trimmed primary key) plus the bucket function: same key co-locates only under both.
-    return (table.options.bucket(),
+    return (table.options.get(CoreOptions.BUCKET),
             list(table.schema().bucket_keys),
             table.options().get("bucket-function.type", "default"))
 

@@ -319,7 +319,7 @@ def test_only_changed_field_defaults_override_flat_sharding(catalog):
 def test_echoed_table_options_keep_table_precedence(catalog):
     table = _table(catalog, **{'fields.embedding.sharding': 'centroid', 'extra_fields': '{"status":"bitmap"}'})
     indexes._append(table, ROWS, SCHEMA)
-    options = {**table.options.options.to_map(), **RANGE, 'ivf-flat.sharding': 'range'}
+    options = {**table.options.to_map(), **RANGE, 'ivf-flat.sharding': 'range'}
     assert table.create_global_index('embedding', 'ivf-flat', options=options) == 1
     assert not indexes._files(table)[0].global_index_meta.is_centroid_index()
     with pytest.raises(ValueError, match='extra fields require centroid'):

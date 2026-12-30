@@ -44,18 +44,14 @@ def _table_read(limit=None):
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.get.side_effect = CoreOptions.from_dict({}).get
-    read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
-    read.table.options.blob_as_descriptor.return_value = False
     read.table.options.blob_descriptor_fields.return_value = set()
     read.table.options.blob_view_fields.return_value = set()
-    read.table.options.data_evolution_enabled.return_value = False
     read.predicate = None
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
     read.include_row_kind = False
     read._row_kind_column = '_row_kind'
     read.output_projection = None
-    read.table.options.row_tracking_enabled.return_value = False
     read.table.fields = read.read_type
     read._adapter_read_type = read.read_type
     read.limit = limit
@@ -238,7 +234,7 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
     assert result.to_pydict() == {'id': [1, 2]}
     native.assert_called_once_with(
         read, [first._native_split, second._native_split], blob_parallelism=None,
-        parallelism=1,
+        parallelism=None,
         ordered=True,
     )
 
@@ -335,10 +331,10 @@ def test_read_bridges_python_planned_split():
         result = list(NativeTableRead(read).read_batches([split]))
 
     assert result[0].column('id').to_pylist() == [1]
-    bridge.assert_called_once_with(split, ranges_use_row_ids=False)
+    bridge.assert_called_once_with(split, ranges_use_row_ids=None, table=read.table)
     native.assert_called_once_with(
         read, [converted], blob_parallelism=1,
-        parallelism=1,
+        parallelism=None,
         ordered=False,
     )
 
@@ -365,7 +361,7 @@ def test_query_auth_transports_rules_for_core_authorization():
                   return_value=_stream(_id_batch([2]))) as native:
         batches = list(NativeTableRead(read).read_batches([wrapped]))
     assert batches[0].column('id').to_pylist() == [2]
-    convert.assert_called_once_with(wrapped, ranges_use_row_ids=False)
+    convert.assert_called_once_with(wrapped, ranges_use_row_ids=None, table=read.table)
     assert native.call_args.args[1] == [converted]
 
 
@@ -374,7 +370,7 @@ def test_query_auth_transports_rules_for_core_authorization():
     ('_to_managed_arrow_batch_reader', False),
 ])
 @pytest.mark.parametrize('option, runtime, expected', [
-    (2, None, 2), (4, 2, 2), (1, 4, 4), (4, 1, 1), (4, 16, 16),
+    (2, None, None), (4, 2, 2), (1, 4, 4), (4, 1, 1), (4, 16, 16),
     (None, 1, 1), (None, 4, 4),
 ])
 def test_read_delegates_all_splits_and_parallelism_once(method_name, ordered, option, runtime, expected):
@@ -400,25 +396,21 @@ def test_read_delegates_all_splits_and_parallelism_once(method_name, ordered, op
 @pytest.mark.parametrize('method_name', [
     'to_arrow', 'to_arrow_batch_reader', '_to_managed_arrow_batch_reader',
 ])
-@pytest.mark.parametrize('cpu_count, expected', [(8, 8), (None, 1)])
-def test_arrow_auto_budget_allows_core_to_split_independent_files(method_name, cpu_count, expected):
+def test_native_auto_parallelism_is_resolved_by_core(method_name):
     read = _table_read()
-    read._read_parallelism = None
-    read.table.options.data_evolution_enabled.return_value = True
+    read.table.options.get.side_effect = AssertionError("Reading native splits should not need Python options")
     split = _Split()
     split.files = [_Split(file_name='data-{}.parquet'.format(i)).files[0] for i in range(5)]
     split._native_split = object()
-    with patch('os.cpu_count', return_value=cpu_count), \
-            patch('pypaimon.execution.native.read.table_read.native_read',
-                  return_value=_stream(_id_batch(range(5)))) as native:
+    with patch('pypaimon.execution.native.read.table_read.native_read',
+               return_value=_stream(_id_batch(range(5)))) as native:
         result = getattr(read, method_name)([split])
         if method_name != 'to_arrow':
             result = result.read_all()
     assert result.to_pydict() == {'id': list(range(5))}
     native.assert_called_once()
     assert native.call_args.args[1] == [split._native_split]
-    # The bridge transports a budget; Core validates independent file groups.
-    assert native.call_args.kwargs['parallelism'] == expected
+    assert native.call_args.kwargs['parallelism'] is None
 
 
 @pytest.mark.parametrize('ordered', [False, True])
@@ -546,7 +538,7 @@ def test_read_forwards_one_global_limit(method_name, limit):
     assert native.call_args.args[1] == list(range(4))
     assert native.call_args.args[0].limit == limit
     assert native.call_args.args[0].predicate is read.predicate
-    assert native.call_args.kwargs['parallelism'] == 2
+    assert native.call_args.kwargs['parallelism'] is None
 
 
 @pytest.mark.parametrize('requested', [None, 1, 8])
@@ -870,7 +862,7 @@ def test_primary_key_blob_limit_passes_quota_to_rust(descriptor):
 @pytest.mark.parametrize('descriptor', [False, True])
 def test_read_pruning_blob_limit_uses_data_evolution_reader(descriptor):
     read = _blob_table_read(limit=1)
-    read.table.options.data_evolution_enabled.return_value = True
+    read.table.options.get.side_effect = CoreOptions.from_dict({'data-evolution.enabled': 'true'}).get
     if descriptor:
         read.table.options.blob_descriptor_fields.return_value = {'payload'}
     else:
@@ -894,7 +886,7 @@ def test_read_pruning_blob_limit_uses_data_evolution_reader(descriptor):
 @pytest.mark.parametrize('layout', ['managed', 'descriptor', 'rest_view'])
 def test_read_pruning_blob_limit_allows_predicate(layout):
     read = _blob_table_read(limit=1)
-    read.table.options.data_evolution_enabled.return_value = True
+    read.table.options.get.side_effect = CoreOptions.from_dict({'data-evolution.enabled': 'true'}).get
     read.predicate = Mock()
     if layout == 'managed':
         read._deferred_blob_fields = {'payload'}
@@ -920,7 +912,7 @@ def test_read_pruning_blob_limit_allows_predicate(layout):
 
 def test_read_pruning_descriptor_limit_allows_non_blob_predicate():
     read = _blob_table_read(limit=1)
-    read.table.options.data_evolution_enabled.return_value = True
+    read.table.options.get.side_effect = CoreOptions.from_dict({'data-evolution.enabled': 'true'}).get
     read.table.options.blob_descriptor_fields.return_value = {'payload'}
     read.predicate = Mock()
     split = _Split('payload.parquet')

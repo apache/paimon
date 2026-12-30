@@ -19,7 +19,9 @@ from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.arrow_schema import (
     arrow_schemas_compatible, normalize_arrow_strings, normalize_arrow_write_nullability, project_arrow_batch)
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -139,7 +141,8 @@ class PythonTableWrite:
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
         from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
-        upper_bound = MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC else self.table.options.bucket()
+        upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
+                       else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:
             raise ValueError('Bucket id must be between 0 and {}'.format(upper_bound - 1))
         data = self._prepare_arrow_data(data)
@@ -199,8 +202,10 @@ class PythonTableWrite:
             pa_schema = self._write_cols_pyarrow_schema(write_cols)
         else:
             pa_schema = self.table_pyarrow_schema
+        from pypaimon.execution.python.write.input_schema import pandas_write_schema
+        table = getattr(self, 'table', None)
         record_batch = _pandas_write_batch(
-            getattr(self, 'table', None), dataframe, pa_schema, self.table_pyarrow_schema)
+            table, dataframe, pandas_write_schema(table, pa_schema), self.table_pyarrow_schema)
         return (write_batch or self.write_arrow_batch)(record_batch)
 
     def with_write_type(self, write_cols: List[str]):
@@ -230,7 +235,8 @@ class PythonTableWrite:
         return self
 
     def _sparse_update(self):
-        return self.table.is_primary_key_table and self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE
+        return (self.table.is_primary_key_table
+                and self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE)
 
     def with_blob_consumer(self, blob_consumer: BlobConsumer):
         if blob_consumer is not None and not callable(blob_consumer):
@@ -342,9 +348,9 @@ class PythonTableWrite:
     def _write_routing_columns(self):
         table = self.table
         routing = set(table.partition_keys)
-        if table.options.bucket() > 0:
+        if table.options.get(CoreOptions.BUCKET) > 0:
             routing.update(table.table_schema.bucket_keys)
-        row_kind = table.options.options.to_map().get('rowkind.field')
+        row_kind = table.options.to_map().get('rowkind.field')
         if row_kind is not None:
             routing.add(row_kind)
         return routing
@@ -368,7 +374,7 @@ class PythonTableWrite:
             fields.append(pa.field(field.name, field.type, nullable=declared.nullable,
                                    metadata=declared.metadata))
         schema = pa.schema(fields, metadata=self.table_pyarrow_schema.metadata)
-        from pypaimon.write.input_adapter import write_value_schema
+        from pypaimon.execution.python.write.input_schema import write_value_schema
         schema = write_value_schema(self.table, schema)
         if data.schema.equals(schema, check_metadata=True):
             return data

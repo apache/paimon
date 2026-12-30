@@ -92,6 +92,19 @@ def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
             assert stats.null_counts == [0]
 
 
+def test_native_implicit_value_fields_use_file_schema(tmp_path):
+    data = pa.table({"id": [1], "payload": pa.array([b"abc"], type=pa.large_binary())})
+    table = _write_table(tmp_path, data, options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true",
+        "data-evolution.write-cols-optimization.enabled": "true"})
+    fields = table.metadata_reader().data_file_fields(table.schema().id)
+    assert [field.name for field in fields] == ["id"]
+    files = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
+    values = next(entry.file for entry in files if entry.file.write_cols is None)
+    assert [field.name for field in values.value_stats.min_values.fields] == ["id"]
+    assert values.value_stats.min_values.get_field(0) == 1
+
+
 def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
     data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})

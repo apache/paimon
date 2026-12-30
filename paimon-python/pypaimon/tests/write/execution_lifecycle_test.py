@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -141,7 +142,7 @@ def test_publication_failure_never_constructs_python_or_aborts(native_bridge, op
 
 def test_ignored_empty_commit_and_close_do_not_allocate_either_backend():
     table = _table()
-    table.options.set(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+    table.options.set(commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
     table.new_snapshot_commit.side_effect = AssertionError('unused Python snapshot')
     callback = Mock()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit',

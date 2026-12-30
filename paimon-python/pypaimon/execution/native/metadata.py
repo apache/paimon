@@ -61,6 +61,24 @@ class _SnapshotCommit(SnapshotCommit):
 
 
 class RustTableMetadata(TableMetadataReader):
+    def file_layout(self, schema_id):
+        from pypaimon.table.special_fields import SpecialFields
+        native = self._table._native_table()
+        schema = self._table.schema()
+        if schema_id == schema.id:
+            value = native.schema()
+        else:
+            value = native.schema_manager().schema(schema_id)
+            if value is None:
+                raise RuntimeError(f"Schema {schema_id} not found")
+            schema = _schema(value)
+        fields = {field.id: field for field in schema.fields}
+        fields[SpecialFields.SPARSE_UPDATE.id] = SpecialFields.SPARSE_UPDATE
+        return schema, [fields[field.id()] for field in value.data_file_fields()]
+
+    def data_file_fields(self, schema_id):
+        return self.file_layout(schema_id)[1]
+
     def data_file_path(self, entry):
         return entry.file.external_path or entry.file.logical_path or entry.file.file_path
 

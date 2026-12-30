@@ -28,6 +28,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.native.read.table_read import NativeTableRead
 
 
@@ -350,7 +351,7 @@ def _python_read_source(primary=None, cleanup=None):
     source = Source()
     read = SimpleNamespace(
         table=SimpleNamespace(is_primary_key_table=False,
-                              options=SimpleNamespace(data_evolution_enabled=lambda: False)),
+                              options=CoreOptions.from_dict({'data-evolution.enabled': 'false'})),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _predicate_extra_fields=[],

@@ -286,4 +286,4 @@ def test_scan_version_overwrites_same_selector(catalog, version, key):
     table.create_tag('before', 1)
     selected = table.copy({'scan.version': version, key: 'invalid-overridden-value'})
     assert read(selected)[1] == [{'id': 1}]
-    assert selected.options.options.to_map()[key] == 'invalid-overridden-value'
+    assert selected.options.to_map()[key] == 'invalid-overridden-value'

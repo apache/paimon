@@ -93,7 +93,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             "DROP_PARTITION_INDEX",
-            options.options.to_map()[
+            options.to_map()[
                 CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION.key()
             ],
         )

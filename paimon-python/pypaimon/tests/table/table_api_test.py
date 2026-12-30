@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
@@ -100,7 +101,7 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert copied.location() == table.location()
     assert copied.file_io is table.file_io
     assert copied.options()["read.parallelism"] == "3"
-    assert copied.options.get(CoreOptions.READ_PARALLELISM) == 3
+    assert copied.options.get(py_options.READ_PARALLELISM) == 3
     assert "read.parallelism" not in table.options()
     assert "read.parallelism" not in copied.copy({"read.parallelism": None}).options()
     if kind == "iceberg":
@@ -137,7 +138,7 @@ def test_key_metadata_and_options(catalog, primary_keys, options):
     table: Table = catalog.get_table("db.keyed")
     assert table.primary_keys == primary_keys
     assert table.is_primary_key_table == bool(primary_keys)
-    assert table.options.data_evolution_enabled() == ("data-evolution.enabled" in options)
+    assert table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) == ("data-evolution.enabled" in options)
     table.options()["bucket"] = "5"
     assert table.options().get("bucket") != "5"
     _write(table)

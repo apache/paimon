@@ -19,6 +19,7 @@
 
 from functools import cached_property
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
@@ -142,7 +143,7 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def _native_read_split(split, ranges_use_row_ids):
+def _native_read_split(split, ranges_use_row_ids, table=None):
     """Express Python's file slices with the existing indexed-split selector."""
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -157,13 +158,16 @@ def _native_read_split(split, ranges_use_row_ids):
         return IndexedSplit(base, ranges)
 
     if isinstance(split, QueryAuthSplit):
-        base = _native_read_split(split.split, ranges_use_row_ids)
+        base = _native_read_split(split.split, ranges_use_row_ids, table)
         return split if base is split.split else QueryAuthSplit(base, split.auth_result)
     if isinstance(split, IndexedSplit):
-        base = _native_read_split(split.data_split(), ranges_use_row_ids)
+        base = _native_read_split(split.data_split(), ranges_use_row_ids, table)
         return split if base is split.data_split() else select_rows(base, split.row_ranges())
     if not isinstance(split, SlicedSplit):
         return split
+    if ranges_use_row_ids is None and table is not None:
+        ranges_use_row_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                              or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
     if ranges_use_row_ids is None:
         raise ValueError('Native file-slice conversion requires the reader row-tracking mode')
     ranges = []
@@ -178,10 +182,10 @@ def _native_read_split(split, ranges_use_row_ids):
                 raise ValueError("Row-tracked file '%s' is missing first_row_id" % file.file_name)
             ranges.append(Range(base + start, base + end - 1))
         offset += file.row_count
-    return select_rows(_native_read_split(split.data_split(), ranges_use_row_ids), ranges)
+    return select_rows(_native_read_split(split.data_split(), ranges_use_row_ids, table), ranges)
 
 
-def native_split_from_python(split, *, ranges_use_row_ids=None):
+def native_split_from_python(split, *, ranges_use_row_ids=None, table=None):
     """Convert a Python-planned split for the Rust reader.
 
     Vector scores intentionally stay on the Python IndexedSplit. Rust needs
@@ -192,12 +196,13 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     from pypaimon.table.object.object_split import ObjectSplit
     if isinstance(split, (FormatDataSplit, ObjectSplit)):
         raise ValueError("Native reads require splits planned by the native table")
-    data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
+    data = split_serializer.serialize_split_v1(
+        _native_read_split(split, ranges_use_row_ids, table), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
     return NativeSplit.deserialize(data)
 
 
-def read_split(split, ranges_use_row_ids):
+def read_split(split, ranges_use_row_ids=None, *, table=None):
     # Inspecting files does not change a read selection. Re-encoding a native
     # diff as a Java DataSplit would discard the before-image of the bucket.
     native = _captured_split(split)
@@ -206,7 +211,7 @@ def read_split(split, ranges_use_row_ids):
     from pypaimon_rust import Split
     if isinstance(split, Split):
         return split
-    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids, table=table)
 
 
 class NativeRowIdReadIndex:
@@ -248,7 +253,6 @@ class NativeRowIdReadIndex:
         from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
 
         reader = _table_reader(read, blob_parallelism).read_row_ids(
-            self._index, pa.array(row_ids, type=pa.int64()),
-            parallelism=read._resolve_parallelism(None))
+            self._index, pa.array(row_ids, type=pa.int64()))
         with arrow_reader(project_reader(reader, read), read) as batches:
             return batches.read_all()

@@ -33,6 +33,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
@@ -222,9 +223,9 @@ class TorchDataset(Dataset):
         self.close()
 
     def _supports_lazy_row_id_read(self) -> bool:
-        if not self.table_read.table.options.row_tracking_enabled():
+        if not self.table_read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return False
-        if not self.table_read.table.options.data_evolution_enabled():
+        if not self.table_read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             return False
         reader_type = getattr(self.table_read, "_reader_type", None)
         if reader_type is None or not reader_type.supports_row_id_projection(self.table_read):

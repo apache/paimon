@@ -31,6 +31,7 @@ from daft.io.source import DataSource, DataSourceTask
 from daft.logical.schema import Schema
 from daft.recordbatch import RecordBatch
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.daft.daft_compat import require_file_range_reads
 from pypaimon.daft.daft_explain import (
     PaimonReaderSplitExplain,
@@ -441,7 +442,7 @@ def _blob_native_covering_files(
     task_columns: list[str],
     blob_column_names: set[str],
     partition_keys: list[str],
-    schema_loader=None,
+    data_file_fields=None,
 ) -> list[DataFileMeta] | None:
     """Return the parquet files that can serve a blob-table split via Daft's
     native reader, or ``None`` if the split must use the pypaimon fallback.
@@ -462,14 +463,14 @@ def _blob_native_covering_files(
     if projected & set(blob_column_names):
         return None
 
+    layouts = {}
     covering: list[DataFileMeta] = []
     for f in files:
         name = f.file_name
-        if f.write_cols is None and schema_loader is not None:
-            file_schema = schema_loader(f.schema_id)
-            write_cols = {
-                field.name for field in file_schema.data_file_fields(None)
-            }
+        if f.write_cols is None and data_file_fields is not None:
+            if f.schema_id not in layouts:
+                layouts[f.schema_id] = {field.name for field in data_file_fields(f.schema_id)}
+            write_cols = layouts[f.schema_id]
         else:
             write_cols = set(f.write_cols or [])
         carried = write_cols & projected
@@ -961,11 +962,7 @@ class PaimonDataSource(DataSource):
             task_columns,
             blob_column_names,
             self._table.partition_keys,
-            lambda schema_id: (
-                self._table.schema()
-                if schema_id == self._table.schema().id
-                else self._table.metadata_reader().schema(schema_id)
-            ),
+            self._table.metadata_reader().data_file_fields,
         )
 
     @staticmethod
@@ -1290,7 +1287,7 @@ class PaimonDataSource(DataSource):
         # Missing value null-count stats make isNull unsafe for scan planning.
         if not self._predicate_contains_is_null(predicate):
             return True
-        return self._table.is_primary_key_table and not self._table.options.deletion_vectors_enabled()
+        return self._table.is_primary_key_table and not self._table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
     def _predicate_contains_is_null(self, predicate: Predicate) -> bool:
         if predicate.method == "isNull":

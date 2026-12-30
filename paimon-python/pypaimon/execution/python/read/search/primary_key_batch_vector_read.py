@@ -68,7 +68,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(
-            self._table.options.options, None, self._vector_column.name, default_metric=False).index_type
+            self._table.options, None, self._vector_column.name, default_metric=False).index_type
         indexed_limit = self._indexed_search_limit(index_type)
         if indexed_limit > 2147483647:
             raise ValueError("Vector search limit overflow: limit=%d" % self._limit)
@@ -115,7 +115,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         candidates = [[] for _ in self._query_vectors]
         metric = self._search_metric(
             VectorIndexOptions.resolve(
-                self._table.options.options, None, self._vector_column.name, default_metric=False).index_type)
+                self._table.options, None, self._vector_column.name, default_metric=False).index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
         for split, data_file, positions, vectors in self._raw_batches(plan):
             partition = _partition_bytes(split.data_split.partition)

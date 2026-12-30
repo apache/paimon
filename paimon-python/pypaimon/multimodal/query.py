@@ -29,7 +29,7 @@ from pypaimon.table.special_fields import SpecialFields
 
 def _reject_latest_delta_vector_search(table):
     if (table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA
-            and table.options.data_evolution_enabled()):
+            and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
         raise ValueError(
             "scan.mode 'latest-delta' is not supported for Data Evolution "
             "vector search: vector planning ranks against a full snapshot, "
@@ -486,13 +486,13 @@ class _PreFilterQuery(ScanQuery):
         return self
 
     def _require_row_id_scores(self):
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Search score output and ordering require a data-evolution table.")
 
     def _metadata_only_result(self):
         projection = self._effective_projection()
         return (bool(self._score_column or self._sort_by_score)
-                and self._table.options.data_evolution_enabled()
+                and self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
                 and not self._table.options.query_auth_enabled
                 and self._predicate is None
                 and projection is not None
@@ -576,7 +576,7 @@ class _PreFilterQuery(ScanQuery):
         always fetched lazily by Ray workers on the search snapshot. Retain
         that snapshot's files until the Dataset has finished executing.
         """
-        if isinstance(self, _RayTextQuery) and not self._table.options.data_evolution_enabled():
+        if isinstance(self, _RayTextQuery) and not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Ray Dataset output for text and hybrid search requires a data-evolution table.")
 
         from pypaimon.ray.search_result import read_search_result
@@ -602,7 +602,7 @@ class _PreFilterQuery(ScanQuery):
         )
 
     def _training_selection(self, execution, concurrency, ray_remote_args):
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Search training datasets require a data-evolution table.")
         if self._score_column or self._sort_by_score:
             raise ValueError(

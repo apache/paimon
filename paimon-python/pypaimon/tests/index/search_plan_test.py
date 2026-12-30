@@ -275,7 +275,7 @@ def test_scan_and_execute_reject_mixed_persisted_vector_formats(table):
 
 @pytest.mark.parametrize('family', ['vector', 'batch'])
 def test_persisted_vector_family_ignores_other_columns_metric(table, family):
-    assert table.options.options.to_map().get('fields.embedding.index-type') is None
+    assert table.options.to_map().get('fields.embedding.index-type') is None
     builder = _builder(table, family, limit=20).with_options({
         'fields.other.metric': 'inner_product', 'ivf-flat.distance.metric': 'l2'})
     with _native_only():

@@ -139,7 +139,7 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
         self.mock_snapshot_commit = Mock()
 
     def _create_file_store_commit(self):
@@ -360,7 +360,7 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
 
         # Mock snapshot commit
         self.mock_snapshot_commit = Mock()
@@ -440,7 +440,6 @@ class TestFileStoreCommit(unittest.TestCase):
         file_store_commit = self._create_file_store_commit()
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit
@@ -960,7 +959,6 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema = Mock()
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit

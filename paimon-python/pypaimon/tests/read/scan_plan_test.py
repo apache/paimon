@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pyarrow
 import pytest
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
@@ -74,8 +75,8 @@ def _scan(planner, file_scanner):
     scan = TableScan.__new__(TableScan)
     scan.table = Mock()
     scan._planner_type = planner
-    scan.table.options.options.contains_key.return_value = False   # no time-travel
-    scan.table.options.options.contains.return_value = False       # no incremental
+    scan.table.options.contains_key.return_value = False   # no time-travel
+    scan.table.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
     scan.table.options.query_auth_enabled = False
     scan.table.current_branch.return_value = 'main'
@@ -372,7 +373,7 @@ class PlanTest(unittest.TestCase):
             Predicate('equal', 1, 'dt', ['2026-08-02']),
         ])
         scan.table._applied_dynamic_options = {'scan.snapshot-id': '3'}
-        scan.table.options.options.contains_key.side_effect = (
+        scan.table.options.contains_key.side_effect = (
             lambda key: key == 'scan.snapshot-id')
         scan.table.table_schema.id = 2
         scan.table.schema_manager.latest.return_value.id = 3
@@ -441,12 +442,12 @@ class PlanTest(unittest.TestCase):
             self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
 
     def test_planning_supports_creation_time_scans(self):
-        for key in (CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key()):
+        for key in (py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(),
+                    py_options.SCAN_CREATION_TIME_MILLIS.key()):
             with self.subTest(key=key):
                 fs = Mock(partition_key_predicate=None)
                 scan = _scan(NativeTableScan, file_scanner=fs)
-                scan.table.options.options.contains_key.side_effect = (
+                scan.table.options.contains_key.side_effect = (
                     lambda candidate, key=key: candidate == key)
 
                 self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
@@ -473,7 +474,7 @@ class PlanTest(unittest.TestCase):
     def test_family_search_modes_use_native_plan(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        scan.table.options.options.contains_key.side_effect = (
+        scan.table.options.contains_key.side_effect = (
             lambda key: key == 'scalar-index.search-mode')
         scan.table._applied_dynamic_options = {
             'scalar-index.search-mode': 'full',
@@ -852,7 +853,7 @@ class PlanTest(unittest.TestCase):
     def test_watermark_forwarding_uses_native_plan(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
-        scan.table.options.options = Options({'scan.watermark': '200'})
+        scan.table.options = Options({'scan.watermark': '200'})
         scan.table._applied_dynamic_options = {'scan.watermark': '200'}
         scan.table.schema_manager.latest.return_value.id = 2
         with patch('pypaimon.execution.native.read.plan.native_plan',
@@ -869,7 +870,7 @@ class PlanTest(unittest.TestCase):
                     fs = Mock(partition_key_predicate=None)
                     scan = _scan(NativeTableScan, fs)
                     fs.deletion_vectors_enabled = True
-                    scan.table.options.options = Options({
+                    scan.table.options = Options({
                         'index-file-in-data-file-dir': str(bucket_local).lower(),
                         'deletion-vectors.merge-on-read': str(merge_on_read).lower(),
                     })
@@ -882,7 +883,7 @@ class PlanTest(unittest.TestCase):
     def test_incremental_timestamp_options_are_resolved_in_core(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
-        scan.table.options.options = Options({'incremental-between-timestamp': '100,200'})
+        scan.table.options = Options({'incremental-between-timestamp': '100,200'})
         scan.table._applied_dynamic_options = {'incremental-between-timestamp': '100,200'}
         with patch('pypaimon.execution.native.read.plan.native_plan',
                    return_value=Plan([], 4)) as native:
@@ -897,7 +898,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(options=options):
                 fs = Mock(partition_key_predicate=None)
                 scan = _scan(NativeTableScan, fs)
-                scan.table.options.options = Options(options)
+                scan.table.options = Options(options)
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=Plan([], 2)) as native:
                     self.assertEqual(scan.plan().snapshot_id, 2)
@@ -918,7 +919,7 @@ class PlanTest(unittest.TestCase):
     def test_empty_incremental_window_still_runs_core_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
-        scan.table.options.options = Options({'incremental-between-timestamp': '100,200'})
+        scan.table.options = Options({'incremental-between-timestamp': '100,200'})
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([])) as native:
             plan = scan.plan()
         self.assertEqual(plan.splits(), [])

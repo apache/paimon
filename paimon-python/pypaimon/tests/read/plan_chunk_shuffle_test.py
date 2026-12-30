@@ -146,7 +146,7 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
         split.snapshot_id == plan.snapshot_id for split in plan.splits())
     chunks = []
     for split in plan.splits():
-        if table.options.options.contains_key('incremental-between-timestamp'):
+        if table.options.contains_key('incremental-between-timestamp'):
             assert split.is_streaming
         if native:
             assert getattr(split, '_native_split', None) is not None

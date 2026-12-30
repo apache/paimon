@@ -29,9 +29,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_read import (
     _localize, _position_allowed)
 from pypaimon.read.split import DataSplit
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.common.options.core_options import (
-    CoreOptions, GlobalIndexSearchMode)
-from pypaimon.common.options.options import Options
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
 
 
 class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
@@ -39,7 +37,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
 
     def __init__(self, table, limit, text_column, query, definition,
                  partition_filter=None):
-        mode = py_options.full_text_index_search_mode(CoreOptions(Options(dict(table.table_schema.options))))
+        mode = py_options.full_text_index_search_mode(table.options)
         if mode != GlobalIndexSearchMode.FAST:
             raise NotImplementedError(
                 "Primary-key full-text search only supports the FAST "

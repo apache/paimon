@@ -22,6 +22,7 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.reader import ManifestFileReader
@@ -372,8 +373,8 @@ class ManifestFileManager(ManifestFileReader):
             if '_WRITE_COLS' in file_dict:
                 if file_dict['_WRITE_COLS'] is None:
                     fields = (
-                        file_schema.data_file_fields(None)
-                        if hasattr(file_schema, 'data_file_fields')
+                        data_file_fields(file_schema)
+                        if hasattr(file_schema, 'options')
                         else schema_fields
                     )
                 else:
@@ -388,7 +389,7 @@ class ManifestFileManager(ManifestFileReader):
             fields = []
         else:
             if isinstance(file_schema, TableSchema) and file_schema.primary_keys:
-                schema_fields = file_schema.data_file_fields(None)
+                schema_fields = data_file_fields(file_schema)
             data_field_dict = {f.name: f for f in schema_fields}
             fields = [data_field_dict[col] for col in file_dict['_VALUE_STATS_COLS']]
         return fields

@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
+from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -2763,8 +2764,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         def capture_new_commit(write_builder):
             commit = real_new_commit(write_builder)
             if (
-                    write_builder.table.options
-                    .data_evolution_row_id_conflict_rewrite_max_size() == 0
+                    commit_options.rewrite_max_size(write_builder.table.options) == 0
             ):
                 coordinator_commit_users.append(write_builder.commit_user)
             return commit
@@ -2856,8 +2856,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             commit = real_new_commit(write_builder)
             if (
                     injected[0]
-                    or write_builder.table.options
-                    .data_evolution_row_id_conflict_rewrite_max_size() != 0
+                    or commit_options.rewrite_max_size(write_builder.table.options) != 0
             ):
                 return commit
 

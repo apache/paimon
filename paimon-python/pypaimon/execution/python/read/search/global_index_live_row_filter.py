@@ -20,6 +20,7 @@
 from typing import Optional
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+from pypaimon.common.options import CoreOptions
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import DataSplit
@@ -35,10 +36,7 @@ def live_rows(table, partition_filter=None, snapshot=None, row_ranges=None) -> O
     ``row_ranges`` restricts both file planning and the returned live-row bitmap.
     """
     options = getattr(table, "options", None)
-    deletion_vectors_enabled = getattr(options, "deletion_vectors_enabled", None)
-    if (table is None
-            or not callable(deletion_vectors_enabled)
-            or not deletion_vectors_enabled(False)):
+    if options is None or not options.get(CoreOptions.DELETION_VECTORS_ENABLED):
         return None
 
     read_table = table_at_snapshot(table, snapshot)

@@ -50,15 +50,12 @@ class ScanRequest:
     """
 
     is_primary_key_table: bool = False
-    partition_keys: Tuple[str, ...] = ()
     predicate: Optional[Predicate] = None
     user_predicate: Optional[Predicate] = None
     partition_key_predicate: Optional[Union[Predicate, dict]] = None
     explicit_partition_filter: bool = False
     auth_has_non_partition_filter: bool = False
     limit: Optional[int] = None
-    data_evolution: bool = False
-    deletion_vectors_enabled: bool = False
     idx_of_this_subtask: Optional[int] = None
     number_of_para_subtasks: Optional[int] = None
     start_pos_of_this_subtask: Optional[int] = None
@@ -78,15 +75,12 @@ class ScanRequest:
     def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):
         return cls(
             is_primary_key_table=table.is_primary_key_table,
-            partition_keys=tuple(table.partition_keys or ()),
             predicate=predicate,
             user_predicate=predicate,
             partition_key_predicate=(scan_partition_predicate(table, predicate, partition_predicate)
                                      if partition_predicate is not None else None),
             explicit_partition_filter=partition_predicate is not None,
             limit=limit,
-            data_evolution=table.options.data_evolution_enabled(),
-            deletion_vectors_enabled=table.options.deletion_vectors_enabled(),
         )
 
     @staticmethod
@@ -96,15 +90,12 @@ class ScanRequest:
         chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
         return ScanRequest(
             is_primary_key_table=scan.table.is_primary_key_table,
-            partition_keys=tuple(scan.table.partition_keys or ()),
             predicate=scanner.predicate,
             user_predicate=scanner._user_predicate,
             partition_key_predicate=scanner.partition_key_predicate,
             explicit_partition_filter=scanner._explicit_partition_filter,
             auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
             limit=scanner.limit,
-            data_evolution=scanner.data_evolution,
-            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
             idx_of_this_subtask=scanner.idx_of_this_subtask,
             number_of_para_subtasks=scanner.number_of_para_subtasks,
             start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
@@ -130,8 +121,8 @@ class ScanRequest:
         validate_global_index_selection(self.row_ranges)
         return replace(self, global_index_result=result)
 
-    def with_row_ranges(self, row_ranges):
-        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self.global_index_result)
+    def with_row_ranges(self, row_ranges, data_evolution):
+        ranges = normalize_row_ranges(row_ranges, data_evolution, self.global_index_result)
         return replace(self, row_ranges=capture_row_ranges(ranges))
 
     def with_chunk_shuffle(self, seed, chunk_size):

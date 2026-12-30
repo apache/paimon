@@ -67,7 +67,7 @@ modules = [
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
-    'pypaimon.common.predicate_json_parser',
+    'pypaimon.read.predicate_json_parser',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
     'pypaimon.table.object', 'pypaimon.common.file_io',

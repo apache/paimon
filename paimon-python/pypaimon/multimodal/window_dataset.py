@@ -31,6 +31,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import Dataset
 
+from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
@@ -175,7 +176,7 @@ class ContiguousWindowDataset(Dataset):
         self.blob_parallelism = _positive_int(
             blob_parallelism, "blob_parallelism")
 
-        if not query._table.options.row_tracking_enabled():
+        if not query._table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError(
                 "ContiguousWindowDataset requires row-tracking.enabled=true.")
 
@@ -188,7 +189,7 @@ class ContiguousWindowDataset(Dataset):
         self._reset_read_state()
 
     def _reset_read_state(self):
-        if self._table.options.blob_as_descriptor():
+        if self._table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
             self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._reads = {}
         self._row_id_index = None
@@ -741,13 +742,13 @@ def _pin_table(table, snapshot_id):
         # a raw ID would lose tag-retained metadata after snapshot expiration.
         return table
     tag_name = table.options.get(CoreOptions.SCAN_TAG_NAME)
-    scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
+    scan_keys = set(SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS)
     scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:
         scan_keys.discard(CoreOptions.SCAN_TAG_NAME.key())
     options = {
         key: None for key in scan_keys
-        if table.options.options.contains_key(key)
+        if table.options.contains_key(key)
     }
     if tag_name is None:
         options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot_id)

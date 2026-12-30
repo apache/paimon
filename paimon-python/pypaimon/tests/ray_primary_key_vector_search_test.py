@@ -681,7 +681,7 @@ def batch_builder(table, queries=None, limit=2, options=None):
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("raw", [False, True])
 def test_unified_index_options_match_legacy_search(table, ray_cluster, batch, raw):
-    overrides = {key: None for key in table.options.options.to_map()
+    overrides = {key: None for key in table.options.to_map()
                  if key.startswith("pk-vector.") or ".pk-vector." in key}
     overrides.update({"global-index.ivf-flat.index-columns": "embedding",
                       "fields.embedding.index-options": '{"refine_factor":2,"metric":"l2"}'})

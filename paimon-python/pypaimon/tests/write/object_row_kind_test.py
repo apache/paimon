@@ -125,8 +125,8 @@ def test_object_delete_across_commits(tmp_path, native, bucket, options):
     )
     if 'rowkind.field' in options and not native:
         # Creation retains explicit nulls; table.copy() would remove this key.
-        assert 'rowkind.field' in table.options.options.to_map()
-        assert table.options.options.to_map()['rowkind.field'] is None
+        assert 'rowkind.field' in table.options.to_map()
+        assert table.options.to_map()['rowkind.field'] is None
     for kind in (RowKind.INSERT, RowKind.DELETE):
         builder = new_builder(table, fixed=bucket == '-2')
         writer, commit = builder.new_write(), builder.new_commit()

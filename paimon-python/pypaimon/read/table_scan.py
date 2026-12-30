@@ -18,6 +18,7 @@
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
@@ -126,7 +127,8 @@ class TableScan(source.TableScan):
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
         """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        request = self._scan_configuration.with_row_ranges(row_ranges)
+        request = self._scan_configuration.with_row_ranges(
+            row_ranges, self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
         if self._file_scanner is not None:
             self._file_scanner._set_row_ranges(request.row_ranges)
         return self._configure(request)

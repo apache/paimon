@@ -184,9 +184,9 @@ class FileSystemCatalog(PythonCatalog):
         return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
-        auto_create = schema.options.get(CoreOptions.AUTO_CREATE.key()) if schema.options else None
+        auto_create = schema.options.get(CoreOptions.AUTO_CREATE_KEY) if schema.options else None
         if auto_create is not None and OptionsUtils.convert_to_boolean(auto_create):
-            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE.key()} property should be False.")
+            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE_KEY} property should be False.")
 
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)

@@ -21,6 +21,7 @@ from typing import List
 
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema, reader_adapter
@@ -152,7 +153,7 @@ def _predicate_fields_outside_read_type(read) -> List[DataField]:
 def table_read_fields(read) -> List[DataField]:
     from pypaimon.table.special_fields import SpecialFields
     fields = read.table.fields
-    if read.table.options.row_tracking_enabled():
+    if read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         fields = SpecialFields.row_type_with_row_tracking(fields)
     return fields
 

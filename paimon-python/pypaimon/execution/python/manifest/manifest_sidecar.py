@@ -28,6 +28,7 @@ from typing import Tuple
 
 from pyarrow import ArrowCancelled
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.filesystem.caching_file_io import _open_input_stream_with_known_size
 from pypaimon.execution.python.read.predicate import evaluate
@@ -56,7 +57,7 @@ class Settings:
     @classmethod
     def from_options(cls, options):
         return cls(py_options.manifest_sidecar_enabled(options),
-                   options.data_evolution_enabled(), options.bucket() != -1)
+                   options.get(CoreOptions.DATA_EVOLUTION_ENABLED), options.get(CoreOptions.BUCKET) != -1)
 
 
 @dataclass(frozen=True)

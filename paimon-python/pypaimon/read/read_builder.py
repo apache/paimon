@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Union, TYPE_CHECKING
 
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals, _unwrap_encoded_scalar
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import parse_where_clause
@@ -232,7 +233,7 @@ class ReadBuilder(source.ReadBuilder):
     def _table_read_fields(self):
         fields = self.table.fields
         return (SpecialFields.row_type_with_row_tracking(fields)
-                if self.table.options.row_tracking_enabled() else fields)
+                if self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED) else fields)
 
     def with_limit(self, limit: int) -> 'ReadBuilder':
         self._limit = limit
@@ -339,7 +340,7 @@ class ReadBuilder(source.ReadBuilder):
         if not expressions:
             raise ValueError("Projection expression mapping must not be empty")
         table_fields = self.table.fields
-        if self.table.options.row_tracking_enabled():
+        if self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             table_fields = SpecialFields.row_type_with_row_tracking(table_fields)
         projection = []
         variants = {}
@@ -414,7 +415,7 @@ class ReadBuilder(source.ReadBuilder):
     def _resolve_projection_paths(self, names: List[str]) -> List[ProjectionPath]:
         """Translate ROW paths and MAP-key selectors into internal paths."""
         table_fields = self.table.fields
-        if self.table.options.row_tracking_enabled():
+        if self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             table_fields = SpecialFields.row_type_with_row_tracking(table_fields)
         top_index = {f.name: i for i, f in enumerate(table_fields)}
 

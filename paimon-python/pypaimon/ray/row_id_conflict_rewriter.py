@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
 from pypaimon.write.commit_message import CommitMessage
@@ -52,14 +52,14 @@ def commit_updates_with_compaction_retry(
     current_updates = list(update_messages)
     other_messages = list(other_messages)
     retry_count = 0
-    timeout_millis = table.options.commit_timeout()
+    timeout_millis = commit_options.commit_timeout(table.options)
     deadline = time.monotonic() + timeout_millis / 1000.0
     rewritten = False
-    rewrite_enabled = table.options.data_evolution_row_id_conflict_rewrite_max_size() > 0
+    rewrite_enabled = commit_options.rewrite_max_size(table.options) > 0
 
     # Ray performs the rebase below without the local driver's size limit.
     commit_table = table.copy_without_time_travel({
-        CoreOptions.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE.key():
+        commit_options.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE.key():
             "0 B",
     })
     base_snapshot_ids = _base_snapshot_ids(current_updates)
@@ -106,7 +106,7 @@ def commit_updates_with_compaction_retry(
                     # Share the budget without reverting the refreshed write
                     # schema to the schema of a historical scan snapshot.
                     current_table = current_table.copy_without_time_travel({
-                        CoreOptions.COMMIT_TIMEOUT.key(): '{} ms'.format(remaining_millis)})
+                        commit_options.COMMIT_TIMEOUT.key(): '{} ms'.format(remaining_millis)})
             if current_table is not commit_table:
                 commit_table = current_table
                 write_builder = commit_table.new_batch_write_builder().with_commit_user(
@@ -139,7 +139,7 @@ def commit_updates_with_compaction_retry(
 
         if (
                 time.monotonic() > deadline
-                or retry_count >= table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
+                or retry_count >= table.options.get(commit_options.COMMIT_MAX_RETRIES)
         ):
             raise conflict
 
@@ -292,8 +292,8 @@ def _find_row_id_conflict(error) -> Optional[RowIdExistenceConflict]:
 
 def _retry_wait(table, retry_count: int) -> None:
     wait_millis = min(
-        table.options.commit_min_retry_wait() * (2 ** retry_count),
-        table.options.commit_max_retry_wait(),
+        commit_options.min_retry_wait(table.options) * (2 ** retry_count),
+        commit_options.max_retry_wait(table.options),
     )
     jitter = random.randint(0, max(1, int(wait_millis * 0.2)))
     time.sleep((wait_millis + jitter) / 1000.0)

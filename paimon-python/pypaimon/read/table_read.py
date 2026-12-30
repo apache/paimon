@@ -20,7 +20,6 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING,
 import pandas
 import pyarrow
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
@@ -64,7 +63,6 @@ class TableRead(source.TableRead):
         self.include_row_kind = include_row_kind
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
-        self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type = table._read_builder_type.reader_type(self)
 
     def to_iterator(self, splits: List[Split]) -> Iterator:
@@ -165,7 +163,6 @@ class TableRead(source.TableRead):
         """Describe the logical projection without opening a reader."""
         return output_schema(self._schema_for_read(self.read_type), self.output_projection)
 
-    _resolve_parallelism = read_support._resolve_parallelism
     _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
     _cap_blob_parallelism = classmethod(read_support._cap_blob_parallelism)
 

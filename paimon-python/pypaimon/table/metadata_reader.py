@@ -33,6 +33,10 @@ class TableMetadataReader:
         self._table = table
         self._paths = None
 
+    def data_file_fields(self, schema_id: int):
+        """Physical value fields for a file with implicit write columns."""
+        raise NotImplementedError
+
     def schema(self, schema_id: int) -> Optional["TableSchema"]:
         return self._table.schema_manager.get_schema(schema_id)
 

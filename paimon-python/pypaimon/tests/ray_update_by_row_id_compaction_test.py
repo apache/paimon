@@ -39,6 +39,7 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
+from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
 from pypaimon.tests.commit_utils import python_commit
@@ -814,7 +815,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self._compact_all_data_files(table)
 
         def track_commit_user(builder):
-            if builder.table.options.data_evolution_row_id_conflict_rewrite_max_size() == 0:
+            if commit_options.rewrite_max_size(builder.table.options) == 0:
                 commit_users.append(builder.commit_user)
             return real_new_commit(builder)
 

@@ -156,12 +156,12 @@ class NativeTableRead:
         """Read batches using the selected Rust table."""
         read = self._read
         read._resolve_blob_parallelism(blob_parallelism)
-        parallelism = read._resolve_parallelism(parallelism)
+        if parallelism is not None and parallelism < 1:
+            raise ValueError(f"parallelism must be >= 1, got: {parallelism}")
         from pypaimon_rust import Plan
         if not isinstance(splits, Plan):
             from pypaimon.execution.native.read.split_adapter import read_split
-            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
-            splits = [read_split(split, use_ids) for split in splits]
+            splits = [read_split(split, table=read.table) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:

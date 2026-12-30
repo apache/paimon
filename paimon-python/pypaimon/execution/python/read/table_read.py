@@ -24,11 +24,12 @@ from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.read.arrow_predicate import compile_row_filter
 from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
@@ -133,6 +134,7 @@ class PythonTableRead:
     @staticmethod
     def configure(read):
         from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+        read._read_parallelism = read.table.options.get(py_options.READ_PARALLELISM)
         file_projection.configure(read)
         validate_read(read)
         read._parquet_row_group_cache = None
@@ -146,7 +148,7 @@ class PythonTableRead:
             i for i, field in enumerate(read._adapter_read_type)
             if field.name in blob_view_fields
         )
-        read._blob_as_descriptor = bool(read.table.options.blob_as_descriptor())
+        read._blob_as_descriptor = bool(read.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
         read._deferred_blob_fields = (
             deferred_blob_field_names(
                 read.table,
@@ -154,7 +156,7 @@ class PythonTableRead:
                 read.predicate,
                 read.limit,
             )
-            if read.table.options.data_evolution_enabled() else set()
+            if read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) else set()
         )
 
     @staticmethod
@@ -660,7 +662,7 @@ class PythonTableRead:
             # the value row so the comparator resolves, then project them back
             # out after merging (mirrors Java MergeFileSplitRead.withReadType +
             # projectOuter). Reuses the OuterProjectionRecordReader machinery.
-            seq_fields = read.table.options.sequence_field()
+            seq_fields = py_options.sequence_field(read.table.options)
             if seq_fields:
                 present = {f.name for f in inner_read_type}
                 missing = [name for name in seq_fields if name not in present]
@@ -693,7 +695,7 @@ class PythonTableRead:
                     effective_read_type if outer_extract_name_paths else None),
                 limit=effective_limit,
             )
-        elif read.table.options.data_evolution_enabled():
+        elif read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             if nested_name_paths and any(
                     len(p) > 1 for p in nested_name_paths):
                 if not self._only_map_key_nested_paths():
@@ -747,7 +749,7 @@ class PythonTableRead:
                 predicate=predicate,
                 read_type=inner_read_type,
                 split=split,
-                row_tracking_enabled=read.table.options.row_tracking_enabled(),
+                row_tracking_enabled=read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED),
                 outer_extract_name_paths=outer_extract_name_paths,
                 outer_flat_read_type=(
                     effective_read_type if outer_extract_name_paths else None),
@@ -852,7 +854,7 @@ class PythonTableRead:
 
     def _map_has_aggregator(self, field_name: str) -> bool:
         read = self._read
-        options = read.table.options.options.data
+        options = read.table.options.data
         return (
             "fields.{}.aggregate-function".format(field_name) in options
             or "fields.default-aggregate-function" in options
@@ -923,7 +925,7 @@ class PythonTableRead:
         )
         embed_filter = (
             filter_fn is not None
-            and read.table.options.data_evolution_enabled()
+            and read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         )
         # If the auth filter references an inline BLOB, run it after inline resolution (in
         # the split read) so it sees resolved payloads while scalar BLOBs still defer.
@@ -1001,7 +1003,8 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = _limit_parallelism(read, read._resolve_parallelism(parallelism, len(splits)))
+        workers = py_options.read_parallelism(read._read_parallelism, parallelism, len(splits))
+        effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
@@ -1026,7 +1029,7 @@ class PythonTableRead:
         read = self._read
         blob_parallelism = read._resolve_blob_parallelism(blob_parallelism)
         validate_read(read)
-        workers = read._resolve_parallelism(parallelism, len(splits))
+        workers = py_options.read_parallelism(read._read_parallelism, parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
@@ -1076,7 +1079,7 @@ def _deferred_blob_limit_may_prune(read, splits):
 def _resolved_blob_fields(read) -> set:
     """Projected BLOB fields materialized before emitting a batch."""
     options = read.table.options
-    if options.blob_as_descriptor():
+    if options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         return set()
     if read.table.is_primary_key_table:
         return {field.name for field in read._scan_read_type if is_blob_file_field(field)}

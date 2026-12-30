@@ -24,8 +24,9 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate, matches_stats
 from pypaimon.globalindex import ScoredGlobalIndexResult
@@ -262,9 +263,9 @@ class FileScanner:
         self.end_pos_of_this_subtask = None
         self.chunk_shuffle: Optional[Tuple[int, int]] = None
 
-        self.only_read_real_buckets = options.bucket() == BucketMode.POSTPONE_BUCKET.value
-        self.data_evolution = options.data_evolution_enabled()
-        self.deletion_vectors_enabled = options.deletion_vectors_enabled()
+        self.only_read_real_buckets = options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
+        self.data_evolution = options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+        self.deletion_vectors_enabled = options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         self.skip_level0 = skip_level0
         self.level_filter: Optional[Callable[[int], bool]] = None
         self.is_streaming = is_streaming
@@ -840,7 +841,7 @@ class FileScanner:
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
         if predicate is None:
             return None
-        # ``bucket_mode()`` returns HASH_FIXED only when ``options.bucket()
+        # ``bucket_mode()`` returns HASH_FIXED only when ``options.get(CoreOptions.BUCKET)
         # > 0``; other modes (DYNAMIC / POSTPONE / UNAWARE / CROSS_PARTITION)
         # have no fixed hash → bucket mapping at write time and must NOT
         # be pruned here.
@@ -948,7 +949,7 @@ class FileScanner:
             # Java enables value filtering only when batch scans exclude L0.
             # With L0 present, pruning an update can expose an older value.
             if (self.skip_level0 and stats_predicate
-                    and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE):
+                    and self.table.options.get(py_options.MERGE_ENGINE) != MergeEngine.SPARSE_UPDATE):
                 if entry.file.value_stats_cols is None and entry.file.write_cols is not None:
                     stats_fields = entry.file.write_cols
                 else:

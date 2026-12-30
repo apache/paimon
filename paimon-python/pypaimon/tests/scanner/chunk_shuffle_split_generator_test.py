@@ -32,6 +32,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -49,8 +50,7 @@ from pypaimon.utils.range import Range
 def _mock_table(table_path='/tmp/_chunk_shuffle_test_path'):
     table = Mock()
     table.table_path = table_path
-    table.options = Mock()
-    table.options.row_tracking_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
     return table
 
 
@@ -342,7 +342,7 @@ class ChunkShuffleSplitGeneratorAlgoTest(unittest.TestCase):
 
     def test_row_tracking_chunks_use_global_row_ids(self):
         table = _mock_table()
-        table.options.row_tracking_enabled.return_value = True
+        table.options = CoreOptions.from_dict({'row-tracking.enabled': 'true'})
         entries = [
             _mock_entry([], 0, 'f1', 2, first_row_id=100),
             _mock_entry([], 0, 'f2', 2, first_row_id=200),

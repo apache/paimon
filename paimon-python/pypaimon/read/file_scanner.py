@@ -18,6 +18,7 @@
 
 from dataclasses import replace
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.scan_request import capture_row_ranges, scan_partition_predicate
 from pypaimon.utils.range import Range
 
@@ -43,8 +44,6 @@ class FileScanner:
     limit = _option('limit')
     skip_level0 = _option('skip_level0')
     only_read_real_buckets = _option('only_read_real_buckets')
-    data_evolution = _option('data_evolution')
-    deletion_vectors_enabled = _option('deletion_vectors_enabled')
     idx_of_this_subtask = _option('idx_of_this_subtask')
     number_of_para_subtasks = _option('number_of_para_subtasks')
     start_pos_of_this_subtask = _option('start_pos_of_this_subtask')
@@ -61,6 +60,14 @@ class FileScanner:
         self.scan_stats = None
         self._scanned_snapshot = None
         self._scanned_snapshot_id = None
+
+    @property
+    def data_evolution(self):
+        return self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+
+    @property
+    def deletion_vectors_enabled(self):
+        return self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
     def _update(self, **changes):
         self._scan._configure(replace(self._scan._scan_configuration, **changes))

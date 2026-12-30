@@ -32,7 +32,7 @@ from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, read_arrow_schema
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.commit_callback import CommitCallback
@@ -42,6 +42,11 @@ if TYPE_CHECKING:
     from pypaimon.table.sink import BatchCommitMessage, BatchWriteBuilder
 
 logger = logging.getLogger(__name__)
+
+
+POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
+    "postpone.batch-write-fixed-bucket", bool, default_value=True,
+    description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
 
 @dataclass(frozen=True)
@@ -386,7 +391,7 @@ def write_paimon_dataset(
         and (
             postpone_bucket_planner is not None
             or (
-                table.options.get(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET)
+                table.options.get(POSTPONE_BATCH_WRITE_FIXED_BUCKET)
                 and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF
             )
         )

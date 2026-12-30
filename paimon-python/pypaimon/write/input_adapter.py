@@ -16,33 +16,7 @@
 # under the License.
 
 import pyarrow as pa
-
-
-def write_value_schema(table, schema):
-    """Java's KV value type can persist DELETEs with only keys and sequence."""
-    from pypaimon.common.options.core_options import MergeEngine
-
-    if (not table.is_primary_key_table or table.cross_partition_update
-            or table.options.merge_engine() != MergeEngine.DEDUPLICATE):
-        return schema
-    required = set(table.primary_keys + table.options.sequence_field())
-    return pa.schema([field if field.name in required else field.with_nullable(True)
-                      for field in schema], metadata=schema.metadata)
-
-
-def _pandas_write_schema(table, schema):
-    """Keep ignored events available for the normal row-kind NULL checks."""
-    if table is None or not table.is_primary_key_table:
-        return schema
-    schema = write_value_schema(table, schema)
-    options = table.options
-    raw = options.options.to_map()
-    if (raw.get('rowkind.field') is None
-            or not (options.ignore_delete() or str(raw.get('ignore-update-before', 'false')).lower() == 'true')):
-        return schema
-    # Pandas checks top-level NOT NULL before Arrow reaches the writer. Only
-    # relax the transport; the declared schema and nested fields stay intact.
-    return pa.schema([field.with_nullable(True) for field in schema], metadata=schema.metadata)
+from pypaimon.common.options.core_options import CoreOptions
 
 
 def _pandas_write_batch(table, dataframe, schema, table_schema):
@@ -50,13 +24,13 @@ def _pandas_write_batch(table, dataframe, schema, table_schema):
     # Convert the selected fields before building a wider transport. PyArrow
     # validates missing columns and can resolve selected values from a named
     # DataFrame index; filling a full DataFrame layout first would erase both.
-    batch = pa.RecordBatch.from_pandas(dataframe, schema=_pandas_write_schema(table, schema))
+    batch = pa.RecordBatch.from_pandas(dataframe, schema=schema)
     if table is not None and schema.names != table_schema.names:
         from pypaimon.table.bucket_mode import BucketMode
         required = list(table.partition_keys)
-        if BucketMode.from_table(table) == BucketMode.HASH_FIXED and table.options.bucket() > 1:
+        if BucketMode.from_table(table) == BucketMode.HASH_FIXED and table.options.get(CoreOptions.BUCKET) > 1:
             required.extend(table.schema().bucket_keys)
-        row_kind_field = table.options.options.to_map().get('rowkind.field')
+        row_kind_field = table.options.to_map().get('rowkind.field')
         if row_kind_field is not None:
             required.append(row_kind_field)
         if not set(required).issubset(schema.names):

@@ -31,6 +31,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
@@ -1440,8 +1441,8 @@ class GlobalIndexBuildTest(
             schema_file, JSON.to_json(legacy_schema, indent=2))
 
         legacy_table = self.catalog.get_table(name)
-        self.assertEqual(bucket, legacy_table.options.bucket())
-        self.assertTrue(legacy_table.options.row_tracking_enabled())
+        self.assertEqual(bucket, legacy_table.options.get(CoreOptions.BUCKET))
+        self.assertTrue(legacy_table.options.get(CoreOptions.ROW_TRACKING_ENABLED))
         return legacy_table
 
     def test_create_sorted_global_index_rejects_legacy_fixed_bucket_table(self):
@@ -1940,18 +1941,18 @@ class GenericIndexStreamingTest(unittest.TestCase):
                     self.writer.finish.assert_not_called()
 
     def test_build_parallelism_defaults_to_one_and_accepts_override(self):
-        option = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM
+        option = py_options.GLOBAL_INDEX_BUILD_PARALLELISM
         self.assertEqual(1, CoreOptions.from_dict({}).get(option))
         self.assertEqual(3, CoreOptions.from_dict({'global-index.build.parallelism': '3'}).get(option))
 
     def test_build_parallelism_must_be_positive(self):
-        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 0)
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 0)
         with self.assertRaisesRegex(
                 ValueError, "global-index.build.parallelism.*greater than 0"):
             self._build([self._batch([[10.0]], [10])])
 
     def test_python_parallel_build_keeps_shard_order_and_rotates_paths(self):
-        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)
@@ -1997,7 +1998,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.assertEqual(allocated[:2], allocated[2:])
 
     def test_parallel_failure_deletes_completed_uncommitted_indexes(self):
-        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(0, 9)),
             (_FakeSplit([]), Range(10, 19)),
@@ -2038,7 +2039,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         # ThreadPoolExecutor.submit() enqueues the work item before starting an
         # extra worker, so a submission that raises can still have its shard run
         # on an already running worker. Rollback must cover those outputs.
-        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)

@@ -54,7 +54,7 @@ def stream(read, batches):
     resource = mock.Mock()
     resource.read_next_batch.side_effect = lambda: next(iterator)
     table_read = mock.Mock()
-    table_read._resolve_parallelism.return_value = 1
+    table_read._read_parallelism = 1
     table_read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader(resource, iterator)
     table_read.to_arrow.side_effect = AssertionError("must stream candidate vectors")
     read._plan_raw_read = mock.Mock(return_value=(table_read, ["split"]))
@@ -222,8 +222,7 @@ def test_parallel_split_streams_are_bounded_and_closed(invalid):
     active, peak, consumed, closed = set(), [0], [], []
 
     class TableRead:
-        def _resolve_parallelism(self, runtime, count):
-            return 2
+        _read_parallelism = 2
 
         def _to_managed_arrow_batch_reader(self, splits):
             owner = splits[0]

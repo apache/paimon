@@ -28,6 +28,8 @@ Mirrors Java's ColumnDirectiveUtils. Supported directives:
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.schema.schema import VIDEO_FRAME_FIELD_DIRECTIVE
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         DataType, MapType, VectorType)
@@ -35,25 +37,24 @@ from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
 BLOB_FIELD_DIRECTIVE = "__BLOB_FIELD"
 BLOB_DESCRIPTOR_FIELD_DIRECTIVE = "__BLOB_DESCRIPTOR_FIELD"
 BLOB_VIEW_FIELD_DIRECTIVE = "__BLOB_VIEW_FIELD"
-VIDEO_FRAME_FIELD_DIRECTIVE = "__VIDEO_FRAME_FIELD"
 VECTOR_FIELD_DIRECTIVE = "__VECTOR_FIELD"
 
 _BLOB_DIRECTIVES = [
     (VIDEO_FRAME_FIELD_DIRECTIVE, CoreOptions.VIDEO_FRAME_FIELD.key()),
     (BLOB_VIEW_FIELD_DIRECTIVE, CoreOptions.BLOB_VIEW_FIELD.key()),
     (BLOB_DESCRIPTOR_FIELD_DIRECTIVE, CoreOptions.BLOB_DESCRIPTOR_FIELD.key()),
-    (BLOB_FIELD_DIRECTIVE, CoreOptions.BLOB_FIELD.key()),
+    (BLOB_FIELD_DIRECTIVE, py_options.BLOB_FIELD.key()),
 ]
 
 _BLOB_OPTIONS = [
-    CoreOptions.BLOB_FIELD,
+    py_options.BLOB_FIELD,
     CoreOptions.BLOB_DESCRIPTOR_FIELD,
     CoreOptions.BLOB_VIEW_FIELD,
     CoreOptions.VIDEO_FRAME_FIELD,
 ]
 
 _VECTOR_OPTIONS = [
-    CoreOptions.VECTOR_FIELD,
+    py_options.VECTOR_FIELD,
 ]
 
 # Legacy fallback keys that map to canonical option keys.
@@ -142,7 +143,7 @@ def _parse_vector_directive(comment: str) -> ParsedDirective:
     if dim < 1:
         raise ValueError(f"Vector dimension must be >= 1, but got: {dim}.")
 
-    option_key = CoreOptions.VECTOR_FIELD.key()
+    option_key = py_options.VECTOR_FIELD.key()
     return ParsedDirective(option_key, real_comment, True, dim)
 
 
@@ -156,9 +157,9 @@ def _convert_type(directive: ParsedDirective, field_name: str, source_type: Data
         return VectorType(source_type.nullable, source_type.element, directive.vector_dim)
     else:
         if isinstance(source_type, MapType):
-            if directive.option_key != CoreOptions.BLOB_FIELD.key():
+            if directive.option_key != py_options.BLOB_FIELD.key():
                 raise ValueError(
-                    f"MAP<X, BLOB> is only supported by '{CoreOptions.BLOB_FIELD.key()}'."
+                    f"MAP<X, BLOB> is only supported by '{py_options.BLOB_FIELD.key()}'."
                 )
             value_type = getattr(source_type.value, 'type', None) \
                 if isinstance(source_type.value, AtomicType) else None
@@ -175,9 +176,9 @@ def _convert_type(directive: ParsedDirective, field_name: str, source_type: Data
                 AtomicType('BLOB', source_type.value.nullable),
             )
         if isinstance(source_type, ArrayType):
-            if directive.option_key != CoreOptions.BLOB_FIELD.key():
+            if directive.option_key != py_options.BLOB_FIELD.key():
                 raise ValueError(
-                    f"ARRAY<BLOB> is only supported by '{CoreOptions.BLOB_FIELD.key()}'."
+                    f"ARRAY<BLOB> is only supported by '{py_options.BLOB_FIELD.key()}'."
                 )
             element_type = getattr(source_type.element, 'type', None) \
                 if isinstance(source_type.element, AtomicType) else None

@@ -84,6 +84,28 @@ def test_invalid_write_type_preserves_prior_configuration_without_staging_files(
         writer.close()
 
 
+def test_native_primary_key_full_write_type_is_resolved_by_core(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    catalog.create_table('default.pk', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int32()), ('value', pa.int32())]), primary_keys=['id'], options={'bucket': '1'}), False)
+    table = catalog.get_table('default.pk')
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    commit = builder.new_commit()
+    try:
+        writer.with_write_type(['value', 'id'])
+        with pytest.raises(ValueError, match='sparse-update'):
+            writer.with_write_type(['id'])
+        writer.write_pandas(pa.table({'id': [1], 'value': [5]}).to_pandas())
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{'id': 1, 'value': 5}]
+
+
 def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_python(tmp_path):
     table = _table(tmp_path, True)
     table.is_primary_key_table = True

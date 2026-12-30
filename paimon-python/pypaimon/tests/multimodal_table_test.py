@@ -1633,7 +1633,7 @@ class MultimodalTableTest(unittest.TestCase):
         captured = {}
 
         def fake_to_torch(table_read, splits, **kwargs):
-            captured["descriptor"] = table_read.table.options.blob_as_descriptor()
+            captured["descriptor"] = table_read.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             captured["splits"] = splits
             captured["kwargs"] = kwargs
             return sentinel

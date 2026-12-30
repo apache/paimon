@@ -21,6 +21,7 @@ from collections import Counter
 from types import SimpleNamespace
 from typing import List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.explain import ExplainResult, ExplainSplitInfo, PruningStat
 from pypaimon.read.explain_render import render_predicate
 from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -84,8 +85,8 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
         table_identifier=str(table.identifier.get_full_name()),
         is_primary_key_table=bool(table.is_primary_key_table),
         bucket_mode=bucket_mode_str,
-        deletion_vectors_enabled=bool(table.options.deletion_vectors_enabled()),
-        data_evolution_enabled=bool(table.options.data_evolution_enabled()),
+        deletion_vectors_enabled=bool(table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)),
+        data_evolution_enabled=bool(table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)),
         snapshot_id=plan.snapshot_id,
         schema_id=table.schema().id if plan.snapshot_id is not None else None,
         predicate=render_predicate(predicate) if predicate is not None else None,

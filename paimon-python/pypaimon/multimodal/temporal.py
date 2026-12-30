@@ -27,6 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -624,11 +625,11 @@ def _require_scan(query, label):
 def _pin_scan_to_snapshot(query):
     table = query._table
     options = table.options
-    if not options.row_tracking_enabled(False):
+    if not options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             "Temporal alignment requires 'row-tracking.enabled' = 'true'.")
     if (options.get(CoreOptions.SCAN_MODE) == StartupMode.INCREMENTAL
-            or any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS)):
+            or any(options.contains_key(key) for key in time_travel_util.INCREMENTAL_SCAN_KEYS)):
         raise ValueError(
             "Temporal alignment does not support incremental scans; "
             "inputs must "
@@ -641,7 +642,7 @@ def _pin_scan_to_snapshot(query):
     empty = snapshot is None
     tag_name = (
         options.get(CoreOptions.SCAN_TAG_NAME)
-        if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
+        if options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )
     if snapshot is not None:

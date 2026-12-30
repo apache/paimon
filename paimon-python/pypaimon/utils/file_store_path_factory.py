@@ -19,7 +19,7 @@ from datetime import date, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.utils import path_options
 from pypaimon.utils.numeric_utils import java_floating_string
 from pypaimon.utils.row_to_string import cast_value_to_string, _format_timestamp, _is_unsupported
 from pypaimon.utils.path import resolve_path, to_file_io_path
@@ -92,10 +92,10 @@ class FileStorePathFactory:
             root=str(table.table_path),
             partition_keys=table.partition_keys,
             partition_types=[field.type for field in table.partition_keys_fields],
-            default_part_value=options.get(CoreOptions.PARTITION_DEFAULT_NAME),
-            legacy_partition_name=options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
-            data_file_path_directory=options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY),
-            index_file_in_data_file_dir=options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR),
+            default_part_value=options.get(path_options.PARTITION_DEFAULT_NAME),
+            legacy_partition_name=options.get(path_options.PARTITION_GENERATE_LEGACY_NAME),
+            data_file_path_directory=options.get(path_options.DATA_FILE_PATH_DIRECTORY),
+            index_file_in_data_file_dir=options.get(path_options.INDEX_FILE_IN_DATA_FILE_DIR),
         )
 
     MANIFEST_PATH = "manifest"

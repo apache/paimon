@@ -150,7 +150,7 @@ def test_vector_query_options_preserve_explicit_metric_scope(search_table, famil
             actual = core.with_options.call_args[0][0]
     assert actual == original
     assert bridge.call_args[0][0] is table
-    assert table.options.options.to_map()['fields.embedding.distance.metric'] == 'l2'
+    assert table.options.to_map()['fields.embedding.distance.metric'] == 'l2'
     assert query_options == original
 
 

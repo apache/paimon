@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.ray.data_evolution_merge_into import (
     _normalize_source,
@@ -82,10 +83,10 @@ def update_by_row_id(
         raise ValueError("update_cols must be non-empty.")
     update_cols = list(dict.fromkeys(update_cols))  # de-dup, keep order
     table = CatalogFactory.create(catalog_options).get_table(target)
-    if not table.options.data_evolution_enabled():
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"update_by_row_id requires 'data-evolution.enabled'='true' on '{target}'.")
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             f"update_by_row_id requires 'row-tracking.enabled'='true' on '{target}'.")
 
@@ -137,7 +138,7 @@ def update_by_row_id(
 
     base = table.latest_snapshot()
     if base is None or (base.total_record_count == 0
-                        and not table.options.deletion_vectors_enabled()):
+                        and not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)):
         # Every source row id is foreign; don't silently no-op non-empty input.
         if update_ds.limit(1).count() > 0:
             raise ValueError(

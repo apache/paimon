@@ -21,7 +21,9 @@ from typing import List, Union
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
 
@@ -31,7 +33,7 @@ def row_kinds(
     data: Union[pa.Table, pa.RecordBatch],
 ) -> Union[pa.Array, pa.ChunkedArray]:
     """Resolve events as an int8 Arrow column, reusing existing event data."""
-    row_kind_field_name = options.options.to_map().get('rowkind.field')
+    row_kind_field_name = options.to_map().get('rowkind.field')
     if row_kind_field_name is None:
         if SpecialFields.VALUE_KIND.name in data.schema.names:
             return data.column(SpecialFields.VALUE_KIND.name)
@@ -53,10 +55,10 @@ def row_kinds(
 
 def filter_write_batch(table, data, write_cols=None):
     options = table.options
-    raw = options.options.to_map()
+    raw = options.to_map()
     kinds = (row_kinds(options, data) if table.is_primary_key_table or raw.get('rowkind.field') is not None
              or SpecialFields.VALUE_KIND.name in data.schema.names else None)
-    ignore_delete = options.ignore_delete()
+    ignore_delete = py_options.ignore_delete(options)
     ignore_before = str(raw.get('ignore-update-before', 'false')).lower() == 'true'
     # Java checks top-level NULLs before its RowKindFilter. A DELETE in a
     # non-cross-partition deduplicate table only requires non-NULL keys and
@@ -92,7 +94,7 @@ def with_row_kind(table, data, row):
     """
     if (
         table.is_primary_key_table
-        and table.options.options.to_map().get('rowkind.field') is None
+        and table.options.to_map().get('rowkind.field') is None
     ):
         kind = row.get_row_kind()
         data = data.append_column(
@@ -104,7 +106,7 @@ def with_row_kind(table, data, row):
 
 def skip_write_row(table, values, row_kind=RowKind.INSERT, write_cols=None):
     options = table.options
-    raw = options.options.to_map()
+    raw = options.to_map()
     row_kind_field_name = raw.get('rowkind.field')
     kind = (
         row_kind.value
@@ -114,7 +116,7 @@ def skip_write_row(table, values, row_kind=RowKind.INSERT, write_cols=None):
     for name, check_delete in _not_null_fields(table, write_cols):
         if (check_delete or kind != RowKind.DELETE.value) and values.get(name) is None:
             raise ValueError('Cannot write null to non-null column(%s)' % name)
-    if _is_filtered(kind, options.ignore_delete(),
+    if _is_filtered(kind, py_options.ignore_delete(options),
                     str(raw.get('ignore-update-before', 'false')).lower() == 'true'):
         return True
     if not table.is_primary_key_table:
@@ -133,9 +135,9 @@ def _check_append_kind(kind):
 def _not_null_fields(table, write_cols=None):
     """Fields Java checks before filtering, with its DELETE-only exception."""
     delete_fields = None
-    if (table.is_primary_key_table and table.options.merge_engine() == MergeEngine.DEDUPLICATE
+    if (table.is_primary_key_table and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.DEDUPLICATE
             and not table.cross_partition_update):
-        delete_fields = set(table.primary_keys + table.options.sequence_field())
+        delete_fields = set(table.primary_keys + py_options.sequence_field(table.options))
     return [(field.name, delete_fields is None or field.name in delete_fields)
             for field in table.fields if not field.type.nullable
             and (write_cols is None or field.name in write_cols)]

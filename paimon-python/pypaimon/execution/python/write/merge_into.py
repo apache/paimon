@@ -24,6 +24,7 @@ from typing import Any, List, Optional, Sequence
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.write.merge_transform import (
     _MergePlan,
     for_deletes,
@@ -98,16 +99,16 @@ class PythonTableMergeInto:
                for clauses in (when_matched, when_not_matched) for clause in clauses):
             from pypaimon.execution.python.write.merge_condition import _load_datafusion
             _load_datafusion()
-        if not target_table.options.data_evolution_enabled():
+        if not target_table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise ValueError(
                 "merge_into requires 'data-evolution.enabled' = 'true' on target table."
             )
-        if not target_table.options.row_tracking_enabled():
+        if not target_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError(
                 "merge_into requires 'row-tracking.enabled' = 'true' on target table."
             )
         if any(c.delete for c in when_matched) and not (
-            target_table.options.deletion_vectors_enabled(False)
+            target_table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         ):
             raise ValueError(
                 "merge_into DELETE requires 'deletion-vectors.enabled' = "

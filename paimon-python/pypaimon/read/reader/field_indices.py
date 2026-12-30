@@ -44,7 +44,7 @@ def descriptor_field_names_for_table(table) -> Set[str]:
     # Video readers return lazy frame references even in payload mode. Keep
     # their frame/index locators through row filters and result projection.
     names |= CoreOptions.video_frame_fields(table.options)
-    if CoreOptions.blob_as_descriptor(table.options):
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         names |= CoreOptions.blob_view_fields(table.options)
     return names
 

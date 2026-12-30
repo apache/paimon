@@ -49,13 +49,13 @@ class FileStoreWrite:
 
     def __init__(self, table, commit_user):
         from pypaimon.execution.python.file_store_table import FileStoreTable
-        from pypaimon.common.options.core_options import MergeEngine
+        from pypaimon.execution.python.common.table_options import MergeEngine
         from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported
 
         # TableWrite constructs this before the row-key extractor, whose
         # dynamic bucket index must not retain hashes for rejected writes.
         check_sequence_field_supported(table)
-        if table.is_primary_key_table and table.options.merge_engine() == MergeEngine.AGGREGATE:
+        if table.is_primary_key_table and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.AGGREGATE:
             from pypaimon.execution.python.read.merge_engine_support import (check_supported)
 
             check_supported(table)
@@ -76,8 +76,8 @@ class FileStoreWrite:
         self.blob_consumer = None
         self.blob_uri_reader_factory = None
         self.commit_identifier = 0
-        self.options = CoreOptions(table.options.options.copy())
-        self.changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER)
+        self.options = CoreOptions(table.options.copy())
+        self.changelog_producer = self.options.get(py_options.CHANGELOG_PRODUCER)
         self._configure_data_file_prefix(commit_user)
 
     def _configure_data_file_prefix(self, commit_user):
@@ -218,7 +218,7 @@ class FileStoreWrite:
             values = self.table.path_factory()._canonical_partition(partition)
             part_info = "partition {" + ", ".join(
                 "{}={}".format(key, value) for key, value in zip(self.table.partition_keys, values)) + "}"
-        expected = self._runtime_total_buckets.get(partition, self.options.bucket())
+        expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
         raise RuntimeError(
             "Try to write {} with a new bucket num {}, but the previous bucket num is {}. "
             "Please switch to batch mode, and perform INSERT OVERWRITE to rescale current data layout first.".format(
@@ -235,7 +235,7 @@ class FileStoreWrite:
                 f"target-file-row-num should be at most {max_value}")
         if row_limit != max_value:
             row_rolling_supported = (
-                (self.table.options.data_evolution_enabled()
+                (self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
                  and not self.table.is_primary_key_table)
                 or bucket == BucketMode.POSTPONE_BUCKET.value)
             if not row_rolling_supported:
@@ -274,7 +274,7 @@ class FileStoreWrite:
             raise NotImplementedError(
                 'Primary-key Blob writes require the native writer; '
                 'enable native.enabled and write Arrow batches')
-        elif self._has_vector_columns() and options.with_vector_format():
+        elif self._has_vector_columns() and options.contains(CoreOptions.VECTOR_FILE_FORMAT):
             return DataVectorWriter(
                 table=self.table,
                 partition=partition,
@@ -354,10 +354,10 @@ class FileStoreWrite:
         """
         from pypaimon.execution.python.merge_engine_dispatch import (
             build_merge_function, partial_update_unsupported_options)
-        from pypaimon.common.options.core_options import MergeEngine
+        from pypaimon.execution.python.common.table_options import MergeEngine
 
-        engine = self.options.merge_engine()
-        raw_options = self.options.options.to_map()
+        engine = self.options.get(py_options.MERGE_ENGINE)
+        raw_options = self.options.to_map()
 
         if engine == MergeEngine.SPARSE_UPDATE:
             from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
@@ -600,7 +600,7 @@ class FileStoreWrite:
 
         max_seq_numbers = {}
         previous = None
-        expected = self._runtime_total_buckets.get(partition, self.options.bucket())
+        expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
         for entry in scanner.plan_files():
             # Check the whole partition, skipping postpone and dynamic files, like Java.
             if previous is None and 0 < entry.total_buckets != expected:

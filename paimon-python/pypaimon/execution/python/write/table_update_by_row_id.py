@@ -24,7 +24,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -60,12 +61,12 @@ def _supports_parquet_row_id_update(table):
     """Shared format constraints for ordinary row-ID updates."""
     options = table.options
     return (not table.is_primary_key_table
-            and options.file_format(CoreOptions.FILE_FORMAT_PARQUET)
-            == CoreOptions.FILE_FORMAT_PARQUET
+            and options.file_format(py_options.FILE_FORMAT_PARQUET)
+            == py_options.FILE_FORMAT_PARQUET
             and not py_options.variant_shredding_schema(options)
             and not options.get(py_options.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, False)
-            and not options.with_vector_format()
-            and options.get(CoreOptions.CHANGELOG_PRODUCER) == ChangelogProducer.NONE
+            and not options.contains(CoreOptions.VECTOR_FILE_FORMAT)
+            and options.get(py_options.CHANGELOG_PRODUCER) == ChangelogProducer.NONE
             and not any(is_blob_file_field(f) for f in table.fields))
 
 

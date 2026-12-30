@@ -2211,7 +2211,7 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions(table.options.options.copy())
+        options = CoreOptions(table.options.copy())
         options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,

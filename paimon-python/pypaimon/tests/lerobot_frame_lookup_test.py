@@ -180,12 +180,12 @@ def test_explicit_python_lookup_is_preserved(frames, options, scalar_options, ex
 @pytest.mark.python_only
 @pytest.mark.parametrize("available", [False, True])
 def test_indexed_reader_preserves_python_default_and_table_options(frames, available):
-    original = dict(frames.raw_table.options.options.to_map())
+    original = dict(frames.raw_table.options.to_map())
     with patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=available):
         current = reader(frames)
     try:
         assert not is_rust_table(current._table)
-        assert frames.raw_table.options.options.to_map() == original
+        assert frames.raw_table.options.to_map() == original
         with patch.object(current._locator, "locate_predicate", wraps=current._locator.locate_predicate) as locate:
             assert current.read_indices([30], ["value"])["value"].to_pylist() == [3]
             locate.assert_called_once()

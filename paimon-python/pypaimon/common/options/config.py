@@ -28,15 +28,5 @@ class CatalogOptions:
             "operations fail."))
     METASTORE = ConfigOption("metastore", str, default_value="filesystem", description="Metastore type")
     WAREHOUSE = ConfigOption("warehouse", str, description="Warehouse path")
-    DATA_TOKEN_ENABLED = ConfigOption(
-        "data-token.enabled", bool, default_value=False,
-        description="Enable data token")
-    BLOB_FILE_IO_DEFAULT_CACHE_SIZE = 2 ** 31 - 1
-
-
-class FuseOptions:
-    """FUSE configuration options."""
-
-    FUSE_ENABLED = ConfigOption(
-        "fuse.enabled", bool, default_value=False,
-        description="Whether to enable FUSE local path mapping")
+    DATA_TOKEN_ENABLED_KEY = "data-token.enabled"
+    FUSE_ENABLED_KEY = "fuse.enabled"

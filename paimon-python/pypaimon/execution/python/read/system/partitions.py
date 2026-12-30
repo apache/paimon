@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow
 
+from pypaimon.utils import path_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.read.system.files import _render_object, _render_value
@@ -39,8 +40,8 @@ def build_rows(table, predicate) -> pyarrow.Table:
     deleted_record_counts = _deleted_record_counts(table, snapshot)
 
     partition_map: dict = {}
-    default_name = table.options.options.get(CoreOptions.PARTITION_DEFAULT_NAME)
-    legacy = table.options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME)
+    default_name = table.options.get(path_options.PARTITION_DEFAULT_NAME)
+    legacy = table.options.get(path_options.PARTITION_GENERATE_LEGACY_NAME)
     for entry in entries:
         partition_key = bytes(GenericRowSerializer.to_bytes(entry.partition))
         spec_key = partition_key
@@ -110,7 +111,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
 
 
 def _deleted_record_counts(table, snapshot) -> dict:
-    if not table.options.deletion_vectors_enabled(False):
+    if not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
         return {}
 
     entries = table.index_manifest_file_reader().read_snapshot(snapshot)

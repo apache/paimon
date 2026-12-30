@@ -19,6 +19,8 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.schema.data_file import partial_file_write_cols
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.read.split import DataSplit
@@ -58,7 +60,7 @@ class RowIdConflictRewriter:
     ) -> Optional[RowIdRewriteResult]:
         if self.max_rewrite_size <= 0:
             return None
-        if self.table.options.deletion_vectors_enabled(False):
+        if self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
             return None
 
         current_exact_ranges = {
@@ -229,7 +231,7 @@ class RowIdConflictRewriter:
         )
         if schema is None:
             raise RuntimeError(f"Schema {file.schema_id} not found")
-        return schema.partial_file_write_cols(file.write_cols)
+        return partial_file_write_cols(schema, file.write_cols)
 
     def _read_staged_update(self, entry, column_names):
         read_fields = [self.table.field_dict[name] for name in column_names]

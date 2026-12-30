@@ -57,10 +57,6 @@ class ConfigOption(Generic[T]):
         """Returns the description of this option."""
         return self._description
 
-    def has_default_value(self) -> bool:
-        """Checks if this option has a default value."""
-        return self._default_value is not None
-
     def default_value(self) -> Any:
         """Returns the default value, or None if there is no default value."""
         return self._default_value

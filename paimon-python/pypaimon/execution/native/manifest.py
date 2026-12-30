@@ -54,14 +54,13 @@ class ManifestLists(ManifestListReader):
 
 def bind_file_stats(table, files):
     """Resolve each schema once per read, including its physical value layout."""
-    current = table.schema()
+    metadata = table.metadata_reader()
     layouts = {}
     for file in files:
         if file.schema_id not in layouts:
-            schema = current if file.schema_id == current.id else table.schema_manager.get_schema(file.schema_id)
+            schema, default = metadata.file_layout(file.schema_id)
             by_name = {field.name: field for field in schema.fields}
             keys = [by_name[name] for name in schema.primary_keys if name not in schema.partition_keys]
-            default = schema.data_file_fields(None)
             layouts[file.schema_id] = keys, default, by_name, {f.name: f for f in default + schema.fields}
 
         keys, default, by_name, stats_fields = layouts[file.schema_id]

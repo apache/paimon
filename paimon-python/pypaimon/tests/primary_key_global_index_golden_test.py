@@ -360,7 +360,7 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
 
     table = catalog.get_table("default.test_pk_vector_golden")
     # Remove legacy aliases so only the documented PK column option is available.
-    options = {key: None for key in table.options.options.to_map() if key.endswith(".metric")}
+    options = {key: None for key in table.options.to_map() if key.endswith(".metric")}
     options.update({"fields.embedding.pk-vector.distance.metric": metric,
                     "fields.other.pk-vector.distance.metric": "cosine",
                     "vector-index.search-mode": "full"})

@@ -32,15 +32,12 @@ results when the table configures, e.g., ``ignore-delete=true``.
 
 from typing import Set
 
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.table_options import IGNORE_DELETE_KEYS, MergeEngine
 
 # Boolean-valued options that, when truthy, opt the table into behaviour
 # the Python ``PartialUpdateMergeFunction`` does not implement.
-_PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
-    "ignore-delete",
-    "partial-update.ignore-delete",
-    "first-row.ignore-delete",
-    "deduplicate.ignore-delete",
+_PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = IGNORE_DELETE_KEYS + (
     "partial-update.remove-record-on-sequence-group",
 )
 # Boolean-valued options that, when truthy, opt the table into the
@@ -87,7 +84,7 @@ def _unsupported_sequence_fields(table) -> Set[str]:
     """
     from pypaimon.execution.python.read.sequence_fields import is_comparable_seq_field
     flagged: Set[str] = set()
-    for field in table.options.sequence_field():
+    for field in py_options.sequence_field(table.options):
         data_field = table.field_dict.get(field)
         if data_field is not None and not is_comparable_seq_field(data_field):
             flagged.add(field)
@@ -115,13 +112,13 @@ def check_sequence_field_valid(table) -> None:
     5. ``sequence.field`` together with cross-partition update (the PK
        does not include all partition fields).
     """
-    sequence_fields = table.options.sequence_field()
+    sequence_fields = py_options.sequence_field(table.options)
     if not sequence_fields:
         return
 
     field_names = set(table.field_names)
     seen: Set[str] = set()
-    options_map = table.options.options.to_map()
+    options_map = table.options.to_map()
     for field in sequence_fields:
         if field not in field_names:
             raise ValueError(
@@ -140,7 +137,7 @@ def check_sequence_field_valid(table) -> None:
                 "({}).".format(field, agg_key)
             )
 
-    if table.options.merge_engine() == MergeEngine.FIRST_ROW:
+    if table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW:
         raise ValueError(
             "Do not support use sequence.field on FIRST_ROW merge engine."
         )
@@ -198,7 +195,7 @@ def check_supported(table) -> None:
     if not table.is_primary_key_table:
         return
     check_sequence_field_supported(table)
-    engine = table.options.merge_engine()
+    engine = table.options.get(py_options.MERGE_ENGINE)
     if engine in (MergeEngine.DEDUPLICATE, MergeEngine.SPARSE_UPDATE):
         return
     if engine == MergeEngine.FIRST_ROW:
@@ -254,7 +251,7 @@ def partial_update_unsupported_options(table) -> Set[str]:
     means the simple last-non-null merge is safe to run.
     """
     flagged: Set[str] = set()
-    raw = table.options.options.to_map()
+    raw = table.options.to_map()
     for key, value in raw.items():
         if (key in _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS
                 and _option_is_truthy(value)):
@@ -285,7 +282,7 @@ def aggregation_unsupported_options(table) -> Set[str]:
        identifier this engine doesn't support yet (e.g. ``rbm64``).
     """
     flagged: Set[str] = set()
-    raw = table.options.options.to_map()
+    raw = table.options.to_map()
     for key, value in raw.items():
         if (key in _AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS
                 and _option_is_truthy(value)):
