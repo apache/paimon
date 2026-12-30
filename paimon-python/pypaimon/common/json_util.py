@@ -28,12 +28,6 @@ def json_field(json_name: str, **kwargs):
     return field(metadata={"json_name": json_name, **metadata}, **kwargs)
 
 
-def json_ignore_field(**kwargs):
-    """Create a field excluded from JSON serialization and deserialization."""
-    metadata = kwargs.pop("metadata", {})
-    return field(metadata={"json_ignore": True, **metadata}, **kwargs)
-
-
 def optional_json_field(json_name: str, json_include: str):
     """Create a field with custom JSON name"""
     return field(metadata={"json_name": json_name, "json_include": json_include}, default=None)

@@ -32,7 +32,7 @@ from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider, SplitProvider,
     _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
 )
-from pypaimon.read.split import Split
+from pypaimon.read.split import PlannedSplit
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 
 __all__ = ["RayDatasource", "estimate_split_size"]
@@ -150,7 +150,7 @@ class RayDatasource(Datasource):
 
         new_read = self._split_provider.reader_factory(limit)
 
-        def _get_read_task(splits: List[Split]) -> Iterable[pyarrow.Table]:
+        def _get_read_task(splits: List[PlannedSplit]) -> Iterable[pyarrow.Table]:
             """Build a reader matching the driver's scan, without capturing the provider."""
             batch_reader = new_read().to_arrow_batch_reader(splits)
             failure = None

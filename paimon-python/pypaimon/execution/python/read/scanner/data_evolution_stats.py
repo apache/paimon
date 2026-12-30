@@ -17,6 +17,7 @@
 
 from typing import Callable, Dict, List, Tuple
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import TESTERS, matches_stats
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -193,9 +194,9 @@ class DataEvolutionGroupStatsFilter:
         schema_fields = schema.fields if hasattr(schema, 'fields') else schema
         fields_by_name = {field.name: field for field in schema_fields}
         data_fields = (
-            schema.data_file_fields(None)
+            data_file_fields(schema)
             if file.write_cols is None
-            and hasattr(schema, 'data_file_fields')
+            and hasattr(schema, 'options')
             else self._project_fields(
                 schema_fields, fields_by_name, file.write_cols)
         )

@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
@@ -228,9 +229,10 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
         # an otherwise empty dynamic overwrite must leave them uncommitted.
         index_messages = GlobalIndexBuilder(
             table, 'id', index_type='bitmap', partitions={'pt': 'b'}).build()
-    assert index_messages and all(not message.new_files for message in index_messages)
+    assert index_messages and all(not message.written_files() for message in index_messages)
     index_paths = _index_paths(
-        table, [entry for message in index_messages for entry in message.index_adds + message.index_deletes])
+        table, [entry for message in python_messages(index_messages)
+                for entry in message.index_adds + message.index_deletes])
     table = table.copy({'dynamic-partition-overwrite': 'true'})
     builder = table.new_batch_write_builder().overwrite()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -276,7 +278,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
 def test_stale_global_index_delete_fails_before_publication(rest_catalog, mismatch):
     catalog, _ = rest_catalog
     table = _indexed_table(catalog, 'btree')
-    changes = GlobalIndexDropper(table, 'id', partitions={'pt': 'a'}).build()
+    changes = python_messages(GlobalIndexDropper(table, 'id', partitions={'pt': 'a'}).build())
     paths = _index_paths(table, [entry for message in changes for entry in message.index_deletes])
     if mismatch == 'missing':
         first = table.new_batch_write_builder().new_commit()
@@ -339,7 +341,7 @@ def test_global_index_delete_recovers_lost_response_before_rechecking_current_fi
     table = _indexed_table(catalog, 'btree')
     before = table.snapshot_manager().get_latest_snapshot()
     changes = GlobalIndexDropper(table, 'id', partitions={'pt': 'a'}).build()
-    paths = _index_paths(table, [entry for message in changes for entry in message.index_deletes])
+    paths = _index_paths(table, [entry for message in python_messages(changes) for entry in message.index_deletes])
     commit = table.new_batch_write_builder().new_commit()
     callback = Mock()
     commit.add_commit_callback(callback)

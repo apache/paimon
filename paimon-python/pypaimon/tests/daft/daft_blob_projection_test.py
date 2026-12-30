@@ -39,6 +39,7 @@ daft = pytest.importorskip("daft")
 from daft import col
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon
 from pypaimon.daft.daft_compat import has_file_range_reads
 from pypaimon.daft.daft_datasource import (
@@ -55,6 +56,7 @@ class _FakeFile:
     write_cols: Optional[List[str]]
     first_row_id: Optional[int]
     row_count: int
+    physical_columns: Optional[List[str]] = None
 
 
 class BlobCoveringFilesTest(unittest.TestCase):
@@ -83,6 +85,12 @@ class BlobCoveringFilesTest(unittest.TestCase):
         got = self.call(files, ["id", "name"])
         self.assertIsNotNone(got)
         self.assertEqual([f.file_name for f in got], ["data-a.parquet", "data-b.parquet"])
+
+    def test_implicit_projection_uses_resolved_columns_without_changing_write_cols(self):
+        files = self._files(("data-a.parquet", None, 0, 4, ["id"]), ("data-a.blob", ["content"], 0, 4))
+        self.assertEqual(self.call(files, ["id"]), [files[0]])
+        self.assertIsNone(self.call(files, ["missing"]))
+        self.assertIsNone(files[0].write_cols)
 
     def test_blob_column_projected_returns_none(self):
         files = self._files(
@@ -310,7 +318,7 @@ class DaftBlobSchemaEvolutionReadTest(unittest.TestCase):
         w.write_arrow(pa.Table.from_pydict(
             {"id": list(range(4)), "content": [os.urandom(16) for _ in range(4)]},
             schema=pa.schema([("id", pa.int32()), ("content", pa.large_binary())])))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -324,7 +332,7 @@ class DaftBlobSchemaEvolutionReadTest(unittest.TestCase):
         w.write_arrow(pa.Table.from_pydict(
             {"id": list(range(4, 8)), "name": [f"n{i}" for i in range(4, 8)],
              "content": [os.urandom(16) for _ in range(4)]}, schema=self.pa_schema))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 4

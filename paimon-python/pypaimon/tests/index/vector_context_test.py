@@ -66,7 +66,7 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     core.with_vector_column.assert_called_once_with('embedding')
     core.with_limit.assert_called_once_with(2)
     assert resolved_table is table
-    assert resolved_table.options.options.to_map() == values
+    assert resolved_table.options.to_map() == values
     core.with_options.assert_called_once_with({'ivf-flat.metric': 'l2'})
     core.with_filter.assert_called_once_with({'method': 'equal', 'field': 'id', 'literals': [7]})
     core.with_partition_filter.assert_called_once_with({'method': 'equal', 'field': 'pt', 'literals': [1]})

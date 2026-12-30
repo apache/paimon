@@ -27,6 +27,7 @@ pytest.importorskip('torch')
 
 from torch.utils.data import DataLoader
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.table_read import TableRead
@@ -206,7 +207,7 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
 def _assert_map_indexing(read, splits):
     arrow = read.to_arrow(splits, parallelism=1)
     expected = arrow.to_pylist()
-    lazy = read.table.options.data_evolution_enabled()
+    lazy = read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
         assert len(dataset) == len(expected)

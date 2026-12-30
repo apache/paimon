@@ -24,15 +24,11 @@ def capture_row_id_plan(table, plan=None):
         return table._write.capture_row_id_plan(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     snapshot = table.resolve_snapshot()
-    if (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
+    from pypaimon.read.plan import plan_snapshot_id
+    if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
         raise ValueError('Row-ID plan does not belong to the captured snapshot')
     view = table.copy_with_snapshot(snapshot)
-    return CapturedRowIdPlan(view, create_row_id_plan_execution(view, plan))
-
-
-def create_row_id_plan_execution(table, plan):
-    """Bind routing to the selected execution backend."""
-    return table._write.create_row_id_plan_execution(table, plan)
+    return CapturedRowIdPlan(view, view._write.create_row_id_plan(plan))
 
 
 def validate_captured_row_id_plan(table, captured):

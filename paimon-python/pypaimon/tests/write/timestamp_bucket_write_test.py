@@ -28,6 +28,7 @@ import pytest
 from unittest.mock import patch
 
 from pypaimon import Schema
+from pypaimon.tests.split_utils import split_bucket
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
@@ -276,7 +277,7 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         for split in read.new_scan().plan().splits():
             result = read.new_read().to_arrow([split])
             for ticks, value in zip(result['key'].cast(pa.int64()).to_pylist(), result['value'].to_pylist()):
-                assert buckets[ticks] == split.bucket
+                assert buckets[ticks] == split_bucket(split)
                 assert ticks not in rows, 'One timestamp key was written to different LSM buckets'
                 rows[ticks] = value
         assert rows == {ticks: 'updated' if ticks == 1 else 'original' for ticks in buckets}

@@ -25,7 +25,7 @@ from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.split import Split
+from pypaimon.read.split import PlannedSplit
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
@@ -115,15 +115,17 @@ class NativeTableRead:
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
-        from pypaimon.read.plan import Plan
-        from pypaimon.read.split import DataSplit
+        from pypaimon_rust import Plan
+        from pypaimon.read.split import DataSplit, is_native_split
         from pypaimon.schema.data_types import is_blob_type
 
         read = dataset.table_read
         projection = read.output_projection
         if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
             raise ValueError("cache_blob_descriptors requires a flat projection")
-        if not isinstance(dataset.splits, Plan) and any(not isinstance(s, DataSplit) for s in dataset.splits):
+        if not isinstance(dataset.splits, Plan) and any(
+                (s.row_ranges() is not None or s.auth_result() is not None)
+                if is_native_split(s) else not isinstance(s, DataSplit) for s in dataset.splits):
             raise ValueError("cache_blob_descriptors requires unrestricted splits")
         data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
         name = next(field.name for field in read.read_type if is_blob_type(field.type))
@@ -159,14 +161,15 @@ class NativeTableRead:
 
     def read_batches(
             self,
-            splits: List[Split],
+            splits: List[PlannedSplit],
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False, *, internal_rows=False):
         """Read batches using the selected Rust table."""
         read = self.request
         _resolve_blob_parallelism(blob_parallelism)
-        parallelism = read._resolve_parallelism(parallelism)
+        if parallelism is not None and parallelism < 1:
+            raise ValueError(f"parallelism must be >= 1, got: {parallelism}")
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:

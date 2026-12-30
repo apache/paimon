@@ -471,7 +471,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
             when_matched=[WhenMatched.delete()],
         )
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         self.assertEqual(
             {
                 "id": [1],

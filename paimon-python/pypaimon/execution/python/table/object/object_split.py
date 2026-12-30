@@ -15,6 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.object.object_split import ObjectSplit
+from dataclasses import dataclass
 
-__all__ = ["ObjectSplit"]
+from pypaimon.common.file_io import FileIO
+
+
+@dataclass(frozen=True)
+class ObjectSplit:
+    """A single split for ObjectTable representing the entire location directory.
+
+    ObjectTable always produces exactly one split containing the file_io
+    and location. The actual file enumeration happens during the read phase.
+    """
+
+    file_io: FileIO
+    location: str

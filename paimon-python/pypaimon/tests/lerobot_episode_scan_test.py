@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.read.split import DataSplit
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
@@ -32,7 +33,6 @@ from pypaimon.multimodal import MultimodalConnection, VideoClipDescriptor, Video
 from pypaimon.execution.python.read.episode_reader import _spans, EpisodeReader, EpisodeVideoIndex, read_episode_spans
 from pypaimon.multimodal.lerobot.episode_clips import append_video_columns
 from pypaimon.multimodal.lerobot.episode_scan import _predicate
-from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
@@ -227,8 +227,12 @@ def test_scan_preserves_null_mask_on_required_variant(group, monkeypatch):
 
 
 def test_video_index_matches_regular_read(group, monkeypatch):
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.tests.table_utils import python_table
+
     _, _, frames, _, _, dataset_id = group
-    table = frames.copy_without_time_travel({"blob-as-descriptor": "true"})
+    source = frames.copy_without_time_travel({"blob-as-descriptor": "true"})
+    table = python_table(source)
     names = ["camera"]
     predicate = _predicate(table, dataset_id, [1])
     builder = table.new_read_builder().with_filter(predicate).with_projection([
@@ -251,6 +255,13 @@ def test_video_index_matches_regular_read(group, monkeypatch):
     assert DataEvolutionSplitRead.video_indexes(table, overlapping, names) is None
     monkeypatch.setattr(DataEvolutionSplitRead, "video_indexes", lambda *a: None)
     assert list(read_episode_spans(table, splits, predicate, names)) == indexed
+    if is_rust_table(source):
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader as NativeReader
+        from pypaimon.multimodal.lerobot.episode_clips import plan_episode_spans
+
+        native = plan_episode_spans(source, predicate, names)
+        span, = NativeReader.read_episode_spans(source, native, predicate, names)
+        assert (span.episode_index, span.frame_index, span.frame_count, span.first_frames) == indexed[0]
 
 
 def test_local_episode_scan(group, monkeypatch):

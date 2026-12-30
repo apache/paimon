@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 
@@ -42,7 +43,7 @@ def _table(catalog, guarded=False):
             dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20),
         ], schema=schema))
         messages = writer.prepare_commit()
-        assert sum(len(message.changelog_files) for message in messages) == 2
+        assert sum(len(message.changelog_files) for message in python_messages(messages)) == 2
         commit.commit(messages)
     finally:
         writer.close()
@@ -69,9 +70,9 @@ def test_input_changelog_partition_delete_keeps_other_partitions(rest_client, gu
             stack.enter_context(patch.object(
                 PythonTableUpdate, '_delete_by_partition_filter', side_effect=AssertionError('Python delete fallback')))
         messages = builder.new_update().delete_by_predicate(predicate)
-    assert [tuple(message.partition) for message in messages] == [('a',)]
-    assert sum(len(message.deleted_files) for message in messages) == 1
-    assert all(not message.new_files and not message.changelog_files for message in messages)
+    assert [tuple(message.partition) for message in python_messages(messages)] == [('a',)]
+    assert sum(len(message.deleted_files) for message in python_messages(messages)) == 1
+    assert all(not message.written_files() and not message.changelog_files for message in python_messages(messages))
     commit = builder.new_commit()
     try:
         commit.commit(messages)

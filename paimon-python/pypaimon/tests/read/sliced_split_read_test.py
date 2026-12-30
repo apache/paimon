@@ -17,6 +17,8 @@
 
 """Python-planned file slices remain selectors when read with Native."""
 
+from pypaimon.tests.split_utils import split_raw
+from pypaimon.read.split import DataSplit, split_files, split_partition
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -41,7 +43,6 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
 from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import DataSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -79,11 +80,11 @@ def _table(catalog, tracked, deleted=False):
     if deleted:
         read = table.new_read_builder()
         plan = read.with_filter(read.new_predicate_builder().equal('p', 'a')).new_scan().plan()
-        files = plan.splits()[0].files
+        files = split_files(plan.splits()[0])
         vector = BitmapDeletionVector()
         vector.delete(0)
         entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
-            plan.splits()[0].partition, 0, {files[1].file_name: vector})
+            split_partition(plan.splits()[0]), 0, {files[1].file_name: vector})
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.commit([CommitMessage(partition=('a',), bucket=0, new_files=[], index_adds=[entry])])
@@ -152,7 +153,7 @@ def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tra
     table = _table(rest_catalog[0], tracked)
     [sliced] = _plan(table, 'slice')
     data = sliced.data_split()
-    first, second = data.files
+    first, second = split_files(data)
     start = 8 if tracked else 4
     if kind == "index":
         inner = IndexedSplit(data, [Range(start + 1, start + 1)])
@@ -183,8 +184,8 @@ def test_nested_selection_does_not_apply_split_positions_to_each_primary_key_run
     _append(table, 0, 'b')
     builder = table.new_read_builder()
     [data] = builder.new_scan().plan().splits()
-    first, second = data.files
-    assert not data.raw_convertible
+    first, second = split_files(data)
+    assert not split_raw(data)
     sliced = SlicedSplit(data, {first.file_name: (0, 0), second.file_name: (0, 1)})
     selected = IndexedSplit(sliced, [Range(0, 7)])
     for selection in [sliced, selected, IndexedSplit(data, [Range(4, 4)])]:
@@ -211,15 +212,13 @@ def test_reselecting_scored_split_preserves_wire_scores():
 @pytest.mark.skipif(not native_runtime_available(), reason='requires native split selection')
 @pytest.mark.parametrize('authorized', [False, True])
 def test_python_wrappers_narrow_captured_scores_without_reencoding(authorized):
-    from pypaimon.execution.native.read.split_adapter import from_native_split
 
     table = _test_table(True)
     data = IndexedSplit(_data_split(), [Range(100, 102)], [0.25, 0.5, 0.75])
     if authorized:
         data = QueryAuthSplit(data, TableQueryAuthResult(None, {'value': '{}'}))
     native = plan_split(data)
-    captured = from_native_split(table, native)
-    selected = IndexedSplit(SlicedSplit(captured, {'first.parquet': (1, 4)}), [Range(100, 101)])
+    selected = IndexedSplit(SlicedSplit(native, {'first.parquet': (1, 4)}), [Range(100, 101)])
     with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         result = read_split(table, selected)
     assert result.row_ranges() == [(101, 101)]
@@ -377,12 +376,8 @@ def test_slice_conversion_requires_the_readers_coordinate_system():
 
 @pytest.mark.skipif(not native_runtime_available(), reason='requires native slice conversion')
 def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
-    from pypaimon.execution.native.read.split_adapter import from_native_split
-    from unittest.mock import Mock
-
     native = plan_split(_data_split())
-    data = from_native_split(Mock(partition_keys_fields=[], trimmed_primary_keys_fields=[]), native)
-    sliced = SlicedSplit(data, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
+    sliced = SlicedSplit(native, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
     with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         local = read_split(_test_table(False), sliced)
         tracked = read_split(_test_table(True), sliced)
@@ -396,7 +391,6 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
     with patch.object(table, '_native_table', side_effect=AssertionError('resolved an already selected split')):
         assert read_split(table, tracked) is tracked
         assert table._row_id_index([tracked]).take([1, 0]).to_pylist() == [202, 201]
-    assert '_files' not in vars(data)
     assert native.row_ranges() is None
 
 

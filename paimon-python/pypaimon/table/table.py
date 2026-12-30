@@ -42,9 +42,15 @@ if TYPE_CHECKING:
 class TableOptions(CoreOptions):
     """Typed table options, also accessible as a map via table.options()."""
 
+    def __setstate__(self, state):
+        # Older worker payloads wrapped an Options object instead of inheriting its data.
+        if 'options' in state and 'data' not in state:
+            state['data'] = state.pop('options').to_map()
+        vars(self).update(state)
+
     def __call__(self) -> Dict[str, str]:
         # Dynamic changes must go through Table.copy and its validation.
-        return dict(self.options.to_map())
+        return dict(self.to_map())
 
     def with_overrides(self, overrides: dict) -> Dict[str, str]:
         if "type" in overrides and overrides["type"] != self.get(CoreOptions.TYPE):
@@ -74,6 +80,10 @@ class Table(ABC):
     OBJECT_TABLE = "object-table"
     _table_type_name = "table"
 
+    @property
+    def total_buckets(self):
+        return self.options.get(CoreOptions.BUCKET)
+
     def _init_from_schema(self, file_io, identifier, table_path, table_schema):
         self.file_io = file_io
         self.identifier = identifier
@@ -82,7 +92,6 @@ class Table(ABC):
         self._set_schema(table_schema)
 
     def _set_schema(self, table_schema):
-        from pypaimon.common.options.options import Options
         self.table_schema = table_schema
         self.fields = table_schema.fields
         self.field_names = [field.name for field in table_schema.fields]
@@ -94,10 +103,9 @@ class Table(ABC):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        self.options = TableOptions(Options(table_schema.options))
+        self.options = TableOptions(table_schema.options)
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
-        self.total_buckets = self.options.bucket()
 
     @staticmethod
     def _path_identifier(table_path: str) -> "Identifier":

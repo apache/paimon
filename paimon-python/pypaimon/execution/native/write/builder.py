@@ -119,7 +119,7 @@ def create_row_id_delete(table, precomputed):
     if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
         unsupported_native('row ID delete with Python file metadata')
     from pypaimon.execution.native.write.native_update import create_native_row_id_delete
-    return prepare_native(create_native_row_id_delete, table, precomputed)
+    return prepare_native(create_native_row_id_delete, table, precomputed).delete_by_row_id
 
 
 def upsert(request, data, upsert_keys, update_cols, *, configured=None):
@@ -157,21 +157,23 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 
 
 def capture_row_id_plan(table):
-    from pypaimon.execution.native.write.row_id_plan import capture
-    return capture(table)
+    from pypaimon.execution.native.read.plan import native_plan
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+
+    table._require_file_store("snapshots")
+    plan = native_plan(table, all_files=True)
+    return CapturedRowIdPlan(table._with_captured_head(plan.snapshot()), create_row_id_plan(plan))
 
 
-def create_row_id_plan_execution(table, plan):
-    from pypaimon.execution.native.write.row_id_plan import NativeRowIdPlan
-    return NativeRowIdPlan(table, plan)
+def create_row_id_plan(plan):
+    from pypaimon_rust import RowIdPlan
+    return RowIdPlan(plan)
 
 
 def plan_row_id_rewrite(table, messages, snapshot):
     from contextlib import closing
     from pypaimon.execution.native.metadata import _native_snapshot
-    from pypaimon.execution.native.read.plan import _from_native_plan
-    from pypaimon.execution.native.write.native_commit import (
-        from_native_commit_messages, prepare_native_row_id_conflict_check)
+    from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
     from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
 
     commit, converted = prepare_native_row_id_conflict_check(table, messages)
@@ -179,10 +181,8 @@ def plan_row_id_rewrite(table, messages, snapshot):
         plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
     if plan is None:
         return None
-    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(table, group.staged),
-                                _from_native_plan(table, group.current)) for group in plan.groups]
-    return RowIdRewritePlan(from_native_commit_messages(table, plan.remaining_messages),
-                            plan.rewritten_file_count, groups)
+    groups = [RowIdRewriteGroup(group.columns, group.staged, group.current) for group in plan.groups]
+    return RowIdRewritePlan(plan.remaining_messages, plan.rewritten_file_count, groups)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):

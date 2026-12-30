@@ -20,6 +20,7 @@
 import json as _json
 from dataclasses import replace
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
@@ -95,7 +96,7 @@ def validate_auth_rules(table, auth_result, latest_fields=None):
 
 def _authorization_fields(table):
     fields = table.fields
-    if table.options.row_tracking_enabled():
+    if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         fields = SpecialFields.row_type_with_row_tracking(fields)
     return {field.name for field in fields}
 

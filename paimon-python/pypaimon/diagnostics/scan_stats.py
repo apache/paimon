@@ -15,8 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 
@@ -43,9 +42,16 @@ class ScanStats:
     # to reconstruct the Python scanner's before/after funnel.
     planning_counters: Optional[Dict[str, Any]] = None
 
-    def _snapshot(self):
-        return replace(self, planning_counters=copy(self.planning_counters))
+    # Native scans report counts only. PythonScanStats owns the mutable identity sets.
+    partition_keys_before = partition_keys_after = buckets_seen = buckets_after_pruning = None
 
-    def _for_splits(self, plan):
-        """The Python scanner reports the work performed by the original scan."""
-        return self
+    @classmethod
+    def from_native(cls, stats):
+        counters = stats.to_dict()
+        return cls(
+            manifest_files_total=counters['manifest_files_before_partition_pruning'],
+            manifest_files_after_partition=counters['manifest_files_after_partition_pruning'],
+            entries_total=counters['manifest_entries_read'],
+            entries_potential_total=None, entries_after_partition=None,
+            entries_after_bucket=None, entries_after_stats=None,
+            planning_counters=counters, native_planned=True)

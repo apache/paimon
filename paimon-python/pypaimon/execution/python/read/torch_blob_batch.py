@@ -18,6 +18,7 @@
 """On-demand, position-aligned reads for a simple Data Evolution layout."""
 from concurrent.futures import ThreadPoolExecutor
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
@@ -97,7 +98,7 @@ def _payloads(read, files, name, parallelism, session):
     budget = session.capacity
     if session.auto_oss:
         parallelism = budget
-    workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
+    workers = min(budget, len(files), read._execution.read_parallelism(len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
@@ -170,7 +171,8 @@ def _scalar_rows(dataset, read, splits, files, key):
     jobs = zip(splits, files)
     if len(splits) == 1:
         return gather(next(jobs))
-    with ThreadPoolExecutor(max_workers=read._resolve_parallelism(None, len(splits))) as pool:
+    workers = read._execution.read_parallelism(len(splits))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return [row for group in pool.map(gather, jobs) for row in group]
 
 
@@ -180,11 +182,11 @@ def try_read_blob_batch(dataset, splits, row_ids):
     parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
-    if (options.query_auth_enabled or options.get(CoreOptions.READ_PARALLELISM) is not None
+    if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
             or read._execution.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None
-            or options.blob_as_descriptor() or options.blob_descriptor_fields()
+            or options.get(CoreOptions.BLOB_AS_DESCRIPTOR) or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
@@ -238,7 +240,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)
             or read.limit is not None or read._execution.output_projection is not None
-            or options.query_auth_enabled or options.blob_as_descriptor()
+            or options.query_auth_enabled or options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             or set(names) & (options.blob_descriptor_fields() | options.blob_view_fields()
                              | options.video_frame_fields())
             or any(not isinstance(f.type, AtomicType) for f in fields)

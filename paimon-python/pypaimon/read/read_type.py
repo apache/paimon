@@ -26,6 +26,7 @@ from typing import Iterable, List, NamedTuple, Set
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType
 
@@ -34,7 +35,9 @@ def table_read_fields(table):
     """Columns available to projections and filters, including tracked row IDs."""
     from pypaimon.table.special_fields import SpecialFields
     fields = table.fields
-    return SpecialFields.row_type_with_row_tracking(fields) if table.options.row_tracking_enabled() else fields
+    if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
+        return SpecialFields.row_type_with_row_tracking(fields)
+    return fields
 
 
 class OutputProjection(NamedTuple):
@@ -138,13 +141,12 @@ def descriptor_field_indices(
 
 
 def descriptor_field_names_for_table(table) -> Set[str]:
-    from pypaimon.common.options.core_options import CoreOptions
 
     names = set(CoreOptions.blob_descriptor_fields(table.options))
     # Video readers return lazy frame references even in payload mode. Keep
     # their frame/index locators through row filters and result projection.
     names |= CoreOptions.video_frame_fields(table.options)
-    if CoreOptions.blob_as_descriptor(table.options):
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         names |= CoreOptions.blob_view_fields(table.options)
     return names
 

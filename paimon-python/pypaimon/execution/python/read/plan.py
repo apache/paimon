@@ -15,18 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Any
+from dataclasses import replace
+
+from pypaimon.read.plan import SplitPlan
 
 
-@dataclass(frozen=True)
-class FormatDataSplit:
-    """Split for format table: one file (or future: byte range) per split."""
-
-    file_path: str
-    file_size: int
-    partition: Optional[Dict[str, Any]] = None  # partition column name -> value
-    _native_split: object = field(default=None, repr=False, compare=False)
-
-    def data_path(self) -> str:
-        return self.file_path
+class Plan(SplitPlan):
+    def _with_splits(self, splits):
+        stats = replace(self._scan_stats) if self._scan_stats is not None else None
+        return Plan(list(splits), self.snapshot_id, stats)

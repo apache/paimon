@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
@@ -49,7 +50,7 @@ class _SplitResult(GlobalIndexSplitResult):
 
     @property
     def snapshot_id(self):
-        return self._plan.snapshot_id
+        return plan_snapshot_id(self._plan)
 
     @property
     def splits(self):
@@ -66,7 +67,7 @@ def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, snaps
     builder = latest.new_read_builder().with_projection(['id'])
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == result.snapshot_id
+    assert plan_snapshot_id(plan) == result.snapshot_id
     assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
     expected = captured.new_read_builder().with_projection(['id']).new_read().to_arrow(list(result.splits))
     actual = builder.new_read().to_arrow(plan.splits())
@@ -109,7 +110,7 @@ def test_supplied_pk_splits_precede_ordinary_planning_hints(source, hint):
         scan.with_shard(1, 2)
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = scan.plan()
-    assert plan.snapshot_id == result.snapshot_id
+    assert plan_snapshot_id(plan) == result.snapshot_id
     assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
     if hint in ('filter', 'limit'):
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
@@ -143,32 +144,40 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
     assert isinstance(result._native_result, GlobalIndexResult)
     assert 'splits' not in vars(result)
     expected = sorted(position.row_position for position in result.positions)
+    from pypaimon_rust import Split
+    for split in result.splits:
+        assert isinstance(split, Split)
+        unscored = Split.deserialize(serialize_split_v1(split, include_scores=False))
+        assert unscored.row_ranges() == split.row_ranges()
+        assert unscored.scores() is None
+        assert split.scores()
     with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \
             patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == result.snapshot_id
-    assert sorted(position for split in plan.splits() for r in split.row_ranges()
-                  for position in range(r.from_, r.to + 1)) == expected
+    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert sorted(position for split in plan.splits() for start, end in split.row_ranges()
+                  for position in range(start, end + 1)) == expected
 
 
-def test_exposed_python_splits_and_pickled_results_use_current_metadata(source):
+def test_inspected_and_pickled_native_results_keep_selection(source):
     table, _ = source
     result = text._builder(table).execute_local()
     transported = pickle.loads(pickle.dumps(result))
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().with_global_index_result(transported).plan()
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
-    # Accessing splits exposes mutable lists. Subsequent scans must respect
-    # the edited selections, including a deliberately empty one.
+    # Rust returns copies of the ranges and scores. Inspecting them must
+    # preserve the original selection, including after a worker transfer.
     for split in result.splits:
         split.row_ranges().clear()
         split.scores().clear()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == result.snapshot_id
-    assert all(split.row_count == 0 and split.scores() == [] for split in plan.splits())
-    assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
+    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert sum(split.row_count() for split in plan.splits()) == 2
+    assert [s.serialize() for s in plan.splits()] == [s.serialize() for s in transported.splits]
+    assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [1, 3]
 
 
 def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalog):
@@ -185,11 +194,11 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
     assert result.snapshot_id == 0
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == 0
+    assert plan_snapshot_id(plan) == 0
     assert plan.splits() == []
 
 
-def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source):
+def test_shallow_copy_preserves_the_original_selection(source):
     table = source[0]
     result = text._builder(table).execute_local()
     alias = copy.copy(result)
@@ -198,8 +207,9 @@ def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source
         split.scores().clear()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == result.snapshot_id
-    assert all(split.row_count == 0 for split in plan.splits())
+    assert plan_snapshot_id(plan) == result.snapshot_id
+    assert sum(split.row_count() for split in plan.splits()) == 2
+    assert all(split.scores() for split in plan.splits())
 
 
 def test_pk_vector_results_use_the_same_native_scan(pk_vector_table):
@@ -246,9 +256,9 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
         expected = {}
     actual = {}
     for split in plan.splits():
-        for range_ in split.row_ranges():
-            for row_id in range(range_.from_, range_.to + 1):
-                actual[row_id] = split.get_score(row_id)
+        ids = [i for start, end in split.row_ranges() for i in range(start, end + 1)]
+        assert len(ids) == len(split.scores())
+        actual.update(zip(ids, split.scores()))
     assert actual == pytest.approx(expected)
 
 
@@ -261,7 +271,7 @@ def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
     window = table.copy({'incremental-between': f'{start},{end}'})
     result = DictBasedScoredIndexResult({0: 0.1, 6: 0.9})
     plan = window.new_read_builder().new_scan().with_global_index_result(result).plan()
-    assert plan.snapshot_id == end
+    assert plan_snapshot_id(plan) == end
     assert len(plan.splits()) == 1
     assert plan.splits()[0].scores() == pytest.approx([0.9])
     assert vectors._rows(table, DictBasedScoredIndexResult({6: 0.9})).column('id').to_pylist() == [7]
@@ -276,7 +286,7 @@ def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
 def test_authorized_scans_ignore_external_raw_index_selections(guarded_table):
     from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-    from pypaimon.read.plan import Plan
+    from pypaimon.execution.python.read.plan import Plan
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[auth._filter('id', 'GREATER_THAN', [1])])

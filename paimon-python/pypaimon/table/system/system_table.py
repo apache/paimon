@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, List, Optional
 
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import DataField, RowType
 from pypaimon.table.source import ReadBuilder, TableRead
 from pypaimon.table.table import Table, TableOptions
@@ -63,7 +62,7 @@ class SystemTable(Table):
         self.field_names = [field.name for field in self.fields]
         self.primary_keys = _SystemPrimaryKeys(self._primary_keys())
         self.partition_keys = []
-        self.options = TableOptions(Options.from_none())
+        self.options = TableOptions.from_none()
         self.identifier = Identifier.create(
             base_table.identifier.get_database_name(),
             base_table.identifier.get_table_name(),
@@ -91,7 +90,7 @@ class SystemTable(Table):
         # Preserve explicit selectors when serializing a system-table read.
         overrides = self.options()
         overrides.update(options)
-        result.options = TableOptions(Options({k: v for k, v in overrides.items() if v is not None}))
+        result.options = TableOptions({k: v for k, v in overrides.items() if v is not None})
         return result
 
     def _primary_keys(self) -> List[str]:

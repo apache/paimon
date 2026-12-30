@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
@@ -57,10 +58,11 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(
-            self._table.options.options, None, self._vector_column.name, default_metric=False).index_type
+            self._table.options, None, self._vector_column.name, default_metric=False).index_type
         indexed_limit = self._indexed_search_limit(index_type)
         if indexed_limit > 2147483647:
             raise ValueError(
@@ -192,7 +194,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
     def _raw_candidates(self, plan):
         metric = self._search_metric(
             VectorIndexOptions.resolve(
-                self._table.options.options, None, self._vector_column.name, default_metric=False).index_type)
+                self._table.options, None, self._vector_column.name, default_metric=False).index_type)
         query = self._scoring_query(self._query_vector, metric)
         for split, data_file, positions, vectors in self._raw_batches(plan):
             for position, score in zip(positions, _iter_arrow_scores(vectors, query)):

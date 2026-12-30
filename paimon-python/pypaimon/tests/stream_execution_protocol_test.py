@@ -28,9 +28,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 
 
 _ENGINES = [False, pytest.param(True, marks=[
@@ -95,18 +96,24 @@ def test_control_methods_share_checkpoints_watermarks_and_explicit_ack(tmp_path,
     try:
         assert scan.checkpoint() is None
         assert scan.watermark() is None
-        assert scan.plan().snapshot_id == 2
+        plan = scan.plan()
+        if native:
+            from pypaimon_rust import Plan as NativePlan
+            assert isinstance(plan, NativePlan)
+        else:
+            assert isinstance(plan, Plan)
+        assert plan_snapshot_id(plan) == 2
         assert scan.checkpoint() == scan.next_snapshot_id == 3
         assert scan.watermark() == 200
         assert table.consumer_manager().consumer('job') is None
         scan.notify_checkpoint_complete(scan.checkpoint())
         assert table.consumer_manager().consumer('job').next_snapshot == 3
         scan.restore(1)
-        assert scan.plan().snapshot_id == 1
+        assert plan_snapshot_id(scan.plan()) == 1
         assert scan.checkpoint() == 2
         assert scan.watermark() == 100
         scan.next_snapshot_id = 2
-        assert scan.plan().snapshot_id == 2
+        assert plan_snapshot_id(scan.plan()) == 2
         assert scan.plan() is None
         scan.restore()
         assert scan.plan() is None  # Restores the acknowledged consumer, not the initial full state.
@@ -137,7 +144,7 @@ def test_large_backlog_keeps_each_physical_changelog_frame(tmp_path, native):
     scan = table.new_stream_read_builder().new_streaming_scan()
     try:
         scan.restore(1)
-        assert [scan.plan().snapshot_id for _ in range(15)] == list(range(1, 16))
+        assert [plan_snapshot_id(scan.plan()) for _ in range(15)] == list(range(1, 16))
         assert scan.checkpoint() == 16
         assert scan.plan() is None
     finally:
@@ -172,7 +179,7 @@ def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native)
 
     async def scenario():
         iterator = scan.stream()
-        assert (await iterator.__anext__()).snapshot_id == 1
+        assert plan_snapshot_id(await iterator.__anext__()) == 1
         assert scan._pending_consumer_snapshot == 2
         await iterator.aclose()
         assert scan._pending_consumer_snapshot is None
@@ -200,9 +207,9 @@ def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path
         old = scan.stream()
         current = scan.stream()
         try:
-            assert (await old.__anext__()).snapshot_id == 1
+            assert plan_snapshot_id(await old.__anext__()) == 1
             _write(table, 20)
-            assert (await current.__anext__()).snapshot_id == 2
+            assert plan_snapshot_id(await current.__anext__()) == 2
             assert table.consumer_manager().consumer('owners').next_snapshot == 2
             await old.aclose()
             assert scan._pending_consumer_snapshot == 3
@@ -226,7 +233,7 @@ def test_sync_iterator_close_discards_unacknowledged_frame(tmp_path, native):
     scan = table.new_stream_read_builder().with_consumer_id('sync-close').new_streaming_scan()
     iterator = scan.stream_sync()
     try:
-        assert next(iterator).snapshot_id == 1
+        assert plan_snapshot_id(next(iterator)) == 1
         assert scan._pending_consumer_snapshot == 2
         iterator.close()
         assert scan._pending_consumer_snapshot is None
@@ -245,7 +252,7 @@ def test_ack_failure_keeps_pending_checkpoint_for_retry(tmp_path, native):
 
     async def scenario():
         iterator = scan.stream()
-        assert (await iterator.__anext__()).snapshot_id == 1
+        assert plan_snapshot_id(await iterator.__anext__()) == 1
         failure = OSError('consumer storage unavailable')
         with patch.object(scan, 'notify_checkpoint_complete', side_effect=failure):
             with pytest.raises(OSError) as caught:
@@ -282,7 +289,7 @@ def test_prefetch_failure_is_not_hidden_or_advanced(tmp_path):
             scan.plan()
         assert caught.value is failure
         assert scan.checkpoint() == 1
-        assert scan.plan().snapshot_id == 1
+        assert plan_snapshot_id(scan.plan()) == 1
         assert scan.checkpoint() == 2
     finally:
         scan.close()
@@ -317,48 +324,28 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
         scan.close()
 
 
-def test_plan_conversion_failure_retries_the_same_frame():
+def test_native_stream_returns_core_plan_without_copying_or_decoding():
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 
     class CoreScan:
-        checkpoint_id = 1
-        last_watermark = None
-
-        def checkpoint(self):
-            return self.checkpoint_id
-
-        def restore(self, checkpoint):
-            self.checkpoint_id = checkpoint
-
-        def watermark(self):
-            return self.last_watermark
+        def __copy__(self):
+            raise AssertionError('copied the stream cursor')
 
         def plan(self):
-            assert self.checkpoint_id == 1
-            self.checkpoint_id = 2
-            self.last_watermark = 100
-            return object()
+            return expected
 
+    expected = object()
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
         scan = StreamTableScan(object())
-    plan = Plan([object()], snapshot_id=1)
     try:
-        with patch('pypaimon.execution.native.read.streaming_table_scan._from_native_plan',
-                   side_effect=[ValueError('bad split'), plan]):
-            with pytest.raises(ValueError, match='bad split'):
-                scan.plan()
-            assert scan.checkpoint() == 1
-            assert scan.watermark() is None
-            assert scan.plan() is plan
-            assert scan.checkpoint() == 2
-            assert scan.watermark() == 100
+        assert scan.plan() is expected
     finally:
         scan.close()
 
 
 @pytest.mark.parametrize('old_watermark', [None, 50])
 @pytest.mark.parametrize('next_poll', ['wait', 'irrelevant', 'empty'])
-def test_failed_decode_restores_watermark_before_later_none_or_empty_poll(old_watermark, next_poll):
+def test_poll_error_preserves_watermark_before_later_none_or_empty_poll(old_watermark, next_poll):
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 
     class CoreScan:
@@ -377,24 +364,18 @@ def test_failed_decode_restores_watermark_before_later_none_or_empty_poll(old_wa
 
         def plan(self):
             if self.next_id == 1:
-                self.next_id = 2
-                self.last_watermark = 100
-                return object()
+                raise ValueError('bad split')
             if next_poll != 'wait':
                 self.next_id = 3
             if next_poll == 'empty':
-                # A legitimate empty scannable frame has exactly the same
-                # watermark as the previously failed conversion.
                 self.last_watermark = 100
             return None
 
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
         scan = StreamTableScan(object())
     try:
-        with patch('pypaimon.execution.native.read.streaming_table_scan._from_native_plan',
-                   side_effect=ValueError('bad split')):
-            with pytest.raises(ValueError, match='bad split'):
-                scan.plan()
+        with pytest.raises(ValueError, match='bad split'):
+            scan.plan()
         assert scan.checkpoint() == 1
         assert scan.watermark() == old_watermark
         scan.restore(2)
@@ -425,7 +406,7 @@ def test_missing_checkpoint_periodically_distinguishes_publication_from_expirati
         if case == 'next':
             assert scan.plan() is None
             _write(table, 30)
-            assert scan.plan().snapshot_id == 3
+            assert plan_snapshot_id(scan.plan()) == 3
             assert scan.checkpoint() == 4
             # A selected frame resets the missing-snapshot counter.
             for _ in range(16):

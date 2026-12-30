@@ -35,7 +35,6 @@ from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.execution.python.read.row_id_index import row_ranges_for_split
 from pypaimon.read.datasource.torch_dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
@@ -412,11 +411,7 @@ def test_lazy_named_columns_row_id_filter(projected_table, parallelism, limit):
 def test_lazy_named_columns_keep_input_indexed_ranges(projected_table):
     table, _ = projected_table
     builder = table.new_read_builder().with_projection({'_ROW_ID': 'id', 'id_copy': 'id'})
-    splits = []
-    for split in builder.new_scan().plan().splits():
-        allowed = Range.and_([Range(1, 1), Range(4, 4)], row_ranges_for_split(split))
-        if allowed:
-            splits.append(IndexedSplit(split, allowed))
+    splits = builder.new_scan().with_row_ranges([Range(1, 1), Range(4, 4)]).plan().splits()
 
     dataset = builder.new_read().to_torch(splits, streaming=False)
 

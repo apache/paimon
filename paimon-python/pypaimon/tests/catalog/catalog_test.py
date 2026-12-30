@@ -29,6 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import is_native_split
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.schema_change import SchemaChange
@@ -64,7 +65,7 @@ def _read(table):
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
     splits = plan.splits()
-    assert splits and all(getattr(s, '_native_split', None) is not None for s in splits)
+    assert splits and all(is_native_split(s) for s in splits)
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('unexpected Python read')):
         return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())

@@ -28,12 +28,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
@@ -72,6 +73,25 @@ def _table(tmp_path, native, options=None, primary_keys=None):
         writer.close()
         commit.close()
     return table
+
+
+def test_old_native_dataset_restores_lazy_split(tmp_path):
+    from pypaimon.execution.native.read import split_adapter
+
+    table = _table(tmp_path, native=True)
+    builder = table.new_read_builder()
+    source = builder.new_scan().plan().splits()[0]
+    legacy = type('_DataSplit', (), {'__module__': split_adapter.__name__})
+    with patch.object(split_adapter, '_DataSplit', legacy, create=True):
+        split = legacy()
+        split._source = source
+        split._partition_fields = table.partition_keys_fields
+        split._key_fields = table.trimmed_primary_keys_fields
+        data = pickle.dumps(split)
+
+    restored = pickle.loads(data)
+    assert restored.row_count == 3
+    assert builder.new_read().to_arrow([pickle.loads(pickle.dumps(restored))]).to_pydict() == {'id': [1, 2, 3]}
 
 
 def test_python_reader_keeps_the_public_request_and_state_separate(table):
@@ -158,7 +178,11 @@ def test_read_restores_previously_pickled_executor_state(tmp_path, native):
         # A shallow copy formerly shared this same layout with the original.
         other = _TaggedRead(builder.table, None, builder.read_type(), limit=1)
         other._execution = state
-        data = pickle.dumps((read, other))
+        from pypaimon.common.options.options import Options
+        # Before TableOptions inherited Options, its pickle wrapped an Options instance.
+        options = read.table.options
+        with patch.dict(vars(options), {'options': Options(options.to_map())}, clear=True):
+            data = pickle.dumps((read, other))
 
     restored, short = pickle.loads(data)
     restored.limit = 2
@@ -383,12 +407,13 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
 def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(table, method):
     scan = table.new_read_builder().new_scan()
     execution = NativeTableScan(scan)
+    from pypaimon_rust import Plan as NativePlan
     scan.limit = 1
-    expected = Plan([], 9)
+    expected = NativePlan(9, [])
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected) as native, \
             patch.object(scan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
-    assert (result[0] if method == 'scan_with_stats' else result).snapshot_id == 9
+    assert (result[0] if method == 'scan_with_stats' else result) is expected
     assert native.call_args[0][1].read_limit == 1
     assert bool(native.call_args[1].get('all_files')) is (method == 'plan_all')
     assert scan._file_scanner is None
@@ -409,7 +434,7 @@ def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(table, 
 def test_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
     execution = NativeTableRead(read)
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())
+    split = mock_native_split()
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
         assert list(execution.read_batches([split], parallelism=3, ordered=ordered)) == []
     assert native.call_args[1]['parallelism'] == 3

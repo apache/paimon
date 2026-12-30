@@ -17,6 +17,10 @@
 
 """Native/Python planner parity on persisted snapshots and data files."""
 
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_deletions, split_ranges
+from pypaimon.read.split import is_native_split, split_files
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
@@ -101,11 +105,11 @@ class PlanCapabilitiesTest(unittest.TestCase):
     def _split_metadata(plan):
         result = {}
         for split in plan.splits():
-            ranges = getattr(split, 'row_ranges', lambda: None)()
+            ranges = split_ranges(split)
             ranges = None if ranges is None else [
                 (range_.from_, range_.to) for range_ in ranges]
-            deletions = split.data_deletion_files or [None] * len(split.files)
-            for data_file, deletion in zip(split.files, deletions):
+            deletions = split_deletions(split) or [None] * len(split_files(split))
+            for data_file, deletion in zip(split_files(split), deletions):
                 result[data_file.file_name] = (ranges, deletion)
         return result
 
@@ -134,7 +138,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
                 plan = scan.plan()
             if view is table:
                 self.assertTrue(all(
-                    getattr(split, '_native_split', None) is not None
+                    is_native_split(split)
                     for split in plan.splits()))
                 read_guard = patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -145,7 +149,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
             with read_guard:
                 rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             self.assertEqual(sorted(rows, key=lambda row: row['k']), expected_rows)
-            self.assertEqual(plan.snapshot_id, snapshot_id)
+            self.assertEqual(plan_snapshot_id(plan), snapshot_id)
             plans.append(plan)
         self.assertEqual(self._split_metadata(plans[0]),
                          self._split_metadata(plans[1]))
@@ -270,7 +274,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
             table, [rows[k] for k in (0, 3, 5)], 3)
         deletion_files = [deletion
                           for split in current.splits()
-                          for deletion in (split.data_deletion_files or [])
+                          for deletion in (split_deletions(split) or [])
                           if deletion is not None]
         self.assertEqual([deletion.cardinality for deletion in deletion_files], [3])
         self._assert_parity(table.copy({'scan.snapshot-id': '1'}), rows, 1)
@@ -291,7 +295,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
         writer, commit = builder.new_write(), builder.new_commit()
         try:
             writer.write_arrow(pa.Table.from_pylist(rows, schema=self.schema))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             # A single sorted PK run needs no rewrite during compaction;
             # promote its metadata because DV scans intentionally skip L0.
             for message in messages:
@@ -319,7 +323,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
             commit.close()
 
         plan = self._assert_parity(table, [rows[0], rows[2]], 2)
-        self.assertEqual(plan.splits()[0].data_deletion_files[0].cardinality, 2)
+        self.assertEqual(split_deletions(plan.splits()[0])[0].cardinality, 2)
         self._assert_parity(table.copy({'scan.snapshot-id': '1'}), rows, 1)
 
     def test_first_row_compacted_runs_with_overlapping_key_ranges(self):
@@ -338,7 +342,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
                     try:
                         writer.write_arrow(pa.Table.from_pylist(
                             [expected[key - 1] for key in keys], schema=self.schema))
-                        messages = writer.prepare_commit()
+                        messages = python_messages(writer.prepare_commit())
                         # Each run already contains unique first rows. Their
                         # ranges overlap, but their actual keys are disjoint.
                         for message in messages:
@@ -350,9 +354,9 @@ class PlanCapabilitiesTest(unittest.TestCase):
                         commit.close()
                 self._write(table, [{'k': 1, 'v': 'later'}, {'k': 5, 'v': 'pending'}])
                 plan = self._assert_parity(table, expected, 3)
-                self.assertTrue(all(split.raw_convertible for split in plan.splits()))
+                self.assertTrue(all(split.raw_convertible() for split in plan.splits()))
                 self.assertEqual({file.level for split in plan.splits()
-                                  for file in split.files}, {1, 2})
+                                  for file in split.data_files()}, {1, 2})
                 pb = table.new_read_builder().new_predicate_builder()
                 self._assert_parity(table, [expected[1]], 3, predicate=pb.equal('v', 'v2'))
                 self._assert_parity(table, [], 3, predicate=pb.equal('v', 'later'))
@@ -389,7 +393,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
             commit.close()
 
         plan = self._assert_parity(table, [rows[0], rows[2]], 3)
-        self.assertEqual(plan.splits()[0].data_deletion_files[0].dv_index_path,
+        self.assertEqual(split_deletions(plan.splits()[0])[0].dv_index_path,
                          external_path)
         self._assert_parity(table.copy({'scan.snapshot-id': '2'}),
                             [rows[0], rows[2]], 2)

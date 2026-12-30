@@ -21,12 +21,13 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, Optional
 import uuid
 
+from pypaimon.read.plan import resolve_read_input
 from pypaimon.table.special_fields import SpecialFields
 
 if TYPE_CHECKING:
     from ray.data import Dataset
 
-    from pypaimon.read.plan import Plan
+    from pypaimon.read.plan import ScanPlan
     from pypaimon.read.table_read import TableRead
 
 
@@ -110,7 +111,7 @@ def _validate_projection(names):
 
 def _read_lookup_splits(
     reader: "TableRead",
-    plan: "Plan",
+    plan: "ScanPlan",
     concurrency: int,
     remote_args: Dict[str, Any],
     override_num_blocks: Optional[int],
@@ -119,7 +120,7 @@ def _read_lookup_splits(
 
     from pypaimon.ray.split_provider import _estimated_size
 
-    splits = plan._read_input()
+    splits = resolve_read_input(plan)
     if override_num_blocks is None and splits:
         # Keep independent file reads parallel even for small search results.
         override_num_blocks = min(len(splits), concurrency)

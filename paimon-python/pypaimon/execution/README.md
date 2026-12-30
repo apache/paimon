@@ -47,19 +47,22 @@ pypaimon/
   common/
     binary_io.py                Java data streams and Paimon BinaryArray encodings
     data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
+    split_serializer.py         Cross-language SplitSerializer frames
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
-    uri_reader.py               HTTP and file readers for BLOB references
-  read/                         Public read/scan APIs, Arrow output and explain
+    predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
+    uri_reader.py               HTTP and file readers for BLOB references
+  diagnostics/                  EXPLAIN results, rendering and scan counters
+  schema/
+    variant_read_type.py        Typed Variant projection metadata
+  read/                         Public read and scan APIs, plans and Arrow output
     read_type.py                Reader layout, result projection and typed field indices
     scan_request.py             Scan options shared by TableScan and FileScanner
     query_auth_split.py         Split and captured authorization result
-    split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
-    read_explain.py             ExplainResult construction and rendering
-    datasource/                 Public Ray/Torch framework adapters
+    datasource/                 Compatibility imports for serialized datasets
   write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
     merge_transform.py          Update schema and MERGE callback entry points
@@ -70,7 +73,12 @@ pypaimon/
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
+  torch/
+    dataset.py                  Map-style and streaming PyTorch datasets
+    factory.py                  Dataset construction and option validation
   ray/
+    datasource.py               Ray read tasks
+    split_provider.py           Catalog and preplanned split providers
     write.py                    Write planning, group tasks and partition statistics
     write_schema.py             Conversion from Ray blocks to the target Arrow schema
     write_task.py               Worker writes, coordinator commits and snapshot reporting
@@ -198,12 +206,11 @@ direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
-`TableRead` keeps the requested projection. Each backend prepares its reader
-and Arrow schema mapping once. Python also prepares the file layout and caches,
-then binds live options and authorization for each read. Only Python collects
-partition and bucket identities. The native adapter converts Rust counters
-when a caller requests statistics or serializes the plan. A split selection
-preserves the original planning work and updates the output counts on demand.
+Each `TableRead` binds one executor and keeps its requested projection. Python
+prepares the file layout and caches once. Each Arrow stream captures its limit
+and row kind when opened. Workers in one read share the authorization schema
+for that read. Only the Python scanner collects partition and bucket identities.
+Rust plans expose their own counters and split selections directly.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
 scanner keeps its own projection and follows the scanner's live settings until

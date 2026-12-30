@@ -29,6 +29,7 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
@@ -288,7 +289,7 @@ class ReaderBasicTest(unittest.TestCase):
         splits = table_scan.plan().splits()
 
         # assert data file without stats
-        first_file = splits[0].files[0]
+        first_file = split_files(splits[0])[0]
         self.assertEqual(first_file.value_stats_cols, [])
         self.assertEqual(first_file.value_stats, SimpleStats.empty_stats())
 

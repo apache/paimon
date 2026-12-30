@@ -16,13 +16,20 @@
 # limitations under the License.
 ################################################################################
 
-from pypaimon.read.split import Split
+from pypaimon.read.split import Split, is_native_split
+
+
+def split_auth(split):
+    if is_native_split(split):
+        return split.auth_result()
+    return getattr(split, 'auth_result', None)
 
 
 def column_masking(split):
     """Return the rules on a materialized split without expanding a native plan."""
-    if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
-        return split.auth_result.column_masking or {}
+    auth = split_auth(split)
+    if auth is not None:
+        return auth.column_masking or {}
     return {}
 
 

@@ -400,7 +400,7 @@ def _search_raw_full_text(index_bytes, row_range_start, query, limit, include_ro
 
 
 def _raw_search_options(table, column):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     if table_options is not None:
         options = dict(table_options.to_map())
     else:

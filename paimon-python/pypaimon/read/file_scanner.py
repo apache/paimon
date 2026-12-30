@@ -16,6 +16,7 @@
 
 """File-level configuration for the public table scanner."""
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_utils import bind_key_predicate, predicate_for_physical_fields
 from pypaimon.read.scan_request import scan_option
 from pypaimon.utils.range import Range
@@ -30,7 +31,6 @@ class FileScanner:
     _partition_predicate = scan_option('partition_filter')
     skip_level0 = scan_option('skip_level0')
     only_read_real_buckets = scan_option('only_read_real_buckets')
-    data_evolution = scan_option('data_evolution')
     idx_of_this_subtask = scan_option('idx_of_this_subtask')
     number_of_para_subtasks = scan_option('number_of_para_subtasks')
     start_pos_of_this_subtask = scan_option('start_pos_of_this_subtask')
@@ -45,7 +45,8 @@ class FileScanner:
     def __init__(self, scan):
         self._scan = scan
         self.table = scan.table
-        self.deletion_vectors_enabled = self.table.options.deletion_vectors_enabled()
+        self.data_evolution = self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+        self.deletion_vectors_enabled = self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
     @property
     def _active_request(self):

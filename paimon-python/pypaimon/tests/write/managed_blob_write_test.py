@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -95,7 +96,7 @@ def test_managed_blob_roundtrip_nested_nulls_duplicates_and_payload_filters(tmp_
             writer.write_arrow(_input(table, rows))
             messages = writer.prepare_commit()
             assert all(any(name.endswith('.blobref') for name in f.extra_files)
-                       for m in messages for f in m.new_files)
+                       for m in messages for f in message_files(m))
             commit.commit(messages)
         finally:
             writer.close()
@@ -131,7 +132,7 @@ def test_managed_blob_arrow_inputs_copy_referenced_payloads(tmp_path, mode):
         assert writer._native_writer is not None
         rows = []
         for message in messages:
-            for file in message.new_files:
+            for file in message_files(message):
                 with table.file_io.new_input_stream(file.file_path) as stream:
                     rows.extend(pq.ParquetFile(stream).read().to_pylist())
         row = next(row for row in rows if row['id'] == 1)
@@ -153,7 +154,7 @@ def test_pending_blob_retracts_drop_payloads_but_preserve_events(tmp_path):
                     dict(id=3, payload=b'e', items=[], mapping=[], op='+U')]
             writer.write_arrow(_input(table, rows))
             messages = writer.prepare_commit(checkpoint)
-            files = [f for m in messages for f in m.new_files]
+            files = [f for m in messages for f in message_files(m)]
             assert [f.row_count for f in files] == [3]
             assert files[0].delete_row_count == 1
             with table.file_io.new_input_stream(files[0].file_path) as stream:

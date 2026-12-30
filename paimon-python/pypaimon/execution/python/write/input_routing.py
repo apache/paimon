@@ -146,10 +146,10 @@ class PostponeFixedBucketInputRouter(PartitionKeyExtractor):
 
     def __init__(self, table, bucket_plan):
         super().__init__(table.table_schema)
-        if table.options.bucket() != BucketMode.POSTPONE_BUCKET.value:
+        if table.options.get(CoreOptions.BUCKET) != BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "Postpone fixed bucket writes require bucket = -2, got {}".format(
-                    table.options.bucket()
+                    table.options.get(CoreOptions.BUCKET)
                 )
             )
         bucket_function = str(
@@ -216,7 +216,7 @@ class FixedBucketInputRouter(PartitionKeyExtractor):
     def __init__(self, table_schema: TableSchema):
         super().__init__(table_schema)
         options = CoreOptions.from_dict(table_schema.options)
-        self.num_buckets = options.bucket()
+        self.num_buckets = options.get(CoreOptions.BUCKET)
         if self.num_buckets <= 0:
             raise ValueError(f"Fixed bucket mode requires bucket > 0, got {self.num_buckets}")
 

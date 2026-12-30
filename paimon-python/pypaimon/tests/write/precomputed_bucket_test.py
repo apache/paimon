@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -72,7 +73,7 @@ def test_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming):
             writer.write_arrow_batch(_batch([1], ['regular']))
             writer.write_arrow(_batch([2, 2], ['old', 'new']), bucket=3)
             messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
-        assert any(message.bucket == 3 for message in messages)
+        assert any(message.bucket == 3 for message in python_messages(messages))
         commit = builder.new_commit()
         try:
             commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -97,7 +98,7 @@ def test_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partitioned):
                        side_effect=AssertionError('Python fallback')):
                 writer.write_arrow(_batch(ids, values), bucket=17)
                 messages = writer.prepare_commit()
-            assert {message.bucket for message in messages} == {17}
+            assert {message.bucket for message in python_messages(messages)} == {17}
             builder.new_commit().commit(messages)
         finally:
             writer.close()
@@ -129,7 +130,7 @@ def test_computes_java_hashes_for_multiple_batches(tmp_path, streaming, partitio
             writer.write_arrow(updated, bucket=12)
             messages = writer.prepare_commit(8) if streaming else writer.prepare_commit()
         assert len(messages) == 1
-        assert messages[0].index_adds[0].index_file.row_count == 3
+        assert python_message(messages[0]).index_adds[0].index_file.row_count == 3
         commit = builder.new_commit()
         try:
             commit.commit(messages, 8) if streaming else commit.commit(messages)
@@ -182,10 +183,10 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
             writer.write_arrow(_batch([1], ['omitted']), bucket=3)
             writer.write_arrow(_batch([2], ['omitted']).select(['pt', 'id']), bucket=3)
             messages = writer.prepare_commit()
-        assert {message.bucket for message in messages} == {3}
-        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message.new_files)
+        assert {message.bucket for message in python_messages(messages)} == {3}
+        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message_files(message))
         assert [(file.min_sequence_number, file.max_sequence_number)
-                for message in messages for file in message.new_files] == [(0, 1)]
+                for message in messages for file in message_files(message)] == [(0, 1)]
         builder.new_commit().commit(messages)
     finally:
         writer.close()
@@ -219,7 +220,7 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
         assert writer._execution.row_key_extractor.base_snapshot_id == pinned_id
         writer.write_arrow(_batch([1], ['restored']), bucket=0)
         messages = writer.prepare_commit()
-        assert messages[0].new_files[0].min_sequence_number == 1
+        assert message_files(messages[0])[0].min_sequence_number == 1
         # Never submit this historical restore after another bucket owner's write.
         table.new_batch_write_builder().new_commit().abort(messages)
     finally:
@@ -239,7 +240,7 @@ def test_builder_snapshot_configuration_is_copied_to_each_writer(tmp_path, strea
         builder.with_restore_snapshot(99)
         writer.write_arrow(_batch([1], ['one']), bucket=0)
         messages = writer.prepare_commit(1) if streaming else writer.prepare_commit()
-        assert messages[0].index_adds[0].index_file.row_count == 1
+        assert python_message(messages[0]).index_adds[0].index_file.row_count == 1
     finally:
         writer.close()
 
@@ -253,7 +254,7 @@ def test_hash_mapping_conflict_poisoned_writer_preserves_prepared_files(tmp_path
         writer.write_arrow(_batch([1], ['published']), bucket=7)
         messages = writer.prepare_commit(1)
         builder.new_commit().commit(messages, 1)
-        paths = [file.file_path for message in messages for file in message.new_files]
+        paths = [file.file_path for message in messages for file in message_files(message)]
         writer.write_arrow(_batch([2], ['pending']), bucket=7)
         with pytest.raises(ValueError, match='belongs to bucket 7'):
             writer.write_arrow(_batch([2], ['conflict']), bucket=8)
@@ -278,7 +279,7 @@ def test_checkpoint_sequence_advances_with_pinned_index_base(tmp_path, publish_f
             commit.commit(first, 1)
         writer.write_arrow(_batch([1], ['new']), bucket=7)
         second = writer.prepare_commit(2)
-        assert second[0].new_files[0].min_sequence_number == 2
+        assert message_files(second[0])[0].min_sequence_number == 2
         if not publish_first:
             commit.commit(first, 1)
         commit.commit(second, 2)
@@ -306,7 +307,7 @@ def test_restore_snapshot_pins_sequences_and_default_restores_latest(tmp_path):
         later.close()
         pinned.write_arrow(_batch([1], ['new']), bucket=7)
         messages = pinned.prepare_commit()
-        assert messages[0].new_files[0].min_sequence_number == 1
+        assert message_files(messages[0])[0].min_sequence_number == 1
         # These messages were never submitted. Preserve the newer bucket owner's
         # data and verify a default writer still restores the latest snapshot.
         builder.new_commit().abort(messages)
@@ -318,7 +319,7 @@ def test_restore_snapshot_pins_sequences_and_default_restores_latest(tmp_path):
     try:
         current.write_arrow(_batch([1], ['new']), bucket=7)
         messages = current.prepare_commit()
-        assert messages[0].new_files[0].min_sequence_number == 4
+        assert message_files(messages[0])[0].min_sequence_number == 4
         current_builder.new_commit().commit(messages)
     finally:
         current.close()
@@ -339,7 +340,7 @@ def test_arrow_table_keeps_explicit_zero_bucket_across_chunks(tmp_path, streamin
                    side_effect=AssertionError('Python fallback')):
             writer.write_arrow(data, bucket=0)
             messages = writer.prepare_commit(1) if streaming else writer.prepare_commit()
-        assert {message.bucket for message in messages} == {0}
+        assert {message.bucket for message in python_messages(messages)} == {0}
         commit = builder.new_commit()
         try:
             commit.commit(messages, 1) if streaming else commit.commit(messages)
@@ -377,8 +378,8 @@ def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path):
     try:
         writer.write_arrow(_batch([3], ['empty-base']), bucket=0)
         messages = writer.prepare_commit()
-        assert messages[0].new_files[0].min_sequence_number == 0
-        assert messages[0].index_adds[0].index_file.row_count == 1
+        assert message_files(messages[0])[0].min_sequence_number == 0
+        assert python_message(messages[0]).index_adds[0].index_file.row_count == 1
         # Explicit abort is safe: these messages have never been submitted.
         builder.new_commit().abort(messages)
     finally:

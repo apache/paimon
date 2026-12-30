@@ -25,12 +25,14 @@ from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.read.split_adapter import read_splits
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism, deferred_blob_field_names
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
-from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.read.arrow_predicate import compile_row_filter
 from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
@@ -199,6 +201,7 @@ class PythonTableRead:
     def __init__(self, request):
         self.request = request
         self.table = request.table
+        self._read_parallelism = self.table.options.get(py_options.READ_PARALLELISM)
         self.read_type = request.read_type
         self.output_projection = request.output_projection
         self.predicate = request.predicate
@@ -215,7 +218,10 @@ class PythonTableRead:
             i for i, field in enumerate(self._adapter_read_type)
             if field.name in blob_view_fields
         )
-        self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
+        self._blob_as_descriptor = bool(self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
+
+    def read_parallelism(self, num_splits, runtime=None):
+        return py_options.read_parallelism(self._read_parallelism, runtime, num_splits)
 
     def configure_lance_export(self, columns, validate):
         # Check legacy video descriptors before resolving ordinary BLOB columns.
@@ -287,6 +293,7 @@ class PythonTableRead:
 
     def read_rows(self, splits):
         self._validate_projection()
+        splits = read_splits(self.table, splits)
         return self._rows(splits, self._split_reader(splits, self.include_row_kind))
 
     def _rows(self, splits, create_reader):
@@ -674,7 +681,7 @@ class PythonTableRead:
             # the value row so the comparator resolves, then project them back
             # out after merging (mirrors Java MergeFileSplitRead.withReadType +
             # projectOuter). Reuses the OuterProjectionRecordReader machinery.
-            seq_fields = self.table.options.sequence_field()
+            seq_fields = py_options.sequence_field(self.table.options)
             if seq_fields:
                 present = {f.name for f in inner_read_type}
                 missing = [name for name in seq_fields if name not in present]
@@ -707,7 +714,7 @@ class PythonTableRead:
                     effective_read_type if outer_extract_name_paths else None),
                 limit=effective_limit,
             )
-        elif self.table.options.data_evolution_enabled():
+        elif self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             if nested_name_paths and any(
                     len(p) > 1 for p in nested_name_paths):
                 if not self._only_map_key_nested_paths():
@@ -761,7 +768,7 @@ class PythonTableRead:
                 predicate=predicate,
                 read_type=inner_read_type,
                 split=split,
-                row_tracking_enabled=self.table.options.row_tracking_enabled(),
+                row_tracking_enabled=self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED),
                 outer_extract_name_paths=outer_extract_name_paths,
                 outer_flat_read_type=(
                     effective_read_type if outer_extract_name_paths else None),
@@ -860,7 +867,7 @@ class PythonTableRead:
         return False
 
     def _map_has_aggregator(self, field_name: str) -> bool:
-        options = self.table.options.options.data
+        options = self.table.options.data
         return (
             "fields.{}.aggregate-function".format(field_name) in options
             or "fields.default-aggregate-function" in options
@@ -870,7 +877,9 @@ class PythonTableRead:
             self, split, blob_parallelism=1, limit=_DEFAULT, *, latest_fields=None, include_row_kind=False):
         if has_nested_selection(split):
             options = self.table.options
-            split = normalize_file_slices(split, options.row_tracking_enabled() or options.data_evolution_enabled())
+            use_ids = (options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                       or options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
+            split = normalize_file_slices(split, use_ids)
         auth_result = None
         if isinstance(split, QueryAuthSplit):
             auth_result = split.auth_result
@@ -928,7 +937,7 @@ class PythonTableRead:
         )
         embed_filter = (
             filter_fn is not None
-            and self.table.options.data_evolution_enabled()
+            and self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         )
         # If the auth filter references an inline BLOB, run it after inline resolution (in
         # the split read) so it sees resolved payloads while scalar BLOBs still defer.
@@ -1004,7 +1013,8 @@ class PythonTableRead:
     def _materialize(self, splits, parallelism=None, blob_parallelism=1):
         schema = self._arrow_schema()
         blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
-        workers = self.request._resolve_parallelism(parallelism, len(splits))
+        splits = read_splits(self.table, splits)
+        workers = self.read_parallelism(len(splits), parallelism)
         effective = _limit_parallelism(self, workers)
         if _should_run_parallel(self, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
@@ -1028,7 +1038,8 @@ class PythonTableRead:
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, managed):
         """Read lazily in split order."""
         blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
-        workers = self.request._resolve_parallelism(parallelism, len(splits))
+        splits = read_splits(self.table, splits)
+        workers = self.read_parallelism(len(splits), parallelism)
         effective = _limit_parallelism(self, workers)
         if _should_run_parallel(self, splits, effective):
             blob_parallelism = cap_blob_parallelism(
@@ -1077,11 +1088,11 @@ def _deferred_blob_limit_may_prune(read, splits):
 def _has_blob_payloads(read) -> bool:
     """Check the bound request because a copied reader can have a different limit."""
     options = read.table.options
-    if options.blob_as_descriptor():
+    if options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         return False
     if read.table.is_primary_key_table:
         return any(is_blob_file_field(field) for field in read._scan_read_type)
-    if options.data_evolution_enabled() and deferred_blob_field_names(
+    if options.get(CoreOptions.DATA_EVOLUTION_ENABLED) and deferred_blob_field_names(
             read.table, read._scan_read_type, read.predicate, read.limit):
         return True
     inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()

@@ -57,7 +57,7 @@ def planned_read(*sources: Iterator[pa.RecordBatch]) -> search.AbstractVectorSea
 
     table_read = mock.Mock()
     table_read._to_managed_arrow_batch_reader.side_effect = open_group
-    table_read._resolve_parallelism.return_value = len(splits)
+    table_read.table.options.get.return_value = len(splits)
     read = search.AbstractVectorSearchReadImpl(
         mock.Mock(), 2, _field(1, "embedding", "FLOAT"), options={"metric": "inner_product"})
     read._plan_raw_read = mock.Mock(return_value=(table_read, splits))

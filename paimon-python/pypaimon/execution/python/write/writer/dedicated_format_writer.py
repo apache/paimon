@@ -21,7 +21,8 @@ from typing import Dict, List, Optional, Tuple
 import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.schema.data_types import (
@@ -100,7 +101,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         full_vector_column_names = self._get_vector_columns_from_schema()
         full_vector_set = set(full_vector_column_names)
         # Only split vector columns when vector.file.format is configured.
-        has_dedicated_vector = bool(full_vector_column_names) and options.with_vector_format()
+        has_dedicated_vector = (bool(full_vector_column_names)
+                                and options.contains(CoreOptions.VECTOR_FILE_FORMAT))
         dedicated_set = full_blob_file_set | (full_vector_set if has_dedicated_vector else set())
 
         # Narrow columns when TableWrite.with_write_type(...) supplies a partial column list.
@@ -131,8 +133,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         ]
         self.write_cols = (
             None
-            if options.data_evolution_enabled(False)
-            and options.get(CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
+            if options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            and options.get(py_options.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
             and self.normal_column_names == all_normal_column_names
             else self.normal_column_names
         )

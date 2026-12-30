@@ -17,6 +17,7 @@
 
 from typing import Sequence, Set, Tuple
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 
 
@@ -80,7 +81,7 @@ def _updated_columns_for_commit(table, messages):
             schema = schemas[file.schema_id]
             # None also represents full-row updates and compact normal files.
             # Dedicated Blob/vector files retain their explicit write columns.
-            written = {names_by_id[field.id] for field in schema.data_file_fields(file.write_cols)
+            written = {names_by_id[field.id] for field in data_file_fields(schema, file.write_cols)
                        if field.id in names_by_id}
             if written:
                 columns.update(written)

@@ -58,7 +58,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.config import CatalogOptions, FuseOptions
+from pypaimon.execution.python.common.options import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.function import Function, FunctionChange

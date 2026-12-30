@@ -143,4 +143,4 @@ def test_public_builders_preserve_the_selected_snapshot(table):
     for scan, reader in zip(scans, readers):
         assert scan.scan().snapshot().id == snapshot.id
         assert reader._table is historical
-        assert reader._table.options.options.to_map()["scan.snapshot-id"] == str(snapshot.id)
+        assert reader._table.options.to_map()["scan.snapshot-id"] == str(snapshot.id)

@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
@@ -89,15 +90,15 @@ class PythonTableDeleteByRowId:
     def _validate_delete(self):
         # Java DataEvolutionDeleteSink.validateTable reports unsupported table
         # capabilities; Native maps the same failure to NotImplementedError.
-        if not self.table.options.data_evolution_enabled():
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError(
                 "delete requires 'data-evolution.enabled' = 'true'."
             )
-        if not self.table.options.row_tracking_enabled():
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise NotImplementedError(
                 "delete requires 'row-tracking.enabled' = 'true'."
             )
-        if not self.table.options.deletion_vectors_enabled(False):
+        if not self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
             raise NotImplementedError(
                 "delete requires 'deletion-vectors.enabled' = 'true'."
             )
