@@ -23,6 +23,7 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.read.split import is_native_split
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table,
@@ -67,7 +68,7 @@ def _cut_points(ranged_sides, num_ranges):
         for split, lo, hi in ranged:
             if lo is None:
                 continue
-            rows = split.row_count
+            rows = _split_rows(split)
             points.append((lo, rows / 2.0))
             points.append((hi, rows / 2.0))
     if not points:
@@ -86,6 +87,15 @@ def _cut_points(ranged_sides, num_ranges):
     return cuts
 
 
+def _split_rows(split):
+    return split.row_count() if is_native_split(split) else split.row_count
+
+
+def _split_bytes(split):
+    # Re-read cost is bytes, not rows: a wide-row split is cheap by rows, costly by I/O.
+    return split.total_size() if is_native_split(split) else split.file_size
+
+
 def _total_reads(l_ranged, r_ranged, ranges):
     """Bytes physically read = each split's bytes times the ranges it overlaps (each range
     reads the whole split and clips). Counts unknown-stats and wide known splits alike."""
@@ -93,14 +103,14 @@ def _total_reads(l_ranged, r_ranged, ranges):
     for ranged in (l_ranged, r_ranged):
         for split, lo, hi in ranged:
             spans = sum(1 for r_lo, r_hi in ranges if _overlaps(lo, hi, r_lo, r_hi))
-            reads += split.file_size * spans
+            reads += _split_bytes(split) * spans
     return reads
 
 
 def _bounded_ranges(l_ranged, r_ranged, num_ranges):
     """Cut into ``num_ranges`` ranges, halving until total re-read <= _REREAD_BUDGET full
     scans of bytes, so poorly clustered input can't cost far more than one scan."""
-    total_bytes = sum(s.file_size
+    total_bytes = sum(_split_bytes(s)
                       for ranged in (l_ranged, r_ranged) for s, _, _ in ranged)
     budget = _REREAD_BUDGET * max(1, total_bytes)
     while True:

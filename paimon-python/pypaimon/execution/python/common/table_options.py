@@ -17,16 +17,147 @@
 
 """Table settings interpreted by the Python execution engine."""
 
+import os
 import warnings
 from enum import Enum
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode, MergeEngine, StartupMode
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode, StartupMode
+from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
+# Java String.trim() leaves non-breaking spaces in column names intact.
+JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
+
+
+class ChangelogProducer(str, Enum):
+    """
+    Available changelog producer modes.
+    """
+    NONE = "none"
+    INPUT = "input"
+    FULL_COMPACTION = "full-compaction"
+    LOOKUP = "lookup"
+
+
+class MergeEngine(str, Enum):
+    """
+    Specifies the merge engine for table with primary key.
+    """
+    DEDUPLICATE = "deduplicate"
+    PARTIAL_UPDATE = "partial-update"
+    SPARSE_UPDATE = "sparse-update"
+    AGGREGATE = "aggregation"
+    FIRST_ROW = "first-row"
+
+
+INCREMENTAL_BETWEEN: ConfigOption[str] = ConfigOption(
+    time_travel_util.INCREMENTAL_BETWEEN, str,
+    description="Read changes between start snapshot (exclusive) and end snapshot (inclusive).")
+
+INCREMENTAL_BETWEEN_TIMESTAMP: ConfigOption[str] = ConfigOption(
+    time_travel_util.INCREMENTAL_BETWEEN_TIMESTAMP, str,
+    description="The timestamp range for incremental reading.")
+
+INCREMENTAL_TO_AUTO_TAG: ConfigOption[str] = ConfigOption(
+    time_travel_util.INCREMENTAL_TO_AUTO_TAG, str,
+    description="Read changes between an earlier auto-created tag and the specified end tag (inclusive).")
+
+SCAN_VERSION: ConfigOption[str] = ConfigOption(
+    time_travel_util.SCAN_VERSION, str,
+    description="Time-travel version: tag name, watermark-<value>, or snapshot id; tags take precedence.")
+
+SCAN_TIMESTAMP_MILLIS: ConfigOption[int] = ConfigOption(
+    time_travel_util.SCAN_TIMESTAMP_MILLIS, int,
+    description=(
+        "Optional timestamp in milliseconds used for time travel to the latest snapshot equal to or "
+        "earlier than the given timestamp."))
+
+SCAN_TIMESTAMP: ConfigOption[str] = ConfigOption(
+    time_travel_util.SCAN_TIMESTAMP, str,
+    description=(
+        "Optional timestamp string (e.g. '2023-12-01 12:00:00') used for time travel. Will be converted "
+        "to milliseconds internally."))
+
+SCAN_WATERMARK: ConfigOption[int] = ConfigOption(
+    time_travel_util.SCAN_WATERMARK, int,
+    description=(
+        "Optional watermark used for time travel to the first snapshot with watermark greater than or "
+        "equal to the given value."))
+
+SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = ConfigOption(
+    time_travel_util.SCAN_FILE_CREATION_TIME_MILLIS, int,
+    description="After configuring this time, only the data files created after this time will be read.")
+
+SCAN_CREATION_TIME_MILLIS: ConfigOption[int] = ConfigOption(
+    time_travel_util.SCAN_CREATION_TIME_MILLIS, int,
+    description="Optional timestamp used in case of 'from-creation-timestamp' scan mode.")
+
+POSTPONE_DEFAULT_BUCKET_NUM: ConfigOption[int] = ConfigOption(
+    "postpone.default-bucket-num", int,
+    description=(
+        "Exact bucket count for new postpone partitions and overwrite writes. Takes precedence over "
+        "automatic bucket estimation."))
+
+BLOB_FIELD: ConfigOption[str] = ConfigOption(
+    "blob-field", str,
+    description="Comma-separated column names that should be stored as blob type.")
+
+VECTOR_FIELD: ConfigOption[str] = ConfigOption(
+    "vector-field", str,
+    description="Comma-separated column names that should be stored as vector type.")
+
+CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = ConfigOption(
+    CoreOptions.CHANGELOG_PRODUCER_KEY, ChangelogProducer, default_value=ChangelogProducer.NONE,
+    description="The changelog producer for streaming reads. Options: none, input, full-compaction, lookup.")
+
+MERGE_ENGINE: ConfigOption[MergeEngine] = ConfigOption(
+    "merge-engine", MergeEngine, default_value=MergeEngine.DEDUPLICATE,
+    description=(
+        "Specify the merge engine for table with primary key. Options: deduplicate, partial-update, "
+        "sparse-update, aggregation, first-row."))
+
+IGNORE_DELETE_KEYS = (
+    "ignore-delete", "first-row.ignore-delete", "deduplicate.ignore-delete", "partial-update.ignore-delete",
+)
+
+SEQUENCE_FIELD: ConfigOption[str] = ConfigOption(
+    "sequence.field", str,
+    description=(
+        "The field that generates the sequence number for primary key table, the sequence number "
+        "determines which data is the most recent."))
+
+DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED: ConfigOption[bool] = ConfigOption(
+    "data-evolution.write-cols-optimization.enabled", bool, default_value=False,
+    description=(
+        "Whether to omit write columns from data file metadata when a data evolution file contains all "
+        "non-dedicated columns. Readers always support the omitted metadata, but writing it is disabled "
+        "by default for compatibility with older readers."))
+
+SCALAR_INDEX_PREFILTER_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+    "scalar-index.prefilter.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
+    description=(
+        "Search mode for scalar prefilters in vector and full-text search. If unset, use an explicit "
+        "scalar-index.search-mode, then an explicit global-index.search-mode, then fast."))
+
+GLOBAL_INDEX_BUILD_PARALLELISM: ConfigOption[int] = ConfigOption(
+    CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM_KEY, int, default_value=1,
+    description=(
+        "Number of global index shards built concurrently by the local builder, including native "
+        "builds. Each shard may also use native worker threads, so increase this value conservatively."))
+
+READ_PARALLELISM: ConfigOption[int] = ConfigOption(
+    "read.parallelism", int,
+    description=(
+        "Parallelism for reading splits within a single TableRead call. When unset (the default), reads "
+        "auto-scale to min(number of splits, CPU count). Set to 1 to force serial reads, or to a "
+        "specific value >= 1 to cap the thread pool that reads splits concurrently and assembles the "
+        "result in input order. Has no effect when fewer than 2 splits are passed."))
+
+FILE_FORMAT_PARQUET = "parquet"
 FILE_FORMAT_ORC = "orc"
 FILE_FORMAT_AVRO = "avro"
 FILE_FORMAT_BLOB = "blob"
@@ -450,7 +581,7 @@ DYNAMIC_PARTITION_OVERWRITE = ConfigOption(
 
 
 def validate_schema_option(key: str) -> None:
-    if key in CoreOptions.TIME_TRAVEL_KEYS or key == 'log.scan.timestamp-millis':
+    if key in time_travel_util.TIME_TRAVEL_KEYS or key == 'log.scan.timestamp-millis':
         raise ValueError(
             f"Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema.")
 
@@ -475,17 +606,17 @@ def variant_shredding_schema(options) -> Optional[str]:
     val = options.get(VARIANT_SHREDDING_SCHEMA)
     if val is None:
         # Support alias used by Java: parquet.variant.shreddingSchema
-        val = options.options.data.get("parquet.variant.shreddingSchema")
+        val = options.data.get("parquet.variant.shreddingSchema")
     return val
 
 
 def blob_field(options):
-    value = options.get(CoreOptions.BLOB_FIELD)
+    value = options.get(BLOB_FIELD)
     return CoreOptions.parse_field_set(value)
 
 
 def target_file_size(options, has_primary_key=False, file_option=None):
-    if file_option is not None and options.options.contains(file_option):
+    if file_option is not None and options.contains(file_option):
         return options.get(file_option).get_bytes()
     default = MemorySize.of_mebi_bytes(128 if has_primary_key else 256)
     return options.get(TARGET_FILE_SIZE, default).get_bytes()
@@ -508,7 +639,7 @@ def vector_file_format(options):
 
 
 def incremental_between(options):
-    value = options.get(CoreOptions.INCREMENTAL_BETWEEN)
+    value = options.get(INCREMENTAL_BETWEEN)
     # Java String.split discards trailing empty strings.
     parts = value.rstrip(',').split(',')
     if len(parts) != 2:
@@ -566,32 +697,82 @@ def data_file_external_paths_weights(options):
     return weights
 
 
+def read_parallelism(option, runtime, num_splits):
+    """Resolve an explicit worker count or bound automatic reads by the split count."""
+    if runtime is not None:
+        value, source = runtime, "parallelism"
+    elif option is not None:
+        value, source = option, "read.parallelism"
+    else:
+        return max(1, min(num_splits, os.cpu_count() or 1))
+    if value < 1:
+        raise ValueError(f"{source} must be >= 1, got: {value}")
+    return value
+
+
+def sequence_field(options) -> List[str]:
+    """User-defined sequence fields, in declaration order. Empty list
+    when ``sequence.field`` is unset. Mirrors Java
+    ``CoreOptions.sequenceField()``.
+    """
+    raw = options.get(SEQUENCE_FIELD)
+    if not raw:
+        return []
+    # Mirror Java ``CoreOptions.sequenceField()``
+    # (``Arrays.stream(s.split(',')).map(String::trim)``): Java's
+    # ``String.split(",")`` drops *trailing* empty segments (so ``'ts,'``
+    # yields ``['ts']``) but keeps interior ones, and each segment is
+    # then trimmed. So an interior empty segment (``'ts,,ts2'``) survives
+    # as an empty field name that ``check_sequence_field_valid`` rejects,
+    # while a trailing comma is tolerated.
+    segments = raw.split(",")
+    while segments and segments[-1] == "":
+        segments.pop()
+    return [name.strip(JAVA_TRIM_CHARACTERS) for name in segments]
+
+
+def ignore_delete(options) -> bool:
+    raw = options.to_map()
+    for key in IGNORE_DELETE_KEYS:
+        val = raw.get(key)
+        if val is not None:
+            return OptionsUtils.convert_to_boolean(val)
+    return False
+
+
+def family_index_search_mode(options, option, default=None):
+    if options.contains(option):
+        return options.get(option, default)
+    global_mode = options.get(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)
+    return global_mode if global_mode is not None else options.get(option, default)
+
+
 def scalar_index_search_mode(options):
-    return options.family_index_search_mode(
-        CoreOptions.SCALAR_INDEX_SEARCH_MODE, GlobalIndexSearchMode.FAST)
+    return family_index_search_mode(
+        options, CoreOptions.SCALAR_INDEX_SEARCH_MODE, GlobalIndexSearchMode.FAST)
 
 
 def scalar_prefilter_search_mode(options):
-    option = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE
-    if options.options.to_map().get(option.key()) is not None:
+    option = SCALAR_INDEX_PREFILTER_SEARCH_MODE
+    if options.to_map().get(option.key()) is not None:
         return options.get(option)
-    return options.family_index_search_mode(
-        CoreOptions.SCALAR_INDEX_SEARCH_MODE, option.default_value())
+    return family_index_search_mode(
+        options, CoreOptions.SCALAR_INDEX_SEARCH_MODE, option.default_value())
 
 
 def vector_index_search_mode(options):
-    return options.family_index_search_mode(VECTOR_INDEX_SEARCH_MODE)
+    return family_index_search_mode(options, VECTOR_INDEX_SEARCH_MODE)
 
 
 def full_text_index_search_mode(options):
-    return options.family_index_search_mode(FULL_TEXT_INDEX_SEARCH_MODE)
+    return family_index_search_mode(options, FULL_TEXT_INDEX_SEARCH_MODE)
 
 
 def sorted_index_records_per_range(options) -> int:
     option = SORTED_INDEX_RECORDS_PER_FILE
     for key in (option.key(), "sorted-index.records-per-range",
                 BTREE_INDEX_RECORDS_PER_RANGE.key()):
-        value = options.options.to_map().get(key)
+        value = options.to_map().get(key)
         if value is not None:
             return OptionsUtils.convert_to_int(value)
     return option.default_value()
@@ -605,19 +786,19 @@ def startup_mode(options) -> 'StartupMode':
     """
     mode = options.get(CoreOptions.SCAN_MODE)
     if mode == StartupMode.DEFAULT:
-        if (options.options.contains(CoreOptions.SCAN_TIMESTAMP_MILLIS)
-                or options.options.contains(CoreOptions.SCAN_TIMESTAMP)):
+        if (options.contains(SCAN_TIMESTAMP_MILLIS)
+                or options.contains(SCAN_TIMESTAMP)):
             return StartupMode.FROM_TIMESTAMP
-        elif (options.options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
-              or options.options.contains(CoreOptions.SCAN_TAG_NAME)
-              or options.options.contains(CoreOptions.SCAN_WATERMARK)
-              or options.options.contains(CoreOptions.SCAN_VERSION)):
+        elif (options.contains(CoreOptions.SCAN_SNAPSHOT_ID)
+              or options.contains(CoreOptions.SCAN_TAG_NAME)
+              or options.contains(SCAN_WATERMARK)
+              or options.contains(SCAN_VERSION)):
             return StartupMode.FROM_SNAPSHOT
-        elif options.options.contains(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS):
+        elif options.contains(SCAN_FILE_CREATION_TIME_MILLIS):
             return StartupMode.FROM_FILE_CREATION_TIME
-        elif options.options.contains(CoreOptions.SCAN_CREATION_TIME_MILLIS):
+        elif options.contains(SCAN_CREATION_TIME_MILLIS):
             return StartupMode.FROM_CREATION_TIMESTAMP
-        elif any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS):
+        elif any(options.contains_key(key) for key in time_travel_util.INCREMENTAL_SCAN_KEYS):
             return StartupMode.INCREMENTAL
         else:
             return StartupMode.LATEST_FULL
@@ -634,6 +815,6 @@ def startup_mode(options) -> 'StartupMode':
 
 def batch_scan_skip_level0(options):
     """Match Java CoreOptions.batchScanSkipLevel0."""
-    if options.deletion_vectors_enabled():
-        return not options.options.get(DELETION_VECTORS_MERGE_ON_READ)
-    return options.merge_engine() == MergeEngine.FIRST_ROW
+    if options.get(CoreOptions.DELETION_VECTORS_ENABLED):
+        return not options.get(DELETION_VECTORS_MERGE_ON_READ)
+    return options.get(MERGE_ENGINE) == MergeEngine.FIRST_ROW

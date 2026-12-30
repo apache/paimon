@@ -51,7 +51,7 @@ class VectorWriter(AppendOnlyDataWriter):
         self.file_format = vector_file_format
         self.parquet_writer_options = (
             create_parquet_writer_options(self.options)
-            if vector_file_format == CoreOptions.FILE_FORMAT_PARQUET else {}
+            if vector_file_format == py_options.FILE_FORMAT_PARQUET else {}
         )
         self.target_file_size = py_options.target_file_size(options, file_option=py_options.VECTOR_TARGET_FILE_SIZE)
         # The parent coordinates rolling at logical group boundaries.
@@ -92,7 +92,7 @@ class VectorWriter(AppendOnlyDataWriter):
         is_external_path = self.external_path_provider is not None
         external_path_str = file_path if is_external_path else None
 
-        if self.vector_file_format == CoreOptions.FILE_FORMAT_PARQUET:
+        if self.vector_file_format == py_options.FILE_FORMAT_PARQUET:
             self.file_io.write_parquet(file_path, parquet_write_data(data),
                                        compression=self.compression,
                                        zstd_level=self.zstd_level,

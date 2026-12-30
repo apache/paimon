@@ -22,7 +22,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 from pypaimon.snapshot.snapshot import Snapshot
 

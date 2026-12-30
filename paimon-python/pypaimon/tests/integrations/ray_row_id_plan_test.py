@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -87,7 +88,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
         assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
         deletes = TableDeleteByRowId(worker_table, captured).delete([0])
-    assert all(message.check_from_snapshot == captured.snapshot_id for message in updates + deletes)
+    assert all(message_snapshot(message) == captured.snapshot_id for message in updates + deletes)
     table.new_batch_write_builder().new_commit().commit(updates + deletes)
     builder = table.new_read_builder()
     data = builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
@@ -225,7 +226,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
         assert sorted(worker_keys) == [0, 2]
         assert count == 2
         assert delete_ds is None
-        assert all(message.check_from_snapshot == snapshot_id for message in messages)
+        assert all(message_snapshot(message) == snapshot_id for message in messages)
         table.new_batch_write_builder().new_commit().commit(messages)
 
         deletes = _dataset(pa.table({'_ROW_ID': pa.array([1, 2], type=pa.int64())}))
@@ -270,7 +271,7 @@ def test_ray_delete_transports_arrow_ids_to_worker(
         messages, count = distributed_delete_apply(source, table, num_partitions=2)
     assert [ids.to_pylist() for ids in received] == ([selected_ids] if selected_ids else [])
     assert count == len(selected_ids)
-    assert all(message.check_from_snapshot == snapshot_id for message in messages)
+    assert all(message_snapshot(message) == snapshot_id for message in messages)
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()
     rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')

@@ -30,7 +30,7 @@ class NamedVariantProjectionTest(unittest.TestCase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
-        table.options.row_tracking_enabled.return_value = False
+        table.options.get.return_value = False
 
         builder = ReadBuilder(table).with_projection({
             'identifier': 'id',

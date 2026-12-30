@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.tests.commit_utils import python_message
 from pypaimon.tests.write.conflict_detection_test import _make_entry
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
 from pypaimon.write.commit_message import CommitMessage
@@ -223,7 +224,8 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     commit = table.new_batch_write_builder().new_commit()
     commit.commit(changes)
     commit.close()
-    staged = replace(changes[0], new_files=[replace(changes[0].new_files[0], file_name='still-prepared.parquet')])
+    change = python_message(changes[0])
+    staged = replace(change, new_files=[replace(change.new_files[0], file_name='still-prepared.parquet')])
     before = sorted(path.name for path in tmp_path.rglob('*') if path.is_file())
     with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit',
                side_effect=AssertionError('a publisher was constructed')), patch.object(

@@ -395,7 +395,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
         with mock.patch("pyarrow.parquet.read_metadata",
                         side_effect=AssertionError("footer should not be read")), \
-                mock.patch("pypaimon.execution.native.read.split_adapter.data_file",
+                mock.patch("pypaimon_rust.Split.data_files",
                            side_effect=AssertionError("materialized file metadata")):
             ranged, _ = rjmod._plan_ranged_splits(
                 "default.rj_manifest", self.catalog_options, None, "k")

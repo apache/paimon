@@ -18,7 +18,6 @@
 
 import json
 import unittest
-from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -36,7 +35,7 @@ from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
@@ -167,23 +166,6 @@ class TestTableQueryAuthResult(unittest.TestCase):
         self.assertEqual(len(converted.splits()), 2)
         for qs in converted.splits():
             self.assertIsInstance(qs, QueryAuthSplit)
-
-    def test_auth_wrapping_preserves_lazy_native_statistics(self):
-        result = TableQueryAuthResult([_simple_filter_json()], None)
-        counters = ScanStats(native_planned=True, planning_counters={})
-        counters.entries_total = 10
-        counters.planning_counters.update(manifest_entries_read=10, final_splits=1, splits_after_limit=1)
-        convert = Mock(return_value=counters)
-        plan = Plan([_FakeSplit("s1")], snapshot_id=7, _scan_stats=convert)
-        wrapped = wrap_plan_with_auth(result, plan)
-        convert.assert_not_called()
-        self.assertEqual(wrapped.snapshot_id, 7)
-        self.assertIsInstance(wrapped.splits()[0], QueryAuthSplit)
-        self.assertIs(wrapped.stats(), counters)
-        self.assertIs(wrapped.stats(), counters)
-        self.assertEqual(counters.planning_counters['manifest_entries_read'], 10)
-        self.assertEqual(counters.planning_counters['final_splits'], 1)
-        convert.assert_called_once_with()
 
     def test_wraps_splits_with_masking(self):
         result = TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})
@@ -508,7 +490,7 @@ class TestConvertPlanPreservesSnapshotId(unittest.TestCase):
 
     def test_convert_plan_preserves_snapshot_id(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from unittest.mock import MagicMock
 
         split = MagicMock()
@@ -525,7 +507,7 @@ class TestConvertPlanPreservesSnapshotId(unittest.TestCase):
 
     def test_convert_plan_preserves_none_snapshot_id(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from unittest.mock import MagicMock
 
         split = MagicMock()

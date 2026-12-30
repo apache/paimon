@@ -37,7 +37,7 @@ from pypaimon.ray import bucket_join
 bjmod = importlib.import_module("pypaimon.ray.bucket_join")
 
 
-@mock.patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+@mock.patch("pypaimon_rust.Plan.splits",
             side_effect=AssertionError("materialized bucket splits"))
 def test_projected_bucket_join_requires_unrestricted_layout(_convert, rest_catalog):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException

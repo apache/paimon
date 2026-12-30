@@ -18,7 +18,7 @@
 import os
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urljoin
@@ -31,7 +31,7 @@ from pypaimon.execution.python.rest.client import ExponentialRetry
 from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.execution.python.common.options import CatalogOptions
-from pypaimon.common.json_util import JSON, json_field, json_ignore_field
+from pypaimon.common.json_util import JSON, json_field
 
 
 @dataclass
@@ -42,7 +42,7 @@ class DLFToken:
     access_key_secret: str = json_field('AccessKeySecret')
     security_token: Optional[str] = json_field('SecurityToken')
     expiration: Optional[str] = json_field('Expiration')
-    expiration_at_millis: Optional[int] = json_ignore_field(default=None)
+    expiration_at_millis: Optional[int] = field(default=None, metadata={"json_ignore": True})
 
     @staticmethod
     def parse_expiration_to_millis(expiration: str) -> int:

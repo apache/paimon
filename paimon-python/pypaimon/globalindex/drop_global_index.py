@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Union
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 
 
 def drop_global_index(
@@ -47,7 +47,7 @@ def drop_global_index(
         partitions=partitions,
     )
     messages = dropper.build()
-    dropped = sum(message._deleted_index_count() for message in messages)
+    dropped = sum(message.deleted_index_count() for message in messages)
     if dry_run or not messages:
         return dropped
 
@@ -73,7 +73,7 @@ class GlobalIndexDropper(IndexRequest):
     ):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
-    def build(self) -> List[CommitMessage]:
+    def build(self) -> List[BatchCommitMessage]:
         partition_filter = self._resolve_partition_filter()
         return build_global_index_drop(self, partition_filter)
 

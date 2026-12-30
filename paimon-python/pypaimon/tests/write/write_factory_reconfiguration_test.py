@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -102,7 +103,7 @@ def test_write_type_is_fixed_after_first_write_even_after_idle_retirement(
                                {'id': 3, 'value': 30, 'pt': 'new'}], mode)
         messages = writer.prepare_commit(3)
         assert all(file.write_cols == (None if initial_full else columns)
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message_files(message))
         commit.commit(messages, 3)
     finally:
         writer.close()
@@ -220,7 +221,7 @@ def test_failed_bucket_creation_does_not_fix_write_type(tmp_path):
         writer.with_write_type(['id', 'pt'])
         _write(writer, table, [{'id': 2, 'value': 20, 'pt': 'old'}])
         messages = writer.prepare_commit()
-        assert [file.write_cols for message in messages for file in message.new_files] == [['id', 'pt']]
+        assert [file.write_cols for message in messages for file in message_files(message)] == [['id', 'pt']]
     finally:
         writer.close()
 
@@ -413,7 +414,7 @@ def test_inline_blob_encoding_is_reused_and_unselected_blob_is_untouched(tmp_pat
         names = ['payload', 'unused_blob', 'pt']
         writer.write_row(GenericRow([value, unused, 'old'], [table.field_dict[name] for name in names]))
         messages = writer.prepare_commit()
-        paths = [file.file_path for message in messages for file in message.new_files]
+        paths = [file.file_path for message in messages for file in message_files(message)]
         assert len(paths) == 1
         assert pq.ParquetFile(paths[0]).read(columns=['payload']).column('payload').to_pylist() == [encoded]
         if inline == 'descriptor':

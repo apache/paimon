@@ -59,7 +59,7 @@ def test_scan_fetches_blobs_through_native_table(images, stream):
 
 
 def test_scans_preserve_captured_plan(images):
-    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+    with patch("pypaimon_rust.Plan.splits",
                side_effect=AssertionError("materialized Python splits")):
         assert images.scan().to_arrow().num_rows == 2
         assert images.scan().read_blobs()[1]["payload"] == [b"first", b"second"]
@@ -67,7 +67,7 @@ def test_scans_preserve_captured_plan(images):
 
 def test_torch_index_uses_captured_plan(images):
     pytest.importorskip("torch")
-    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+    with patch("pypaimon_rust.Plan.splits",
                side_effect=AssertionError("materialized Python splits")):
         dataset = images.scan().to_torch(streaming=False)
         assert len(dataset) == 2
@@ -77,7 +77,7 @@ def test_torch_index_uses_captured_plan(images):
 @pytest.mark.parametrize("batch_format", ["row", "pyarrow"])
 def test_streaming_torch_keeps_plan_across_workers(images, batch_format):
     pytest.importorskip("torch")
-    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+    with patch("pypaimon_rust.Plan.splits",
                side_effect=AssertionError("materialized Python splits")):
         builder = images.raw_table.new_read_builder().with_projection(["key"])
         dataset = builder.new_read().to_torch(builder.new_scan().plan(), streaming=True,
@@ -101,11 +101,12 @@ def test_iterator_blob_refs_share_one_batch(images):
     batch.assert_called_once()
 
 
-def test_explicit_plan_changes_are_visible(images):
+def test_explicit_split_changes_are_visible(images):
     builder = images.raw_table.new_read_builder()
     plan = builder.new_scan().plan()
-    plan.splits().clear()
-    assert builder.new_read().to_arrow(plan).num_rows == 0
+    splits = plan.splits()
+    splits.clear()
+    assert builder.new_read().to_arrow(splits).num_rows == 0
 
 
 def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):

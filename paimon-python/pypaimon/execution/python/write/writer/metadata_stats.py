@@ -180,7 +180,6 @@ class ValueStatsCollector:
 
     def __init__(self, options, fields, manifest_fields, *, level=None, changelog=False,
                  table_mode=None, file_format=None):
-        options = options.options
         raw_options = options.to_map()
         mode = table_mode if table_mode is not None else options.get(py_options.METADATA_STATS_MODE)
         if level is not None:

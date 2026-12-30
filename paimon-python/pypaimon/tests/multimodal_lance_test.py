@@ -74,7 +74,7 @@ def test_export_lance_keeps_managed_blobs_in_arrow(conn, tmp_path):
     table = _table(conn, "managed", {"id": pa.int32(), "image": pa.large_binary()}, [
         {"id": 1, "image": b"one"}, {"id": 2, "image": None}])
     path = tmp_path / "managed.lance"
-    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+    with patch("pypaimon_rust.Plan.splits",
                side_effect=AssertionError("expanded a captured plan")), \
             patch("pypaimon.multimodal.lance_export.fetch_blob_bodies",
                   side_effect=AssertionError("round trip through Python bytes")):
@@ -82,7 +82,8 @@ def test_export_lance_keeps_managed_blobs_in_arrow(conn, tmp_path):
         table.scan().select("id").export_lance(str(tmp_path / "scalar.lance"))
     assert sorted(_rows(path), key=lambda row: row["id"]) == [
         {"id": 1, "image": b"one"}, {"id": 2, "image": None}]
-    assert table.raw_table.options.blob_as_descriptor()
+    from pypaimon.common.options.core_options import CoreOptions
+    assert table.raw_table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
 
 
 def test_export_lance_preserves_filter_projection_limit_and_vector(conn, tmp_path):

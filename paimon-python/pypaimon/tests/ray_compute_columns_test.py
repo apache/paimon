@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
@@ -80,7 +81,7 @@ def _prepare_without_replanning(context, plan):
         from pypaimon_rust.datafusion import RowIdPlan
         assert isinstance(plan, RowIdPlan)
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
-            patch("pypaimon.execution.native.write.row_id_plan.capture",
+            patch("pypaimon.ray.compute_columns.capture_row_id_plan",
                   side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
         return _prepare_shard(context, plan)
@@ -145,8 +146,8 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
     new_files = [file for name, file in _files(frames).items() if name not in files]
     assert len(new_files) == 4
     assert all(file.write_cols == [column] for file in new_files)
-    assert all(DataFileMeta.is_vector_file(file.file_name) == frames.raw_table.options.with_vector_format()
-               for file in new_files)
+    vector_format = frames.raw_table.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
+    assert all(DataFileMeta.is_vector_file(file.file_name) == vector_format for file in new_files)
 
 
 def test_gpu_resource_is_passed_at_task_registration(frames, ray_cluster, monkeypatch):

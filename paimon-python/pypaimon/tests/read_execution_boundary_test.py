@@ -28,6 +28,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.native.read.table_read import NativeTableRead
 
 
@@ -101,7 +102,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
         sys.meta_path.insert(0, RejectPythonRead())
         import pyarrow as pa
         from pypaimon import CatalogFactory, Schema
-        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan
         from pypaimon.read.table_read import TableRead
         from pypaimon.read.table_scan import TableScan
         from pypaimon.read.stream_read_builder import StreamReadBuilder
@@ -123,10 +124,10 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert list(builder.new_read().to_iterator(plan)) == []
             assert builder.explain().native_planned
             assert plan.splits() == []
-            with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
-                assert builder.new_scan().plan().snapshot_id == 7
-                assert builder.new_scan().plan_all().snapshot_id == 7
-                assert builder.new_scan().scan_with_stats()[0].snapshot_id == 7
+            with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan(7, [])):
+                assert builder.new_scan().plan().snapshot_id() == 7
+                assert builder.new_scan().plan_all().snapshot_id() == 7
+                assert builder.new_scan().scan_with_stats()[0].snapshot_id() == 7
             reader = builder.new_read()
             assert reader.to_arrow([]).num_rows == 0
             batches = reader.to_arrow_batch_reader([])
@@ -191,7 +192,6 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
 
     read = TableRead.__new__(TableRead)
     read.table = SimpleNamespace(options=SimpleNamespace())
-    read._read_parallelism = 1
     read.limit = None
     read.include_row_kind = False
     read.predicate = None
@@ -264,10 +264,10 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
 
     source = Source()
     read = TableRead.__new__(TableRead)
-    read._read_parallelism = 1
+    read.table = SimpleNamespace()
     read.include_row_kind = False
     read.output_projection = None
-    read._execution = SimpleNamespace(request=read, limit=None)
+    read._execution = SimpleNamespace(request=read, table=read.table, limit=None, _read_parallelism=1)
     read.limit = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
@@ -356,7 +356,7 @@ def _python_read_source(primary=None, cleanup=None):
     source = Source()
     read = SimpleNamespace(
         table=SimpleNamespace(is_primary_key_table=False,
-                              options=SimpleNamespace(data_evolution_enabled=lambda: False)),
+                              options=CoreOptions.from_dict({'data-evolution.enabled': 'false'})),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _predicate_extra_fields=[],

@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
@@ -344,7 +345,7 @@ def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], schema=schema))
         writer.write_arrow(pa.Table.from_pylist([{'id': n, 'pt': 'a'} for n in [3, 4, 5, 6]], schema=schema))
         messages = writer.prepare_commit()
-        assert {m.partition: m.total_buckets for m in messages} == {('a',): 3, ('b',): 1}
+        assert {m.partition: m.total_buckets for m in python_messages(messages)} == {('a',): 3, ('b',): 1}
         builder.new_commit().commit(messages)
     finally:
         writer.close()

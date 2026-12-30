@@ -17,6 +17,8 @@
 
 from typing import List, Optional, Set
 
+from pypaimon.utils import path_options
+from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
@@ -40,7 +42,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def selected_row_count(table, split):
-        use_ids = table.options.row_tracking_enabled() or table.options.data_evolution_enabled()
+        use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                   or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
         return normalize_file_slices(split, use_ids).merged_row_count()
 
     @staticmethod
@@ -109,6 +112,8 @@ class PythonReadBuilder(ReadBuilder):
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        if scan.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         execution = AsyncStreamingTableScan(
             table=scan.table,
             predicate=scan.predicate,
@@ -495,15 +500,15 @@ class FileStoreTable(Table):
         mode = py_options.startup_mode(self.options)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
-            cutoff = self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
+            cutoff = self.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
                 # The timestamp fell outside the retained snapshots. Freeze the
                 # fallback file filter even if a later commit changes that range.
                 return self.copy_without_time_travel({
                     CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
-                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): None,
-                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
+                    py_options.SCAN_CREATION_TIME_MILLIS.key(): None,
+                    py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
                 }).copy_with_snapshot(snapshot)
         if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
             table = self.copy_without_time_travel({})
@@ -530,11 +535,12 @@ class FileStoreTable(Table):
         video_key = CoreOptions.VIDEO_FRAME_FIELD.key()
         if video_key in options and options[video_key] != self.table_schema.options.get(video_key):
             raise ValueError("Cannot change immutable option " + video_key)
-        directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
+        directory_key = path_options.DATA_FILE_PATH_DIRECTORY.key()
         if (directory_key in options
-                and options[directory_key] != self.options.get(CoreOptions.DATA_FILE_PATH_DIRECTORY)):
+                and options[directory_key] != self.options.get(path_options.DATA_FILE_PATH_DIRECTORY)):
             raise ValueError('Cannot change immutable option ' + directory_key)
-        if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
+        if (CoreOptions.BUCKET.key() in options
+                and int(options[CoreOptions.BUCKET.key()]) != self.options.get(CoreOptions.BUCKET)):
             raise ValueError("Cannot change bucket number")
         # Every reader and writer must agree on it, otherwise -D records written by one job make
         # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
@@ -543,7 +549,7 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = dict(self.options.options.to_map())
+        new_options = dict(self.options.to_map())
         for k, v in options.items():
             if v is None:
                 new_options.pop(k, None)
@@ -557,7 +563,7 @@ class FileStoreTable(Table):
 
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
+            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + [
                 CoreOptions.SCAN_MODE.key(), py_options.BRANCH.key()])
 
         # Re-encode the branch into the identifier when the option changes, so
@@ -639,9 +645,9 @@ class FileStoreTable(Table):
         historical_options = options.to_map()
         # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
-                (CoreOptions.SEQUENCE_FIELD.key(),),
-                (CoreOptions.VECTOR_FIELD.key(),),
-                (CoreOptions.BLOB_FIELD.key(),),
+                (py_options.SEQUENCE_FIELD.key(),),
+                (py_options.VECTOR_FIELD.key(),),
+                (py_options.BLOB_FIELD.key(),),
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):

@@ -95,7 +95,7 @@ class BlobInlineConvertReader(RecordBatchReader):
                  or self._table.catalog_environment.catalog_context() is not None))
         self._view_fields = view_fields if resolve_enabled else set()
         self._descriptor_fields = CoreOptions.blob_descriptor_fields(table.options)
-        self._blob_as_descriptor = CoreOptions.blob_as_descriptor(table.options)
+        self._blob_as_descriptor = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
         if not self._blob_as_descriptor:
             # Stage 2 materializes descriptor/view fields to payload bytes.
             # Row-level descriptor routing must not re-parse that content.

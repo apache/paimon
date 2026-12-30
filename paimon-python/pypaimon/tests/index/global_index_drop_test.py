@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.index.index_file_handler import IndexFileHandler
@@ -88,8 +89,9 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
         messages = GlobalIndexDropper(table, 'name', index_type=kind, **kwargs).build()
         with patch.object(BatchTableCommit, 'commit', side_effect=AssertionError('dry run committed')):
             assert table.drop_global_index('name', index_type=kind, dry_run=True, **kwargs) == len(expected)
-    assert {entry.index_file.file_name for message in messages for entry in message.index_deletes} == expected
-    assert all(not message.new_files and not message.index_adds for message in messages)
+    assert {entry.index_file.file_name for message in python_messages(messages)
+            for entry in message.index_deletes} == expected
+    assert all(not message.written_files() and not message.added_index_count() for message in messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert {file.file_name for file in indexes._files(table)} == {file.file_name for file in all_files}
     indexes._commit(table, messages)

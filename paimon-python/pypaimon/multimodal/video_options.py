@@ -68,7 +68,7 @@ def decoder_limit(options, option) -> int:
                               READ_VIDEO_PREFETCH_MAX_BYTES) else 1
     try:
         value = options.get(option)
-        if isinstance(options.options.to_map().get(option.key()), (bool, float)) or value < minimum:
+        if isinstance(options.to_map().get(option.key()), (bool, float)) or value < minimum:
             raise ValueError()
     except (TypeError, ValueError) as error:
         requirement = "positive" if minimum else "non-negative"

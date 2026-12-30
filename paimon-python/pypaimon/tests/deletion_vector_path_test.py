@@ -17,6 +17,9 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_deletions
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import os
 import subprocess
@@ -103,7 +106,7 @@ def _read(table, planner, snapshot_id, expected):
     builder = table.new_read_builder()
     # Direct invocation makes a native planning error fail rather than fall back.
     plan = native_plan(table) if planner == 'native' else builder.new_scan().plan()
-    assert plan.snapshot_id == snapshot_id
+    assert plan_snapshot_id(plan) == snapshot_id
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('k').to_pylist()) == expected
     return plan
 
@@ -141,7 +144,7 @@ def test_delete_paths_preserve_repeated_deletes_and_historical_reads(tmp_path, p
             decoy.write_bytes(b'not an external deletion vector')
     plan = _read(table, planner, 2, [1, 3])
     assert all(table.file_io.exists(dv.dv_index_path) for split in plan.splits()
-               for dv in split.data_deletion_files if dv is not None)
+               for dv in split_deletions(split) if dv is not None)
     _delete(table, [1])
     _read(table, planner, 3, [3])
     _read(table, planner, 2, [1, 3])
@@ -211,7 +214,7 @@ def test_explicit_abort_removes_uncommitted_dv_from_its_actual_directory(tmp_pat
     _delete(table, [0])
     builder = table.new_batch_write_builder()
     messages = builder.new_update().delete_by_row_id([1])
-    uncommitted = [entry for message in messages for entry in message.index_adds]
+    uncommitted = [entry for message in python_messages(messages) for entry in message.index_adds]
     assert uncommitted
     files_before = set(tmp_path.rglob('index-*'))
     builder.new_commit().abort(messages)
@@ -431,7 +434,7 @@ def _check_java_bucket_dv(tmp_path, planner, value, partition_type, canonical_na
             stream.write(b'not the requested floating partition')
     plan = _read(table, planner, 3, [1, 2, 3])
     paths = [dv.dv_index_path for split in plan.splits()
-             for dv in split.data_deletion_files or [] if dv is not None]
+             for dv in split_deletions(split) or [] if dv is not None]
     assert paths == [canonical_path]
     _delete(table, [1])
     _read(table, planner, 4, [2, 3])

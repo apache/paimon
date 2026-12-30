@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
@@ -175,7 +176,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     assert consumer.consumer('auth-progress').next_snapshot == 2
     filtered = scan.plan()
     if filtered is not None:
-        assert filtered.snapshot_id == 2
+        assert plan_snapshot_id(filtered) == 2
         assert _rows(builder, filtered) == []
     assert scan.checkpoint() == 3
     # No new data does not bypass a revoked permission.
@@ -213,7 +214,7 @@ def test_pinned_incremental_worker_keeps_bounds_and_uses_current_grant(source):
     restored = pickle.loads(captured)
     builder = restored.new_read_builder().with_projection(['id', 'name'])
     plan = builder.new_scan().plan()
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     rows = builder.new_read().to_arrow(pickle.loads(pickle.dumps(plan.splits()))).to_pylist()
     assert sorted(rows, key=lambda row: row['id']) == [{'id': 3, 'name': 'CAROL'}, {'id': 4, 'name': 'DAVE'}]
 

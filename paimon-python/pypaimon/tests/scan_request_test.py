@@ -27,7 +27,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
-from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
@@ -120,12 +119,13 @@ def test_copied_scan_keeps_its_own_mutable_ranges():
 
 def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
-        assert NativeTableScan(scan).plan().snapshot_id == 7
+    with patch.object(NativeTableScan, '_has_scanner_hooks', return_value=False), \
+            patch('pypaimon.execution.native.read.plan.native_plan') as native:
+        assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []
         scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 3
-        assert NativeTableScan(scan).plan().snapshot_id == 7
+        assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ()
         request = native.call_args[0][1]
         assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
@@ -143,7 +143,7 @@ def test_planner_receives_limit_with_shard_and_keeps_the_result():
         def _scan_request(self):
             return ScanRequest(read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
 
-    result = Plan([_Split(2), _Split(8)], 7)
+    result = object()
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:
         plan = NativeTableScan(Scan()).plan()
     assert plan is result
@@ -192,3 +192,9 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
     scanner._row_ranges = []
     with pytest.raises(ValueError, match='row ranges'):
         FileScanner._validate_chunk_shuffle_compat(scanner)
+
+
+def test_scan_request_does_not_parse_table_options():
+    table = SimpleNamespace(is_primary_key_table=False,
+                            _read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
+    assert TableScan(table, None, None)._scan_request() == ScanRequest()

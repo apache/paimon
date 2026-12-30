@@ -23,9 +23,9 @@ The selected backend gives Ray workers complete groups from the original snapsho
 
 from dataclasses import dataclass, field
 
-from pypaimon.execution.common.row_id import capture_row_id_plan, create_row_id_plan_execution
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
-__all__ = ['CapturedRowIdPlan', 'capture_row_id_plan', 'create_row_id_plan_execution']
+__all__ = ['CapturedRowIdPlan', 'capture_row_id_plan']
 
 
 @dataclass(frozen=True)
@@ -35,27 +35,27 @@ class CapturedRowIdPlan:
 
     @property
     def plan(self):
-        return self._execution.plan
+        return self._execution.plan()
 
     def __len__(self):
         return len(self._execution)
 
     @property
     def bucket_count(self):
-        return self._execution.bucket_count
+        return self._execution.bucket_count()
 
     @property
     def groups(self):
-        return self._execution.groups
+        return self._execution.groups()
 
     @property
     def snapshot_id(self):
-        snapshot_id = self._execution.snapshot_id
+        snapshot_id = self._execution.snapshot_id()
         return snapshot_id if snapshot_id is not None else -1
 
     @property
     def first_row_ids(self):
-        return self._execution.first_row_ids
+        return self._execution.first_row_ids()
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
@@ -90,7 +90,7 @@ class CapturedRowIdPlan:
 
     def _worker_plan(self, index, count):
         """Transfer complete groups directly to the selected shard writer."""
-        return self._execution.worker_plan(index, count)
+        return self._execution.shard(index, count)
 
     def group_plan(self, start, end):
         """Return complete groups in [start, end) for a single worker."""

@@ -123,7 +123,7 @@ class BucketModeDispatchTest(unittest.TestCase):
 
     def _make_table(self, bucket_mode, is_primary_key_table=False):
         table = MagicMock()
-        table.options.bucket.return_value = {
+        table.options.get.return_value = {
             BucketMode.HASH_FIXED: 2, BucketMode.POSTPONE_MODE: -2,
         }.get(bucket_mode, -1)
         table.schema.return_value.cross_partition_update.return_value = bucket_mode == BucketMode.CROSS_PARTITION

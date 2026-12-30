@@ -31,11 +31,12 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import Dataset
 
+from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
+from pypaimon.read.plan import is_native_plan, plan_snapshot_id, row_id_input
+from pypaimon.read.query_auth_split import column_masking, split_auth
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 
@@ -175,20 +176,20 @@ class ContiguousWindowDataset(Dataset):
         self.blob_parallelism = _positive_int(
             blob_parallelism, "blob_parallelism")
 
-        if not query._table.options.row_tracking_enabled():
+        if not query._table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError(
                 "ContiguousWindowDataset requires row-tracking.enabled=true.")
 
         index, plan = _read_window_index(
             query, self.group_key, self.order_key, self.columns)
-        self.snapshot_id = plan.snapshot_id
+        self.snapshot_id = plan_snapshot_id(plan)
         self._table = _pin_table(query._table, self.snapshot_id)
-        self._splits = plan._row_id_input(self._table)
+        self._splits = row_id_input(plan, self._table)
         self._build_index(index, anchor_row_ids)
         self._reset_read_state()
 
     def _reset_read_state(self):
-        if self._table.options.blob_as_descriptor():
+        if self._table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
             self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._reads = {}
         self._row_id_index = None
@@ -353,9 +354,9 @@ class ContiguousWindowDataset(Dataset):
         if self._checkpoint_identity is None:
             snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
-            masks = [] if isinstance(self._splits, Plan) else sorted(set(
+            masks = [] if is_native_plan(self._splits) else sorted(set(
                 tuple(sorted(column_masking(split).items()))
-                for split in self._splits if isinstance(split, QueryAuthSplit)))
+                for split in self._splits if split_auth(split) is not None))
             metadata = (
                 self._table.location(), self._table.identifier.get_branch_name_or_default(),
                 self.snapshot_id,
@@ -716,12 +717,12 @@ def _read_window_index(query, group_key, order_key, columns):
     index_query._include_row_id = True
     read_builder = index_query._configured_read_builder()
     plan = read_builder.new_scan().plan()
-    splits = plan._row_id_input(query._table)
-    if not isinstance(splits, Plan):
+    splits = row_id_input(plan, query._table)
+    if not is_native_plan(splits):
         _reject_masked_row_ids(splits)
         _reject_masked_index_keys(splits, group_key, order_key)
     index = read_builder.with_projection(index_columns).new_read().to_arrow(splits)
-    if index.num_rows and plan.snapshot_id is None:
+    if index.num_rows and plan_snapshot_id(plan) is None:
         raise RuntimeError("Cannot pin the snapshot used to build the window index.")
     return index, plan
 
@@ -741,13 +742,13 @@ def _pin_table(table, snapshot_id):
         # a raw ID would lose tag-retained metadata after snapshot expiration.
         return table
     tag_name = table.options.get(CoreOptions.SCAN_TAG_NAME)
-    scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
+    scan_keys = set(SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS)
     scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:
         scan_keys.discard(CoreOptions.SCAN_TAG_NAME.key())
     options = {
         key: None for key in scan_keys
-        if table.options.options.contains_key(key)
+        if table.options.contains_key(key)
     }
     if tag_name is None:
         options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot_id)

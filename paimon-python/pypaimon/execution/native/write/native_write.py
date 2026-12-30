@@ -21,13 +21,10 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
 from pypaimon.table import sink
-from pypaimon.write.commit_message import CommitMessage
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.common.row_input import row_to_named_values, validate_write_columns
 
 
@@ -65,7 +62,6 @@ class NativeTableWrite:
         self._native_writer = native_writer
         self._write_cols = None
         self._blob_rows = None
-        self._defer_blob_input = False
         self._blob_fields = [field.name for field in table.table_schema.fields if is_blob_file_field(field)]
         if self._blob_fields:
             from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
@@ -90,12 +86,6 @@ class NativeTableWrite:
 
     def with_write_type(self, write_cols):
         names = validate_write_columns(write_cols)
-        if self.table.is_primary_key_table and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE:
-            if len(names) == len(self.table.field_names) and set(names) == set(self.table.field_names):
-                # Python treats a complete PK write type as the unchanged table
-                # schema. It does not configure a PK column-subset writer.
-                return self
-            raise ValueError('Column-subset primary-key writes require the sparse-update merge engine')
         self._native_writer.with_write_type(names)
         self.__dict__.pop('_schema', None)
         self._write_cols = names
@@ -178,15 +168,21 @@ class NativeTableWrite:
         for name in self._blob_fields:
             if values.get(name) is not None:
                 values[name] = self._blob_rows.column(self.table, name, values[name])
+        pending = len(self._blob_rows.readers) if self._blob_rows is not None else 0
         try:
             self._native_writer.write_row(values, row.get_row_kind().value)
+        except BaseException:
+            # Validation may reject this row after encoding its descriptors.
+            # Keep sources belonging to previously buffered rows.
+            if self._blob_rows is not None:
+                while len(self._blob_rows.readers) > pending:
+                    self._blob_rows.readers.popitem()
+            raise
         finally:
-            # Core externalizes Blob values during write, before buffering PK
-            # records. Their live Python objects need not survive the call.
+            # The writer may still need unconsumed sources for automatic
+            # bucket planning. Release each source when Rust actually reads it.
             if self._blob_rows is not None:
                 self._blob_rows.release_consumed()
-                if not self._defer_blob_input:
-                    self._blob_rows.clear()
 
     def close(self):
         if self._native_writer is not None:
@@ -207,25 +203,28 @@ class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
     def _prepare_commit(self, commit_identifier):
         return self.prepare_commit()
 
-    def prepare_commit(self) -> List[CommitMessage]:
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
         if self._batch_committed:
             raise RuntimeError('BatchTableWrite only supports one-time committing.')
         self._batch_committed = True
         try:
             messages = self._native_writer.prepare_commit()
         finally:
-            if self._blob_rows is not None and self._defer_blob_input:
+            if self._blob_rows is not None:
                 self._blob_rows.clear()
-        return from_native_commit_messages(self.table, messages)
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_messages
+            return format_messages(messages)
+        return messages
 
 
 class NativeStreamTableWrite(NativeTableWrite):
     def _prepare_commit(self, commit_identifier):
         return self.prepare_commit(commit_identifier)
 
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
-        messages = self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
-        return from_native_commit_messages(self.table, messages)
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
+        return self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
 
 
 class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
@@ -238,9 +237,6 @@ class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
     def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer):
         super().__init__(table, commit_user, static_partition, native_writer)
         self._bucket_plan = bucket_plan
-        # Automatic planning stages input until all partition sizes are known.
-        self._defer_blob_input = (bucket_plan is None
-                                  and not table.options.options.contains(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM))
 
     def _distributed_write_options(self, *, overwrite=False):
         from pypaimon.ray.write import postpone_distributed_write_options

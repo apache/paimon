@@ -29,6 +29,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
@@ -629,7 +630,7 @@ def _resolve_import_target(connection, table_name, append):
         identifiers = _companion_table_identifiers(table.raw_table)
         components = {name: connection.catalog.get_table(value) for name, value in identifiers.items()}
         for component in [table.raw_table, *components.values()]:
-            if not component.options.row_tracking_enabled():
+            if not component.options.get(CoreOptions.ROW_TRACKING_ENABLED):
                 raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
         snapshot = components["datasets"].latest_snapshot()
         if snapshot is None or snapshot.next_row_id == 0:

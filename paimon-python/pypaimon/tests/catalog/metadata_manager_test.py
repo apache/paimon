@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pickle
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
@@ -22,6 +23,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import python_split
+from pypaimon.read.split import split_files, split_partition
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -93,7 +96,7 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
 
     native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
                             scalar_prefilter_ranges=[(2, 7)])
-    plan = _plan_from_native(table, native, full_text=False, primary_key=False)
+    plan = _plan_from_native(native, full_text=False, primary_key=False)
     with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')), \
             patch.object(Range, 'exclude', side_effect=AssertionError('Python range subtraction')):
         raw, = plan.splits()
@@ -107,7 +110,7 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
     # Removing the overlapping scoring split must restore the original filtering work.
     import pickle
     from dataclasses import replace
-    copied = _plan_from_native(table, pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
+    copied = _plan_from_native(pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
     edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
     copied.splits()[:] = [edited]
     assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
@@ -137,6 +140,93 @@ def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
             assert stats.min_values.get_field(0) == 10
             assert stats.max_values.get_field(0) == 20
             assert stats.null_counts == [0]
+
+
+def test_native_implicit_value_fields_use_file_schema(tmp_path):
+    data = pa.table({"id": [1], "payload": pa.array([b"abc"], type=pa.large_binary())})
+    table = _write_table(tmp_path, data, options={
+        "row-tracking.enabled": "true", "data-evolution.enabled": "true",
+        "data-evolution.write-cols-optimization.enabled": "true"})
+    files = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
+    values = next(entry.file for entry in files if entry.file.write_cols is None)
+    assert values.physical_columns == ["id"]
+    split, = table.new_read_builder().new_scan().plan().splits()
+    base = next(file for file in split.data_files() if file.write_cols is None)
+    assert base.physical_columns == ["id"]
+    raw = next(entry.file for entry in table._native_table().read_snapshot_entries(
+        table._native_table().latest_snapshot()) if entry.file.write_cols is None)
+    assert values.value_stats_cols == raw.value_stats_cols
+    assert [field.name for field in values.value_stats.min_values.fields] == ["id"]
+    assert values.value_stats.min_values.get_field(0) == 1
+
+
+def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path):
+    from pypaimon_rust import Split
+
+    table = _write_table(tmp_path, pa.table({"pt": [2, 2], "id": [7, 9], "v": ["x", "y"]}),
+                         partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
+    plan = table.new_read_builder().new_scan().plan()
+    with patch.object(type(table), '__getstate__', side_effect=AssertionError("serialized split table")):
+        split, = pickle.loads(pickle.dumps(plan)).splits()
+    wire = split.serialize()
+    restored = Split.deserialize(wire, schema=table._native_table().schema())
+    for current in (split, pickle.loads(pickle.dumps(split)), restored):
+        assert isinstance(current, Split)
+        assert split_partition(current).to_dict() == {"pt": 2}
+        file, = split_files(current)
+        assert file.min_key.to_dict() == {"id": 7}
+        assert file.max_key.to_dict() == {"id": 9}
+        assert [field.name for field in file.key_stats.min_values.fields] == ["id"]
+
+
+def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_path):
+    from datetime import date
+    from pypaimon.write.row_id_plan import capture_row_id_plan
+
+    day = date(2025, 1, 1)
+    data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})
+    table = _write_table(tmp_path, data, partition_keys=["dt", "pt"],
+                         options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+    plan = table.new_read_builder().new_scan().plan_all()
+    split, = plan.splits()
+    with pytest.raises(AttributeError):
+        split.total_buckets = 17
+    routing = pickle.loads(pickle.dumps(capture_row_id_plan(table, plan)))
+    (_, _, restored), = routing.groups
+    assert restored.total_buckets() == split.total_buckets()
+    assert split_partition(restored).values == [day, None]
+    assert split_partition(restored).to_dict() == {"dt": day, "pt": None}
+
+
+def test_native_layout_uses_each_files_schema_version(tmp_path):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    original = _write_table(tmp_path, pa.table({"id": [1]}))
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
+    current = catalog.get_table("db.t")
+    assert current.schema().id != original.schema().id
+    with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
+        entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
+        split, = current.new_read_builder().new_scan().plan().splits()
+        restored = pickle.loads(pickle.dumps(split))
+        file, = split_files(restored)
+    for metadata in (entry.file, file):
+        assert metadata.physical_columns == ["id"]
+        assert [f.name for f in metadata.value_stats.min_values.fields] == ["id"]
+        assert metadata.value_stats.min_values.get_field(0) == 1
+
+
+def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
+    from pypaimon.table.special_fields import SpecialFields
+
+    table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
+                         options={"bucket": "1", "merge-engine": "sparse-update"})
+    assert table.field_names == ["id", "v"]
+    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
+    assert entry.file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
+    assert entry.file.write_cols is None
 
 
 def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
@@ -250,10 +340,10 @@ def test_explain_expands_splits_only_for_details(tmp_path):
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}))
     builder = table.new_read_builder()
-    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError("materialized Python splits")):
         result = builder.explain()
-    expected = summarize_splits(builder.new_scan().plan().splits())
+    expected = summarize_splits([python_split(s) for s in builder.new_scan().plan().splits()])
     verbose = builder.explain(verbose=True)
     for field, value in expected.items():
         assert getattr(result, field) == getattr(verbose, field) == value
@@ -317,19 +407,23 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     builder = table.new_read_builder()
     plan = builder.new_scan().with_row_ranges([Range(0, 1)]).plan()
     reader = builder.new_read()
-    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError("materialized Python splits")):
         restored = pickle.loads(pickle.dumps(plan))
         assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
         with reader.to_arrow_batch_reader(restored) as batches:
             assert next(batches)["id"].to_pylist() == [10, 20]
-    assert restored.stats() == plan.stats()
+    assert restored.stats().to_dict() == plan.stats().to_dict()
     splits = restored.splits()
-    splits[0].row_ranges()[:] = [Range(1, 1)]
-    assert splits[0].row_count == 1
+    from pypaimon.read.datasource.split_provider import estimate_split_size
+    assert estimate_split_size(splits[0]) == (2 * splits[0].total_size() + 2) // 3
+    splits[0].row_ranges().clear()
+    assert splits[0].row_ranges() == [(0, 1)]
+    splits[:] = builder.new_scan().with_row_ranges([Range(1, 1)]).plan().splits()
+    assert splits[0].row_count() == 1
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
-    assert reader.to_arrow(restored)["id"].to_pylist() == [20]
-    assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
+    assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
+    assert reader.to_arrow(pickle.loads(pickle.dumps(splits)))["id"].to_pylist() == [20]
     index = table._row_id_index(splits)
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',

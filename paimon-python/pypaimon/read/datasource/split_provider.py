@@ -32,16 +32,18 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection
-from pypaimon.read.plan import Plan, resolve_read_input
 from pypaimon.read.read_support import _add_row_kind_to_schema
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection
+from pypaimon.read.plan import ScanPlan, is_native_plan, resolve_read_input
+from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
 
 
-def estimate_split_size(split: Split) -> int:
+def estimate_split_size(split: PlannedSplit) -> int:
     """Estimate selected bytes using the average on-disk row size."""
+    if is_native_split(split):
+        return split.estimated_size()
     file_size = max(0, getattr(split, "file_size", 0))
     if not isinstance(split, IndexedSplit) or not file_size:
         return file_size
@@ -84,13 +86,18 @@ def _chunk_metadata(splits, table=None):
     if hasattr(splits, "estimated_size"):
         paths = [to_file_io_path(path) for path in splits.file_paths()]
     else:
-        paths = [path for split in splits for path in (getattr(split, "file_paths", None) or [])]
+        paths = []
+        for split in splits:
+            if is_native_split(split):
+                paths.extend(to_file_io_path(file.path) for file in split.files())
+            else:
+                paths.extend(getattr(split, "file_paths", None) or [])
     return _chunk_row_count(splits, table), _estimated_size(splits), paths
 
 
 def _split_by_size(
-        splits: Iterable[Split], n_chunks: int
-) -> List[List[Split]]:
+        splits: Iterable[PlannedSplit], n_chunks: int
+) -> List[List[PlannedSplit]]:
     """
     Implement a greedy knapsack algorithm to distribute the splits across tasks,
     based on their file size, as evenly as possible.
@@ -133,7 +140,7 @@ class SplitProvider(ABC):
         """Return the table to read."""
 
     @abstractmethod
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         """Return the planned splits."""
 
     @abstractmethod
@@ -278,8 +285,7 @@ class CatalogSplitProvider(SplitProvider):
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
-        plan = rb.new_scan().plan()
-        self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
+        self._splits_cached = resolve_read_input(rb.new_scan().plan())
 
     @property
     def table_identifier(self) -> str:
@@ -288,14 +294,14 @@ class CatalogSplitProvider(SplitProvider):
     def table(self):
         return self._ensure_table()
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         self._ensure_planned()
         splits = self._splits_cached
-        return splits.splits() if isinstance(splits, Plan) else splits
+        return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
         self._ensure_planned()
-        return resolve_read_input(self._splits_cached)
+        return self._splits_cached
 
     def read_type(self):
         self._ensure_planned()
@@ -340,11 +346,11 @@ class PreResolvedSplitProvider(SplitProvider):
         return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
                    output_projection=read.output_projection, include_row_kind=read.include_row_kind)
 
-    def __init__(self, table, splits: Union[Plan, List[Split]], read_type, predicate=None,
+    def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
         self._table = table
-        self._splits = splits
+        self._splits = resolve_read_input(splits)
         self._read_type = read_type
         self._predicate = predicate
         self._limit = limit
@@ -354,12 +360,12 @@ class PreResolvedSplitProvider(SplitProvider):
     def table(self):
         return self._table
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         splits = self._splits
-        return splits.splits() if isinstance(splits, Plan) else splits
+        return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
-        return resolve_read_input(self._splits)
+        return self._splits
 
     def read_type(self):
         return self._read_type

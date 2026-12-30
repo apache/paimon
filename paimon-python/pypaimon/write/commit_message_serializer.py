@@ -33,7 +33,10 @@ VERSION = 14
 def serialize_commit_message(message: CommitMessage,
                              partition_fields: List[DataField]) -> bytes:
     """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
-    return message._serialize(partition_fields)
+    if not isinstance(message, CommitMessage):
+        return message.serialize()
+    from pypaimon.execution.common.commit_rows import serialize_commit_message as encode
+    return encode(message, partition_fields)
 
 
 def deserialize_commit_message(data: bytes, partition_fields: List[DataField],

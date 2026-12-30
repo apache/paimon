@@ -40,7 +40,7 @@ from pypaimon.read.table_scan import TableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.execution.python.read.auth_support import validate_auth_rules
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.special_fields import SpecialFields
@@ -93,24 +93,10 @@ class _FakeMetadataReader:
         return _FakeSchema(self._fields)
 
 
-class _FakeOptions:
-    def blob_descriptor_fields(self):
-        return set()
-
-    def blob_view_fields(self):
-        return set()
-
-    def data_evolution_enabled(self):
-        return False
-
-    def row_tracking_enabled(self):
-        return False
-
-
 class _FakeTable:
     def __init__(self, fields, latest_fields=None, latest_error=None):
         self.fields = fields
-        self.options = _FakeOptions()
+        self.options = CoreOptions.from_dict({})
         self._metadata = _FakeMetadataReader(
             fields if latest_fields is None else latest_fields, latest_error)
 

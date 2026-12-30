@@ -15,18 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Any
+from dataclasses import dataclass
+
+from pypaimon.common.file_io import FileIO
 
 
 @dataclass(frozen=True)
-class FormatDataSplit:
-    """Split for format table: one file (or future: byte range) per split."""
+class ObjectSplit:
+    """A single split for ObjectTable representing the entire location directory.
 
-    file_path: str
-    file_size: int
-    partition: Optional[Dict[str, Any]] = None  # partition column name -> value
-    _native_split: object = field(default=None, repr=False, compare=False)
+    ObjectTable always produces exactly one split containing the file_io
+    and location. The actual file enumeration happens during the read phase.
+    """
 
-    def data_path(self) -> str:
-        return self.file_path
+    file_io: FileIO
+    location: str

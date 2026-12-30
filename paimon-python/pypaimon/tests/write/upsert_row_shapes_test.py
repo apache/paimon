@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
@@ -98,7 +99,7 @@ def _rows(table):
 
 
 def _append_shapes(messages):
-    return {tuple(file.write_cols) for message in messages for file in message.new_files
+    return {tuple(file.write_cols) for message in messages for file in message_files(message)
             if file.write_cols and 'id' in file.write_cols}
 
 

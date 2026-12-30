@@ -28,6 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.read.split import split_files
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -1633,7 +1634,7 @@ class MultimodalTableTest(unittest.TestCase):
         captured = {}
 
         def fake_to_torch(table_read, splits, **kwargs):
-            captured["descriptor"] = table_read.table.options.blob_as_descriptor()
+            captured["descriptor"] = table_read.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             captured["splits"] = splits
             captured["kwargs"] = kwargs
             return sentinel
@@ -4194,7 +4195,7 @@ class MultimodalTableTest(unittest.TestCase):
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
         files = {file.file_name for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
-                 for file in split.files}
+                 for file in split_files(split)}
         with patch.object(users.raw_table.file_io, "read_ranges_coalesced",
                           side_effect=AssertionError("must not fetch media")):
             result = users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "car"})
@@ -4205,7 +4206,7 @@ class MultimodalTableTest(unittest.TestCase):
              for row in users.scan().select(["label"]).with_row_id().to_list()})
         current_files = {file.file_name: file
                          for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
-                         for file in split.files}
+                         for file in split_files(split)}
         self.assertTrue(files.issubset(current_files))
         self.assertTrue(all(file.write_cols == ["label"] for name, file in current_files.items() if name not in files))
 

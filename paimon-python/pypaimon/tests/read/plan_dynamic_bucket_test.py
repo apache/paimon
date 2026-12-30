@@ -24,6 +24,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_bucket, split_streaming
+from pypaimon.read.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -66,7 +68,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
         else:
             plan = scan.plan()
         if isinstance(table, RustTable):
-            assert all(getattr(split, '_native_split', None) is not None
+            assert all(is_native_split(split)
                        for split in plan.splits())
             read_guard = patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -114,7 +116,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
         plan, actual = read(view)
         assert actual == expected
         if not cross_partition:
-            assert 1 in {split.bucket for split in plan.splits()}
+            assert 1 in {split_bucket(split) for split in plan.splits()}
         # A time-travel scan must not use the latest migration/deletion state.
         old_plan, old_rows = read(view.copy({'scan.snapshot-id': '1'}))
         assert old_plan.snapshot_id == 1
@@ -141,10 +143,10 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
                     plan = scan.plan()
             else:
                 plan = scan.plan()
-            assert all(split.is_streaming for split in plan.splits())
+            assert all(split_streaming(split) for split in plan.splits())
             if view is table:
                 from pypaimon.table.row.row_kind import RowKind
-                assert all(getattr(split, '_native_split', None) is not None
+                assert all(is_native_split(split)
                            for split in plan.splits())
                 read = builder.new_read()
                 read.include_row_kind = True

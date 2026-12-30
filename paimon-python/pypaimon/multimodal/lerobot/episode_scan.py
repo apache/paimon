@@ -130,7 +130,8 @@ class _EpisodePlan:
             if predicate is not None:
                 builder.with_filter(predicate)
         self.metadata_plan = None if episodes == [] else builder.new_scan().plan()
-        self.split_count = 0 if self.metadata_plan is None else len(self.metadata_plan._read_input())
+        from pypaimon.read.plan import policy_splits, resolve_read_input
+        self.split_count = 0 if self.metadata_plan is None else len(resolve_read_input(self.metadata_plan))
         if episodes and not self.split_count:
             raise ValueError(f"Missing Episode indices: {episodes[:20]}")
         if distributed and episodes:
@@ -145,7 +146,7 @@ class _EpisodePlan:
         self.read = builder.new_read()
         # Keep declared nullability except where query authorization can produce nulls.
         schema = PyarrowFieldParser.from_paimon_schema(self.read.read_type)
-        policies = self.metadata_plan._policy_splits(table) if self.split_count else ()
+        policies = policy_splits(self.metadata_plan, table) if self.split_count else ()
         masks = {name for split in policies for name in column_masking(split)}
         if not self.split_count and table.options.query_auth_enabled:
             masks.update(schema.names)

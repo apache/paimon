@@ -19,7 +19,7 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 
@@ -41,16 +41,16 @@ class TableUpdateByRowId:
         """Messages accumulated by the selected row-ID execution backend."""
         return self._execution.commit_messages
 
-    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[CommitMessage]:
+    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage column updates from an Arrow table containing ``_ROW_ID``."""
         return self._execution.update_columns(data, column_names)
 
-    def update_row_columns(self, row, row_ids: List[int], column_names: List[str]) -> List[CommitMessage]:
+    def update_row_columns(self, row, row_ids: List[int], column_names: List[str]) -> List[BatchCommitMessage]:
         """Apply the same values to every target row ID."""
         return self.update_rows_columns([row], [row_ids], column_names)
 
     def update_rows_columns(self, rows: List, row_ids_by_row: List[List[int]],
-                            column_names: List[str]) -> List[CommitMessage]:
+                            column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage one set of column values per group of target row IDs."""
         return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)
 

@@ -184,10 +184,10 @@ class PythonPostponeBucketPlanner:
         known_num_buckets=None,
     ):
         options = table.options
-        if options.bucket() != BucketMode.POSTPONE_BUCKET.value:
+        if options.get(CoreOptions.BUCKET) != BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "Postpone fixed bucket writes require bucket = -2, got {}"
-                .format(options.bucket())
+                .format(options.get(CoreOptions.BUCKET))
             )
         bucket_function = str(
             table.options().get("bucket-function.type", "default")
@@ -199,7 +199,7 @@ class PythonPostponeBucketPlanner:
                 .format(bucket_function)
             )
 
-        self.default_bucket_num = options.get(CoreOptions.POSTPONE_DEFAULT_BUCKET_NUM)
+        self.default_bucket_num = options.get(py_options.POSTPONE_DEFAULT_BUCKET_NUM)
         if self.default_bucket_num is not None and not 0 < self.default_bucket_num <= 2147483647:
             raise ValueError('postpone.default-bucket-num must be a positive 32-bit integer')
         self.target_row_num_per_bucket = None

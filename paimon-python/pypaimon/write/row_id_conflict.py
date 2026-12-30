@@ -21,18 +21,18 @@ from typing import TYPE_CHECKING, List, NamedTuple
 
 
 if TYPE_CHECKING:
-    from pypaimon.read.plan import Plan
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.sink import BatchCommitMessage
 
 
 class RowIdRewriteGroup(NamedTuple):
     columns: List[str]
-    staged: 'Plan'
-    current: 'Plan'
+    staged: 'ScanPlan'
+    current: 'ScanPlan'
 
 
 class RowIdRewritePlan(NamedTuple):
-    remaining_messages: List['CommitMessage']
+    remaining_messages: List['BatchCommitMessage']
     rewritten_file_count: int
     groups: List[RowIdRewriteGroup]
 
@@ -105,6 +105,12 @@ def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
         current_first_row_id, current_row_count)
     error.entry = entry
     return error
+
+
+def message_snapshot(message):
+    """Rust messages expose a method, Python messages a mutable field."""
+    snapshot = message.check_from_snapshot
+    return snapshot() if callable(snapshot) else snapshot
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):

@@ -107,7 +107,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
-        table.options.row_tracking_enabled.return_value = False
+        table.options.get.return_value = False
         expressions = {
             'identifier': 'id',
             'ratio': "try_variant_get(payload, '$.ratio', 'float')",
@@ -212,7 +212,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(2, 'payload.dot', AtomicType('VARIANT')),
             DataField(3, 'payload[raw]', AtomicType('VARIANT')),
         ]
-        table.options.row_tracking_enabled.return_value = False
+        table.options.get.return_value = False
 
         table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         for projection, column, sources in (
@@ -252,7 +252,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
                 DataField(1, 'value', AtomicType('INT'))])),
             DataField(2, 'payload', AtomicType('VARIANT')),
         ]
-        table.options.row_tracking_enabled.return_value = False
+        table.options.get.return_value = False
         for expression in (
             'row.value + 1', 'payload + 1',
             "try_variant_get(payload, '$.ratio', 'float') + 1",

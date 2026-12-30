@@ -21,6 +21,8 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.read.split import split_files
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.write.table_commit import BatchTableCommit
@@ -49,7 +51,7 @@ def _snapshot(table):
 def _files(table):
     return {file.file_name: file
             for split in table.raw_table.new_read_builder().new_scan().plan_all().splits()
-            for file in split.files}
+            for file in split_files(split)}
 
 
 def _blobs(table):
@@ -1099,7 +1101,7 @@ def test_update_columns_by_row_id_preserves_deletions_and_crosses_partitions(tmp
     publish.assert_called_once()
     messages = publish.call_args[0][1]
     assert len(messages) == 2
-    assert all(message.check_from_snapshot == snapshot for message in messages)
+    assert all(message_snapshot(message) == snapshot for message in messages)
     assert result.source_snapshot_id == snapshot
     assert result.snapshot_id == snapshot + 1
     assert result.updated_rows == 2
@@ -1305,7 +1307,7 @@ def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(fr
     def capture_write(self, data):
         write_snapshots.append(self.table._read_snapshot.id)
         messages = update(self, data)
-        assert all(message.check_from_snapshot == snapshot for message in messages)
+        assert all(message_snapshot(message) == snapshot for message in messages)
         return messages
 
     with patch.object(_ColumnUpdate, "__enter__", append_after_capture), patch.object(

@@ -21,7 +21,7 @@
 from typing import Any, List, Sequence
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched, lit, source_col, target_col
 
@@ -44,7 +44,7 @@ def merge_into(
     when_not_matched: Sequence[WhenNotMatched] = (),
     commit_user: str,
     commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
-) -> List[CommitMessage]:
+) -> List[BatchCommitMessage]:
     """Prepare MERGE INTO commit messages in the current Python process.
 
     The returned messages must be committed by the caller's matching

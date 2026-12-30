@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import create_native_write
@@ -105,8 +106,8 @@ def _write(table, rows, stream=False, overwrite=None):
                 current = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
                 assert current
                 assert all(file.file_name.endswith('.parquet')
-                           for message in current for file in message.new_files)
-                assert all(not message.changelog_files for message in current)
+                           for message in current for file in message.written_files())
+                assert all(not message.changelog_files for message in python_messages(current))
                 if stream:
                     commit.commit(current, identifier)
                 else:
