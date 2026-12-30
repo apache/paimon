@@ -53,14 +53,6 @@ def propagate_fork_safety_error(error):
         current = current.__cause__ or current.__context__
 
 
-def try_prepare_native(factory, *args, **kwargs):
-    """Factories may decline an unsupported operation. Never retry an error in Python."""
-    try:
-        return factory(*args, **kwargs)
-    except Exception as error:
-        propagate_fork_safety_error(error)
-        raise
-
-
-def prepare_native(operation, factory, *args, **kwargs):
-    return require_native(try_prepare_native(factory, *args, **kwargs), operation)
+def is_local_file_io(file_io):
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+    return type(file_io) is LocalFileIO

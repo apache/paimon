@@ -21,10 +21,10 @@ from pypaimon.execution.python.read.system.files import (
     _render_key,
     _render_partition,
 )
-from pypaimon.table.system.files_table import _data_file_format, _metadata_file_path
+from pypaimon.utils.path import format_identifier
 
 
-def build_file_key_ranges(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         return _empty_table()
@@ -49,8 +49,8 @@ def build_file_key_ranges(table) -> pyarrow.Table:
         meta = entry.file
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
-        rows["file_path"].append(_metadata_file_path(table, entry))
-        rows["file_format"].append(_data_file_format(meta.file_name))
+        rows["file_path"].append(table.metadata_reader().data_file_path(entry))
+        rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))
         rows["record_count"].append(int(meta.row_count))

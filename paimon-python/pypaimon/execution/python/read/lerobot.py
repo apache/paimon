@@ -32,7 +32,8 @@ class _FrameLocator:
         self._set_splits(splits)
 
     def _set_splits(self, splits):
-        from pypaimon.read.datasource.torch_dataset import (
+        self._cache = None
+        from pypaimon.execution.python.read.row_id_index import (
             SplitRangeIndex,
             row_ranges_for_split,
         )
@@ -42,6 +43,18 @@ class _FrameLocator:
             row_ranges_for_split(split) for split in splits
         ]
         self._split_range_index = SplitRangeIndex(self._split_ranges)
+
+    def read(self, builder, predicate, cache_groups):
+        splits, needs_filter = self.locate_predicate(predicate)
+        if needs_filter:
+            builder = builder.with_filter(predicate)
+        read = builder.new_read()
+        if cache_groups:
+            from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
+            if self._cache is None:
+                self._cache = _DecodedRowGroupCache(64 * 1024 * 1024)
+            read._parquet_row_group_cache = self._cache
+        return read.to_arrow(splits)
 
     def locate_predicate(self, predicate):
         """Return narrowed splits and whether rows still need filtering."""
@@ -66,7 +79,7 @@ class _FrameLocator:
                 contributing_field_ids=evaluation.contributing_field_ids,
             )
             ranges = evaluation.result.results().to_range_list() + unindexed
-            from pypaimon.read.datasource.torch_dataset import (
+            from pypaimon.execution.python.read.row_id_index import (
                 select_indexed_splits,
             )
             from pypaimon.utils.range import Range
@@ -106,6 +119,7 @@ class _FrameLocator:
         return self._scanner
 
     def close(self):
+        self._cache = None
         scanner = self._scanner
         self._scanner = None
         self._scanner_initialized = False
@@ -115,6 +129,7 @@ class _FrameLocator:
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_scanner"] = None
+        state["_cache"] = None
         state["_scanner_initialized"] = False
         state["_process_id"] = None
         state["_split_ranges"] = None

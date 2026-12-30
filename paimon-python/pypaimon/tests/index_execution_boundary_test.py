@@ -39,9 +39,10 @@ class RejectPythonExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Native index planning imported Python execution: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonExecution())
-from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
@@ -90,7 +91,7 @@ assert [(value.column, value.field_id, value.family) for value in definitions] =
 ]
 
 with TemporaryDirectory() as directory, ExitStack() as stack:
-    table = RustTable(FileIO.get(directory), Identifier('default', 'indexed'), directory, schema)
+    table = RustTable(RustFileIO(object(), Options({})), Identifier('default', 'indexed'), directory, schema)
     predicate = PredicateBuilder(table.fields).greater_than('id', 0)
     native_plan = SimpleNamespace(splits=lambda: [], snapshot_id=lambda: 7, stats=lambda: None)
     core_scan = Mock()

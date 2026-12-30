@@ -545,7 +545,7 @@ snapshot. Without an explicit version each table resolves independently.
   zero-based `dataset_index` in dataset ID order. A single source needs no selector.
 - Episode indices are local to the source. Omit `episodes` to read all Episodes.
   An empty list returns an empty result. Row order is unspecified.
-  The scan checks `episode_index` for duplicates across batches even when
+  The local reader checks `episode_index` for duplicates across batches even when
   the projection omits it. A streaming reader reports duplicates as it
   encounters them and missing requested indices at the end of the scan.
 - Skip the projection to keep all original Episode fields. A projection keeps
@@ -555,15 +555,26 @@ snapshot. Without an explicit version each table resolves independently.
   A clip is an Arrow struct with a serialized `first_frame` descriptor
   (binary) and `frame_count` (int64). The existing `videos` metadata field
   retains its value. Exclude conflicting metadata columns with `select()`.
-- Without `video_columns`, the scan skips reading frame rows. With videos, the
-  local reader groups Episode keys into bounded windows, looks up frame spans
-  and checks each video covers the complete trajectory in one MP4. It returns
-  at most `batch_size` rows per batch. Close the reader when stopping early.
+- Omit `video_columns` to read only Episode metadata. With videos, the reader
+  resolves all requested views in bounded windows. Each view must cover the
+  complete Episode in one MP4. The local streaming reader returns at most
+  `batch_size` rows per batch. Close the reader when stopping early.
 
-Scanning requires only the base PyPaimon dependencies. The scan reads
+On Data Evolution frame tables with row tracking, the reader can use BTree
+indexes on `dataset_id` and `index` to locate the source-local interval
+`[dataset_from_index, dataset_to_index)`. It checks each key and physical row
+ID before building clip descriptors from the video indexes. If the indexes
+are unavailable, coverage is incomplete or the rows are out of order, it
+reads the matching frame rows. Keep the Episode boundaries and frame
+numbering from the same import.
+
+Local scans require only the base PyPaimon dependencies. The scan reads
 metadata and video indexes without decoding video, signing URLs or creating
 temporary copies. Binding a descriptor gives you a `VideoClip`. Its existing
 format and keyframe requirements apply when you materialize a clip.
+With `pypaimon[video]`, call [`clip.iter_frames()`](./video#decode-frames-from-a-video-clip)
+inside the context manager to decode the selected Episode directly.
+For distributed execution use [`scan.to_ray()`](./ray-data#read-lerobot-episodes).
 
 ## Export a LeRobot Dataset
 
@@ -611,6 +622,45 @@ Numeric summaries must cover every source frame; sampled media summaries must
 cover every source Episode. Keep destination tables exclusive during the merge.
 Failed merges abort unpublished files but retain created tables. Inspect the
 destination before removing it or retry with a new name.
+
+### Keep normalization consistent after a merge
+
+With LeRobot 0.7, the same frames can give different inputs to an ACT policy
+using `QUANTILES`. For `q01` and `q99`, LeRobot takes the lowest source `q01`
+and the highest source `q99`. A Paimon merge averages each quantile by sample
+count. Both the merged Dataset and its v3 export carry those weighted values.
+
+To reproduce a run, reuse its saved statistics. If the run used LeRobot's
+aggregate statistics for **all** sources, you can recover them from the
+original tagged group. This example assumes each source has statistics and
+your ACT configuration `cfg` uses quantiles for state and action only.
+
+```python
+from contextlib import closing
+
+from lerobot.policies.act import make_act_pre_post_processors
+from pypaimon.multimodal import PaimonMultiLeRobotDataset
+
+source_tag = "original"
+table = conn.get_table("robot_data_frames")
+with closing(PaimonMultiLeRobotDataset(table, tag_name=source_tag)) as sources:
+    stats = {key: sources.stats[key] for key in ("observation.state", "action")}
+
+conn.merge_lerobot_datasets(
+    "robot_train", "robot_data_frames", source_tag=source_tag, tag_name="s1"
+)
+preprocess, postprocess = make_act_pre_post_processors(cfg, stats)
+```
+
+Use the same processors for training and evaluation, whether reading
+`robot_train_frames` at `s1` or loading its export. For a subset merge, use
+statistics from just the selected sources. Filtering Episodes on a Multi
+reader still exposes full source summaries.
+
+For a new run with a held-out split, compute statistics from the training
+frames only. Count each frame once. For an action window starting at the
+current frame, use `batch["action"][:, 0]` to exclude future and padded
+actions. Save the statistics with the run and reuse them on the held-out split.
 
 ## Capture LeRobot frames directly into Paimon
 
@@ -770,7 +820,8 @@ Single-source `meta.stats` uses source-local statistics; it is `None` if the
 source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
 by LeRobot from source-local summaries on first access. Missing source statistics
 raise on access; if all sources lack statistics, the result is `None`.
-Frame reads remain available.
+Frame reads remain available. For training with quantiles, see
+[Keep normalization consistent after a merge](#keep-normalization-consistent-after-a-merge).
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the

@@ -22,7 +22,7 @@ import fastavro
 
 from pypaimon.manifest.reader import ManifestListReader
 
-from pypaimon.filesystem.caching_file_io import (
+from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
 from pypaimon.manifest.schema.manifest_file_meta import (
     MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)

@@ -23,7 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.rust_catalog import RustCatalog
-from pypaimon.api.api_response import ErrorResponse, GetTableSnapshotResponse
+from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.row.blob import BlobViewStruct
@@ -116,7 +116,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
 
 
 def test_resolved_rest_table_keeps_refreshable_file_io(rest_source, rest_catalog):
-    from pypaimon.api.api_response import GetTableTokenResponse
+    from pypaimon.execution.python.rest.api_response import GetTableTokenResponse
     from pypaimon.execution.native.table import (_resolved_schema_json)
     from pypaimon_rust.datafusion import PaimonCatalog
     table, server, _ = rest_source
@@ -143,9 +143,8 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
     import pickle
     import time
 
-    from pypaimon.catalog.rest.rest_token import RESTToken
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.execution.python.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 
     source, server, _ = rest_source
     catalog, _ = rest_catalog
@@ -156,7 +155,7 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
 
     with patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}), \
             patch.object(server, '_table_token_handle', wraps=server._table_token_handle) as load, \
-            patch('pypaimon.catalog.rest.rest_token_file_io.RESTApi.load_table_token',
+            patch('pypaimon.execution.python.rest.rest_token_file_io.RESTApi.load_table_token',
                   side_effect=AssertionError('unexpected Python token request')):
         table = CatalogFactory.create(options).get_table(source.identifier)
         for _ in range(2):
@@ -167,7 +166,17 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
         worker = pickle.loads(pickle.dumps(table))
         assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
         assert load.call_count == 1
-        assert isinstance(worker.file_io, CachingFileIO) == local_cache
+        root = worker.table_path + '/schema'
+        path = root + '/schema-0'
+        assert worker.file_io.exists(path)
+        assert worker.file_io.get_file_status(root).is_dir
+        with pytest.raises(FileNotFoundError):
+            worker.file_io.get_file_status(root + '/missing')
+        assert worker.file_io.get_file_status(path).size > 0
+        assert 'schema-0' in {item.base_name for item in worker.file_io.list_status(root)}
+        with worker.file_io.new_input_stream(path) as stream:
+            assert stream.read(1) == b'{'
+        assert load.call_count == 1
 
 
 @pytest.mark.parametrize('branch,by_id', [(None, False), ('dev', False), (None, True)])
@@ -182,7 +191,7 @@ def test_rest_dotted_database_and_table_keep_identity(rest_catalog, branch, by_i
     table = catalog.get_table(identifier)
     _write(table, [{'id': 1, 'value': 'old'}])
     if by_id:
-        table = catalog.get_table_by_id(table.catalog_environment.uuid)
+        table = catalog.get_table_by_id(table.uuid())
     if branch:
         catalog.create_tag(identifier, 'first', 1)
         catalog.create_branch(identifier, branch, tag_name='first')
@@ -363,8 +372,8 @@ def rest_blob_views(rest_catalog):
 
 
 def _require_blob_view_read_via(server, expected):
-    from pypaimon.api.rest_api import RESTApi
-    from pypaimon.api.rest_util import RESTUtil
+    from pypaimon.execution.python.rest.rest_api import RESTApi
+    from pypaimon.execution.python.rest.rest_util import RESTUtil
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.json_util import JSON
 
@@ -445,9 +454,9 @@ def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views):
     from threading import Thread
     from urllib.parse import urlparse
 
-    from pypaimon.api.api_response import GetTableTokenResponse
-    from pypaimon.catalog.rest.rest_token import RESTToken
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    from pypaimon.execution.python.rest.api_response import GetTableTokenResponse
+    from pypaimon.execution.python.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.identifier import Identifier
 
     catalog, rest_server, upstream, middle, _ = rest_blob_views
@@ -604,8 +613,8 @@ def test_rest_blob_views_group_upstream_fields_by_id(rest_catalog):
 @pytest.mark.parametrize('explicit', [False, True])
 def test_rest_blob_view_keeps_branch_and_explicit_outer_context(rest_blob_views, branch, explicit):
     from contextlib import ExitStack
-    from pypaimon.api.rest_api import RESTApi
-    from pypaimon.api.rest_util import RESTUtil
+    from pypaimon.execution.python.rest.rest_api import RESTApi
+    from pypaimon.execution.python.rest.rest_util import RESTUtil
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.json_util import JSON
 

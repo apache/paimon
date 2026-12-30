@@ -1386,6 +1386,12 @@ class FileSystemBranchManagerTest {
         }
 
         @Override
+        public void overwriteHintFile(Path path, String content) throws IOException {
+            beforeWrite(path);
+            super.overwriteHintFile(path, content);
+        }
+
+        @Override
         public void copyFile(Path sourcePath, Path targetPath, boolean overwrite)
                 throws IOException {
             beforeWrite(targetPath);

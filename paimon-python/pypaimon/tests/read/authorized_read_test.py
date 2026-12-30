@@ -21,14 +21,13 @@ import json
 import shutil
 from pathlib import Path
 from contextlib import ExitStack
-from types import ModuleType
 from unittest.mock import Mock, patch
 from urllib.parse import urlparse
 
 import pytest
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -47,141 +46,6 @@ _read = query_auth_test._read
 
 completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
-
-
-def _rest_loader(context):
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-
-    context.options.data['metastore'] = 'rest'
-    return RustCatalogLoader(context, config_required=False)
-
-
-def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon.schema.table_schema import TableSchema
-
-    identifier = Identifier.create('default', 't')
-    options = {'fuse.enabled': 'true', 'fuse.root': str(tmp_path), 'fuse.validation-mode': 'none'}
-    loader = _rest_loader(CatalogContext.create_from_options(options))
-    environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
-    location = 'oss://bucket/warehouse/default/t'
-    file_io = FuseLocalFileIO(location, str(tmp_path / 'default/t'))
-    table = RustTable(file_io, identifier, location, TableSchema(), environment)
-    branch = table.copy_without_time_travel({'branch': 'dev'})
-    assert branch.file_io is table.file_io
-    assert branch.identifier.get_object_name() == 't$branch_dev'
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.PaimonCatalog = Mock()
-    native_table = Mock(spec=['location', 'branch', 'copy', 'copy_with_resolved_schema'])
-    module.PaimonCatalog.return_value.get_table.return_value = native_table
-    native_table.location.return_value = location
-    native_table.branch.side_effect = ['main', 'dev']
-    native_table.copy.return_value = native_table
-    native_table.copy_with_resolved_schema.return_value = native_table
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert _native_table(branch) is native_table
-    native_table.copy.assert_called_once_with({'branch': 'dev'})
-    module.PaimonCatalog.return_value.get_table.assert_called_once_with(('default', 't'))
-
-
-@pytest.mark.parametrize('target_branch', ['main', 'audit'])
-@pytest.mark.parametrize('mode', ['pvfs', 'raw'])
-def test_copied_fuse_view_reconstructs_original_non_main_binding(tmp_path, target_branch, mode):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.common.options.options import Options
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon.schema.table_schema import TableSchema
-
-    identifier = Identifier.create('default', 't', branch='dev')
-    options = Options({'fuse.enabled': 'true', 'fuse.root': tmp_path.as_uri(),
-                       'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = _rest_loader(CatalogContext.create_from_options(options))
-    location = 'oss://bucket/warehouse/default/t'
-    environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader, uuid='original-uuid')
-    mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
-    table = RustTable(FuseLocalFileIO(location, mount), identifier, location, TableSchema(), environment)
-    table = table.copy_without_time_travel({'branch': target_branch})
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    native_table = Mock(spec=['copy', 'branch', 'copy_with_resolved_schema'])
-    native_table.copy.return_value = native_table
-    native_table.branch.return_value = target_branch
-    module.PaimonCatalog = Mock()
-    table._native = Mock()
-    table._native._with_catalog.return_value = native_table
-    native_table.branch.side_effect = ['dev', target_branch]
-    native_table.copy_with_resolved_schema.return_value = native_table
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert _native_table(table) is native_table
-    module.PaimonCatalog.return_value.get_table.assert_not_called()
-    native_table.copy.assert_called_once_with({'branch': target_branch})
-
-
-def test_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(tmp_path):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon.schema.table_schema import TableSchema
-
-    identifier = Identifier.create('default', 't')
-    loader = _rest_loader(CatalogContext.create_from_options({
-        'fuse.enabled': 'true', 'fuse.root': str(tmp_path / 'configured')}))
-    location = 'oss://bucket/warehouse/default/t'
-    environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
-    table = RustTable(FuseLocalFileIO(location, str(tmp_path / 'custom')), identifier,
-                      location, TableSchema(), environment)
-    with patch.object(loader, 'native_catalog') as load:
-        with pytest.raises(RuntimeError, match='cannot reconstruct'):
-            _native_table(table)
-    load.assert_not_called()
-
-
-@pytest.mark.parametrize('mode,branch', [('pvfs', 'main'), ('pvfs', 'dev'), ('raw', 'dev')])
-@pytest.mark.parametrize('cached', [False, True])
-def test_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode, branch, cached):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.common.options.options import Options
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon.schema.table_schema import TableSchema
-
-    identifier = Identifier.create('default', 't', branch='main' if mode == 'raw' else branch)
-    options = Options({'fuse.enabled': 'on', 'fuse.root': tmp_path.as_uri(),
-                       'fuse.mode': mode, 'fuse.validation-mode': 'none'})
-    loader = _rest_loader(CatalogContext.create_from_options(options))
-    environment = CatalogEnvironment(identifier=identifier, catalog_loader=loader)
-    location = 'oss://bucket/warehouse/default/t'
-    mount = FusePathResolver(options, None).resolve_local_path(location, identifier)
-    file_io = FuseLocalFileIO(location, mount)
-    if cached:
-        file_io = CachingFileIO(file_io, Mock())
-    table = RustTable(file_io, identifier, location, TableSchema(), environment)
-    if mode == 'raw':
-        table = table.copy_without_time_travel({'branch': branch})
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.PaimonCatalog = Mock()
-    native_table = module.PaimonCatalog.return_value.get_table.return_value
-    native_table.location.return_value = location
-    native_table.branch.return_value = branch
-    native_table.copy_with_resolved_schema.return_value = native_table
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert _native_table(table) is native_table
-    module.PaimonCatalog.return_value.get_table.assert_called_once_with(
-        ('default', table.identifier.get_object_name()))
-    # Python's loader context already contains the server's resolved config.
-    # Re-fetching /config could overwrite normalized booleans with e.g. "on".
-    assert module.PaimonCatalog.call_args[1] == {'config_required': False}
-    assert module.PaimonCatalog.call_args[0][0]['fuse.enabled'] == 'true'
 
 
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
@@ -206,26 +70,13 @@ def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table
     assert head(fixed._copy_with_snapshot(None)) is None
 
 
-def test_mount_cache_is_keyed_by_catalog_fuse_options():
-    from pypaimon.catalog.catalog_context import CatalogContext
-
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': 'true'}))
-    first, second = Mock(), Mock()
-    with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=[first, second]) as create:
-        for mount, expected in [('/mnt/one', first), ('/mnt/one', first), ('/mnt/two', second)]:
-            loader.context().options.data['fuse.root'] = mount
-            assert loader.native_catalog() is expected
-    assert create.call_count == 2
-
-
 @pytest.mark.parametrize('enabled,expected', [
     (True, 'true'), ('on', 'true'), (' true ', 'true'), (2, 'true'),
     (False, 'false'), ('off', 'false'), (0, 'false'),
 ])
 def test_fuse_enabled_preserves_python_typed_boolean_options(enabled, expected):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': enabled}))
-    assert loader.native_options()['fuse.enabled'] == expected
+    from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
+    assert _options_to_native({'fuse.enabled': enabled})['fuse.enabled'] == expected
 
 
 @completion_api
@@ -330,7 +181,7 @@ def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded
 @completion_api
 def test_dropped_unrelated_stats_do_not_disable_native_read(guarded_table):
     table, server = guarded_table
-    catalog = table.catalog_environment.catalog_loader.load()
+    catalog = table.catalog_loader.load()
     catalog.alter_table(table.identifier, [SchemaChange.drop_column('source')])
     current = catalog.get_table(table.identifier)
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
@@ -340,7 +191,8 @@ def test_dropped_unrelated_stats_do_not_disable_native_read(guarded_table):
 
 def test_write_plan_preserves_custom_authorization(guarded_table):
     table, _ = guarded_table
-    environment = table.catalog_environment
+    python = python_table(table)
+    environment = python.catalog_environment
 
     class RestrictedEnvironment(CatalogEnvironment):
         def table_query_auth(self, options, identifier):
@@ -349,16 +201,10 @@ def test_write_plan_preserves_custom_authorization(guarded_table):
     custom = RestrictedEnvironment(identifier=environment.identifier, uuid=environment.uuid,
                                    catalog_loader=environment.catalog_loader,
                                    rest_table_response=environment.rest_table_response)
-    table.catalog_environment = custom
-    scan = table.new_read_builder().new_scan()
-    with patch.object(custom, 'table_query_auth', wraps=custom.table_query_auth) as authorize:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            scan.plan_all()
-        authorize.assert_not_called()
-        python = python_table(table)
-        python.catalog_environment = custom
-        with pytest.raises(TableNoPermissionException):
-            python.new_read_builder().new_scan().plan_all()
+    python.catalog_environment = custom
+    with pytest.raises(TableNoPermissionException):
+        python.new_read_builder().new_scan().plan_all()
+    assert not hasattr(table, 'catalog_environment')
 
 
 @pytest.mark.parametrize('mode', ['pvfs', 'raw'])
@@ -374,7 +220,7 @@ def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_pat
     for file in source.rglob('*.parquet'):
         file.unlink()
     from pypaimon import CatalogFactory
-    options = table.catalog_environment.catalog_loader.context().options.to_map()
+    options = table.catalog_loader.context().options.to_map().copy()
     options.update({'fuse.enabled': enabled, 'fuse.root': str(mounted),
                     'fuse.mode': mode, 'fuse.validation-mode': 'none', 'data-token.enabled': 'true'})
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(

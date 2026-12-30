@@ -17,7 +17,7 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from pypaimon.common.native_support import prepare_native, require_native, unsupported_native
+from pypaimon.common.native_support import propagate_fork_safety_error, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
@@ -26,10 +26,21 @@ class NativeBatchWriteBuilder(BatchWriteBuilder):
         self.table.validate_write_columns(names)
 
 
+def prepare_native(factory, *args, **kwargs):
+    """Preserve SDK fork errors even when an adapter wraps them."""
+    try:
+        return factory(*args, **kwargs)
+    except Exception as error:
+        propagate_fork_safety_error(error)
+        if isinstance(error, NotImplementedError) and 'native.enabled=false' not in str(error):
+            unsupported_native(str(error))
+        raise
+
+
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.execution.native.write.native_write import create_native_write
-    return prepare_native('table write', create_native_write, table, commit_user, static_partition, stream,
+    return prepare_native(create_native_write, table, commit_user, static_partition, stream,
                           restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
 
 
@@ -41,12 +52,11 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
     owner._execution = new_writer(table, commit_user, static_partition, stream,
                                   restore_snapshot_id=restore_snapshot_id,
                                   fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
-    owner._execution._public_writer = owner
 
 
 def prepare_commit(owner, messages):
     from pypaimon.execution.native.write.commit import prepare_native_commit
-    return prepare_native('table commit', prepare_native_commit, owner, messages)
+    return prepare_native(prepare_native_commit, owner, messages)
 
 
 def row_id_updater(table, commit_user, commit_identifier, precomputed):
@@ -56,36 +66,48 @@ def row_id_updater(table, commit_user, commit_identifier, precomputed):
 
 def new_shard_updator(update, shard, count, stream):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
-    return prepare_native('shard_update', create_native_shard_updator, update.table, update.commit_user,
+    return prepare_native(create_native_shard_updator, update.table, update.commit_user,
                           update.projection, update.update_cols, shard, count, stream=stream)
 
 
 def row_update(update, columns, commit_identifier):
     from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native('update', create_native_update, update.table, update.commit_user, columns)
+    return prepare_native(create_native_update, update.table, update.commit_user, columns)
 
 
-def predicate_update(request, predicate, assignments, commit_identifier, has_callable, has_array):
+def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
     from pypaimon.execution.native.write.native_update import create_native_predicate_update
-    return prepare_native('predicate_update', create_native_predicate_update, request.table,
-                          request.commit_user, predicate, list(assignments))
+    return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate)
 
 
 def predicate_delete(request, predicate, commit_identifier):
-    from pypaimon.execution.native.write.native_update import create_native_predicate_delete
-    return prepare_native('predicate_delete', create_native_predicate_delete, request.table,
-                          request.commit_user, predicate)
+    from pypaimon.execution.native.write.native_update import create_native_predicate_update
+    return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate)
 
 
 def row_id_delete(request, commit_identifier):
     from pypaimon.execution.native.write.native_update import create_native_delete
-    return prepare_native('delete', create_native_delete, request.table, request.commit_user)
+    return prepare_native(create_native_delete, request.table, request.commit_user)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, plan):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
-    return prepare_native('shard_update', create_native_shard_updator, table, commit_user,
+    return prepare_native(create_native_shard_updator, table, commit_user,
                           projection, columns, shard, count, plan=plan)
+
+
+def update_columns_by_row_id(operation, table, source, columns):
+    from pypaimon.multimodal.columns import _InvalidRowId
+
+    try:
+        return operation.write_columns(table, source, columns)
+    except ValueError as error:
+        code = getattr(error, 'paimon_error_code', None)
+        if code == 'PAIMON_INVALID_ROW_ID':
+            raise _InvalidRowId(str(error)) from error
+        if code == 'PAIMON_ROW_ID_NOT_FOUND':
+            operation.phase = "validate"
+        raise
 
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
@@ -93,8 +115,7 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
         unsupported_native('row ID update with Python file metadata')
     from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
-    return prepare_native(
-        'row ID update', create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed)
+    return prepare_native(create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed)
 
 
 def create_row_id_delete(table, precomputed):
@@ -102,56 +123,69 @@ def create_row_id_delete(table, precomputed):
     if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
         unsupported_native('row ID delete with Python file metadata')
     from pypaimon.execution.native.write.native_update import create_native_row_id_delete
-    return prepare_native('row ID delete', create_native_row_id_delete, table, precomputed)
+    return prepare_native(create_native_row_id_delete, table, precomputed)
 
 
-def upsert(request, data, upsert_keys, update_cols, rows):
+def upsert(request, data, upsert_keys, update_cols):
     from pypaimon.execution.native.write.native_update import create_native_upsert
-    columns = list(update_cols if update_cols is not None else request.table.field_names)
-    values = [values for _, values in data] if rows else data
-    return prepare_native(
-        'upsert', create_native_upsert, request.table, request.commit_user, values, upsert_keys, columns)
+    return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys, update_cols)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
-    from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
-    return prepare_native(
-        'postpone bucket planning', create_native_postpone_bucket_planner, table, known_num_buckets)
+    from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
+    return NativePostponeBucketPlanner(table, known_num_buckets)
 
 
 def create_input_router(table, bucket_plan=None):
-    from pypaimon.execution.native.write.input_routing import create_native_input_router
-    return prepare_native('fixed bucket routing', create_native_input_router, table, bucket_plan)
+    from pypaimon.execution.native.write.input_routing import NativeInputRouter
+    router = NativeInputRouter(table, bucket_plan)
+    router._prepare()
+    return router
 
 
 def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
-    from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner_router
-    return require_native(create_native_dynamic_bucket_assigner_router(
-        table, num_channels, num_assigners), 'dynamic bucket routing')
+    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssignerRouter
+    router = NativeDynamicBucketAssignerRouter(table, num_channels, num_assigners)
+    router._prepare()
+    return router
 
 
 def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
                                    ignore_existing=False, base_snapshot_id=None):
-    from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner
-    native = create_native_dynamic_bucket_assigner(
+    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner
+    assigner = NativeDynamicBucketAssigner(
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-    return require_native(native, 'dynamic bucket assignment')
-
-
-def load_postpone_bucket_metadata(table):
-    return create_postpone_bucket_planner(table).current_plan().as_dict()
+    assigner._prepare()
+    return assigner
 
 
 def create_row_id_plan_execution(table, plan):
-    from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan, NativeRowIdPlan
-    native = create_native_row_id_plan(table, plan)
-    return NativeRowIdPlan(table, plan, native=require_native(native, 'row ID planning'))
+    from pypaimon.execution.native.write.row_id_plan import NativeRowIdPlan
+    return NativeRowIdPlan(table, plan)
+
+
+def plan_row_id_rewrite(table, messages, snapshot):
+    from contextlib import closing
+    from pypaimon.execution.native.metadata import _native_snapshot
+    from pypaimon.execution.native.read.plan import _from_native_plan
+    from pypaimon.execution.native.write.native_commit import (
+        from_native_commit_messages, prepare_native_row_id_conflict_check)
+    from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
+
+    commit, converted = prepare_native_row_id_conflict_check(table, messages)
+    with closing(commit):
+        plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
+    if plan is None:
+        return None
+    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(table, group.staged),
+                                _from_native_plan(table, group.current)) for group in plan.groups]
+    return RowIdRewritePlan(from_native_commit_messages(table, plan.remaining_messages),
+                            plan.rewritten_file_count, groups)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
     from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
-    commit, native_messages = require_native(
-        prepare_native_row_id_conflict_check(table, messages), 'row ID conflict check')
+    commit, native_messages = prepare_native_row_id_conflict_check(table, messages)
     failure = None
     try:
         commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)
@@ -171,30 +205,21 @@ def check_update_access(table):
     table._native_table()._authorize_update()
 
 
-def _index_messages(operation, prepare, request, partition_filter, **kwargs):
-    try:
-        messages = prepare(request, partition_filter, **kwargs)
-    except NotImplementedError as error:
-        unsupported_native(str(error))
-    return require_native(messages, 'global index {} for {}'.format(operation, request._index_type))
-
-
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
     from pypaimon.execution.native.write.native_index_build import build_native_global_index
-    return _index_messages(
-        'build', build_native_global_index, request, partition_filter,
-        execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
+    return prepare_native(build_native_global_index, request, partition_filter,
+                          execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
 
 
 def build_global_index_drop(request, partition_filter):
     from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-    return _index_messages('drop', build_native_global_index_drop, request, partition_filter)
+    return prepare_native(build_native_global_index_drop, request, partition_filter)
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
     from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    return require_native(create_native_merge_into(
-        table, source, on, when_matched, when_not_matched, commit_user, commit_identifier), 'MERGE INTO')
+    return create_native_merge_into(
+        table, source, on, when_matched, when_not_matched, commit_user, commit_identifier)
 
 
 def merge_transforms():

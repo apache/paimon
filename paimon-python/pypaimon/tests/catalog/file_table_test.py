@@ -72,7 +72,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
         assert type(table) is RustTable
         base = _native_table(table)
         assert table.table_type is base.table_type() is TableType.FORMAT_TABLE
-        assert base is _native_table(table, for_write=True)
+        assert base is table._native
         with pytest.raises(ValueError, match='metastore.partitioned-table'):
             table.copy({'metastore.partitioned-table': None if managed else 'true'})
         assert _native_table(table) is base
@@ -324,6 +324,9 @@ def test_format_default_partition_filter(tmp_path, value):
     batch.new_commit().commit(_prepare(batch, data))
     for marker in ['NA', None]:
         reader = table.new_read_builder().with_partition_filter({'pt': marker})
+        entry, = reader.new_scan().list_partition_entries()
+        assert entry.spec == {'pt': 'NA'}
+        assert entry.file_count == entry.record_count == -1
         split, = reader.new_scan().plan().splits()
         assert split.partition == {'pt': None}
         assert reader.new_read().to_arrow([split]).to_pydict() == {'id': [2], 'pt': [None]}

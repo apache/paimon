@@ -195,14 +195,14 @@ def test_hybrid_applies_data_filter_to_both_routes(docs):
 def test_data_filter_does_not_project_vectors_or_text(python_docs):
     docs = python_docs
     from pypaimon.read.table_read import TableRead
-    original = TableRead._new_arrow_batch_reader
+    original = TableRead._to_managed_arrow_batch_reader
     projections = []
 
     def read(reader, *args, **kwargs):
         projections.append([field.name for field in reader.read_type])
         return original(reader, *args, **kwargs)
 
-    with patch.object(TableRead, "_new_arrow_batch_reader", read):
+    with patch.object(TableRead, "_to_managed_arrow_batch_reader", read):
         assert docs.search("paimon", column="text", pre_filter="label = 'target'").select(["id"]).limit(1).to_list()
     assert projections == [["_ROW_ID"]]
     assert all("embedding" not in fields and "text" not in fields for fields in projections)

@@ -35,7 +35,7 @@ from pypaimon.read.scan_request import ScanRequest
 pytestmark = pytest.mark.execution_defaults
 
 
-@pytest.mark.parametrize('method', ['read_rows', 'read_batches'])
+@pytest.mark.parametrize('method', ['read_rows', 'to_arrow_batch_reader', 'managed_arrow_batch_reader'])
 def test_bound_read_executors_have_the_same_call_contract(method):
     assert signature(getattr(PythonTableRead, method)) == signature(getattr(NativeTableRead, method))
 
@@ -50,10 +50,11 @@ def table(tmp_path):
     return _table(tmp_path, native=False)
 
 
-def _table(tmp_path, native):
+def _table(tmp_path, native, options=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
-    catalog.create_table('default.protocol', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())]), options=options)
+    catalog.create_table('default.protocol', schema, False)
     table = catalog.get_table('default.protocol')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -67,14 +68,13 @@ def _table(tmp_path, native):
 
 
 @pytest.mark.parametrize('backend', ['python', 'native'])
-@pytest.mark.parametrize('method', ['read_rows', 'read_batches'])
+@pytest.mark.parametrize('method', ['read_rows', 'to_arrow_batch_reader', 'managed_arrow_batch_reader'])
 def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, backend, method):
     table = _table(tmp_path, native=backend == 'native')
     splits = table.new_read_builder().new_scan().plan().splits()
     read = table.new_read_builder().new_read()
     execution = (NativeTableRead if backend == 'native' else PythonTableRead)(read)
     read.limit = 2
-    schema = read._output_arrow_schema(splits)
     closed = []
 
     def native_batches(config, splits, **kwargs):
@@ -89,7 +89,7 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
                 yield batch
             finally:
                 closed.append(True)
-        return batches()
+        return pa.RecordBatchReader.from_batches(batch.schema, batches())
 
     with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=native_batches) as native, \
             patch.object(PythonTableRead, '_create_reader_for_split', autospec=True,
@@ -97,8 +97,9 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
         if method == 'read_rows':
             values = [row.get_field(0) for row in execution.read_rows(splits)]
         else:
-            values = [value for batch in execution.read_batches(splits, schema, parallelism=1)
-                      for value in batch.column('id').to_pylist()]
+            with getattr(execution, method)(splits, parallelism=1) as batches:
+                assert batches.schema.names == ['id']
+                values = [value for batch in batches for value in batch.column('id').to_pylist()]
     assert values == [1, 2]
     assert read.limit == 2 and not read.include_row_kind and read._row_kind_column == '_row_kind'
     if backend == 'native':
@@ -111,20 +112,42 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
         python.assert_called_once()
 
 
-@pytest.mark.parametrize('method', ['read_rows', 'read_batches'])
-def test_empty_native_read_does_not_open_a_reader(tmp_path, method):
+@pytest.mark.parametrize('method', ['to_arrow_batch_reader', '_to_managed_arrow_batch_reader'])
+def test_native_reader_returns_a_pyarrow_stream(tmp_path, method):
+    builder = _table(tmp_path, native=True).new_read_builder()
+    plan = builder.new_scan().plan()
+    with getattr(builder.new_read(), method)(plan) as reader:
+        assert isinstance(reader, pa.RecordBatchReader)
+        assert reader.read_next_batch().to_pydict() == {'id': [1, 2, 3]}
+    reader.close()
+
+
+def test_native_shard_update_returns_a_pyarrow_stream(tmp_path):
+    table = _table(tmp_path, native=True, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    update = table.new_batch_write_builder().new_update()
+    update.with_read_projection(['id'])
+    update.with_update_type(['id'])
+    shard = update.new_shard_updator(0, 1)
+    try:
+        with shard.arrow_reader() as reader:
+            assert isinstance(reader, pa.RecordBatchReader)
+            assert reader.read_next_batch().to_pydict() == {'id': [1, 2, 3]}
+    finally:
+        shard.close()
+
+
+def test_empty_native_arrow_read_uses_rust_schema_without_polling(tmp_path):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
-    execution = NativeTableRead(read)
-    with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        if method == 'read_rows':
-            assert list(execution.read_rows([])) == []
-        else:
-            assert list(execution.read_batches([], read._output_arrow_schema([]))) == []
-        native.assert_not_called()
+    with patch.object(read, '_output_arrow_schema', side_effect=AssertionError('Python schema')):
+        reader = read.to_arrow_batch_reader([])
+        assert reader.schema.names == ['id']
+        assert reader.schema.field('id').metadata[b'PARQUET:field_id'] == b'0'
+        assert reader.read_all().num_rows == 0
+        assert read.to_arrow([]).schema.equals(reader.schema, check_metadata=True)
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_python_bound_all_files_restores_scanner_configuration_on_success_or_failure(failure):
+def test_python_bound_all_files_restores_scanner_configuration_on_success_or_failure(table, failure):
     scanner = SimpleNamespace(skip_level0=True)
     expected = Plan([], 9)
 
@@ -135,13 +158,13 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
         return expected
 
     scanner.scan = scan
-    execution = PythonTableScan(SimpleNamespace(
-        _file_scanner=scanner, _query_auth_fn=None, _authorize=lambda **kwargs: None))
-    if failure:
-        with pytest.raises(OSError, match='planning failed'):
-            execution.plan_all()
-    else:
-        assert execution.plan_all() is expected
+    execution = PythonTableScan(table.new_read_builder().new_scan())
+    with patch.object(execution, '_file_scanner', return_value=scanner):
+        if failure:
+            with pytest.raises(OSError, match='planning failed'):
+                execution.plan_all()
+        else:
+            assert execution.plan_all() is expected
     assert scanner.skip_level0 is True
 
 
@@ -176,9 +199,8 @@ def test_bound_batches_preserve_the_requested_order_mode(tmp_path, ordered):
     read = _table(tmp_path, native=True).new_read_builder().new_read()
     execution = NativeTableRead(read)
     split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())
-    schema = read._output_arrow_schema([split])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=[]) as native:
-        assert list(execution.read_batches([split], schema, parallelism=3, ordered=ordered)) == []
+        assert list(execution.read_batches([split], parallelism=3, ordered=ordered)) == []
     assert native.call_args[1]['parallelism'] == 3
     assert native.call_args[1]['ordered'] is ordered
 

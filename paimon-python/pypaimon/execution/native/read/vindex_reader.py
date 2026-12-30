@@ -30,8 +30,6 @@ def _native_reader_type():
 
 def create_native_vindex_reader(file_io, index_path, io_metas, options=None):
     reader_type = _native_reader_type()
-    if reader_type is None:
-        return None
     return NativeVindexVectorGlobalIndexReader(file_io, index_path, io_metas, options, reader_type)
 
 

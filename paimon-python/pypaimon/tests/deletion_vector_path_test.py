@@ -475,7 +475,7 @@ def test_multiple_dv_index_files_in_one_bucket_keep_all_deletions(tmp_path, plan
         commit.close()
     _delete(table, [0, 4])
     old = _entries(table, 3)[0]
-    deleter = PythonTableDeleteByRowId().initialize(table)
+    deleter = PythonTableDeleteByRowId(table)
     _, vectors = deleter._read_existing_deletion_vectors(old.partition, old.bucket, 3)
     assert len(vectors) == 2
     # Java rolls DV index files by target size, so one bucket can legitimately

@@ -645,3 +645,30 @@ def test_blob_row_target_rolls_normal_files_at_batch_boundaries(tmp_path):
     finally:
         writer.close()
         commit.close()
+
+
+def test_iterator_blob_keeps_table_storage_after_reader_closes(tmp_path):
+    from contextlib import closing
+
+    table = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(_data())
+        commit.commit(writer.prepare_commit())
+
+    table = table.copy({'blob-as-descriptor': 'true'})
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    with closing(builder.new_read().to_iterator(splits)) as rows:
+        blob = next(rows).get_blob(1)
+    assert blob.to_descriptor().length == 40
+    with patch('pypaimon.common.uri_reader.FileUriReader.new_input_stream',
+               side_effect=AssertionError('reopened a native BLOB through Python FileIO')):
+        assert blob.to_data() == bytes([1]) * 40
+        descriptor = blob.to_descriptor()
+        with blob.uri_reader.new_input_stream(descriptor.uri) as stream:
+            stream.seek(descriptor.offset)
+            assert stream.read(40) == bytes([1]) * 40
+        with blob.new_input_stream() as stream:
+            stream.seek(38)
+            assert stream.read() == bytes([1, 1])

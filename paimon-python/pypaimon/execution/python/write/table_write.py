@@ -39,9 +39,6 @@ from pypaimon.write.input_adapter import _pandas_write_batch
 class PythonTableWrite:
     """Bound Python writer implementing the common write execution protocol."""
 
-    def __init__(self, public_writer):
-        self.public_writer = public_writer
-
     def initialize(self, table, commit_user, static_partition: Optional[dict] = None,
                    *, restore_snapshot_id=None):
         from pypaimon.execution.python.file_store_table import FileStoreTable
@@ -77,15 +74,14 @@ class PythonTableWrite:
         from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
         return create_row_key_extractor(self.table, ignore_existing=static_partition is not None)
 
-    def write_arrow(self, data, bucket: Optional[int] = None):
+    def write_arrow(self, data, bucket: Optional[int] = None, *, write_batch=None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
         data = self._prepare_arrow_schema(data)
-        # Public batch overrides remain observable for Arrow and pandas input.
-        # Schema, routing and preparation helpers stay within this executor.
+        write_batch = write_batch or self.write_arrow_batch
         if isinstance(data, pa.RecordBatch):
-            return self.public_writer.write_arrow_batch(data, bucket)
+            return write_batch(data, bucket)
         for batch in data.to_batches():
-            self.public_writer.write_arrow_batch(batch, bucket)
+            write_batch(batch, bucket)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         if bucket is not None:
@@ -194,7 +190,7 @@ class PythonTableWrite:
             partition, bucket, row, values_by_name
         )
 
-    def write_pandas(self, dataframe):
+    def write_pandas(self, dataframe, *, write_batch=None):
         write_cols = self.file_store_write.write_cols
         if write_cols is not None:
             # Column-subset write: build the
@@ -205,7 +201,7 @@ class PythonTableWrite:
             pa_schema = self.table_pyarrow_schema
         record_batch = _pandas_write_batch(
             getattr(self, 'table', None), dataframe, pa_schema, self.table_pyarrow_schema)
-        return self.public_writer.write_arrow_batch(record_batch)
+        return (write_batch or self.write_arrow_batch)(record_batch)
 
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)

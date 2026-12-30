@@ -373,7 +373,7 @@ class AOSimpleTest(RESTBaseTest):
             OssOptions.OSS_ENDPOINT.key(): "oss-cn-hangzhou.aliyuncs.com",
         }
 
-        with patch("pypaimon.common.file_io.pyarrow.__version__", "6.0.0"), \
+        with patch("pyarrow.__version__", "6.0.0"), \
                 patch("pyarrow.fs.S3FileSystem") as mock_s3fs:
             OssFileIO("oss://oss-bucket/paimon-database/paimon-table", Options(props))
             mock_s3fs.assert_called_once_with(access_key="AKID",

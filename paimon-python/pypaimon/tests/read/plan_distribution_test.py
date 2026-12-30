@@ -161,7 +161,7 @@ class _DistributionFixture:
         vector = BitmapDeletionVector()
         for position in deleted_positions:
             vector.delete(position)
-        entry = PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+        entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
             GenericRow([], []), 0, {first_file.file_name: vector})
         commit = table.new_batch_write_builder().new_commit()
         try:
@@ -310,7 +310,7 @@ class PlanDistributionTest(_DistributionFixture, unittest.TestCase):
                         vector = BitmapDeletionVector()
                         vector.delete(0)
                         vectors[files[key].file_name] = vector
-                    entry = PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+                    entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
                         GenericRow([], []), 0, vectors)
                     commit = table.new_batch_write_builder().new_commit()
                     try:

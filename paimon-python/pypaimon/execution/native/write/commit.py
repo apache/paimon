@@ -33,6 +33,12 @@ class NativeTableCommit:
         except Exception as error:
             self._raise_commit_error(error)
 
+    def plan_row_id_rewrite(self, messages, snapshot):
+        try:
+            return self._native_commit.plan_row_id_rewrite(messages, snapshot)
+        except Exception as error:
+            self._raise_commit_error(error)
+
     def check_row_id_conflicts(self, messages, latest_snapshot_id, check_from_snapshot):
         try:
             return self._native_commit.check_row_id_conflicts(messages, latest_snapshot_id, check_from_snapshot)
@@ -80,8 +86,6 @@ def prepare_native_commit(owner, messages):
     if owner._execution is None:
         batch = isinstance(owner, BatchTableCommit)
         native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch)
-        if native is None:
-            return None
         owner._execution = NativeTableCommit(native, is_batch=batch)
     native_messages = to_native_commit_messages(owner.table, messages)
     # Callbacks may be registered after the native committer is created.

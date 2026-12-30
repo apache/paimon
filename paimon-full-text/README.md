@@ -96,7 +96,12 @@ All integers are **big-endian**.
 1. `NativeFullTextGlobalIndexReader` opens the archive file as a `SeekableInputStream`.
 2. The stream is passed to `paimon-full-text-index`'s `FullTextIndexReader` through a positional read adapter.
 3. The native reader reads file data on demand through `pread` callbacks backed by Paimon's file IO. No temp files are created in Paimon.
-4. Search queries are converted to the native single-column query JSON and executed with BM25 scoring, returning `(rowId, score)` pairs.
+4. The reader maps references to the selected table column in `column` or `columns` to the
+   first text field stored in the native archive (`text` by default). Searches return
+   `(rowId, score)` pairs with BM25 scores.
+
+   A `match` query without `column` searches the configured text fields. A `phrase` query
+   requires an explicit `column` when the archive has multiple text fields.
 
 ## Usage
 

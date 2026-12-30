@@ -26,6 +26,7 @@ reader to ensure correctness.
 from __future__ import annotations
 
 import os
+from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
@@ -35,7 +36,7 @@ daft = pytest.importorskip("daft")
 
 from pypaimon.daft.daft_compat import file_range_position_field, has_file_range_reads
 from pypaimon.daft.daft_catalog import PaimonTable
-from pypaimon.daft.daft_datasink import PaimonDataSink
+from pypaimon.daft.daft_datasink import PaimonDataSink, _series_to_arrow_table
 from pypaimon.daft.daft_paimon import _read_table, _write_table
 from daft.recordbatch.micropartition import MicroPartition
 
@@ -470,6 +471,30 @@ class TestSchemaConversion:
             "id": [1, 2],
             "dt": ["101", "202"],
         }
+
+    @pytest.mark.parametrize("path", ["batch", "series", "round_trip"])
+    def test_map_after_take(self, local_paimon_catalog, path):
+        catalog, _ = local_paimon_catalog
+        schema = pa.schema([("m", pa.map_(pa.string(), pa.string()))])
+        catalog.create_table("test_db.maps", pypaimon.Schema.from_pyarrow_schema(schema), False)
+        table = catalog.get_table("test_db.maps")
+        source = pa.map_(pa.large_string(), pa.large_string())
+        values = pa.array([[("a", "x")], [], [("b", None)]], type=source).take([0, 0, 2])
+
+        if path == "batch":
+            batch = pa.record_batch([values], names=["m"])
+            result = PaimonDataSink(table)._align_batch_to_target_schema(batch)
+        elif path == "series":
+            # Real Daft Series can discard the validity bitmap that triggers the Arrow abort.
+            series = Mock()
+            series.to_arrow.return_value = values
+            result = _series_to_arrow_table([series], schema)
+        else:
+            _write_table(daft.from_arrow(pa.table({"m": values})), table)
+            reader = catalog.get_table("test_db.maps").new_read_builder()
+            result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        assert result.column(0).type == schema.field("m").type
+        assert result.column(0).to_pylist() == values.to_pylist()
 
     def test_validate_input_schema_rejects_mismatch(self):
         """Schema validation should fail fast on missing or extra fields."""

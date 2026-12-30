@@ -20,11 +20,10 @@
 from copy import copy, deepcopy
 from functools import cached_property, partial
 
-from pypaimon.common.native_support import require_native
-from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.metadata import _native_snapshot, _snapshot
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
-from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
     PrimaryKeyFullTextScanPlan, PrimaryKeyFullTextSearchSplit,
@@ -46,35 +45,83 @@ def _files(values):
     return [index_file(value) for value in values]
 
 
+class _NativeSplit:
+    """Carry the SDK split to workers until a public field is inspected or changed."""
+
+    @classmethod
+    def wrap(cls, source, layout=None):
+        # Leave the dataclass constructor available for dataclasses.replace().
+        split = object.__new__(cls)
+        split._source = source
+        split._layout = layout
+        if isinstance(split, RawVectorSearchSplit):
+            split._scalar_prefilter_ranges = []
+        return split
+
+    def _untouched(self):
+        return vars(self).keys() <= {'_source', '_layout', '_scalar_prefilter_ranges'}
+
+
+class _PrimaryKeySplit(_NativeSplit):
+    data_split = cached_property(lambda self: from_native_split(self._layout, self._source.data_split()))
+    payloads = cached_property(lambda self: tuple(_files(self._source.payloads())))
+    uncovered_data_files = cached_property(lambda self: tuple(self._source.uncovered_data_files()))
+
+    @cached_property
+    def row_ranges_by_file(self):
+        return {name: tuple(_range(value) for value in values)
+                for name, values in self._source.row_ranges_by_file().items()}
+
+
+class _PrimaryKeyVector(_PrimaryKeySplit, PrimaryKeyVectorSearchSplit):
+    pass
+
+
+class _PrimaryKeyText(_PrimaryKeySplit, PrimaryKeyFullTextSearchSplit):
+    pass
+
+
+class _IndexSplit(_NativeSplit):
+    row_range_start = cached_property(lambda self: self._source.row_range_start())
+    row_range_end = cached_property(lambda self: self._source.row_range_end())
+    scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
+
+
+class _IndexVector(_IndexSplit, IndexVectorSearchSplit):
+    vector_index_files = cached_property(lambda self: _files(self._source.vector_index_files()))
+
+
+class _IndexText(_IndexSplit, IndexFullTextSearchSplit):
+    column_name = cached_property(lambda self: self._source.column_name())
+    full_text_index_files = cached_property(lambda self: _files(self._source.full_text_index_files()))
+
+
+class _RawText(_NativeSplit, RawFullTextSearchSplit):
+    row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
+
+
+class _RawVector(_NativeSplit, RawVectorSearchSplit):
+    row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
+    index_type = cached_property(lambda self: self._source.index_type())
+    scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
+
+
 def _split_from_native(table, split, full_text):
     from pypaimon_rust import datafusion as sdk
-    from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 
-    native_pk = sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit
-    native_index = sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit
-    native_raw = sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit
-    if isinstance(split, native_pk):
-        data_split = from_native_split(table, split.data_split())
-        ranges = {name: tuple(_range(value) for value in values)
-                  for name, values in split.row_ranges_by_file().items()}
-        cls = PrimaryKeyFullTextSearchSplit if full_text else PrimaryKeyVectorSearchSplit
-        return cls(data_split, tuple(_files(split.payloads())), tuple(split.uncovered_data_files()), ranges)
-    if isinstance(split, native_index):
-        args = (split.row_range_start(), split.row_range_end(),
-                _files(split.full_text_index_files() if full_text else split.vector_index_files()),
-                _files(split.scalar_index_files()))
-        return IndexFullTextSearchSplit(split.column_name(), *args) if full_text else IndexVectorSearchSplit(*args)
-    if isinstance(split, native_raw):
-        ranges = [_range(value) for value in split.row_ranges()]
-        return RawFullTextSearchSplit(ranges) if full_text else RawVectorSearchSplit(
-            ranges, _files(split.scalar_index_files()), split.index_type())
+    if isinstance(split, sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit):
+        return (_PrimaryKeyText if full_text else _PrimaryKeyVector).wrap(split, table)
+    if isinstance(split, sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit):
+        return (_IndexText if full_text else _IndexVector).wrap(split)
+    if isinstance(split, sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit):
+        return (_RawText if full_text else _RawVector).wrap(split)
     raise TypeError('Unsupported Native %s search split: %s' % (
         'full-text' if full_text else 'vector', type(split).__name__))
 
 
 def _plan_from_native(table, native, full_text, primary_key):
     captured = native.snapshot()
-    snapshot = None if captured is None else JSON.from_json(captured._to_json(), Snapshot)
+    snapshot = _snapshot(captured)
     if primary_key:
         cls = PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan
         plan = cls(0 if snapshot is None else snapshot.id, [], snapshot)
@@ -97,20 +144,22 @@ def _public_splits(table, native, full_text):
     if not full_text:
         ranges = [_range(pair) for pair in native.scalar_prefilter_ranges()]
         for split in splits:
-            if isinstance(split, RawVectorSearchSplit):
+            if ranges and isinstance(split, RawVectorSearchSplit):
                 split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
     return splits
 
 
 def _split_to_native(split, full_text, snapshot=None):
     from pypaimon_rust import datafusion as sdk
-    from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 
     expected = ((PrimaryKeyFullTextSearchSplit, IndexFullTextSearchSplit, RawFullTextSearchSplit) if full_text else
                 (PrimaryKeyVectorSearchSplit, IndexVectorSearchSplit, RawVectorSearchSplit))
     if not isinstance(split, expected):
         raise TypeError('Unsupported %s search split: %s' % (
             'full-text' if full_text else 'vector', type(split).__name__))
+
+    if isinstance(split, _NativeSplit) and split._untouched():
+        return split._source
 
     def files(values):
         return [sdk.IndexFileMeta._deserialize(_index_row(value)) for value in values]
@@ -144,7 +193,7 @@ def _plan_to_native(plan, full_text):
     if getattr(plan, '_native_plan', None) is not None:
         return plan._native_plan
     captured = plan.snapshot()
-    snapshot = None if captured is None else sdk.Snapshot._from_json(JSON.to_json(captured))
+    snapshot = _native_snapshot(captured)
     splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
     if full_text:
         return sdk.FullTextScanPlan(splits, snapshot)
@@ -216,19 +265,28 @@ def to_native_scored_result(result, *, default_score=None):
     return GlobalIndexResult.from_scored_row_ids(scores)
 
 
-def to_native_index_result(result):
+def to_native_index_result(table, result):
     """Adapt the public scan selection once, retaining physical PK splits."""
     from pypaimon_rust import GlobalIndexResult
 
     if isinstance(result, GlobalIndexResult):
         return result
+    # With query authorization Core validates the result kind but ignores the
+    # raw selection. Do not evaluate lazy splits or scores just to discard them.
     if isinstance(result, GlobalIndexSplitResult):
+        if table.options.query_auth_enabled:
+            return GlobalIndexResult.from_splits(None, [])
         if isinstance(result, _NativePrimaryKeyScoredResult) and result._native_result is not None:
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
         splits = [plan_split(split) for split in result.splits]
         return GlobalIndexResult.from_splits(result.snapshot_id, splits)
+    from pypaimon.globalindex.global_index_result import GlobalIndexResult as RowRangeResult
+    if not isinstance(result, RowRangeResult):
+        raise TypeError("Expected a global-index result")
+    if table.options.query_auth_enabled:
+        return GlobalIndexResult.from_row_ranges([])
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
     return GlobalIndexResult.from_row_ranges([
@@ -358,8 +416,7 @@ class NativeSearchRead:
             raise ValueError('Distributed search supports only data-evolution tables')
 
     def _split_plan(self, splits):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        snapshot = TimeTravelUtil.resolve_snapshot(self._table)
+        snapshot = self._table.resolve_snapshot()
         if self._primary_key:
             cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
             return cls(0 if snapshot is None else snapshot.id, splits, snapshot)
@@ -379,20 +436,20 @@ class _BatchSearchRead(NativeSearchRead):
 def _builder_to_native(builder, full_text, batch=False, scan=False):
     if full_text:
         from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-        native = _native_full_text_builder(builder, require_limit=not scan)
+        native = _native_full_text_builder(builder)
     else:
         from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
         native = _native_vector_builder(builder, batch)
-        if native is not None and not scan:
+        if not scan:
             queries = builder._query_vectors if batch else builder._query_vector
             _set_native_query(native, builder, queries, batch)
-    return require_native(native, 'the captured search configuration')
+    return native
 
 
 def native_vector_scan(builder, batch=False):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
     native = _native_vector_builder(builder, batch)
-    return None if native is None else NativeSearchScan(
+    return NativeSearchScan(
         builder._table, native.new_vector_search_scan(), False,
         builder._is_primary_key_vector_search(), _capture_builder(builder), batch)
 
@@ -400,8 +457,6 @@ def native_vector_scan(builder, batch=False):
 def native_vector_read(builder, batch=False):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
     native = _native_vector_builder(builder, batch)
-    if native is None:
-        return None
     queries = builder._query_vectors if batch else builder._query_vector
     _set_native_query(native, builder, queries, batch)
     reader = native.new_batch_vector_search_read() if batch else native.new_vector_search_read()
@@ -413,8 +468,8 @@ def native_vector_read(builder, batch=False):
 
 def native_full_text_scan(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-    native = _native_full_text_builder(builder, require_limit=False)
-    return None if native is None else NativeSearchScan(
+    native = _native_full_text_builder(builder)
+    return NativeSearchScan(
         builder._table, native.new_full_text_scan(), True,
         builder._primary_key_full_text_definition() is not None, _capture_builder(builder))
 
@@ -422,59 +477,57 @@ def native_full_text_scan(builder):
 def native_full_text_read(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
     native = _native_full_text_builder(builder)
-    return None if native is None else _SingleSearchRead(
+    return _SingleSearchRead(
         builder._table, native.new_full_text_read(),
         builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))
 
 
 def new_vector_scan(request):
-    return require_native(native_vector_scan(request, request._native_batch_search), 'this vector search scan')
+    return native_vector_scan(request, request._native_batch_search)
 
 
 def execute_vector(request):
-    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
-    return require_native(try_native_vector_search(request, request._query_vector), 'this vector search')
+    from pypaimon.execution.native.read.native_vector_search import native_vector_search
+    return native_vector_search(request, request._query_vector)
 
 
 def new_vector_read(request):
-    return require_native(native_vector_read(_capture_builder(request)), 'this vector search read')
+    return native_vector_read(_capture_builder(request))
 
 
 def execute_batch_vector(request):
-    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
-    return require_native(try_native_vector_search(request, request._query_vectors, batch=True), 'this vector search')
+    from pypaimon.execution.native.read.native_vector_search import native_vector_search
+    return native_vector_search(request, request._query_vectors, batch=True)
 
 
 def new_batch_vector_read(request):
-    return require_native(native_vector_read(_capture_builder(request), batch=True), 'this vector search read')
+    return native_vector_read(_capture_builder(request), batch=True)
 
 
 def execute_full_text(request):
-    from pypaimon.execution.native.read.native_full_text_search import try_native_full_text_search
-    return require_native(try_native_full_text_search(request), 'this full-text search')
+    from pypaimon.execution.native.read.native_full_text_search import native_full_text_search
+    return native_full_text_search(request)
 
 
 def new_full_text_scan(request):
-    return require_native(native_full_text_scan(request), 'this full-text search scan')
+    return native_full_text_scan(request)
 
 
 def new_full_text_read(request):
-    return require_native(native_full_text_read(request), 'this full-text search read')
+    return native_full_text_read(request)
 
 
 def execute_hybrid(builder, executor):
     from pypaimon.common.native_support import unsupported_native
-    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_search
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_search
     if not _standard_hybrid_builder(builder):
         unsupported_native('custom hybrid search hooks')
-    result = (try_native_hybrid_search(builder) if executor is None else
-              try_native_hybrid_search(builder, executor=executor))
-    return require_native(result, 'this hybrid search')
+    return native_hybrid_search(builder, executor=executor)
 
 
 def route_builders(builder):
-    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
-    return require_native(try_native_hybrid_routes(builder), 'these hybrid search routes')
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_routes
+    return native_hybrid_routes(builder)
 
 
 def rank(builder, results):

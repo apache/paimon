@@ -196,7 +196,7 @@ def pk_vector_table(rest_catalog, golden_catalog):
         shutil.copytree(str(source / directory), str(destination / directory))
     table = catalog.get_table('default.pk_vectors')
     assert table.table_path == destination.as_uri()
-    assert table.catalog_environment.catalog_loader is not None
+    assert table.catalog_loader is not None
     return table
 
 
@@ -339,7 +339,7 @@ def test_unused_context_attributes_preserve_native_search(vector_table, option, 
         BatchVectorSearchReadImpl,
     )
     table = vector_table
-    loader = table.catalog_environment.catalog_loader
+    loader = table.catalog_loader
     context = copy(loader.context())
     unused = Mock(side_effect=AssertionError('An unused IO loader was invoked'))
     setattr(context, option, {'unused': 'value'} if option == 'hadoop_conf' else unused)

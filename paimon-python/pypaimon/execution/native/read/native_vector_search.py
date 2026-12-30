@@ -17,21 +17,13 @@
 
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
-from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
+from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
 from pypaimon.execution.native.read.native_search_plan import _result
 
 
 def _native_vector_builder(builder, batch=False):
-    """Configure a native builder, or return None before execution.
-
-    Search, scalar filtering, refinement and physical-position selection all
-    belong to Rust core. Python only translates options and typed predicates.
-    """
     table = builder._table
-    if not is_rust_table(table):
-        return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
@@ -39,15 +31,7 @@ def _native_vector_builder(builder, batch=False):
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
     native.with_limit(builder._limit).with_options(_options_to_native(builder._options))
-    try:
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
-    except ValueError:
-        # Qualify unsupported typed literals before searching.
-        return None
-    return native
+    return configure_search_filters(native, builder)
 
 
 def _set_native_query(native, builder, queries, batch):
@@ -59,13 +43,9 @@ def _set_native_query(native, builder, queries, batch):
         native.with_query_vector(queries)
 
 
-def try_native_vector_search(builder, queries, batch=False):
+def native_vector_search(builder, queries, batch=False):
     native = _native_vector_builder(builder, batch)
-    if native is None:
-        return None
     table = builder._table
-    # Once the Native route is chosen, errors must not trigger another search
-    # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
     primary_key = builder._is_primary_key_vector_search()

@@ -109,7 +109,7 @@ def test_custom_hybrid_hooks_keep_the_original_instance(search_table, subclass):
         builder.route_builders = MethodType(routes, builder)
         builder.to_route_result = MethodType(convert, builder)
         builder.rank = MethodType(fuse, builder)
-    with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_search',
+    with patch('pypaimon.execution.native.read.native_hybrid_search.native_hybrid_search',
                side_effect=AssertionError('Native bypassed custom hooks')):
         assert builder.execute_local() is expected
     assert [name for name, _ in calls] == ['routes', 'convert', 'rank']
@@ -213,13 +213,7 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, ini
     native = isinstance(table, RustTable)
     scan = table.new_read_builder().new_scan()
     if initial_plan:
-        if native:
-            with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
-                       return_value=False):
-                with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                    scan.plan()
-        else:
-            scan.plan()
+        scan.plan()
     scanner = scan.file_scanner
     expected = Plan([], 91)
     hook_name = 'scan' if method in ('plan', 'plan_all') else method
@@ -232,7 +226,7 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, ini
             plan_files(scanner) if method == 'plan_files' else getattr(scan, method)()
         hook.assert_not_called()
         return
-    with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
+    with patch('pypaimon.execution.native.read.plan.native_plan',
                side_effect=AssertionError('Native bypassed a scanner hook')):
         if method == 'plan_files':
             from pypaimon.read.file_scanner import plan_files
@@ -243,6 +237,9 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, ini
     hook.assert_called_once_with()
     assert '_python_file_scanner' not in vars(scan)
     assert scan._execution._file_scanner() is not scanner
+    delattr(scanner, hook_name)
+    assert scan.plan().snapshot_id != expected.snapshot_id
+    hook.assert_called_once_with()
 
 
 def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table):
@@ -255,10 +252,10 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
     scanner.scan.assert_not_called()
     del scanner.scan
     expected = Plan([], 42)
-    with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
-            patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
+    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
         assert scan.plan().snapshot_id == expected.snapshot_id
-    assert scan._execution._is_native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
@@ -295,7 +292,7 @@ def test_subclass_scanner_hook_keeps_original_owner(search_table, method):
     custom_type = type('CustomScanner', (FileScanner,), {name: hook})
     scanner = custom_type(scan)
     scan.file_scanner = scanner
-    with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
+    with patch('pypaimon.execution.native.read.plan.native_plan',
                side_effect=AssertionError('Native bypassed a subclass hook')):
         actual = plan_files(scanner) if method == 'plan_files' else getattr(scan, method)()
     assert actual == hook_value
@@ -313,7 +310,7 @@ def test_scanner_hook_never_bypasses_authorization(search_table, method):
     name = 'scan' if method in ('plan', 'plan_all') else method
     hook = Mock(side_effect=AssertionError('Unauthorized scanner hook ran'))
     setattr(scanner, name, hook)
-    with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
+    with patch('pypaimon.execution.native.read.plan.native_plan',
                side_effect=AssertionError('Unauthorized Native probe')), \
             pytest.raises(TableNoPermissionException):
         if method == 'plan_files':
@@ -336,8 +333,7 @@ def test_python_plan_refreshes_mutable_ranges_without_selecting_native(search_ta
         result = getattr(scan, method)()
         return result[0] if method == 'scan_with_stats' else result
 
-    with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=False):
-        before = plan()
+    before = plan()
     assert builder.new_read().to_arrow(before.splits())['id'].to_pylist() == (
         [1] if mutation == 'append' else [1, 2])
     execution = scan._execution

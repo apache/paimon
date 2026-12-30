@@ -74,7 +74,8 @@ def _read(catalog):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        assert scan._execution._is_native
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
         assert scan._execution.plan_files(False, False) is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
@@ -177,7 +178,8 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     scan = reader.new_scan()
     plan = scan.plan()
     if isinstance(table, RustTable):
-        assert scan._execution._is_native
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
     assert plan.snapshot_id == 2
     assert all(s.is_streaming for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {

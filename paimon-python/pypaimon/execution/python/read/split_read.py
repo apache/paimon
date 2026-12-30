@@ -40,7 +40,8 @@ from pypaimon.data.map_shared_shredding import (
 )
 from pypaimon.globalindex import Range
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.blob_read_support import deferred_blob_field_names
+from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.read.partition_info import PartitionInfo
 from pypaimon.read.push_down_utils import (
@@ -76,7 +77,7 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader, LimitedRecordReader
 from pypaimon.execution.python.read.reader.row_range_filter_record_reader import RowIdFilterRecordBatchReader
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
+from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader, _PointLookupCache
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.read.reader.format_mosaic_reader import FormatMosaicReader
 from pypaimon.execution.python.read.reader.format_vortex_reader import FormatVortexReader
@@ -110,18 +111,9 @@ ROW_SIDECAR_FORMAT = CoreOptions.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
 
-_COMPRESS_EXTENSIONS = frozenset(['gz', 'bz2', 'deflate', 'snappy', 'lz4', 'zst'])
 
-
-def format_identifier(file_name):
-    idx = file_name.rfind('.')
-    assert idx != -1, "%s is not a legal file name." % file_name
-    ext = file_name[idx + 1:]
-    if ext.lower() in _COMPRESS_EXTENSIONS:
-        second_idx = file_name.rfind('.', 0, idx)
-        assert second_idx != -1, "%s is not a legal file name." % file_name
-        return file_name[second_idx + 1:idx]
-    return ext
+class _RerankSplit(IndexedSplit):
+    """Single-file physical positions already checked for deletions by vector search."""
 
 
 class _PreloadedDeletionVectorSplit(DataSplit):
@@ -161,6 +153,7 @@ class SplitRead(ABC):
         self.nested_name_paths = nested_name_paths
         self.limit = limit
         self._blob_parallelism = 1
+        self._validate_blob_descriptors = None
         self._parquet_row_group_cache = None
         # Snapshot the raw value-side schema before _create_key_value_fields
         # wraps it, so MergeFileSplitRead can hand per-value-field nullable
@@ -205,6 +198,7 @@ class SplitRead(ABC):
             reader,
             self.table,
             prescan_reader_factory=lambda names: self._create_blob_view_prescan_reader(names),
+            validate_descriptors=self._validate_blob_descriptors,
             blob_parallelism=self._blob_parallelism,
         )
 
@@ -373,6 +367,12 @@ class SplitRead(ABC):
                         parquet_row_ranges.append((start, end))
                 if not parquet_row_ranges:
                     return EmptyRecordBatchReader()
+        elif (isinstance(self._parquet_row_group_cache, _PointLookupCache)
+              and file_format == CoreOptions.FILE_FORMAT_PARQUET
+              and read_arrow_predicate is None and file.row_count > 0):
+            # Select complete row groups without changing logical row ranges.
+            # Data Evolution still merges columns and applies the predicate.
+            parquet_row_ranges = [(0, file.row_count - 1)]
 
         # Map nested paths into the order the format reader will see.
         nested_path_by_name = self._nested_path_by_name()
@@ -1162,6 +1162,7 @@ class MergeFileSplitRead(SplitRead):
             outer_flat_read_type: Optional[List[DataField]] = None,
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
+        self._rerank = isinstance(split, _RerankSplit)
         self.row_ranges = None
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
@@ -1192,9 +1193,15 @@ class MergeFileSplitRead(SplitRead):
         )
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
-        file_batch_reader = self.file_reader_supplier(file, True, self._get_final_read_data_fields(), False)
+        physical_ranges = None
+        if (self._rerank and self.row_ranges and dv_factory is None
+                and format_identifier(os.path.basename(file.physical_path())) == CoreOptions.FILE_FORMAT_PARQUET):
+            physical_ranges = self.row_ranges
+        file_batch_reader = self.file_reader_supplier(
+            file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
         selected_positions = None
-        if self.row_ranges is not None:
+        # A Parquet range read already returns just the selected rows, even without page indexes.
+        if self.row_ranges is not None and physical_ranges is None:
             selected_positions = [
                 position
                 for row_range in self.row_ranges
@@ -1360,7 +1367,7 @@ class MergeFileSplitRead(SplitRead):
             reader = LimitedRecordReader(reader, self.limit)
         if self._needs_blob_inline_convert() and not self._blob_view_prescan:
             reader = wrap_record_reader_with_blob_inline_convert(
-                reader, self, value_fields)
+                reader, self, value_fields, validate_descriptors=self._validate_blob_descriptors)
         if self.outer_extract_name_paths:
             from pypaimon.execution.python.read.reader.outer_projection_record_reader import \
                 OuterProjectionRecordReader

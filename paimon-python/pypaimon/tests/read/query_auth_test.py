@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
@@ -90,7 +90,13 @@ def _read(table, projection=None, predicate=None, limit=None):
                 side_effect=AssertionError('Native read fell back')
             ))
         plan = scan.plan()
-        return builder.new_read().to_arrow(plan.splits())
+        if isinstance(table, RustTable):
+            stack.enter_context(patch.object(
+                plan, 'splits', side_effect=AssertionError('Materialized authorized plan')))
+            stack.enter_context(patch(
+                'pypaimon.read.table_read.TableRead._output_arrow_schema',
+                side_effect=AssertionError('Python recomputed an authorized native schema')))
+        return builder.new_read().to_arrow(plan)
 
 
 @pytest.mark.parametrize('rule,expected', [
@@ -126,6 +132,20 @@ def test_integer_masks_use_hidden_string_dependencies(guarded_table, name, expec
 def _filter(field, function, literals, type_='INT'):
     return json.dumps({'kind': 'LEAF', 'transform': {'name': 'FIELD_REF', 'fieldRef': _field(field, type_)},
                        'function': function, 'literals': literals})
+
+
+def test_distributed_limit_with_authorized_row_filter(guarded_table):
+    pytest.importorskip('torch')
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'GREATER_THAN', [1])])
+    builder = table.new_read_builder().with_projection(['id']).with_limit(100)
+    plan = builder.new_scan().plan()
+    rows = []
+    for rank in range(2):
+        dataset = builder.new_read().to_torch(plan, streaming=True, sharding_rank=rank, sharding_world_size=2)
+        rows.extend(row['id'] for row in dataset)
+    assert sorted(rows) == [2, 3, 4]
 
 
 def test_auth_filter_precedes_masks_and_user_filter_precedes_limit(guarded_table):

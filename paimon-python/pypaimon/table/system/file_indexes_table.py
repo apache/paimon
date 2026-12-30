@@ -17,12 +17,8 @@
 
 """The ``$file_indexes`` system table."""
 
-from copy import copy
-from typing import List, Optional
+from typing import List
 
-import pyarrow
-
-from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -47,28 +43,10 @@ TABLE_TYPE = RowType(False, [
 class FileIndexesTable(SystemTable):
     """One row per column index of a live data file in the selected snapshot."""
 
-    _file_filter: Optional[Predicate] = None
-
     def system_table_name(self) -> str:
         return "file_indexes"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
+    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_path", "column_name", "index_type"]
-
-    def _with_scan_filter(self, predicate: Predicate) -> "FileIndexesTable":
-        from pypaimon.execution.python.read.system.file_indexes import _file_predicate
-
-        file_filter = _file_predicate(predicate)
-        if file_filter is None:
-            return self
-        table = copy(self)
-        table._file_filter = file_filter
-        return table
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.file_indexes import build_file_indexes
-
-        return build_file_indexes(self.base_table, self._file_filter)

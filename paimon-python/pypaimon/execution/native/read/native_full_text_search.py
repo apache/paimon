@@ -17,50 +17,24 @@
 
 """Local full-text search delegated to Rust core."""
 
-from pypaimon.common.options.core_options import GlobalIndexSearchMode
-from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
-from pypaimon.table.table_factory import is_rust_table
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
 from pypaimon.execution.native.read.native_search_plan import _result
 
 
-def _native_full_text_builder(builder, require_limit=True):
-    """Qualify the route before execution; Rust owns scan, filtering and ranking."""
+def _native_full_text_builder(builder):
     table = builder._table
-    if (not is_rust_table(table)
-            or table.options.file_format() != 'parquet'):
-        return None
-    primary_key = builder._primary_key_full_text_definition() is not None
-    if not primary_key and (not table.options.row_tracking_enabled()
-                            or table.is_primary_key_table):
-        return None
-    if require_limit and primary_key and table.options.full_text_index_search_mode() != GlobalIndexSearchMode.FAST:
-        raise NotImplementedError('Primary-key full-text search only supports the FAST full-text index search mode')
-    if require_limit and (builder._limit is None or builder._limit <= 0):
-        raise ValueError('Limit must be positive, set via with_limit()')
     native = _with_snapshot(table, _native_table(table).new_full_text_search_builder(), search=builder)
     if builder._field_name is not None and builder._query is not None:
         native.with_query(builder._field_name, builder._query)
     if builder._limit is not None:
         native.with_limit(builder._limit)
-    try:
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
-    except ValueError:
-        # Qualify literal support before searching. Some Python literals cannot
-        # be represented by the strict typed predicate FFI.
-        return None
-    return native
+    return configure_search_filters(native, builder)
 
 
-def try_native_full_text_search(builder):
+def native_full_text_search(builder):
     native = _native_full_text_builder(builder)
-    if native is None:
-        return None
     table = builder._table
     primary_key = builder._primary_key_full_text_definition() is not None
-    # Once execution starts, propagate errors instead of running a second search.
     result = native.execute()
     return _result(table, result, primary_key)

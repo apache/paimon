@@ -25,7 +25,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -128,7 +127,11 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
 
     message = pickle.loads(pickle.dumps(messages[0]))
     assert message.partition == messages[0].partition
+    assert message.new_files[0].row_count == 1
+    assert message._native is None
     message.new_files[0].file_path = '/wrong/path'
+    message = pickle.loads(pickle.dumps(message))
+    assert message.new_files[0].file_path == '/wrong/path'
     with pytest.raises(NotImplementedError, match='non-canonical'):
         native_commit.to_native_commit_messages(table, [message])
 
@@ -226,10 +229,21 @@ def test_batch_roundtrip_preserves_identity(tmp_path, rest_client, mode):
 
 
 @requires_native
-def test_replaced_rest_table_rejects_stale_commit(tmp_path, rest_client):
-    table = _table(tmp_path, catalog=rest_client)
-    table.catalog_environment.uuid = 'stale-table-id'
-    assert create_native_commit(table, 'job') is None
+def test_native_commit_sends_captured_uuid(tmp_path, rest_catalog):
+    import json
+
+    catalog, server = rest_catalog
+    table = _table(tmp_path, catalog=catalog)
+    expected = table.uuid()
+    builder = table.new_batch_write_builder()
+    messages = _prepare(builder, [{'id': 1, 'pt': 'a'}])
+    commit = builder.new_commit()
+    try:
+        with patch.object(server, '_table_commit_handle', wraps=server._table_commit_handle) as publish:
+            commit.commit(messages)
+        assert json.loads(publish.call_args.args[1])['tableId'] == expected
+    finally:
+        commit.close()
 
 
 @requires_native
@@ -575,7 +589,8 @@ def test_callbacks_added_after_construction_use_native(
 def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     table = _table(tmp_path)
     _seed(table)
-    with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=None) as create:
+    with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
+               side_effect=NotImplementedError) as create:
         for method, args in [('truncate_partitions', ([{'pt': 'a'}],)), ('truncate_table', ())]:
             commit = table.new_batch_write_builder().new_commit()
             try:
@@ -641,29 +656,16 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
-@pytest.mark.parametrize('kind', ['custom-env', 'custom-io'])
-def test_incompatible_publication_environment_is_not_reconstructed(
-        tmp_path, rest_client, kind):
-    table = _table(tmp_path, catalog=rest_client)
-    if kind == 'custom-env':
-        class CustomEnvironment(CatalogEnvironment):
-            pass
-        table.catalog_environment = CustomEnvironment()
-    else:
-        table.file_io = Mock()
-    with patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
-        assert create_native_commit(table, 'job') is None
-        resolve.assert_not_called()
-
-
 @pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
 def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-    table = _table(tmp_path, catalog=rest_client)
+    context = rest_client.catalog_loader().context()
     unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
-    setattr(table.catalog_environment.catalog_loader.context(), option, unused)
-    from pypaimon.table.rust_table import RustTable
-    assert _rest_catalog_supported(table) == isinstance(table, RustTable)
+    setattr(context, option, unused)
+    table = _table(tmp_path, catalog=CatalogFactory.create_from_context(context))
+    assert getattr(table.catalog_loader.context(), option) is unused
+    commit = table.new_batch_write_builder().new_commit()
+    commit.commit([])
+    commit.close()
     unused.assert_not_called()
 
 

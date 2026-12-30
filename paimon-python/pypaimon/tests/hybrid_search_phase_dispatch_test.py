@@ -56,7 +56,7 @@ def _builder(table):
 def test_phase_uses_dispatch_without_python_execution(search_table, phase):
     builder = _builder(search_table)
     expected = object()
-    target = 'try_native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
+    target = 'native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
     with patch('pypaimon.execution.native.read.native_hybrid_search.' + target, return_value=expected) as native, \
             patch('pypaimon.execution.python.read.search.hybrid_search.route_builders',
                   side_effect=AssertionError('Python route planning')), \
@@ -70,7 +70,7 @@ def test_phase_uses_dispatch_without_python_execution(search_table, phase):
 @pytest.mark.parametrize('phase', ['routes', 'rank'])
 def test_phase_failure_is_not_replayed_in_python(search_table, phase):
     failure = RuntimeError('selected Native phase failed')
-    target = 'try_native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
+    target = 'native_hybrid_routes' if phase == 'routes' else 'rank_hybrid_results'
     builder = _builder(search_table)
     with patch('pypaimon.execution.native.read.native_hybrid_search.' + target, side_effect=failure), \
             patch('pypaimon.execution.python.read.search.hybrid_search.route_builders') as routes, \
@@ -84,7 +84,7 @@ def test_phase_failure_is_not_replayed_in_python(search_table, phase):
 
 def test_route_capture_delegates_authorization_to_rust(search_table):
     builder = _builder(search_table.copy({'query-auth.enabled': 'true'}))
-    with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes',
+    with patch('pypaimon.execution.native.read.native_hybrid_search.native_hybrid_routes',
                side_effect=PermissionError('denied')) as native:
         with pytest.raises(PermissionError, match='denied'):
             builder.route_builders()
@@ -93,7 +93,7 @@ def test_route_capture_delegates_authorization_to_rust(search_table):
 
 @pytest.mark.parametrize('captured', [False, True])
 def test_routes_keep_public_builders_and_captured_metadata(search_table, captured):
-    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_routes
 
     builder = _builder(search_table)
     predicate = search_table.new_read_builder().new_predicate_builder().equal('body', 'keep')
@@ -106,7 +106,7 @@ def test_routes_keep_public_builders_and_captured_metadata(search_table, capture
                return_value=(search_table, native)), \
             patch('pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
                   side_effect=AssertionError('Resolved a captured snapshot again')):
-        routes = try_native_hybrid_routes(builder)
+        routes = native_hybrid_routes(builder)
     assert [route.route for route in routes] == builder._routes
     assert all(route.search_builder._native_snapshot == snapshot for route in routes)
     assert routes[0].search_builder._vector_column.name == 'embedding'
@@ -142,7 +142,7 @@ def test_result_conversion_is_shared_validation_without_selecting_a_backend():
 
 def test_python_phases_do_not_load_native(search_table):
     builder = _builder(python_table(search_table))
-    with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes',
+    with patch('pypaimon.execution.native.read.native_hybrid_search.native_hybrid_routes',
                side_effect=AssertionError('Loaded disabled route backend')), \
             patch('pypaimon.execution.native.read.native_hybrid_search.rank_hybrid_results',
                   side_effect=AssertionError('Loaded disabled fusion backend')):
@@ -185,8 +185,8 @@ def test_abstract_builder_executes_public_hooks(search_table, keep_table, entry_
     builder = CustomHybridSearch()
     if keep_table:
         builder._table = search_table
-    with patch.object(native_hybrid_search, 'try_native_hybrid_search',
-                      wraps=native_hybrid_search.try_native_hybrid_search) as native:
+    with patch.object(native_hybrid_search, 'native_hybrid_search',
+                      wraps=native_hybrid_search.native_hybrid_search) as native:
         if keep_table:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 getattr(builder, entry_point)()

@@ -47,7 +47,7 @@ from pypaimon.execution.python.write.writer.append_only_data_writer import Appen
 class TableWriteTest(unittest.TestCase):
     def test_large_string_compatibility_rejects_other_type_changes(self):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
+        writer._execution = PythonTableWrite()
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.table_pyarrow_schema = pa.schema([
             ('id', pa.int32()),
@@ -236,7 +236,7 @@ class TableWriteTest(unittest.TestCase):
     @staticmethod
     def _mock_table_write(partitions, buckets, schema):
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(schema).fields)
@@ -314,7 +314,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -342,7 +342,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite(table_write)
+        table_write._execution = PythonTableWrite()
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -1128,8 +1128,10 @@ class TableWriteTest(unittest.TestCase):
             {('new',)}, set(planner.input_partition_stats(data)))
 
     def test_postpone_size_inference_supports_java_type_surface(self):
+        from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.write.postpone_bucket import PostponeBucketPlanner
 
+        variant = GenericVariant.from_python(None)
         variant_type = pa.struct([
             pa.field('value', pa.binary(), nullable=False),
             pa.field('metadata', pa.binary(), nullable=False),
@@ -1154,7 +1156,7 @@ class TableWriteTest(unittest.TestCase):
             'attributes': [[('a', 1)]],
             'nested': [{'label': 'x'}],
             'embedding': [[1.0, 2.0]],
-            'payload': [{'value': b'\x00', 'metadata': b'\x01'}],
+            'payload': [{'value': variant.value(), 'metadata': variant.metadata()}],
             'event_time': [datetime.datetime(
                 2026, 1, 1, tzinfo=datetime.timezone.utc
             )],
@@ -2198,7 +2200,8 @@ class TableWriteTest(unittest.TestCase):
         pa_schema = pa.schema([('name', pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=[])
         self.catalog.create_table('default.test_rolling_recursion', schema, True)
-        table = self.catalog.get_table('default.test_rolling_recursion')
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self.catalog.get_table('default.test_rolling_recursion'))
 
         row_value = 'x' * 100
         sample = pa.Table.from_batches([

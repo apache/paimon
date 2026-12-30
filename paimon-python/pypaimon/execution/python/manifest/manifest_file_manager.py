@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - supported fastavro versions provide th
 
 from datetime import datetime, timezone
 
-from pypaimon.filesystem.caching_file_io import (
+from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
 from pypaimon.execution.python.manifest.manifest_sidecar import (
     Query, read_sidecar, read_selected_bytes,

@@ -22,7 +22,7 @@ from math import isfinite
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
 
@@ -97,7 +97,7 @@ class VectorSearchBuilder(ABC):
         )
 
 
-class AbstractVectorSearchBuilderImpl:
+class AbstractVectorSearchBuilderImpl(SearchFilters):
     """Shared state and filter/partition handling for the vector search builders."""
 
     _native_batch_search = False
@@ -135,91 +135,6 @@ class AbstractVectorSearchBuilderImpl:
             if self._options.get(prefilter_key) is None:
                 self._options.pop(prefilter_key, None)
         return self
-
-    def with_filter(self, predicate):
-        # type: (Predicate) -> VectorSearchBuilder
-        if predicate is None:
-            return self
-        partition_filter, data_filter = self._split_partition_filter(predicate)
-        if partition_filter is not None:
-            self._add_partition_filter(partition_filter)
-        if data_filter is not None:
-            if self._filter is None:
-                self._filter = data_filter
-            else:
-                self._filter = PredicateBuilder.and_predicates(
-                    [self._filter, data_filter])
-        return self
-
-    def with_partition_filter(self, partition_filter):
-        # type: (Predicate) -> VectorSearchBuilder
-        if partition_filter is None:
-            return self
-        # Strict: every referenced field must be a partition key, otherwise a
-        # non-partition conjunct would be silently dropped (with_filter has
-        # the scalar fallback; with_partition_filter does not).
-        partition_keys = list(self._table.partition_keys or [])
-        if not partition_keys:
-            raise ValueError(
-                "with_partition_filter called on a non-partitioned table")
-        from pypaimon.read.push_down_utils import _get_all_fields
-        referenced = _get_all_fields(partition_filter)
-        extras = referenced - set(partition_keys)
-        if extras:
-            raise ValueError(
-                "Partition filter must reference only partition keys "
-                "(%s); got non-partition field(s): %s"
-                % (partition_keys, sorted(extras)))
-        self._add_partition_filter(
-            self._rebuild_leaf_indices_by_name(
-                partition_filter,
-                {name: idx for idx, name in enumerate(partition_keys)},
-            ))
-        return self
-
-    def _split_partition_filter(self, predicate):
-        """Split partition-only and data conjuncts."""
-        partition_keys = list(self._table.partition_keys or [])
-        if not partition_keys:
-            return None, predicate
-        from pypaimon.read.push_down_utils import _split_and, _get_all_fields
-        partition_key_set = set(partition_keys)
-        pk_to_idx = {name: idx for idx, name in enumerate(partition_keys)}
-        partition_parts = []
-        data_parts = []
-        for part in _split_and(predicate):
-            if _get_all_fields(part).issubset(partition_key_set):
-                partition_parts.append(
-                    self._rebuild_leaf_indices_by_name(part, pk_to_idx))
-            else:
-                data_parts.append(part)
-        return (
-            PredicateBuilder.and_predicates(partition_parts),
-            PredicateBuilder.and_predicates(data_parts),
-        )
-
-    def _add_partition_filter(self, partition_filter):
-        if partition_filter is None:
-            return
-        if self._partition_filter is None:
-            self._partition_filter = partition_filter
-        else:
-            self._partition_filter = PredicateBuilder.and_predicates(
-                [self._partition_filter, partition_filter])
-
-    @classmethod
-    def _rebuild_leaf_indices_by_name(cls, predicate, pk_to_idx):
-        """Return a copy of ``predicate`` with every leaf's ``index`` set to
-        its position in ``pk_to_idx`` (field-name lookup). Input predicate may
-        have been built against any schema — we key off ``Predicate.field``
-        rather than ``Predicate.index`` so positional convention doesn't
-        matter.
-        """
-        if predicate.method in ('and', 'or'):
-            new_children = [cls._rebuild_leaf_indices_by_name(c, pk_to_idx)
-                            for c in (predicate.literals or [])]
-            return predicate.new_literals(new_children)
-        return predicate.new_index(pk_to_idx[predicate.field])
 
     def new_vector_search_scan(self):
         # type: () -> VectorSearchScan

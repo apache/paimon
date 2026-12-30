@@ -157,7 +157,7 @@ def test_failed_python_hook_does_not_change_standalone_phase_selection(search_ta
     from pypaimon.execution.native.read import native_hybrid_search
     with patch.object(native_hybrid_search, 'rank_hybrid_results',
                       return_value=expected_rank) as native_rank, \
-            patch.object(native_hybrid_search, 'try_native_hybrid_routes',
+            patch.object(native_hybrid_search, 'native_hybrid_routes',
                          return_value=expected_routes) as native_routes:
         assert builder.rank([]) is expected_rank
         assert builder.route_builders() is expected_routes
@@ -194,7 +194,7 @@ def test_active_python_hook_does_not_change_another_threads_phase_selection(sear
 
     from pypaimon.execution.native.read import native_hybrid_search
     with patch.object(native_hybrid_search, 'rank_hybrid_results', side_effect=native_rank) as rank, \
-            patch.object(native_hybrid_search, 'try_native_hybrid_routes', side_effect=native_routes) as routes, \
+            patch.object(native_hybrid_search, 'native_hybrid_routes', side_effect=native_routes) as routes, \
             ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(builder.execute_local)
         try:

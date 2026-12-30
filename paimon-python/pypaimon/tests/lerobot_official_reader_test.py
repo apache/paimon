@@ -507,6 +507,105 @@ def test_official_multi_reads_without_statistics(tmp_path, missing):
                 _ = dataset.stats
 
 
+def test_merged_quantiles_for_act_training(tmp_path):
+    from dataclasses import replace
+
+    from lerobot.configs import NormalizationMode
+    from lerobot.datasets.aggregate import aggregate_datasets
+    from lerobot.policies.act import ACTConfig, ACTPolicy, make_act_pre_post_processors
+    from lerobot.utils.feature_utils import dataset_to_policy_features
+    from pypaimon.tests.lerobot_export_test import _export_to_disk
+
+    # Two training episodes and one held-out episode with disjoint state ranges.
+    roots = [tmp_path / name for name in ("a", "b", "c")]
+    repo_ids = ["local/" + root.name for root in roots]
+    keys = ("observation.state", "action")
+    source_quantiles = []
+    for i, root in enumerate(roots):
+        features = {k: {"dtype": "float32", "shape": (2,), "names": ["x", "y"]}
+                    for k in (*keys, "observation.environment_state")}
+        writer = LeRobotDataset.create(repo_ids[i], root=root, fps=10, features=features, use_videos=False)
+        for j in range(4):
+            x = 10 * i + j
+            state = torch.tensor([x, -x], dtype=torch.float32)
+            writer.add_frame({"observation.state": state, "observation.environment_state": state.clone(),
+                              "action": state / 10, "task": root.name})
+        writer.save_episode()
+        writer.finalize()
+        source_quantiles.append([writer.meta.stats["observation.state"][q] for q in ("q01", "q99")])
+
+    aggregate_datasets(repo_ids, "local/reference", roots=roots, aggr_root=tmp_path / "reference")
+    window = {"action": [0., .1, .2]}
+    reference = LeRobotDataset("local/reference", root=tmp_path / "reference", delta_timestamps=window)
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    conn.load_from_lerobot("raw", [root.as_uri() for root in roots], tag_name="original")
+    conn.merge_lerobot_datasets("merged", "raw", source_tag="original", tag_name="s1")
+    output = _export_to_disk(conn, "merged", tmp_path / "export", tag_name="s1", version="v3.0")
+    exported = LeRobotDataset("local/export", root=output, delta_timestamps=window)
+    with closing(pm.PaimonMultiLeRobotDataset(conn.get_table("raw_frames"), tag_name="original")) as sources:
+        source_stats = {key: sources.stats[key] for key in keys}
+
+    features = dataset_to_policy_features(reference.meta.features)
+    cfg = ACTConfig(
+        input_features={k: v for k, v in features.items() if k.startswith("observation.")},
+        output_features={"action": features["action"]}, chunk_size=3, n_action_steps=3,
+        device="cpu", pretrained_backbone_weights=None, dim_model=32, n_heads=4,
+        dim_feedforward=64, n_encoder_layers=1, n_decoder_layers=1, n_vae_encoder_layers=1, dropout=0.)
+
+    quantiles = replace(cfg, normalization_mapping={
+        "STATE": NormalizationMode.QUANTILES, "ACTION": NormalizationMode.QUANTILES})
+
+    def train_step(config, stats, train, held_out, first_state=None):
+        preprocess, _ = make_act_pre_post_processors(config, stats)
+        batch = preprocess(train)
+        if first_state is not None:
+            assert batch["observation.state"][0, 0].item() == pytest.approx(first_state)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            model = ACTPolicy(config)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+            loss, _ = model(batch)
+            loss.backward()
+            optimizer.step()
+            model.eval()
+            with torch.no_grad():
+                evaluation, _ = model(preprocess(held_out))
+        return model.state_dict(), loss.detach(), evaluation
+
+    def train_by_mode(dataset, replay_stats):
+        train, held_out = DataLoader(dataset, batch_size=8)
+        mask = "pad.time.action" if hasattr(constants, "PAD_TIME") else "action_is_pad"
+        episode_mask = [[False] * 3, [False] * 3, [False, False, True], [False, True, True]]
+        assert train[mask].tolist() == episode_mask * 2
+        assert held_out[mask].tolist() == episode_mask
+        assert train["index"].tolist() == list(range(8))
+        assert held_out["index"].tolist() == [8, 9, 10, 11]
+
+        # Count each training frame once, excluding future actions and padding.
+        train_stats = {}
+        for key in keys:
+            frames = train[key][:, 0] if key == "action" else train[key]
+            low, high = np.quantile(frames.numpy(), [.01, .99], axis=0).astype(np.float32)
+            train_stats[key] = {"q01": low, "q99": high}
+        # The first state coordinate runs from 0 to 3 and 10 to 13. Actions are one tenth of it.
+        assert train_stats["action"]["q01"][0] == pytest.approx(.007)
+        assert train_stats["action"]["q99"][0] == pytest.approx(1.293)
+        return {
+            "default": train_step(cfg, dataset.meta.stats, train, held_out),
+            "replay": train_step(quantiles, replay_stats, train, held_out, -1.),
+            "train_only": train_step(quantiles, train_stats, train, held_out, -1. - 2 * .07 / (12.93 - .07)),
+        }
+
+    expected = train_by_mode(reference, reference.meta.stats)
+    with closing(pm.PaimonLeRobotDataset(conn.get_table("merged_frames"), tag_name="s1",
+                                         delta_timestamps=window)) as direct:
+        for dataset in (direct, exported):
+            # All sources have the same frame count, so their weights are equal.
+            state_stats = dataset.meta.stats["observation.state"]
+            np.testing.assert_allclose([state_stats["q01"], state_stats["q99"]], np.mean(source_quantiles, axis=0))
+            torch.testing.assert_close(train_by_mode(dataset, source_stats), expected)
+
+
 def test_official_multi_preserves_unresolved_subtasks_and_collates(tmp_path):
     from pypaimon.tests.lerobot_missing_subtasks_test import unresolved_source
 

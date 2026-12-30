@@ -18,20 +18,12 @@
 """Transport hybrid queries, captured routes and weighted results to Rust Core."""
 
 from pypaimon.execution.native.read.native_search_plan import NativeScoredResult, to_native_scored_result
-from pypaimon.execution.native.table import (_native_table, _options_to_native)
-from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
-from pypaimon.table.table_factory import is_rust_table
+from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
 
 
 def _native_builder(builder, executor=None):
-    """Qualify the complete request before executing or capturing any route."""
     table = builder._table
-    if not is_rust_table(table):
-        return None
-    if (not table.options.row_tracking_enabled()
-            or table.is_primary_key_table
-            or table.options.file_format() != 'parquet'):
-        return None
     builder._validate_search()
     if executor is not None and not table.options.data_evolution_enabled():
         raise ValueError('Distributed search supports only data-evolution tables')
@@ -43,24 +35,12 @@ def _native_builder(builder, executor=None):
             native.add_vector_route(route.field_name, route.vector, route.limit, route.weight, options)
         else:
             native.add_full_text_route(route.field_name, route.full_text_query, route.limit, route.weight, options)
-    try:
-        if builder._partition_filter is not None:
-            native.with_partition_filter(_predicate_to_native(builder._partition_filter))
-        if builder._filter is not None:
-            native.with_filter(_predicate_to_native(builder._filter))
-    except (ValueError, NotImplementedError):
-        # Qualify strict literal support before executing any route or ranking.
-        return None
-    return table, native
+    return table, configure_search_filters(native, builder)
 
 
-def try_native_hybrid_search(builder, executor=None):
+def native_hybrid_search(builder, executor=None):
     """Core owns one snapshot, routes and fusion for the complete query."""
-    configured = _native_builder(builder, executor)
-    if configured is None:
-        return None
-    table, native = configured
-    # Propagate execution failures: retrying Python can select a newer snapshot.
+    table, native = _native_builder(builder, executor)
     if executor is None:
         result = native.execute()
     else:
@@ -74,11 +54,8 @@ def try_native_hybrid_search(builder, executor=None):
     return NativeScoredResult(result)
 
 
-def try_native_hybrid_routes(builder):
-    configured = _native_builder(builder)
-    if configured is None:
-        return None
-    _, native = configured
+def native_hybrid_routes(builder):
+    _, native = _native_builder(builder)
     return _captured_routes(builder, native)
 
 

@@ -18,7 +18,7 @@
 import pyarrow
 
 
-def build_consumers(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     # consumers() maps consumer_id -> next_snapshot; sort by id so the
     # output is deterministic. Build with explicit column types so an
     # empty table still carries the declared (string, int64) schema

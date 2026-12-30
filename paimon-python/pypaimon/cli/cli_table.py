@@ -156,28 +156,26 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        scan = read_builder.new_scan()
-        plan = scan.plan()
-        splits = plan.splits()
-    
-        read = read_builder.new_read()
-
-        # Read splits incrementally, stopping early when limit is reached
+        from pypaimon.read.read_support import close_read_source
+        plan = read_builder.new_scan().plan()
+        if limit and where_clause:
+            # Restrict the reader after planning all candidates for the filter.
+            read_builder.with_limit(limit)
+        reader = read_builder.new_read().to_arrow_batch_reader(plan)
         rows = []
-        for split in splits:
-            if limit and len(rows) >= limit:
-                break
-            partial = read.to_arrow([split])
-            if limit:
-                partial = partial.slice(0, limit - len(rows))
-
-            # Drop extra columns that were added only for where-clause filtering
-            if extra_where_columns:
-                partial = partial.drop([col for col in extra_where_columns if col in partial.column_names])
-
-            # Table.to_pylist is unavailable in PyArrow 6.
-            columns = partial.to_pydict()
-            rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+        try:
+            for batch in reader:
+                if limit:
+                    batch = batch.slice(0, limit - len(rows))
+                # RecordBatch.to_pylist is unavailable in PyArrow 6.
+                columns = batch.to_pydict()
+                for name in extra_where_columns:
+                    columns.pop(name, None)
+                rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+                if limit and len(rows) >= limit:
+                    break
+        finally:
+            close_read_source(reader, sys.exc_info()[1])
 
         output_format = getattr(args, 'format', 'table')
         if output_format == 'json':
@@ -342,9 +340,7 @@ def cmd_table_full_text_search(args):
 
     scan = read_builder.new_scan().with_global_index_result(result)
     plan = scan.plan()
-    splits = plan.splits()
-    read = read_builder.new_read()
-    df = read.to_pandas(splits)
+    df = read_builder.new_read().to_pandas(plan)
 
     output_format = getattr(args, 'format', 'table')
     if output_format == 'json':
@@ -599,6 +595,24 @@ def cmd_table_manifest(args):
         sys.exit(1)
 
 
+def _file_metadata_view(table, snapshot_id):
+    # Reject before even looking up a historical snapshot.
+    if table.options.query_auth_enabled:
+        raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+    return table.metadata_reader().snapshot_view(snapshot_id)
+
+
+def _read_system_table(view, name, limit, bucket=None):
+    from pypaimon.table.system.system_table_loader import load
+
+    builder = load(name, view).new_read_builder()
+    if bucket is not None:
+        builder.with_filter(builder.new_predicate_builder().equal('bucket', bucket))
+    if limit is not None:
+        builder.with_limit(limit)
+    return builder.new_read().to_arrow(builder.new_scan().plan().splits())
+
+
 def cmd_table_list_files(args):
     """
     Execute the 'table list-files' command.
@@ -608,20 +622,10 @@ def cmd_table_list_files(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.system.files_table import FilesTable
-
     table = _open_schema_table(args)
     try:
-        if table.options.query_auth_enabled:
-            raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
-        # Pin the resolved snapshot, including an empty table, before reading its live files.
-        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
-        files = FilesTable(view)._build_arrow_table()
-        if args.bucket is not None:
-            import pyarrow.compute as pc
-            files = files.filter(pc.equal(files.column('bucket'), args.bucket))
-        if args.limit is not None:
-            files = files.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        files = _read_system_table(view, 'files', args.limit, args.bucket)
         files = files.rename_columns(['delete_row_count' if name == 'deleteRowCount' else name
                                       for name in files.column_names])
         snapshot_id = snapshot.id if snapshot is not None else None
@@ -661,7 +665,7 @@ def cmd_table_file(args):
     import pyarrow.fs as pafs
     import pyarrow.parquet as pq
 
-    from pypaimon.table.system.files_table import _data_file_format
+    from pypaimon.utils.path import format_identifier
     from pypaimon.table.system.system_table import SystemTable
 
     table = _open_schema_table(args)
@@ -693,7 +697,7 @@ def cmd_table_file(args):
             if non_file_found:
                 raise ValueError('--file must point to a regular file.')
             raise missing
-        file_format = _data_file_format(basename(status.path)).lower()
+        file_format = format_identifier(basename(status.path)).lower()
         if file_format != 'parquet':
             raise ValueError('Unsupported file format. Only Parquet files are supported.')
         with table.file_io.new_input_stream(io_path) as stream:
@@ -750,21 +754,19 @@ def cmd_table_list_indexes(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.system.table_indexes_table import TableIndexesTable
-
     table = _open_schema_table(args)
     try:
         snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
-        indexes = TableIndexesTable(view)._build_arrow_table()
-        if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
-            # The system table also returns no rows when its referenced manifest is missing.
-            view.metadata_reader().check_manifest_exists(snapshot.index_manifest)
-        if args.limit is not None:
-            indexes = indexes.slice(0, args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
-        # Column conversion preserves nullable integers and nested deletion-vector ranges on PyArrow 6.
-        columns = indexes.to_pydict()
-        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        rows = []
+        if snapshot is not None and snapshot.index_manifest:
+            indexes = _read_system_table(view, 'table_indexes', args.limit)
+            if indexes.num_rows == 0:
+                # Distinguish an empty manifest from a missing file for the CLI.
+                view.metadata_reader().check_manifest_exists(snapshot.index_manifest)
+            # Keep nullable integers and nested deletion-vector ranges on PyArrow 6.
+            columns = indexes.to_pydict()
+            rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
         if args.format == 'json':
             print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
                              ensure_ascii=False, indent=2, allow_nan=False))
@@ -788,18 +790,10 @@ def cmd_table_list_file_indexes(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.system.file_indexes_table import FileIndexesTable
-
     table = _open_schema_table(args)
     try:
-        if table.options.query_auth_enabled:
-            raise NotImplementedError(
-                "System table 'file_indexes' is not supported on a query-auth table: it reports "
-                "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
-        indexes = FileIndexesTable(view)._build_arrow_table()
-        if args.limit is not None and indexes.num_rows > args.limit:
-            indexes = indexes.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        indexes = _read_system_table(view, 'file_indexes', args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
         columns = indexes.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -826,18 +820,10 @@ def cmd_table_list_file_key_ranges(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.table.system.file_key_ranges_table import FileKeyRangesTable
-
     table = _open_schema_table(args)
     try:
-        if table.options.query_auth_enabled:
-            raise NotImplementedError(
-                "System table 'file_key_ranges' is not supported on a query-auth table: it reports "
-                "raw file statistics, which column masking cannot be applied to.")
-        snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
-        ranges = FileKeyRangesTable(view)._build_arrow_table()
-        if args.limit is not None:
-            ranges = ranges.slice(0, args.limit)
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        ranges = _read_system_table(view, 'file_key_ranges', args.limit)
         snapshot_id = snapshot.id if snapshot is not None else None
         columns = ranges.to_pydict()
         rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
@@ -853,6 +839,38 @@ def cmd_table_list_file_key_ranges(args):
             print(pd.DataFrame(values, columns=['snapshot_id'] + ranges.column_names).to_string(index=False))
     except Exception as e:
         print(f"Error: Failed to list file key ranges for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_table_list_row_ranges(args):
+    """
+    Execute the 'table list-row-ranges' command.
+
+    Lists independently rewritable row ID ranges in a Data Evolution snapshot.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    table = _open_schema_table(args)
+    try:
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        ranges = _read_system_table(view, 'row_ranges', args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # $row_ranges already includes snapshot_id. Display it first like the other metadata commands.
+        names = ['snapshot_id'] + [name for name in ranges.column_names if name != 'snapshot_id']
+        columns = ranges.select(names).to_pydict()
+        rows = [dict(zip(names, values)) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'row_ranges': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No row ranges found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list row ranges for table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1337,7 +1355,7 @@ def _open_schema_table(args):
 def _manifest_entry_to_dict(table, entry):
     """Keep all stored file metadata and add the resolved data-file path and format."""
     from dataclasses import fields
-    from pypaimon.table.system.files_table import _data_file_format, _metadata_file_path
+    from pypaimon.utils.path import format_identifier
 
     meta = entry.file
     file = {field.name: getattr(meta, field.name) for field in fields(meta)}
@@ -1348,8 +1366,8 @@ def _manifest_entry_to_dict(table, entry):
         # Restore the names recorded by this file's schema after a rename.
         for name in ('min_key', 'max_key', 'key_stats'):
             file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = _metadata_file_path(table, entry)
-    file['file_format'] = _data_file_format(meta.file_name)
+    file['file_path'] = table.metadata_reader().data_file_path(entry)
+    file['file_format'] = format_identifier(meta.file_name)
     file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
     return {
         'kind': {0: 'ADD', 1: 'DELETE'}.get(entry.kind, entry.kind),
@@ -1705,6 +1723,25 @@ def add_table_subcommands(table_parser):
         help='Output format: table (default) or json'
     )
     list_file_key_ranges_parser.set_defaults(func=cmd_table_list_file_key_ranges)
+
+    # table list-row-ranges command
+    list_row_ranges_parser = table_subparsers.add_parser(
+        'list-row-ranges', help='List independently rewritable row ID ranges in a Data Evolution table'
+    )
+    list_row_ranges_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_row_ranges_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of row ID ranges to display (default: all)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_row_ranges_parser.set_defaults(func=cmd_table_list_row_ranges)
 
     # table rollback command
     rollback_parser = table_subparsers.add_parser(

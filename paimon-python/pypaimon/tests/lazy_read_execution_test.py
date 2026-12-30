@@ -51,13 +51,12 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
                 'pypaimon.execution.python.read.table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch.object(NativeTableScan, '_native_plan_supported', return_value=True))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
         scan = table.new_read_builder().new_scan()
         if unrestricted_auth:
             scan._query_auth_fn = object()
-            stack.enter_context(patch('pypaimon.read.table_scan.authorize', return_value=None))
+            stack.enter_context(patch('pypaimon.execution.python.read.table_scan.authorize', return_value=None))
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
@@ -69,7 +68,6 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
 
 def test_preparation_failure_does_not_construct_python_scanner(table):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner', wraps=FileScanner) as create, \
-            patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
             patch('pypaimon.execution.native.read.plan.native_plan', side_effect=RuntimeError('prepare')):
         scan = table.new_read_builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 4)])
         create.assert_not_called()
@@ -88,12 +86,9 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
     with ExitStack() as stack:
         stack.enter_context(patch.object(
             table, 'snapshot_manager', side_effect=AssertionError('Python resolved Native snapshots')))
-        stack.enter_context(patch.object(
-            table.catalog_environment, 'table_query_auth', return_value=object()))
         stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True))
-        stack.enter_context(patch(
-            'pypaimon.read.table_scan.authorize', side_effect=AssertionError('Python authorization ran')))
+            'pypaimon.execution.python.read.table_scan.authorize',
+            side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
         scan = table.new_read_builder().new_scan()
@@ -124,7 +119,7 @@ def test_read_never_initializes_or_replays_python_read(table, end):
     def batches():
         try:
             yield batch
-            raise RuntimeError('native stream failed')
+            raise OSError('native stream failed')
         finally:
             events.append('closed')
 
@@ -136,13 +131,18 @@ def test_read_never_initializes_or_replays_python_read(table, end):
                 'pypaimon.execution.python.read.table_read.MergeFileSplitRead',
                 'pypaimon.execution.python.read.table_read.DataEvolutionSplitRead'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches()))
+
+        class Stream:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return pa.RecordBatchReader.from_batches(batch.schema, batches()).__arrow_c_stream__()
+
+        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=Stream()))
         reader = table.new_read_builder().new_read().to_arrow_batch_reader([split], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
         if end == 'close':
             reader.close()
         else:
-            with pytest.raises(RuntimeError, match='native stream failed'):
+            with pytest.raises(OSError, match='native stream failed'):
                 reader.read_next_batch()
     assert events == ['closed']
 

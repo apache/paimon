@@ -171,14 +171,13 @@ method, args = {
     'predicate': ('update_by_predicate', (None, {'value': 12})),
     'delete-predicate': ('delete_by_predicate', (None,)),
     'delete-id': ('delete_by_row_id', ([0],)),
-    'upsert-arrow': ('upsert_by_arrow_with_key', (data, ['id'])),
+    'upsert-arrow': ('upsert_by_key', (data, ['id'])),
     'upsert-rows': ('upsert_by_key', ([GenericRow([1, 10], table.fields)], ['id'])),
 }[operation]
 backend_method = {'predicate': 'update', 'delete-predicate': 'delete',
                   'upsert-arrow': 'upsert', 'upsert-rows': 'upsert'}.get(operation, method)
 backend = SimpleNamespace(**{backend_method: execute})
-with patch('pypaimon.execution.native.write.builder.prepare_native', return_value=backend), \
-        patch('pypaimon.common.native_support.prepare_native', return_value=backend):
+with patch('pypaimon.execution.native.write.builder.prepare_native', return_value=backend):
     try:
         result = getattr(update, method)(*args)
     except OSError as caught:

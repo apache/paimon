@@ -43,9 +43,9 @@ def load_from_hdf5(
 
     from pypaimon.catalog.catalog_factory import CatalogFactory
     from pypaimon.common.options import Options
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
     from pypaimon.multimodal.hdf5 import (
         Hdf5LoadResult,
-        _Hdf5SourceFileIO,
         _discover_hdf5_files,
         _path_values,
         _validate_source_kerberos,
@@ -58,7 +58,7 @@ def load_from_hdf5(
     validated_options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, validated_options)
-    source_file_io = _Hdf5SourceFileIO(Options(validated_options))
+    source_file_io = SourceFileIO(Options(validated_options))
     try:
         files = _discover_hdf5_files(path_values, source_file_io)
     finally:
@@ -118,9 +118,9 @@ class _TransformHdf5File:
             raise ValueError("Ray HDF5 transform requires one source per batch.")
 
         from pypaimon.common.options import Options
+        from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
         from pypaimon.multimodal.hdf5 import (
             Hdf5File,
-            _Hdf5SourceFileIO,
             _transform_hdf5_file,
         )
 
@@ -132,7 +132,7 @@ class _TransformHdf5File:
             ) from error
 
         source = Hdf5File(path=batch["path"][0].as_py())
-        source_file_io = _Hdf5SourceFileIO(Options(self.source_options))
+        source_file_io = SourceFileIO(Options(self.source_options))
         try:
             for table in _transform_hdf5_file(
                     source,

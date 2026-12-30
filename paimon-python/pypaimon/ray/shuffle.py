@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, List
 
 import pyarrow as pa
 
+from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.bucket_mode import BucketMode
 
 if TYPE_CHECKING:
@@ -138,7 +139,7 @@ def _group_by_partition_bucket(
         router = create_input_router(table)
     col_names = set(f.name for f in table.fields)
     bucket_col = _pick_bucket_col_name(col_names)
-    bucket_udf = _make_bucket_udf(router, bucket_col)
+    bucket_udf = _make_bucket_udf(router, bucket_col, read_arrow_schema(table.fields))
 
     ds_with_bucket = dataset.map_batches(
         bucket_udf, batch_format="pyarrow", zero_copy_batch=True,
@@ -151,12 +152,16 @@ def _identity_batch(batch: pa.Table) -> pa.Table:
     return batch
 
 
-def _make_bucket_udf(router, bucket_col):
+def _make_bucket_udf(router, bucket_col, target_schema=None):
     """Build a map_batches UDF that appends a transient bucket column.
 
     The prepared router uses the writer's bucket assignment for each row.
     """
     def _udf(batch: pa.Table) -> pa.Table:
+        if target_schema is not None:
+            # Route and group by the values the writer will store.
+            from pypaimon.write.ray_datasink import _cast_to_table_schema
+            batch = _cast_to_table_schema(batch, target_schema)
         if batch.num_rows == 0:
             return batch.append_column(
                 bucket_col, pa.array([], type=pa.int32())

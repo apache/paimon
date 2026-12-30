@@ -439,7 +439,7 @@ def test_search_split_read_delegates_to_native_without_python(search_table, fami
     with _forbid_python_execution(), patch(_native_factory(family), return_value=native), patch(
             'pypaimon.execution.native.read.native_search_plan._plan_to_native',
             return_value=native_plan) as convert, patch(
-            'pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
+            'pypaimon.execution.native.rust_table.RustTable.resolve_snapshot',
             return_value=None) as snapshot:
         reader = read_factory()
         split_read = getattr(reader, method_name)
@@ -714,7 +714,14 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
         restored = _plan_from_native(search_table, native, full_text, False)
         assert _plan_to_native(restored, full_text) is native
         assert restored.splits()
-        copied = _plan_to_native(pickle.loads(pickle.dumps(restored)), full_text)
+        copied = _plan_to_native(restored, full_text)
+        assert all(a is b for a, b in zip(copied.splits(), native.splits()))
+        assert copied.snapshot() is native.snapshot()
+        from dataclasses import replace
+        changed = replace(restored.splits()[1], row_ranges=[Range(5, 6)])
+        edited = _plan_to_native(type(restored)([changed], restored.snapshot()), full_text)
+        assert edited.splits()[0].row_ranges() == [(5, 6)]
+        assert native.splits()[1].row_ranges() == [(4, 9)]
         empty = _plan_to_native(_ordinary_plan(family), full_text)
     assert json.loads(native.snapshot()._to_json())['schemaId'] == 2
     assert isinstance(native.snapshot(), datafusion.Snapshot)
@@ -727,7 +734,8 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
     restored_files = restored_index.full_text_index_files if full_text else restored_index.vector_index_files
     assert restored_files[0].external_path == index.external_path
     assert restored_index.scalar_index_files == [scalar]
-    assert restored.splits() == source.splits()
+    from dataclasses import astuple
+    assert [astuple(split) for split in restored.splits()] == [astuple(split) for split in source.splits()]
     assert empty.snapshot() is None and empty.splits() == []
     assert not hasattr(native, 'metadata') and not hasattr(native, 'snapshot_id')
     assert not hasattr(restored, '_native_plan')
@@ -753,7 +761,7 @@ def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(tmp
     with patch.object(table, 'metadata_reader', return_value=manager), \
             patch('pypaimon.execution.native.read.native_search_plan._plan_to_native',
                   return_value=native_plan) as convert, patch(
-            'pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
+            'pypaimon.execution.native.rust_table.RustTable.resolve_snapshot',
             side_effect=AssertionError('Resolved table time travel instead of the explicit plan snapshot')):
         result = reader.read_plan(requested)
     manager.snapshot.assert_called_once_with(7)
@@ -913,17 +921,17 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
             stack.enter_context(patch.object(native_vector_search, '_native_vector_builder', return_value=core))
             builder = _builder(search_table, family)
             queries = builder._query_vectors if family == 'batch' else builder._query_vector
-            operation = lambda: native_vector_search.try_native_vector_search(builder, queries, family == 'batch')
+            operation = lambda: native_vector_search.native_vector_search(builder, queries, family == 'batch')
         elif family == 'text':
             stack.enter_context(patch.object(native_full_text_search, '_native_full_text_builder', return_value=core))
-            operation = lambda: native_full_text_search.try_native_full_text_search(_builder(search_table, 'text'))
+            operation = lambda: native_full_text_search.native_full_text_search(_builder(search_table, 'text'))
         else:
             stack.enter_context(patch.object(native_hybrid_search, '_native_table', return_value=SimpleNamespace(
                 new_hybrid_search_builder=Mock(return_value=core))))
             builder = search_table.new_hybrid_search_builder().with_limit(2)
             builder.add_vector_route('embedding', [1.0, 0.0], 2)
             builder.add_full_text_route('body', '{"match":{"query":"needle"}}', 2)
-            operation = lambda: native_hybrid_search.try_native_hybrid_search(builder)
+            operation = lambda: native_hybrid_search.native_hybrid_search(builder)
         if failure:
             with pytest.raises(OSError) as caught:
                 operation()

@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import GetTableSnapshotResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse, ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
@@ -73,17 +73,12 @@ def _scores(result):
     return {row_id: score(row_id) for row_id in result.results()}
 
 
-def _compare(table, *, expect_native=True, **kwargs):
+def _compare(table, **kwargs):
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
     classic = python_table(table)
     expected = _scores(_builder(classic, **kwargs).execute_local())
     with patch.object(DataEvolutionFullTextRead, 'read_plan', autospec=True,
                       side_effect=DataEvolutionFullTextRead.read_plan) as read:
-        if not expect_native:
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                _builder(table, **kwargs).execute_local()
-            read.assert_not_called()
-            return expected
         actual = _scores(_builder(table, **kwargs).execute_local())
     read.assert_not_called()
     assert set(actual) == set(expected)
@@ -461,8 +456,9 @@ def test_deleted_indexed_and_raw_rows_are_excluded_before_top_k(rest_catalog, mo
 def test_invalid_limit_has_same_value_error(rest_catalog, limit):
     catalog, _ = rest_catalog
     table = _table(catalog, {})
+    builder = _builder(table, limit=limit)
     with pytest.raises(ValueError, match='Limit must be positive'):
-        _builder(table, limit=limit).execute_local()
+        builder.execute_local()
     assert indexes._ids(table) == list(range(8))
 
 
@@ -482,12 +478,16 @@ def test_updated_text_uses_invalidated_index_coverage(rest_catalog, mode):
     assert indexes._ids(table) == list(range(12))
 
 
-def test_unrepresentable_literal_qualifies_before_native_execution(rest_catalog):
+def test_unrepresentable_literal_propagates_rust_error_without_python_retry(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 1.0)
-    expected = _compare(table, predicate=predicate, expect_native=False)
+    expected = _scores(_builder(python_table(table), predicate=predicate).execute_local())
     assert set(expected) == {1}
+    from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
+    with patch.object(DataEvolutionFullTextRead, 'read_plan', side_effect=AssertionError('Python retry')):
+        with pytest.raises(ValueError, match='expected an int literal'):
+            _builder(table, predicate=predicate).execute_local()
     assert indexes._ids(table) == list(range(8))
 
 

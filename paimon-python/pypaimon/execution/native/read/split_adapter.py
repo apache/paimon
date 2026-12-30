@@ -40,6 +40,27 @@ class _DataSplit(DataSplit):
         self.bucket_path = split.bucket_path()
         self.total_buckets = split.total_buckets()
 
+    @property
+    def row_count(self):
+        # IndexedSplit owns the selection. Its inner DataSplit reports physical rows.
+        if '_files' not in vars(self) and self._source.row_ranges() is None:
+            return self._source.row_count()
+        return super().row_count
+
+    @property
+    def file_size(self):
+        if '_files' not in vars(self):
+            return self._source.total_size()
+        return super().file_size
+
+    def merged_row_count(self):
+        if (vars(self).keys().isdisjoint(('_files', 'data_deletion_files'))
+                and self._source.row_ranges() is None
+                and self.raw_convertible == self._source.raw_convertible()
+                and self.is_streaming == self._source.is_streaming()):
+            return self._source.merged_row_count()
+        return super().merged_row_count()
+
     @cached_property
     def _partition(self):
         return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), self._partition_fields)
@@ -57,32 +78,66 @@ class _DataSplit(DataSplit):
 
 
 def from_native_split(table, native):
-    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.utils.range import Range
 
     split = _DataSplit(table, native)
     ranges = native.row_ranges()
     if ranges is not None:
         split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
-    auth = native.auth_result()
-    if auth is not None:
-        split = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
     split._native_split = native
-    return split
+    return _with_auth(split, native)
+
+
+def _with_auth(split, native):
+    auth = native.auth_result()
+    if auth is None:
+        return split
+    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+    wrapped = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
+    wrapped._native_split = native
+    return wrapped
+
+
+def _captured_split(split):
+    """Share the reuse check between reads and row ID routing."""
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+
+    native = getattr(split, '_native_split', None)
+    if native is None:
+        return None
+    if isinstance(split, QueryAuthSplit):
+        auth = native.auth_result()
+        if (auth is None or split.auth_result is None or split.auth_result.filter != auth.filter
+                or split.auth_result.column_masking != auth.column_masking):
+            return None
+        split = split.split
+    if isinstance(split, IndexedSplit):
+        if [(r.from_, r.to) for r in split.row_ranges()] != native.row_ranges() or split.scores() != native.scores():
+            return None
+        split = split.data_split()
+    if not isinstance(split, _DataSplit):
+        # Format, object and raw SDK splits have no Python DataSplit view.
+        return native
+    if (split._source is native
+            and split.snapshot_id == native.snapshot_id()
+            and split.bucket_path == native.bucket_path()
+            and split.total_buckets == native.total_buckets()
+            and split.is_streaming == native.is_streaming()
+            and split.raw_convertible == native.raw_convertible()):
+        return native
+    return None
 
 
 def plan_split(split, prepare=None):
     """Reuse an intact native split. Respect Python edits and outer selectors."""
-    if (isinstance(split, _DataSplit) and getattr(split, '_native_split', None) is split._source
-            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
-            and split.snapshot_id == split._source.snapshot_id()
-            and split.bucket_path == split._source.bucket_path()
-            and split.total_buckets == split._source.total_buckets()
-            and split.is_streaming == split._source.is_streaming()
-            and split.raw_convertible == split._source.raw_convertible()):
-        return split._source
+    # Search and mutation plans can replace the physical file and deletion lists.
+    if isinstance(split, _DataSplit) and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files')):
+        native = _captured_split(split)
+        if native is not None:
+            return native
     from pypaimon_rust.datafusion import Split
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
@@ -140,3 +195,54 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
     return NativeSplit.deserialize(data)
+
+
+def read_split(split, ranges_use_row_ids):
+    # Inspecting files does not change a read selection. Re-encoding a native
+    # diff as a Java DataSplit would discard the before-image of the bucket.
+    native = _captured_split(split)
+    if native is not None:
+        return native
+    from pypaimon_rust import Split
+    if isinstance(split, Split):
+        return split
+    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+
+
+class NativeRowIdReadIndex:
+    """Keep the captured files and authorization in Rust between batches."""
+
+    def __init__(self, splits):
+        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
+
+        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        if not isinstance(plan, NativePlan):
+            plan = [read_split(split, True) for split in plan]
+        self._index = RowIdReadIndex(plan)
+        self._count = self._index.position_count()
+
+    def __contains__(self, row_id):
+        return row_id in self._index
+
+    def positions(self):
+        return self if self._count is not None else None
+
+    def __len__(self):
+        return self._count or 0
+
+    def take(self, indices):
+        return self._index.row_ids_at(indices)
+
+    def preload_blob_descriptors(self, read, max_bytes):
+        return read.preload_blob_descriptors(self._index, max_bytes)
+
+    def read(self, read, row_ids, *, blob_parallelism=None):
+        import pyarrow as pa
+        from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
+
+        reader = _table_reader(read, blob_parallelism).read_row_ids(
+            self._index, pa.array(row_ids, type=pa.int64()),
+            parallelism=read._resolve_parallelism(None))
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            return batches.read_all()

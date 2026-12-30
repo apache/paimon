@@ -43,6 +43,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
+import java.time.zone.ZoneOffsetTransition;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -73,8 +74,9 @@ public class PartitionMarkDoneTrigger {
     private final Set<String> datePartitionKeys;
     private final String defaultPartitionName;
     private final boolean legacyPartitionName;
+    private final CoreOptions coreOptions;
     // can be null when markDoneWhenEndInput is true
-    @Nullable private final Long timeInterval;
+    @Nullable private final Duration timeInterval;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long idleTime;
     private final boolean markDoneWhenEndInput;
@@ -234,13 +236,39 @@ public class PartitionMarkDoneTrigger {
             long currentTimeMillis,
             boolean markDoneWhenEndInput)
             throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                defaultPartitionName,
+                legacyPartitionName,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput,
+                new CoreOptions(Collections.emptyMap()));
+    }
+
+    private PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            boolean legacyPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput,
+            CoreOptions coreOptions)
+            throws Exception {
         this.pendingPartitions = new HashMap<>();
         this.state = state;
         this.timeExtractor = timeExtractor;
         this.datePartitionKeys = extractDatePartitionKeys(partitionType);
         this.defaultPartitionName = defaultPartitionName;
         this.legacyPartitionName = legacyPartitionName;
-        this.timeInterval = timeInterval == null ? null : timeInterval.toMillis();
+        this.coreOptions = coreOptions;
+        this.timeInterval = timeInterval;
         this.idleTime = idleTime == null ? null : idleTime.toMillis();
         this.markDoneWhenEndInput = markDoneWhenEndInput;
         state.restore().forEach(p -> pendingPartitions.put(p, currentTimeMillis));
@@ -283,6 +311,11 @@ public class PartitionMarkDoneTrigger {
                 "End input is true and markDoneWhenEndInput is enabled, mark all pending partitions done: {}",
                 String.join(",", pendingPartitions.keySet()));
 
+        ZoneId zone =
+                watermarkEnabled
+                        ? ZoneId.of(coreOptions.sinkWatermarkTimeZone())
+                        : coreOptions.sinkProcessTimeZone();
+
         List<String> needDone = new ArrayList<>();
         Iterator<Map.Entry<String, Long>> iter = pendingPartitions.entrySet().iterator();
         while (iter.hasNext()) {
@@ -294,7 +327,6 @@ public class PartitionMarkDoneTrigger {
                     partition,
                     entry.getValue());
 
-            long partitionStartTime;
             Optional<LocalDateTime> partitionLocalDateTimeOpt = extractDateTime(partition);
             // skip illegal partition
             if (!partitionLocalDateTimeOpt.isPresent()) {
@@ -303,28 +335,13 @@ public class PartitionMarkDoneTrigger {
                 continue;
             }
 
-            if (watermarkEnabled) {
-                // watermark should be compared as UTC time
-                partitionStartTime =
-                        partitionLocalDateTimeOpt
-                                .get()
-                                .atZone(ZoneId.of("UTC"))
-                                .toInstant()
-                                .toEpochMilli();
-            } else {
-                partitionStartTime =
-                        partitionLocalDateTimeOpt
-                                .get()
-                                .atZone(ZoneId.systemDefault())
-                                .toInstant()
-                                .toEpochMilli();
-            }
-            long partitionEndTime = partitionStartTime + timeInterval;
+            LocalDateTime partitionStart = partitionLocalDateTimeOpt.get();
+            long partitionEndTime = toPartitionEndMillis(partitionStart.plus(timeInterval), zone);
             lastUpdateTime = Math.max(lastUpdateTime, partitionEndTime);
             LOG.debug(
                     "Partition {} start time: {}, end time: {}, last update time after compare: {}",
                     partition,
-                    partitionStartTime,
+                    partitionStart,
                     partitionEndTime,
                     lastUpdateTime);
 
@@ -346,6 +363,18 @@ public class PartitionMarkDoneTrigger {
         }
         LOG.debug("Need done partitions: {}", String.join(",", needDone));
         return needDone;
+    }
+
+    private static long toPartitionEndMillis(LocalDateTime end, ZoneId zone) {
+        ZoneOffsetTransition transition = zone.getRules().getTransition(end);
+        // The end is exclusive. At the start of an overlap the partition ends at the first
+        // occurrence, but inside the overlap it must cover the second occurrence as well.
+        if (transition != null
+                && transition.isOverlap()
+                && end.isAfter(transition.getDateTimeAfter())) {
+            return end.toInstant(transition.getOffsetAfter()).toEpochMilli();
+        }
+        return end.atZone(zone).toInstant().toEpochMilli();
     }
 
     @VisibleForTesting
@@ -474,6 +503,8 @@ public class PartitionMarkDoneTrigger {
                 coreOptions.legacyPartitionName(),
                 options.get(PARTITION_TIME_INTERVAL),
                 options.get(PARTITION_IDLE_TIME_TO_DONE),
-                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT));
+                System.currentTimeMillis(),
+                options.get(PARTITION_MARK_DONE_WHEN_END_INPUT),
+                coreOptions);
     }
 }

@@ -79,7 +79,7 @@ def _native_backend(forbid_python=True):
     core.prepare_commit.return_value = ['wire-message']
     with ExitStack() as stack:
         create = stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_write.create_native_write_table', return_value=native_table))
+            'pypaimon.execution.native.write.native_write._native_table', return_value=native_table))
         stack.enter_context(patch(
             'pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=['message']))
         if forbid_python:
@@ -365,7 +365,7 @@ for name in ('with_commit_user', 'with_bucket_plan'):
     getattr(builder, name).return_value = builder
 builder.new_write.return_value = core
 core.prepare_commit.return_value = []
-with patch('pypaimon.execution.native.write.native_write.create_native_write_table', return_value=native_table), \
+with patch('pypaimon.execution.native.write.native_write._native_table', return_value=native_table), \
         patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
     kwargs = {'bucket_plan': PostponeBucketPlan({(): 2})} if postpone else {}
     writer = writer_class(table, 'native-direct', **kwargs)

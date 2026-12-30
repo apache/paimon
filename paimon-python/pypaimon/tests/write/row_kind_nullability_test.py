@@ -239,12 +239,10 @@ def test_bridge_leaves_nested_value_validation_to_core():
     data = pa.RecordBatch.from_arrays([pa.array([[None]], type=transport.field(0).type)], schema=transport)
     table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
                             table_type=TableType.TABLE, options=CoreOptions.from_dict({}))
-    writer = NativeBatchTableWrite(table, "user", None, Mock())
-    with patch('pypaimon.execution.native.write.native_write.normalize_arrow_write_nullability',
-               side_effect=AssertionError('bridge inspected values before core filtering'), create=True), \
-            patch('pypaimon.execution.native.write.native_write.normalize_arrow_strings',
-                  side_effect=AssertionError('bridge cast values before core filtering'), create=True):
-        assert writer._prepare_native_arrow_data(data) is data
+    native = Mock()
+    writer = NativeBatchTableWrite(table, "user", None, native)
+    writer.write_arrow(data)
+    native.write_arrow.assert_called_once_with(data, None)
 
 
 def test_schema_only_writer_keeps_strict_nested_validation():
@@ -252,7 +250,7 @@ def test_schema_only_writer_keeps_strict_nested_validation():
     from pypaimon.execution.python.write.table_write import PythonTableWrite
 
     writer = TableWrite.__new__(TableWrite)
-    writer._execution = PythonTableWrite(writer)
+    writer._execution = PythonTableWrite()
     writer._execution.file_store_write = SimpleNamespace(write_cols=None)
     writer._execution.table_pyarrow_schema = pa.schema([
         ('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])

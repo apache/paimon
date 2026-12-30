@@ -20,7 +20,7 @@
 from abc import ABC, abstractmethod
 from typing import Optional
 
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.search_types import FullTextRead, FullTextScan
 from pypaimon.table.table import Table
@@ -66,7 +66,7 @@ class FullTextSearchBuilder(ABC):
         return self.new_full_text_read().read_plan(self.new_full_text_scan().scan())
 
 
-class FullTextSearchBuilderImpl(FullTextSearchBuilder):
+class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
     """Implementation for FullTextSearchBuilder."""
 
     def __init__(self, table: Table):
@@ -81,62 +81,19 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         self._limit = limit
         return self
 
+    def _validate_limit(self):
+        if self._limit <= 0:
+            raise ValueError("Limit must be positive, set via with_limit()")
+
     def execute_local(self) -> GlobalIndexResult:
-        return self._table._search.execute_full_text(self)
+        search = self._table._search
+        self._validate_limit()
+        return search.execute_full_text(self)
 
     def with_query(self, field_name: str, query: str) -> 'FullTextSearchBuilder':
         self._field_name = field_name
         self._query = query
         return self
-
-    def with_filter(self, predicate) -> 'FullTextSearchBuilder':
-        if predicate is None:
-            return self
-        from pypaimon.read.push_down_utils import _split_and, _get_all_fields
-
-        partition_keys = set(self._table.partition_keys or [])
-        for part in _split_and(predicate):
-            if partition_keys and _get_all_fields(part).issubset(partition_keys):
-                self.with_partition_filter(part)
-            else:
-                self._filter = (part if self._filter is None else
-                                PredicateBuilder.and_predicates([self._filter, part]))
-        return self
-
-    def with_partition_filter(self, partition_filter) -> 'FullTextSearchBuilder':
-        if partition_filter is None:
-            self._partition_filter = None
-            return self
-        partition_keys = list(self._table.partition_keys or [])
-        if not partition_keys:
-            raise ValueError(
-                "with_partition_filter called on a non-partitioned table")
-        from pypaimon.read.push_down_utils import _get_all_fields
-        referenced = _get_all_fields(partition_filter)
-        extras = referenced - set(partition_keys)
-        if extras:
-            raise ValueError(
-                "Partition filter must reference only partition keys "
-                "(%s); got non-partition field(s): %s"
-                % (partition_keys, sorted(extras)))
-        rebuilt = self._rebuild_leaf_indices_by_name(
-            partition_filter,
-            {name: idx for idx, name in enumerate(partition_keys)},
-        )
-        if self._partition_filter is None:
-            self._partition_filter = rebuilt
-        else:
-            self._partition_filter = PredicateBuilder.and_predicates(
-                [self._partition_filter, rebuilt])
-        return self
-
-    @classmethod
-    def _rebuild_leaf_indices_by_name(cls, predicate, name_to_idx):
-        if predicate.method in ('and', 'or'):
-            return predicate.new_literals(
-                [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
-                 for c in (predicate.literals or [])])
-        return predicate.new_index(name_to_idx[predicate.field])
 
     def new_full_text_scan(self) -> FullTextScan:
         search = self._table._search
@@ -145,8 +102,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
 
     def new_full_text_read(self) -> FullTextRead:
         search = self._table._search
-        if self._limit <= 0:
-            raise ValueError("Limit must be positive, set via with_limit()")
+        self._validate_limit()
         if self._filter is not None and not self._table.options.data_evolution_enabled():
             raise NotImplementedError("Full-text row filters require a data-evolution table.")
         definition = self._primary_key_full_text_definition()

@@ -31,8 +31,8 @@ _counts = {}
 def rest_catalog(tmp_path):
     """Run client operations against the REST server using this session's catalog."""
     from pypaimon import CatalogFactory
-    from pypaimon.api.api_response import ConfigResponse
-    from pypaimon.api.auth import BearTokenAuthProvider
+    from pypaimon.execution.python.rest.api_response import ConfigResponse
+    from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
     server = RESTCatalogServer(str(tmp_path), BearTokenAuthProvider('test-token'),

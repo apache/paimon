@@ -64,6 +64,7 @@ class BitmapIndexReader:
     _FOOTER_LENGTH = 48
     _MAGIC = 0x42474958
     _VERSION = 1
+    _MAX_BITMAP_READ_BYTES = 1024 * 1024
 
     def __init__(
         self,
@@ -219,13 +220,34 @@ class BitmapIndexReader:
                 return None
         return None
 
+    def _union_bitmap_run(self, blocks: List[_BlockInfo], result: RoaringBitmap64) -> None:
+        """Read adjacent postings together, keeping their serialization boundaries."""
+        start = blocks[0].offset
+        length = blocks[-1].offset + blocks[-1].length - start
+        data = self._read_from(start, length)
+        if len(data) != length:
+            raise EOFError("Truncated bitmap index data.")
+        for block in blocks:
+            offset = block.offset - start
+            result.or_inplace(RoaringBitmap64.deserialize(data[offset:offset + block.length]))
+
     def _scan_dictionary(self, predicate: Callable[[object], bool]) -> RoaringBitmap64:
         result = RoaringBitmap64()
+        run: List[_BlockInfo] = []
         for block_meta in self._get_dictionary_blocks():
             for entry in self._get_dictionary_block(block_meta):
                 key = self._key_serializer.deserialize(entry.key)
-                if predicate(key):
-                    result = RoaringBitmap64.or_(result, self._read_bitmap(entry.bitmap_block))
+                if not predicate(key):
+                    continue
+                block = entry.bitmap_block
+                # Never fetch unselected gaps. A single large bitmap still needs a full read.
+                if run and (run[-1].offset + run[-1].length != block.offset
+                            or block.offset + block.length - run[0].offset > self._MAX_BITMAP_READ_BYTES):
+                    self._union_bitmap_run(run, result)
+                    run.clear()
+                run.append(block)
+        if run:
+            self._union_bitmap_run(run, result)
         return result
 
     def _scan_serialized_dictionary(self, predicate: Callable[[bytes], bool]) -> RoaringBitmap64:

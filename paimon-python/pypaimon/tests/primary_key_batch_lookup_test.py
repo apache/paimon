@@ -129,7 +129,7 @@ def test_disjoint_queries_keep_multi_file_lookup(table, tmp_path):
     split_counts = []
 
     def read(reader, splits):
-        split_counts.append(len(splits))
+        split_counts.append(len(splits.splits() if hasattr(splits, "splits") else splits))
         return to_arrow(reader, splits)
 
     with patch.object(TableRead, "to_arrow", read):

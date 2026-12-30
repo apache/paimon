@@ -33,7 +33,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.table.system.files_table import FilesTable, _metadata_file_path
+from pypaimon.table.system.files_table import FilesTable
 from pypaimon.execution.python.read.system.files import _render_partition, _row_values
 
 
@@ -339,10 +339,9 @@ def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, exp
     metadata = TableMetadataReader(SimpleNamespace(
         location=lambda: root, table_path=root, options=CoreOptions.from_dict(options),
         partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))]))
-    table = SimpleNamespace(metadata_reader=lambda: metadata)
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),
                             partition=GenericRow(['a/b'], [DataField(0, 'pt', AtomicType('STRING'))]), bucket=0)
-    assert _metadata_file_path(table, entry) == (
+    assert metadata.data_file_path(entry) == (
         expected + ('data/' if data_directory else '') + 'pt=a%2Fb/bucket-0/data.parquet')
 
 if __name__ == "__main__":

@@ -18,122 +18,109 @@
 """Shared helpers for materialising multimodal BLOB descriptor columns."""
 
 
+import struct
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from pypaimon.common.file_io import FileIO
+from pypaimon.utils.arrow_utils import as_array
+
+
+def blob_codec(source):
+    """Use the table's codec. Standalone Python readers can also supply just read_ranges_coalesced."""
+    return source._blob_codec() if isinstance(source, FileIO) else FileIO._blob_codec()
+
+
+def map_entries(column):
+    # View the same buffers as a list so flatten skips hidden children of null and sliced rows.
+    return column.view(pa.list_(column.values.type))
+
+
+def contains_header(column, descriptor):
+    header = struct.pack("<BQ", descriptor.CURRENT_VERSION, descriptor.MAGIC)
+    return pc.any(pc.starts_with(column, pattern=header)).as_py()
+
+
 def open_blob(table, descriptor):
     """Open a bounded stream using the storage of the selected table."""
-    from pypaimon.table.table_factory import as_rust_table
-    if as_rust_table(table) is not None:
-        return table._open_blob(descriptor)
-    from pypaimon.table.row.blob import Blob
-    reader = table.file_io.uri_reader_factory.create(descriptor.uri)
-    return Blob.from_descriptor(reader, descriptor).new_input_stream()
+    return table.file_io._open_blob(descriptor, table.table_path)
 
 
 def fetch_blob_bodies(
-        source, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=(), *, stream=False):
-    """Fetch scalar, MAP and ARRAY BLOB payload bytes.
-
-    ``data`` is a ``dict`` mapping each BLOB column name to row-aligned cells.
-    A cell may be serialized ``BlobDescriptor`` bytes, inline payload bytes,
-    ``None``, an ARRAY of such values, or a MAP represented by key-value pairs.
-    Returned values preserve row and element order and are grouped per column.
-    """
-    from pypaimon.table.row.blob import (
-        BlobDescriptorSerde,
-        BlobViewStruct,
-    )
-
-    descriptors = []
-    inline = {}
-    targets = []
-    bodies = {col: [] for col in blob_cols}
-    scalar_offsets = {}
-    map_blob_cols = set(map_blob_cols)
-    array_blob_cols = set(array_blob_cols)
-
-    def queue_blob_fetch(value):
-        index = len(descriptors)
-        if value is None:
-            descriptors.append(None)
-        else:
-            raw = bytes(value)
-            if BlobViewStruct.is_blob_view_struct(raw):
-                raise ValueError(
-                    "read_blobs does not support unresolved blob-view columns; "
-                    "read such a column on its own, or enable blob-view resolution.")
-            if BlobDescriptorSerde.is_descriptor(raw):
-                descriptors.append(raw)
-            else:
-                descriptors.append(None)
-                inline[index] = raw
-        return index
-
-    for col in blob_cols:
-        is_map = col in map_blob_cols
-        if not is_map and col not in array_blob_cols:
-            start = len(descriptors)
-            for value in data[col]:
-                queue_blob_fetch(value)
-            scalar_offsets[col] = (start, len(descriptors))
-            continue
-
-        for value in data[col]:
-            if value is None:
-                bodies[col].append(None)
-                continue
-
-            entries = _map_entries(value) if is_map else enumerate(value)
-            row_index = len(bodies[col])
-            row = []
-            bodies[col].append(row)
-            for key, item in entries:
-                entry_index = len(row)
-                row.append((key, None) if is_map else None)
-                range_index = queue_blob_fetch(item)
-                targets.append((col, row_index, entry_index, range_index))
-
-    fetched = _read_descriptors(source, descriptors, parallelism, stream)
-    for index, raw in inline.items():
-        fetched[index] = raw
-
-    for col, (start, end) in scalar_offsets.items():
-        bodies[col] = fetched[start:end]
-    for col, row_index, entry_index, index in targets:
-        value = fetched[index]
-        if col in map_blob_cols:
-            key = bodies[col][row_index][entry_index][0]
-            value = (key, value)
-        bodies[col][row_index][entry_index] = value
+        source, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=(), *, descriptor_cols=()):
+    """Fetch all BLOB leaves in one read and restore ARRAY and MAP row boundaries."""
+    columns, lengths, keys = {}, {}, {}
+    for name in blob_cols:
+        column = as_array(data[name])
+        if isinstance(column, pa.ExtensionArray):
+            column = column.to_pylist()
+        if name in map_blob_cols:
+            column, lengths[name], keys[name] = _map_values(column)
+        elif name in array_blob_cols:
+            if not isinstance(column, pa.Array) or pa.types.is_null(column.type):
+                column = pa.array(column, type=pa.list_(pa.large_binary()))
+            lengths[name] = pc.list_value_length(column).to_pylist()
+            column = column.flatten()
+        column = binary_array(column)
+        # Only declared descriptor fields can interpret headerless v0/v1 values.
+        if name in descriptor_cols:
+            column = blob_codec(source).deserialize_blob_descriptors(column)
+        columns[name] = column
+    bodies = read_payloads(source, columns, parallelism)
+    for name, sizes in lengths.items():
+        values = bodies[name]
+        if name in keys:
+            values = list(zip(keys[name], values))
+        offset = 0
+        rows = []
+        for size in sizes:
+            rows.append(None if size is None else values[offset:offset + size])
+            offset += size or 0
+        bodies[name] = rows
     return bodies
 
 
-def _read_descriptors(source, descriptors, parallelism, stream):
-    """Keep table-owned credentials and caches when fetching descriptor bytes."""
-    from pypaimon.table.table_factory import as_rust_table
-    from pypaimon.table.table import Table
-    if not descriptors:
-        return []
-    if as_rust_table(source) is not None:
-        from pypaimon.execution.native.read.blob_batch import read_descriptors
-        return read_descriptors(source, descriptors, parallelism, stream)
+def _map_values(column):
+    if isinstance(column, pa.MapArray):
+        rows = map_entries(column)
+        entries = rows.flatten()
+        return entries.field(1), pc.list_value_length(rows).to_pylist(), entries.field(0).to_pylist()
 
-    # A standalone Ray task or a custom dataset reader can supply FileIO directly.
-    from pypaimon.table.row.blob import BlobDescriptorSerde
-    file_io = source.file_io if isinstance(source, Table) else source
-    ranges = []
-    for raw in descriptors:
-        if raw is None:
-            ranges.append(None)
-        else:
-            descriptor = BlobDescriptorSerde.deserialize(raw)
-            ranges.append((descriptor.uri, descriptor.offset, descriptor.length))
-    return file_io.read_ranges_coalesced(ranges, parallelism)
+    # Python MAPs and Ray row transforms can supply dicts or lists of pairs.
+    values, sizes, keys = [], [], []
+    for cell in column.to_pylist() if isinstance(column, pa.Array) else column:
+        sizes.append(None if cell is None else len(cell))
+        if cell is not None:
+            for key, value in cell.items() if isinstance(cell, dict) else cell:
+                keys.append(key)
+                values.append(value.encode() if isinstance(value, str) else value)
+    return values, sizes, keys
 
 
-def _map_entries(value):
-    if isinstance(value, dict):
-        return list(value.items())
-    if isinstance(value, (list, tuple)) and all(
-            isinstance(entry, (list, tuple)) and len(entry) == 2
-            for entry in value):
-        return value
-    return None
+def binary_array(column):
+    if not isinstance(column, pa.Array):
+        return pa.array(column, type=pa.large_binary())
+    if pa.types.is_dictionary(column.type):
+        column = column.dictionary_decode()
+    if pa.types.is_null(column.type) or pa.types.is_fixed_size_binary(column.type):
+        return column.cast(pa.large_binary())
+    if hasattr(pa.types, "is_binary_view") and pa.types.is_binary_view(column.type):
+        try:
+            return column.cast(pa.large_binary())
+        except pa.ArrowNotImplementedError:
+            # PyArrow 16 can produce binary views but cannot cast them to binary.
+            return pa.array(column.to_pylist(), type=pa.large_binary())
+    return column
+
+
+def read_payloads(source, columns, parallelism):
+    """Read all leaf arrays together, then restore the column boundaries."""
+    arrays = list(columns.values())
+    values = (source._read_blob_batch(arrays, parallelism) if isinstance(source, FileIO)
+              else FileIO._read_blob_batch(source, arrays, parallelism))
+    bodies, start = {}, 0
+    for name, column in columns.items():
+        bodies[name] = values[start:start + len(column)]
+        start += len(column)
+    return bodies

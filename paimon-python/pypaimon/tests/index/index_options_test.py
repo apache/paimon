@@ -26,7 +26,7 @@ from pypaimon.execution.native.read.builder import _native_read_builder
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import native_plan, native_stream_scan
 from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 
 
@@ -71,14 +71,15 @@ def test_schemas_preserve_index_configuration_verbatim(tmp_path, primary_key, de
     read = json.loads(_resolved_schema_json(table))['options']
     from pypaimon.table.rust_table import RustTable
     if isinstance(table, RustTable):
-        write = json.loads(create_native_write_table(table).schema_json())['options']
+        write = json.loads(_native_table(table).schema_json())['options']
     else:
-        assert create_native_write_table(table) is None
+        with pytest.raises(TypeError, match='RustTable'):
+            _native_table(table)
         table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
         module = ModuleType('pypaimon_rust.datafusion')
         module.Table = Mock()
         with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-            assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
+            assert _native_table(table) is module.Table.from_resolved_schema.return_value
         write = json.loads(module.Table.from_resolved_schema.call_args[0][1])['options']
     for actual in (read, write):
         for key, value in values.items():
@@ -115,17 +116,16 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     })
     predicate = table.new_read_builder().new_predicate_builder().equal('amount', 1)
     from pypaimon.execution.native.read import plan
-    with patch.object(plan.native_table, '_native_table') as bridge, \
+    with patch.object(plan.native_builder, '_native_read_builder') as bridge, \
             patch.object(plan.native_builder, '_configure_native_read_builder',
                          side_effect=lambda builder, *args, **kwargs: builder), \
             patch.object(plan, '_from_native_plan') as convert:
         if streaming:
             assert native_stream_scan(table, predicate=predicate) is (
-                bridge.return_value.new_read_builder.return_value.new_stream_scan.return_value)
+                bridge.return_value.new_stream_scan.return_value)
         else:
             assert native_plan(table, ScanRequest(read_predicate=predicate)) is convert.return_value
         bridge.assert_called_once_with(table)
-    bridge.return_value.new_read_builder.assert_called_once_with()
     options = json.loads(_resolved_schema_json(table))['options']
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']

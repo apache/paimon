@@ -56,4 +56,5 @@ def test_system_scan_returns_a_single_task_without_rows():
     split, = SystemTableScan().plan().splits()
     assert isinstance(split, SystemSplit)
     assert split.row_count == 1
-    assert not vars(split)
+    assert split.snapshot is None
+    assert split.files == []

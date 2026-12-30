@@ -79,14 +79,14 @@ def test_direct_public_mutation_constructors_select_native(rest_client, operatio
         dict(p='a', id=1, value=10), dict(p='a', id=2, value=20)])
     builder = table.new_batch_write_builder()
     if operation == 'update':
-        with patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.initialize',
+        with patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                    side_effect=AssertionError('Direct update initialized Python')):
             update = TableUpdateByRowId(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
             messages = update.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
             assert len(update.commit_messages) == len(messages)
         expected = dict(p=['a', 'a'], id=[1, 2], value=[11, 20])
     elif operation == 'delete':
-        with patch('pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId.initialize',
+        with patch('pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId.__init__',
                    side_effect=AssertionError('Direct delete initialized Python')):
             messages = TableDeleteByRowId(table).delete([0, 0])
         expected = dict(p=['a'], id=[2], value=[20])
@@ -347,9 +347,9 @@ def test_shard_read_type_preserves_nested_map_and_alias_outputs(
 
 
 def test_shard_rejects_malformed_read_type_before_starting(rest_client):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     table, _ = _table(rest_client, [dict(p='a', id=1, value=10)])
-    native = create_native_write_table(table)
+    native = _native_table(table)
     update = native.new_batch_write_builder().new_update().with_update_type(['value'])
     for read_type in ('{', '{"type": "INT"}'):
         with pytest.raises(ValueError, match='invalid Paimon read type'):

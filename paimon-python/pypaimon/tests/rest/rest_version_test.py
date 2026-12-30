@@ -25,7 +25,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.rest_exception import BadRequestException, NotImplementedException, ServiceFailureException
+from pypaimon.execution.python.rest.rest_exception import (
+    BadRequestException, NotImplementedException, ServiceFailureException
+)
 from pypaimon.catalog.catalog_exception import (
     TableNotExistException, TableNoPermissionException, TagAlreadyExistException, TagNotExistException,
 )

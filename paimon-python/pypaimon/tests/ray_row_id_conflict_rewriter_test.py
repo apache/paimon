@@ -20,11 +20,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from pypaimon.ray.data_evolution_merge_into import _reraise_inner
-from pypaimon.ray.row_id_conflict_rewriter import (
+from pypaimon.execution.python.write.row_id_rewrite import (
     _partial_file_write_cols,
     _validate_no_logical_conflict,
-    commit_updates_with_compaction_retry,
 )
+from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict
@@ -37,7 +37,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=1)
         messages = [self._message(1, 'staged')]
-        with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts') as check:
+        with patch('pypaimon.execution.python.write.row_id_rewrite.check_row_id_conflicts') as check:
             _validate_no_logical_conflict(table, messages, latest, base)
         check.assert_called_once_with(table, messages, 2, 1)
 
@@ -46,7 +46,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=0)
         failure = PermissionError('native authorization failed')
-        with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts',
+        with patch('pypaimon.execution.python.write.row_id_rewrite.check_row_id_conflicts',
                    side_effect=failure) as check:
             with self.assertRaises(PermissionError) as raised:
                 _validate_no_logical_conflict(table, [], latest, base)

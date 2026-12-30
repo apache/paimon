@@ -39,7 +39,7 @@ class FileIOFactoryTest(unittest.TestCase):
         paths = [r"C:\warehouse", "C:/warehouse", r"d:\warehouse", "D:/warehouse",
                  "C:warehouse", "C:", r"C:\data set\episode%23#copy.txt"]
         with patch.object(os, "name", "nt"), \
-                patch('pypaimon.filesystem.local_file_io.LocalFileIO') as local_io:
+                patch('pypaimon.execution.python.filesystem.local_file_io.LocalFileIO') as local_io:
             for location in paths:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), local_io.return_value)
@@ -49,7 +49,7 @@ class FileIOFactoryTest(unittest.TestCase):
         options = Options({})
         paths = ["warehouse", "./warehouse", "/tmp/warehouse", "file:///tmp/warehouse",
                  "file:///C:/warehouse", r"\\server\share\warehouse", "//server/share/warehouse"]
-        with patch('pypaimon.filesystem.local_file_io.LocalFileIO') as local_io:
+        with patch('pypaimon.execution.python.filesystem.local_file_io.LocalFileIO') as local_io:
             for location in paths:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), local_io.return_value)
@@ -58,7 +58,7 @@ class FileIOFactoryTest(unittest.TestCase):
     def test_drive_letters_are_not_local_schemes_on_posix(self):
         options = Options({})
         with patch.object(os, "name", "posix"), \
-                patch('pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
+                patch('pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
             for location in [r"C:\warehouse", "C:/warehouse", "x:relative"]:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), remote_io.return_value)
@@ -67,7 +67,7 @@ class FileIOFactoryTest(unittest.TestCase):
     def test_remote_uris_are_not_windows_drive_paths(self):
         options = Options({})
         with patch.object(os, "name", "nt"), \
-                patch('pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
+                patch('pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
             for location in ["c://server/warehouse", "s3://bucket/warehouse",
                              "gs://bucket/warehouse", "custom://server/warehouse"]:
                 with self.subTest(location=location):
@@ -656,8 +656,8 @@ class HdfsFileIOTest(unittest.TestCase):
         file_io.properties = Options({})
         return file_io
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_viewfs_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -665,8 +665,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('viewfs', 'clusterName')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_viewfs_without_netloc_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -674,8 +674,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('viewfs', '')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_with_port_uses_explicit_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -683,8 +683,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('hdfs', 'namenode:8020')
         mock_hadoop_fs.assert_called_once_with(host='namenode', port=8020, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_ha_nameservice_without_port_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -692,8 +692,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('hdfs', 'nameservice1')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_without_netloc_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -858,6 +858,48 @@ class RangeReadSessionTest(unittest.TestCase):
         fresh = tempfile.TemporaryFile()
         parent.release('b', fresh)
         self.assertFalse(fresh.closed)
+
+    def test_auto_oss_small_batch_spans(self):
+        from io import BytesIO
+        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        mib = 1 << 20
+        data = b''.join(bytes([i]) * (mib // 4) for i in range(36))
+        batch = [('a', i * (mib // 4), mib // 4) for i in reversed(range(16))]
+        io = LocalFileIO('file:///tmp', Options({}))
+
+        def reads(ranges, workers=4, auto=True):
+            sizes = []
+
+            class Stream(BytesIO):
+                def read(self, size=-1):
+                    sizes.append(size)
+                    return super().read(size)
+
+            session = RangeReadSession(4, auto_oss=auto)
+            self.addCleanup(session.close)
+            with patch.object(io, 'new_input_stream', side_effect=lambda path: Stream(data)):
+                values = io.read_ranges_coalesced(ranges, workers, _session=session)
+            self.assertEqual([data[start:start + size] for _, start, size in ranges], values)
+            return sorted(sizes)
+
+        self.assertEqual([mib] * 4, reads(batch))
+        # An explicit default block size opts out of the small-batch cap only.
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_BLOCK.key(): '8 mb'})
+        self.assertEqual([4 * mib], reads(batch))
+        # A 512 KiB gap still exceeds the automatic 256 KiB gap limit.
+        self.assertEqual([mib // 4] * 2, reads([batch[0], batch[3]]))
+
+        io.properties = Options({})
+        self.assertEqual([4 * mib], reads(batch, workers=1))
+        self.assertEqual([4 * mib], reads(batch, auto=False))
+        self.assertEqual([mib, 2 * mib], reads([('a', 0, 2 * mib), ('a', 2 * mib, mib)]))
+        adjacent = [('a', i * mib, mib) for i in range(9)]
+        self.assertEqual([mib] * 8, reads(adjacent[:8]))
+        self.assertEqual([mib, 8 * mib], reads(adjacent))
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH.key(): '1'})
+        self.assertEqual([4 * mib], reads(batch))
 
     def test_exclusive_checkout_eviction_and_close(self):
         from io import BytesIO

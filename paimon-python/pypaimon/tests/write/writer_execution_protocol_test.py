@@ -74,7 +74,7 @@ def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_pat
     core = Mock()
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as load:
+        with patch('pypaimon.execution.native.write.native_write._native_table') as load:
             handle = load.return_value
             builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
@@ -141,13 +141,13 @@ def test_bound_python_writer_uses_executor_helpers_and_live_context():
             return self.data
 
     owner.write_arrow_batch = lambda batch, bucket=None: batches.append((batch, bucket))
-    execution = SelectingWriter(owner)
+    execution = SelectingWriter()
     execution.data = original
-    execution.write_arrow('first', 1)
+    execution.write_arrow('first', 1, write_batch=owner.write_arrow_batch)
     execution.data = replacement
-    execution.write_arrow('second', 2)
+    execution.write_arrow('second', 2, write_batch=owner.write_arrow_batch)
     assert batches == [(original, 1), (replacement, 2)]
-    assert execution.public_writer is owner
+    assert not hasattr(execution, 'public_writer')
     assert not hasattr(owner, 'data')
     assert not hasattr(execution, 'writer')
     assert not hasattr(execution, '__getattr__')
@@ -161,7 +161,7 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
         execution = object.__new__(NativeStreamTableWrite)
         execution._native_writer = source
     else:
-        execution = PythonTableWrite(SimpleNamespace())
+        execution = PythonTableWrite()
         execution.file_store_write = source
     with pytest.raises((TypeError, OverflowError)):
         execution.prepare_commit(identifier)
@@ -223,9 +223,8 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 111}))
-        with pytest.raises(RuntimeError, match='before any write') as caught:
+        with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value'])
-        assert isinstance(caught.value.__cause__, ValueError)
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
         files = [file for message in writer.prepare_commit(1) for file in message.new_files]
         assert [(file.write_cols, file.row_count) for file in files] == [(['id'], 2)]
@@ -296,15 +295,10 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
         }), False)
     table = catalog.get_table('default.input')
     builder = table.new_batch_write_builder()
-    # The context exposes only public batch delegation, with no private schema
-    # or routing hooks from the public writer implementation.
-    owner = SimpleNamespace()
-    execution = (PythonPostponeFixedBucketWrite(owner) if postpone else PythonTableWrite(owner))
-    owner.write_arrow_batch = execution.write_arrow_batch
+    execution = PythonPostponeFixedBucketWrite() if postpone else PythonTableWrite()
     execution.initialize(table, builder.commit_user)
     assert execution.table is table
-    for attribute in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema', 'restore_snapshot_id'):
-        assert not hasattr(owner, attribute)
+    assert not hasattr(execution, 'public_writer')
     commit = builder.new_commit()
     rows = [{'id': 1, 'pt': 'a', 'value': 10}, {'id': 2, 'pt': 'b', 'value': 20}]
     data = pa.Table.from_pylist(rows, schema=schema)

@@ -19,25 +19,19 @@ from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pypaimon.api.api_response import (
-    ErrorResponse,
-    GetSemanticViewResponse,
-    GetTableResponse,
-    GetTagResponse,
-    PagedList,
-    Partition,
-    SemanticViewDefinition,
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, SemanticView, SemanticViewDefinition
+from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableResponse
+from pypaimon.execution.python.rest.model import CreateModelRequest
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    NoSuchResourceException, AlreadyExistsException, ForbiddenException, BadRequestException,
+    ServiceFailureException, NotImplementedException
 )
-from pypaimon.api.model import CreateModelRequest
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (NoSuchResourceException, AlreadyExistsException,
-                                         ForbiddenException, BadRequestException,
-                                         ServiceFailureException, NotImplementedException)
-from pypaimon.api.rest_permission_management import RESTPermissionManagement
-from pypaimon.api.rest_policy_management import RESTPolicyManagement
+from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
+from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
     TableNotExistException, DatabaseAlreadyExistException,
@@ -55,22 +49,22 @@ from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_da
 from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
-from pypaimon.catalog.rest.property_change import PropertyChange
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.catalog.property_change import PropertyChange
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.function import Function, FunctionChange
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
@@ -98,7 +92,7 @@ class RESTCatalog(Catalog):
         self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
         self._fuse_resolver = None
         if self.fuse_enabled:
-            from pypaimon.catalog.rest.fuse_support import FusePathResolver
+            from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
             self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
 
     def catalog_loader(self):
@@ -108,7 +102,7 @@ class RESTCatalog(Catalog):
         Returns:
             A RESTCatalogLoader instance configured with this catalog's context
         """
-        from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+        from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
         return RESTCatalogLoader(self.context)
 
     def permission_management(self) -> PermissionManagement:
@@ -414,16 +408,16 @@ class RESTCatalog(Catalog):
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
-        except NotImplementedException as unsupported:
-            # The local fallback reads manifests. Preserve the server error for
-            # tables without this metadata and propagate actual storage errors.
+        except NotImplementedException:
             from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
 
             table = self.get_table(identifier)
-            try:
-                table.metadata_reader()
-            except NotImplementedError:
-                raise unsupported from None
+            if isinstance(table, (ObjectTable, IcebergTable)):
+                raise
+            # Only the catalog knows which managed partitions are registered.
+            if (isinstance(table, FormatTable)
+                    and table.options().get('metastore.partitioned-table', 'false').lower() == 'true'):
+                raise
             return list_partitions_from_file_system(table)
 
     def alter_table(
@@ -606,13 +600,13 @@ class RESTCatalog(Catalog):
 
     def upsert_semantic_view(
             self, identifier: Union[str, Identifier], definition: SemanticViewDefinition,
-    ) -> GetSemanticViewResponse:
+    ) -> SemanticView:
         """Create or replace the complete definition and return the stored semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         return self.rest_api.upsert_semantic_view(identifier, definition)
 
-    def get_semantic_view(self, identifier: Union[str, Identifier]) -> GetSemanticViewResponse:
+    def get_semantic_view(self, identifier: Union[str, Identifier]) -> SemanticView:
         """Read the name and complete stored definition of a semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)

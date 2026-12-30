@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Native-enabled Ray recovery publishes retained row IDs with Python validation."""
+"""Ray recovery plans against captured snapshots and publishes retained row IDs."""
 
 from unittest.mock import patch
 
@@ -90,8 +90,8 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, logic
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
         with patch.object(FileStoreCommit, 'commit', side_effect=AssertionError('Python publication')), patch.object(
-            NativeTableCommit, 'check_row_id_conflicts', autospec=True,
-            side_effect=NativeTableCommit.check_row_id_conflicts,
+            NativeTableCommit, 'plan_row_id_rewrite', autospec=True,
+            side_effect=NativeTableCommit.plan_row_id_rewrite,
         ) as logical_check:
             if logical_conflict:
                 with pytest.raises(RuntimeError, match="multiple 'MERGE INTO'"):
@@ -99,6 +99,7 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, logic
             else:
                 _commit_update_messages(table, messages, num_partitions=2)
         logical_check.assert_called_once()
+        assert logical_check.call_args.args[-1].id() == latest.id
         read = current.new_read_builder()
         rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pydict()
         assert rows[column] == ([10, 100, 10, 10] if logical_conflict else [99, 10, 10, 10])
@@ -139,7 +140,7 @@ def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(rest_client
         ) as publish:
             if change != 'rename':
                 error = 'cannot restore a dropped field' if change == 'recreate' else 'cannot expand ROW field'
-                with pytest.raises(RuntimeError, match=error):
+                with pytest.raises(ValueError, match=error):
                     _commit_update_messages(table, messages, num_partitions=2)
             else:
                 _commit_update_messages(table, messages, num_partitions=2)

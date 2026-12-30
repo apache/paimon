@@ -66,7 +66,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
     message = (method + ' must be called before any write operation' if state_error
                else method + ' requires a Paimon table')
-    error = ValueError('Paimon data invalid for ' + message + ': None')
+    error = RuntimeError(message) if state_error else ValueError(message)
     try:
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()
@@ -75,10 +75,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
                    side_effect=AssertionError('Python fallback')):
             with pytest.raises(RuntimeError if state_error else ValueError, match=message) as raised:
                 getattr(writer, method)(replacement)
-        if state_error:
-            assert raised.value.__cause__ is error
-        else:
-            assert raised.value is error
+        assert raised.value is error
         getattr(core, method).assert_called_once()
         assert writer._native_writer is not None
     finally:
@@ -107,7 +104,7 @@ def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, se
     try:
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()
-        getattr(core, method).side_effect = ValueError(method + ' must be called before any write operation')
+        getattr(core, method).side_effect = RuntimeError(method + ' must be called before any write operation')
         with pytest.raises(RuntimeError, match='before any write'):
             getattr(writer, method)(None)
         getattr(core, method).assert_called_once()

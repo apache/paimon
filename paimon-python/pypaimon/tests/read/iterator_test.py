@@ -178,9 +178,11 @@ class _Batches:
         self.closed = True
 
 
-def _batch(ids, kinds=None):
+def _batch(read, ids, kinds=None):
+    # The SDK stream has already applied the output projection and aliases.
+    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     return pa.record_batch([
-        pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], names=['rowkind', 'id'])
+        pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], schema=schema)
 
 
 def _planned_read(tmp_path, limit=None, projection=None):
@@ -189,10 +191,6 @@ def _planned_read(tmp_path, limit=None, projection=None):
     if limit is not None:
         builder.with_limit(limit)
     splits = builder.new_scan().plan().splits()
-    # Transport tests mock native_read itself; opaque retained split tokens
-    # keep their lifetime assertions independent of Native split construction.
-    for split in splits:
-        split._native_split = object()
     return builder.new_read(), splits
 
 
@@ -200,7 +198,7 @@ def _planned_read(tmp_path, limit=None, projection=None):
 @pytest.mark.parametrize('projection', [['id'], {'identifier': 'id'}])
 def test_iterator_is_lazy_and_close_stops_native_input(tmp_path, consume, projection):
     read, splits = _planned_read(tmp_path, projection=projection)
-    batches = _Batches([_batch([1, 2]), RuntimeError('must not fetch next batch')])
+    batches = _Batches([_batch(read, [1, 2]), RuntimeError('must not fetch next batch')])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as prepare, \
             patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -222,10 +220,14 @@ def test_iterator_is_lazy_and_close_stops_native_input(tmp_path, consume, projec
 @pytest.mark.parametrize('projection', [['id'], {'identifier': 'id'}])
 def test_iterator_closes_native_input_on_failure_without_replaying_python(tmp_path, failure, projection):
     read, splits = _planned_read(tmp_path, projection=projection)
-    bad = (RuntimeError('native read failed') if failure == 'read' else
-           pa.record_batch([pa.array(['+I']), pa.array(['wrong type'])], names=['rowkind', 'id'])
-           if failure == 'schema' else _batch([2], ['invalid']))
-    batches = _Batches([_batch([1]), bad])
+    if failure == 'read':
+        bad = RuntimeError('native read failed')
+    elif failure == 'schema':
+        # The native reader owns projection and reports invalid Arrow batches.
+        bad = pa.ArrowInvalid('incompatible projected column')
+    else:
+        bad = _batch(read, [2], ['invalid'])
+    batches = _Batches([_batch(read, [1]), bad])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches), \
             patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -242,7 +244,7 @@ def test_iterator_closes_native_input_on_failure_without_replaying_python(tmp_pa
 def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, projection):
     read, splits = _planned_read(tmp_path, limit=3, projection=projection)
     assert len(splits) >= 2
-    batches = _Batches([_batch([1, 2]), _batch([3])])
+    batches = _Batches([_batch(read, [1, 2]), _batch(read, [3])])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as native, \
             patch(
                 'pypaimon.execution.native.read.split_adapter.native_split_from_python',
@@ -287,12 +289,29 @@ def test_iterator_preserves_all_row_kinds_and_hides_transport_column(tmp_path, l
     read, splits = _planned_read(tmp_path, limit, projection)
     kinds = ['+I', '-U', '+U', '-D']
     count = 4 if limit is None else limit
-    batches = _Batches([_batch([1, 2, 3, 4][:count], kinds[:count])])
+    batches = _Batches([_batch(read, [1, 2, 3, 4][:count], kinds[:count])])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as prepare:
         rows = _rows(read, splits[:1])
     assert rows == [((i + 1,), RowKind.from_string(kind)) for i, kind in enumerate(kinds[:count])]
     assert prepare.call_count == int(limit != 0)
     assert batches.closed == (limit != 0)
+
+
+@pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
+def test_row_kind_transport_preserves_user_aliases(tmp_path, mode):
+    table, _ = _table(tmp_path, mode)
+    aliases = {'rowkind': 'id', '_rowkind': 'profile.score'}
+    builder = table.new_read_builder().with_projection(aliases)
+    splits = builder.new_scan().plan().splits()
+    expected = [(1, 7), (2, None), (3, None)]
+    rows = _rows(builder.new_read(), splits)
+    assert sorted(rows) == [(values, RowKind.INSERT) for values in expected]
+
+    stream = table.new_stream_read_builder().with_include_row_kind().with_projection(aliases)
+    result = stream.new_read().to_arrow(splits)
+    assert result.column_names == ['_row_kind', 'rowkind', '_rowkind']
+    assert result.column(0).to_pylist() == ['+I'] * 3
+    assert sorted(zip(result.column(1).to_pylist(), result.column(2).to_pylist())) == expected
 
 
 @pytest.mark.parametrize('mode', ['append', 'pk'])
@@ -503,7 +522,7 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
 
 @pytest.mark.parametrize('mode', ['native', 'setup-error', 'serialized'])
 def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
     from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
     from pypaimon.schema.schema_change import SchemaChange

@@ -29,12 +29,12 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator, _native_row_id_table
+from pypaimon.execution.native.write.native_update import NativeShardTableUpdator, create_native_update
 
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -114,7 +114,7 @@ def _operate(update, operation, stream=False, assignment=None):
             return update.upsert_by_key([
                 GenericRow([row['id'], row['value'], row['name']], update.table.fields) for row in rows
             ], ['id'], **kwargs)
-        return update.upsert_by_arrow_with_key(pa.Table.from_pylist(rows, schema=_SCHEMA), ['id'], **kwargs)
+        return update.upsert_by_key(pa.Table.from_pylist(rows, schema=_SCHEMA), ['id'], **kwargs)
     if operation == 'row-delete':
         return update.delete_by_row_id([0, 0], **kwargs)
     if operation == 'predicate-delete':
@@ -276,7 +276,7 @@ def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy):
     with ExitStack() as stack:
         authorize = stack.enter_context(_restricted(server, table, policy))
         if isinstance(table, RustTable):
-            stack.enter_context(patch('pypaimon.read.auth_support.authorize',
+            stack.enter_context(patch('pypaimon.execution.python.read.auth_support.authorize',
                                       side_effect=AssertionError('Python authorization ran')))
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
                                                     side_effect=AssertionError('Unauthorized snapshot read')))
@@ -306,11 +306,11 @@ def test_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, e
         native = stack.enter_context(patch(
             'pypaimon.execution.native.write.native_update.' + native_factory, side_effect=failure))
         python = [stack.enter_context(patch(
-            'pypaimon.write.' + name,
+            'pypaimon.execution.python.write.' + name,
             side_effect=AssertionError('Permission refusal selected Python')))
-            for name in ('table_update.create_python_shard_updator',
-                         'table_update_by_row_id.create_python_row_id_update',
-                         'table_delete.create_python_row_id_delete')]
+            for name in ('table_update.ShardTableUpdator',
+                         'table_update_by_row_id.PythonTableUpdateByRowId',
+                         'table_delete.PythonTableDeleteByRowId')]
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
                                                     side_effect=AssertionError('Unauthorized snapshot read')))
         with pytest.raises(TableNoPermissionException) as raised:
@@ -358,11 +358,8 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    resolved = object()
-    with patch(
-            'pypaimon.execution.native.write.native_update.create_native_write_table',
-            return_value=resolved) as create:
-        assert _native_row_id_table(table) is resolved
+    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
+        create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
 
@@ -413,13 +410,12 @@ def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, poli
 
 @native
 @pytest.mark.execution_defaults
-def test_update_rejects_custom_python_environment_without_running_it(rest_catalog):
+def test_native_update_uses_only_rust_authorization(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch.object(table.catalog_environment, 'table_query_auth') as custom_auth:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            _native_row_id_table(table)
-    custom_auth.assert_not_called()
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
+               side_effect=AssertionError('Python authorization')):
+        assert create_native_update(table, 'test', ['value']).table is table
 
 
 def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):

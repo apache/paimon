@@ -77,8 +77,8 @@ def _read(table, native, predicate=None, projection=None):
         # Read the same resolved metadata by path. The JDBC client stays on Python.
         table = RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
     elif not native and type(table) is RustTable:
-        table = FileStoreTable(table.file_io, table.identifier, table.table_path, table.table_schema,
-                               table.catalog_environment)
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(table)
     builder = table.new_read_builder()
     if predicate is not None:
         builder.with_filter(predicate)
@@ -95,7 +95,7 @@ def _read(table, native, predicate=None, projection=None):
                                              side_effect=AssertionError('schema reload')))
             stack.enter_context(patch('pypaimon_rust.datafusion.PaimonCatalog',
                                       side_effect=AssertionError('catalog reload')))
-            if type(table.catalog_environment.catalog_loader) is JdbcCatalogLoader:
+            if type(table.catalog_loader) is JdbcCatalogLoader:
                 stack.enter_context(patch.object(JdbcCatalogLoader, 'load',
                                                  side_effect=AssertionError('JDBC connection during planning')))
             plan = scan.plan()
@@ -160,7 +160,9 @@ def test_catalogless_table_uses_resolved_schema(source, uri, resolving):
 
 def test_dotted_database_does_not_require_catalog_parsing(source):
     _, table = source
-    resolved = FileStoreTable(table.file_io, Identifier('namespace.database', 't'),
+    from pypaimon.common.file_io import FileIO
+    file_io = FileIO.get(table.table_path, table.file_io.properties)
+    resolved = FileStoreTable(file_io, Identifier('namespace.database', 't'),
                               table.table_path, table.table_schema)
     _assert_parity(resolved, [{'id': 1, 'value': 'old'}], 1)
 

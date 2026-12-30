@@ -33,6 +33,8 @@ import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.List;
@@ -55,6 +57,21 @@ public class ScanBucketTest {
                 .containsExactly(0);
         assertThat(extractBuckets(table.newReadBuilder().withBucket(0).newScan().plan().splits()))
                 .containsExactly(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWithBucketAndShard(boolean streaming) throws Exception {
+        FileStoreTable table = createTable("4", true);
+        writeRows(table, 1, 2, 3, 4, 5, 6, 7, 8);
+
+        ReadBuilder builder = table.newReadBuilder().withBucket(0).withShard(0, 2);
+        TableScan scan = streaming ? builder.newStreamScan() : builder.newScan();
+        assertThat(extractBuckets(scan.plan().splits())).containsExactly(0);
+
+        builder.withShard(1, 2);
+        scan = streaming ? builder.newStreamScan() : builder.newScan();
+        assertThat(scan.plan().splits()).isEmpty();
     }
 
     @Test

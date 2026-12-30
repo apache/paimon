@@ -23,10 +23,13 @@ import pickle
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from daft.datatype import DataType
 from daft.io.sink import DataSink, WriteResult
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
+
+from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -123,7 +126,7 @@ class PaimonDataSink(DataSink[list[Any]]):
         if batch.schema.names != self._target_schema.names:
             batch = batch.select(self._target_schema.names)
         if batch.schema != self._target_schema:
-            batch = batch.cast(self._target_schema)
+            batch = cast_arrow(batch, self._target_schema)
         return batch
 
     def write(self, micropartitions: Iterator[MicroPartition]) -> Iterator[WriteResult[list[Any]]]:
@@ -303,7 +306,7 @@ def _series_to_arrow_table(columns, schema: pa.Schema) -> pa.Table:
     arrays = [column.to_arrow() for column in columns]
     table = pa.Table.from_arrays(arrays, names=schema.names)
     if table.schema != schema:
-        table = table.cast(schema)
+        table = cast_arrow(table, schema)
     return table
 
 
@@ -408,7 +411,6 @@ def make_dynamic_bucket_assignment_udf(
         unnest=True,
     )
     def _assign_dynamic_bucket(*columns) -> Series:
-        import pyarrow.compute as pc
 
         assigner_values = columns[data_column_count].to_arrow()
         if len(assigner_values) == 0:
@@ -480,21 +482,18 @@ def make_group_write_udf(
         bucket = None
         group_base_snapshot_id = base_snapshot_id
         if precomputed_bucket:
-            bucket_values = columns[data_column_count].to_pylist()
-            if not bucket_values:
+            bucket_values = columns[data_column_count].to_arrow()
+            if not len(bucket_values):
                 return Series.from_arrow(pa.array([], type=pa.binary()))
-            bucket = bucket_values[0]
-            if any(value != bucket for value in bucket_values):
+            bucket = bucket_values[0].as_py()
+            if pc.count_distinct(bucket_values, mode="all").as_py() != 1:
                 raise RuntimeError(
                     "A Paimon write group contained multiple buckets"
                 )
             if dynamic_bucket:
-                base_snapshot_values = columns[data_column_count + 1].to_pylist()
-                observed_base_snapshot_id = base_snapshot_values[0]
-                if any(
-                    value != observed_base_snapshot_id
-                    for value in base_snapshot_values
-                ):
+                base_snapshot_values = columns[data_column_count + 1].to_arrow()
+                observed_base_snapshot_id = base_snapshot_values[0].as_py()
+                if pc.count_distinct(base_snapshot_values, mode="all").as_py() != 1:
                     raise RuntimeError(
                         "A dynamic-bucket group contained multiple base "
                         "snapshots"

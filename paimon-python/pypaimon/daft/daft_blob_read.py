@@ -59,18 +59,10 @@ def _resolve_file_range(file, pos_field=None, size_field=None):
 
 def open_blob(file, catalog_options: Dict[str, str], table: str) -> BinaryIO:
     """Open a Daft ``File`` as a seekable stream via pypaimon's FileIO."""
-    from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream
-    from pypaimon.table.table_factory import as_rust_table
+    from pypaimon.table.row.blob import BlobDescriptor
     path, offset, length = _resolve_file_range(file)
     source = _get_table(_cache_key(catalog_options), table)
-    if as_rust_table(source) is not None:
-        return source._open_blob(BlobDescriptor(path, offset, length))
-    stream = source.file_io.new_input_stream(path)
-    try:
-        return OffsetInputStream(stream, offset, length)
-    except Exception:
-        stream.close()
-        raise
+    return source.file_io._open_blob(BlobDescriptor(path, offset, length), source.table_path)
 
 
 def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concurrency: int = 64):
@@ -83,26 +75,25 @@ def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concur
         import pyarrow as pa
 
         pos_field, size_field = _file_range_fields()
-        # Vectorized field extraction: per-File attr access (to_pylist +
-        # f.path/.position/.size) is GIL-bound and serializes the pool. daft
-        # File is an arrow ExtensionArray; .storage holds url/offset/size.
+        file_io = _get_table(_cache_key(catalog_options), table).file_io
         try:
             struct = files.to_arrow()
             struct = getattr(struct, "storage", struct)
-            ranges = list(zip(struct.field("url").to_pylist(),
-                              struct.field(pos_field).to_pylist(),
-                              struct.field(size_field).to_pylist()))
+            paths, offsets, lengths = (struct.field(name) for name in ("url", pos_field, size_field))
         except (AttributeError, KeyError, TypeError, ValueError):
-            # Unexpected column layout: fall back to per-File resolution (cheap).
+            # Older Daft layouts expose file ranges only through Python objects.
             ranges = [None if f is None else _resolve_file_range(f, pos_field, size_field)
                       for f in files.to_pylist()]
+            return pa.array(file_io.read_ranges_coalesced_views(ranges, max_concurrency), type=pa.binary())
 
-        from pypaimon.table.table_factory import as_rust_table
-        source = _get_table(_cache_key(catalog_options), table)
-        if as_rust_table(source) is not None:
-            values = source._read_blob_ranges(ranges, max_concurrency)
-        else:
-            values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
-        return pa.array(values, type=pa.binary())
+        import pyarrow.compute as pc
+        mask = struct.is_null()
+        for array in (paths, offsets, lengths):
+            if array.null_count:
+                mask = pc.or_(mask, array.is_null())
+        ranges = pa.StructArray.from_arrays(
+            [paths.cast(pa.string()).dictionary_encode(), offsets.cast(pa.int64()), lengths.cast(pa.int64())],
+            names=["file", "offset", "length"], mask=mask)
+        return file_io._read_arrow_ranges(ranges, max_concurrency)
 
     return _read_blobs(column)

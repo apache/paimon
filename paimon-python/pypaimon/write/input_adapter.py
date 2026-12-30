@@ -114,8 +114,3 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
     """Select restoration before assignment; authorization failures are terminal."""
     return table._write.create_dynamic_bucket_assigner(
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-
-
-def load_postpone_bucket_metadata(table):
-    """Select metadata planning before public bucket arithmetic consumes input."""
-    return table._write.load_postpone_bucket_metadata(table)

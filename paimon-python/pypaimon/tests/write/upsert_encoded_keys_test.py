@@ -28,9 +28,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.execution.native.write.native_update import (
-    _native_upsert_key_compatible, _native_upsert_key_type_compatible, create_native_upsert,
-)
+from pypaimon.execution.native.write.native_update import create_native_upsert
 
 
 _KINDS = [
@@ -141,8 +139,8 @@ def test_encoded_upsert_keys_preserve_last_wins_nulls_and_partitions(
     with ExitStack() as stack:
         _native_only(stack, table)
         update = builder.new_update().with_update_type(['value'])
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 17) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 17) if stream
+                    else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 17) if stream else commit.commit(messages)
@@ -155,15 +153,6 @@ def test_encoded_upsert_keys_preserve_last_wins_nulls_and_partitions(
         dict(key=seed[0], p='b', value=40, keep='other-partition'),
         dict(key=seed[1], p='a', value=93, keep='second'),
     ]
-
-
-@pytest.mark.parametrize('kind', _KINDS)
-def test_key_gate_qualifies_existing_encoded_upsert_layouts(kind):
-    key_type, keys, _ = _keys(kind)
-    assert _native_upsert_key_type_compatible(keys.type, key_type)
-    if kind in ('dictionary_string_view', 'dictionary_binary_view', 'dictionary_run_end'):
-        assert not _native_upsert_key_type_compatible(keys.dictionary.type, key_type), (
-            'Bare views/run-end arrays have no PyArrow take kernel and remain outside this bridge')
 
 
 @pytest.mark.parametrize('invalid', [2 ** 63 - 1, 1.5, '1'])
@@ -180,7 +169,7 @@ def test_active_union_key_cast_failure_never_matches_or_stages(
     with ExitStack() as stack:
         _native_only(stack, table)
         with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
-            table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_arrow_with_key(
+            table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
                 source, ['key'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     assert _files(table, '*.parquet') == before
@@ -210,7 +199,7 @@ def test_typed_null_union_children_match_existing_null_keys(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)
@@ -255,28 +244,19 @@ def _typed_null_union_keys(dense, dictionary, non_null=False):
     return values
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('dense', [False, True])
 @pytest.mark.parametrize('dictionary', [False, True])
-@pytest.mark.parametrize('non_null', [False, True])
-def test_null_union_key_gate_uses_selected_logical_values(dense, dictionary, non_null):
-    keys = _typed_null_union_keys(dense, dictionary, non_null)
-    assert keys.to_pylist() == [None, '1' if non_null else None, None]
-    assert not _native_upsert_key_type_compatible(keys.type, pa.int32())
-    assert _native_upsert_key_compatible(keys, pa.int32()) is not non_null
-    chunks = pa.chunked_array([keys.slice(0, 1), keys.slice(1)])
-    assert _native_upsert_key_compatible(chunks, pa.int32()) is not non_null
-
-
-def test_unrelated_non_null_key_types_still_use_the_existing_python_path():
-    for source in [pa.array([None, '1']), pa.array([True]), pa.array([{'unused': 'value'}])]:
-        assert not _native_upsert_key_compatible(source, pa.int32())
-    source = pa.DictionaryArray.from_arrays(
-        pa.array([0, 1], type=pa.int8()), pa.array([None, '1']))
-    assert not _native_upsert_key_compatible(source, pa.int32())
-    assert not _native_upsert_key_compatible(pa.chunked_array([source.slice(0, 1), source]), pa.int32())
-    # Already compatible types do not inspect value or kernel availability.
-    with patch('pypaimon.execution.native.write.native_update.pc.take', side_effect=AssertionError('unnecessary take')):
-        assert _native_upsert_key_compatible(pa.array([1], type=pa.int32()), pa.int32())
+def test_invalid_active_union_key_is_rejected_without_staging(rest_client, dense, dictionary):
+    table = _table(rest_client, pa.int32(), [1, 2], False)
+    keys = _typed_null_union_keys(dense, dictionary, non_null=True)
+    source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
+    source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
+    before = _files(table, '*.parquet')
+    with pytest.raises((ValueError, RuntimeError)):
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
+            source, ['key'])
+    assert _files(table, '*.parquet') == before
 
 
 @pytest.mark.parametrize('kind', ['plain', 'dictionary', 'nested_dictionary'])
@@ -289,7 +269,7 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     native_table = MagicMock()
-    with patch('pypaimon.execution.native.write.native_update._native_row_id_table', return_value=native_table):
+    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table):
         selected = create_native_upsert(table, 'null-keys', source, ['key'], ['value'])
     assert selected is not None
     native_table.new_batch_write_builder.assert_called_once()
@@ -306,7 +286,7 @@ def test_all_null_key_columns_update_existing_null_rows(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)
@@ -330,7 +310,7 @@ def test_all_null_union_keys_update_existing_null_rows(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)

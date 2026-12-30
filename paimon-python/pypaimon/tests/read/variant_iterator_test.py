@@ -27,7 +27,6 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -78,7 +77,7 @@ def variant_table(tmp_path, request):
             writer.close()
             commit.close()
     with patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python fallback')), \
-            patch.object(PythonTableRead, 'read_batches', side_effect=AssertionError('Python fallback')):
+            patch.object(PythonTableRead, 'to_arrow_batch_reader', side_effect=AssertionError('Python fallback')):
         yield table
 
 
@@ -145,7 +144,7 @@ def variant_read_failure(failure):
         return patch('pypaimon.execution.native.read.builder._native_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch('pypaimon.execution.native.read.table_read.native_read',
+        return patch('pypaimon.execution.native.read.split_adapter.read_split',
                      side_effect=RuntimeError('Unsupported native split'))
     raise ValueError(failure)
 
@@ -208,15 +207,15 @@ def test_variant_iterator_batch_lifetime(variant_builder, stop):
 
 
 def test_variant_iterator_preserves_row_kinds(variant_builder):
-    builder, path = variant_builder
+    builder, _ = variant_builder
     read = builder.new_read()
-    source = {'0': 1.25, '1': 1.25, '2': 2.5}
-    field = path.split('.')[0]
-    payload = {'payload': source} if field == 'profile' else source
     kinds = ['+I', '-U', '+U', '-D']
+    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     batch = pa.RecordBatch.from_pylist([
-        {'rowkind': kind, field: payload, 'id': index + 1} for index, kind in enumerate(kinds)
-    ], schema=pa.schema([pa.field('rowkind', pa.string())] + list(read_arrow_schema(read.read_type))))
+        {'rowkind': kind, 'score': 1.25, 'identifier': index + 1,
+         'score_copy': 1.25, 'good': 2.5, 'identifier_copy': index + 1}
+        for index, kind in enumerate(kinds)
+    ], schema=schema)
     splits = builder.new_scan().plan().splits()
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=iter([batch])):
         actual = [(tuple(row.get_field(index) for index in range(len(row))), row.get_row_kind())

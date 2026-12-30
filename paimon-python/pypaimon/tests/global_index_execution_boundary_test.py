@@ -82,7 +82,6 @@ table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
 with patch.object(native_index_build, '_native_table', return_value=native_table), \
         patch.object(native_index_build, 'from_native_commit_messages', side_effect=lambda table, messages: messages), \
-        patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
         patch('pypaimon.execution.native.table._native_table', return_value=native_table), \
         patch('pypaimon.execution.native.write.native_commit.from_native_commit_messages',
               side_effect=lambda table, messages: messages):

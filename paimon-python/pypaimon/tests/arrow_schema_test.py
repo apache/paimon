@@ -26,12 +26,39 @@ import pyarrow.parquet as pq
 from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_strings
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, cast_arrow_read_table, normalize_arrow_strings
 from pypaimon.write.table_write import TableWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 
 
 class ArrowSchemaTest(unittest.TestCase):
+    def test_cast_read_table_validates_visible_children_and_casts_other_columns(self):
+        nested = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+        schema = pa.schema([("calibration", nested), pa.field("id", pa.int64(), nullable=False)])
+
+        def cast(rows, ids):
+            return cast_arrow_read_table(pa.table({
+                "calibration": pa.array(rows, type=pa.struct([("x", pa.int64())])),
+                "id": pa.array(ids, type=pa.int32()),
+            }), schema)
+
+        result = cast([None, {"x": 7}], [1, 2])
+        result.validate(full=True)
+        self.assertEqual(schema, result.schema)
+        self.assertEqual([None, {"x": 7}], result["calibration"].to_pylist())
+        self.assertEqual([1, 2], result["id"].to_pylist())
+        with self.assertRaisesRegex(ValueError, "calibration.x contains NULL"):
+            cast([{"x": None}], [1])
+        with self.assertRaisesRegex(ValueError, "non-nullable"):
+            cast([None], [None])
+
+    def test_read_preserves_null_from_nested_decimal_overflow(self):
+        # Reading an older file may produce a NULL after decimal narrowing.
+        t = pa.decimal128(3, 2)
+        table = pa.table({"x": pa.array([[None]], type=pa.list_(t))})
+        target = pa.schema([("x", pa.list_(pa.field("item", t, nullable=False)))])
+        self.assertEqual({"x": [[None]]}, cast_arrow_read_table(table, target).to_pydict())
+
     def test_compatibility_keeps_non_string_contracts(self):
         target = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
@@ -126,7 +153,7 @@ class ArrowSchemaTest(unittest.TestCase):
     @parameterized.expand([('table',), ('batch',)])
     def test_schema_only_writer_normalizes_input(self, entry):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
+        writer._execution = PythonTableWrite()
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.table_pyarrow_schema = pa.schema([('text', pa.string())])
         source = pa.Table.from_pydict({'text': ['中文', None]}, schema=pa.schema([('text', pa.large_string())]))
@@ -143,7 +170,7 @@ class ArrowSchemaTest(unittest.TestCase):
     @parameterized.expand([('table',), ('batch',)])
     def test_normalization_failure_fails_before_routing(self, entry):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
+        writer._execution = PythonTableWrite()
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.row_key_extractor = Mock()
         writer._execution.table_pyarrow_schema = pa.schema([('text', pa.string())])
@@ -162,7 +189,7 @@ class ArrowSchemaTest(unittest.TestCase):
     @unittest.skipUnless(int(pa.__version__.split('.')[0]) == 6, 'Arrow 6 lacks struct cast kernels')
     def test_unsupported_nested_cast_fails_before_routing(self):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite(writer)
+        writer._execution = PythonTableWrite()
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.row_key_extractor = Mock()
         writer._execution.table_pyarrow_schema = pa.schema([('nested', pa.struct([('text', pa.string())]))])

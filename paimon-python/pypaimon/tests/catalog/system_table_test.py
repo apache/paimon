@@ -65,10 +65,9 @@ def _append(table, rows):
 
 def _system(table, name, native):
     if not native:
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.tests.table_utils import python_table
         original = table
-        table = FileStoreTable(original.file_io, original.identifier, original.table_path,
-                               original.table_schema, original.catalog_environment)
+        table = python_table(original)
         if '_read_snapshot' in vars(original):
             table = table._copy_with_snapshot(original._read_snapshot)
     return load(name, table)
@@ -98,6 +97,13 @@ def _canonical(table, name):
 @pytest.mark.parametrize('empty', [True, False])
 def test_system_table_parity_and_no_python_materialization(source, name, empty):
     catalog, table, _ = source
+    identifier = 'default.metadata'
+    if name == 'row_ranges':
+        identifier = 'default.ranges'
+        catalog.create_table(identifier, Schema.from_pyarrow_schema(
+            SCHEMA, partition_keys=['pt'], options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}),
+            False)
+        table = catalog.get_table(identifier)
     if not empty:
         _append(table, [{'id': 1, 'value': 'old', 'pt': 'a'},
                         {'id': 2, 'value': None, 'pt': None}])
@@ -106,15 +112,31 @@ def test_system_table_parity_and_no_python_materialization(source, name, empty):
         from pypaimon.consumer.consumer import Consumer
         table.consumer_manager().reset_consumer('reader', Consumer(2))
     python = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
-    expected = _read(load(name, python.get_table('default.metadata')))
+    expected = _read(load(name, python.get_table(identifier)))
     native = _system(table, name, True)
-    with patch.object(type(native), '_build_arrow_table',
-                      side_effect=AssertionError('Python metadata materialized')):
+    with patch('pypaimon.execution.python.read.system.reader.read_system_table',
+               side_effect=AssertionError('Python metadata materialized')):
         actual = _read(native)
     if not empty and name in ('tags', 'branches', 'consumers'):
         assert actual.num_rows > 0
     assert actual.schema == expected.schema
     assert _canonical(actual, name) == _canonical(expected, name)
+
+
+def test_cli_system_reads_keep_native_table_and_snapshot(source):
+    from pypaimon.cli.cli_table import _read_system_table
+
+    _, table, _ = source
+    _append(table, [{'id': 1, 'value': 'a', 'pt': 'old'}])
+    _append(table, [{'id': 2, 'value': 'b', 'pt': 'new'}])
+    _, view = table.metadata_reader().snapshot_view(1)
+    with patch('pypaimon.execution.python.read.system.reader.read_system_table',
+               side_effect=AssertionError('CLI used a Python metadata reader')):
+        assert _read_system_table(view, 'files', 1, bucket=0)['partition'].to_pylist() == ['{old}']
+        assert _read_system_table(view, 'files', 1, bucket=1).num_rows == 0
+        assert _read_system_table(view, 'file_key_ranges', 1)['partition'].to_pylist() == ['{old}']
+        assert _read_system_table(view, 'file_indexes', 1).num_rows == 0
+        assert _read_system_table(view, 'table_indexes', 1).num_rows == 0
 
 
 def test_projection_filter_limit_and_pickled_split(source):
@@ -182,7 +204,7 @@ def test_error_is_not_retried_in_python(source):
     _, table, _ = source
     system = _system(table, 'files', True)
     with patch('pypaimon.execution.native.read.system_table._native_table', side_effect=RuntimeError('denied')):
-        with patch.object(type(system), '_build_arrow_table') as fallback:
+        with patch('pypaimon.execution.python.read.system.reader.read_system_table') as fallback:
             with pytest.raises(RuntimeError, match='denied'):
                 _read(system)
             fallback.assert_not_called()
@@ -201,16 +223,19 @@ def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
         native.new_system_read('unknown')
 
 
-def test_writer_version_is_loaded_from_snapshot_metadata(source):
+def test_operation_and_writer_version_are_loaded_from_snapshot_metadata(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     path = table.snapshot_manager().snapshot_dir + '/snapshot-1'
     with table.file_io.new_input_stream(path) as stream:
         snapshot = json.loads(stream.read())
+    snapshot['operation'] = 'WRITE'
     snapshot['writerVersion'] = 'Java test writer'
     table.file_io.overwrite_file_utf8(path, json.dumps(snapshot))
-    assert _read(_system(table, 'snapshots', True), ['writer_version']).to_pylist() == [
-        {'writer_version': 'Java test writer'}]
+    for native in (False, True):
+        system = _system(table, 'snapshots', native)
+        assert _read(system, ['writer_version', 'operation']).to_pylist() == [
+            {'writer_version': 'Java test writer', 'operation': 'WRITE'}]
 
 
 @pytest.mark.parametrize('name', ['files', 'file_key_ranges', 'buckets', 'snapshots', 'schemas', 'consumers'])
@@ -285,6 +310,7 @@ def test_nonempty_table_indexes(rest_catalog):
     assert _canonical(actual, 'table_indexes') == _canonical(expected, 'table_indexes')
     rows = actual.to_pylist()
     assert rows and rows[0]['index_field_name'] == 'name'
+    assert rows[0]['scan_snapshot_id'] == 1
     # Populate an index before fixing the view to empty: otherwise both paths
     # return no indexes even if the Python reader incorrectly reloads latest.
     empty = table._copy_with_snapshot(None)
@@ -406,3 +432,16 @@ def test_system_read_repeated_and_empty_projections(source):
     assert empty.num_columns == 0
     assert empty.num_rows == result.num_rows
     assert read.read_type() == []
+
+
+@pytest.mark.parametrize('name', ['audit_log', 'binlog', 'physical_files_size'])
+def test_system_tables_use_core_schema_and_projection(source, name):
+    catalog, table, _ = source
+    _append(table, [{'id': 1, 'value': 'a', 'pt': 'first'}])
+    system = catalog.get_table('default.metadata$' + name)
+    native = _native_table(table).new_system_read(name)
+    assert not system.primary_keys()
+    assert system.field_names == [f.name() for f in native.read_type()]
+    assert _read(system).to_pylist() == native.read().to_pylist()
+    projection = [system.field_names[-1]]
+    assert _read(system.copy({}), projection, limit=1).column_names == projection

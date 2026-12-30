@@ -35,8 +35,6 @@ from pypaimon.table.source import ReadBuilder, TableRead
 from pypaimon.table.table import Table, TableOptions
 
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
-    import pyarrow
-
     from pypaimon.table.system.system_table_scan import SystemTableScan
 
 
@@ -50,20 +48,17 @@ class _SystemPrimaryKeys(list):
 class SystemTable(Table):
     """Read-only view backed by metadata of a base data table.
 
-    Subclasses implement three hooks:
-
-    * :meth:`system_table_name` returns the short identifier used after
-      the ``$`` separator (e.g. ``"snapshots"``).
-    * :meth:`row_type` declares the table schema as a :class:`RowType`.
-    * :meth:`_build_arrow_table` materialises the entire table as a
-      single PyArrow ``Table`` — system tables are typically small
-      enough that one in-memory pass is the simplest correct shape.
+    Subclasses declare the system table name, schema and primary keys.
+    The base table's execution backend reads the metadata.
     """
+
+    _schema = None
 
     def __init__(self, base_table: Table):
         self.base_table = base_table
         self.file_io = base_table.file_io
         self.table_path = base_table.location()
+        self._row_type = None
         self.fields = list(self.row_type().fields)
         self.field_names = [field.name for field in self.fields]
         self.primary_keys = _SystemPrimaryKeys(self._primary_keys())
@@ -80,15 +75,19 @@ class SystemTable(Table):
     def system_table_name(self) -> str:
         """Return the short name appearing after the ``$`` separator."""
 
-    @abstractmethod
     def row_type(self) -> RowType:
-        """Return the schema of this system table."""
+        if self._row_type is None:
+            self._row_type = self.base_table._read_builder_type.system_table_type(self)
+        return self._row_type
 
     def location(self) -> str:
         return self.table_path
 
+    def _with_base(self, base):
+        return type(self)(base)
+
     def copy(self, options: dict) -> "SystemTable":
-        result = type(self)(self.base_table.copy(options))
+        result = self._with_base(self.base_table.copy(options))
         # Preserve explicit selectors when serializing a system-table read.
         overrides = self.options()
         overrides.update(options)
@@ -99,13 +98,9 @@ class SystemTable(Table):
         """Return primary key column names; default is no primary key."""
         return []
 
-    @abstractmethod
-    def _build_arrow_table(self) -> "pyarrow.Table":
-        """Return the entire table contents as a PyArrow Table."""
-
-    def _with_scan_filter(self, predicate: Predicate) -> "SystemTable":
-        """Optionally prune metadata for this scan. The reader still applies the full filter."""
-        return self
+    def _new_scan(self):
+        from pypaimon.table.system.system_table_scan import SystemTableScan
+        return SystemTableScan()
 
     def new_read_builder(self) -> "SystemReadBuilder":
         return SystemReadBuilder(self)
@@ -141,8 +136,7 @@ class SystemReadBuilder(ReadBuilder):
                 if name in field_map]
 
     def new_scan(self) -> "SystemTableScan":
-        from pypaimon.table.system.system_table_scan import SystemTableScan
-        return SystemTableScan()
+        return self.system_table._new_scan()
 
     def new_read(self) -> TableRead:
         from pypaimon.table.system.system_table_read import SystemTableRead

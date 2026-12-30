@@ -31,7 +31,7 @@ env:
 
 jobs:
   rust-backend:
-    name: Build pypaimon-rust 0.6.0rc2 with native bindings
+    name: Build pypaimon-rust with native bindings
     runs-on: ubuntu-latest
     container: rust:1.98.0-bookworm
     timeout-minutes: 50
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 4d3cabb89e9c1a2c67ead080b6ba1c1e708d5c6b  # v0.6.0-rc2
+          ref: a24a328acfc9045758b75da73439eb9dc9d47489  # paimon-rust #1969
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
@@ -53,72 +53,6 @@ jobs:
           python3 -m venv /tmp/packaging
           source /tmp/packaging/bin/activate
           python -m pip install 'maturin>=1.9.4,<2'
-          # Apply the upstream fixes to 0.6.0 RC2 until the release includes them.
-          patches=(
-            fa2238f1e31436480225d0a16cedee3594fb6432  # paimon-rust #1800
-            062c1658e358a16a376ab5bfeadc0b146bf4fb43  # paimon-rust #1802
-            6257448887f12ae7f62c9808cd34f656cd7a2a36  # paimon-rust #1775
-            5c3e92d0b89a55d9a5edbe4ad9d626c858d7bc2f  # paimon-rust #1806
-            ac52e7edf38060b11ced47f69e273073db4493e2  # paimon-rust #1809
-            00f026f0711f171c09e429679c72d43fcca3be9f  # paimon-rust #1810
-            d388db6e84b05d1e3c449950a89c1b0ce433ec8f  # paimon-rust #1811
-            9736de78bd3b9311861b9dec0f332877ae1c2b11  # paimon-rust #1812
-            c4ec0d9ea1d85060485953375f7937ec253cbf5b  # paimon-rust #1813
-            e2023e9e6ddba3a764e5d6bcb47f2e4b74c8e144  # paimon-rust #1816
-            54c41b548f168b87747bf06238cd44fd512b7b85  # paimon-rust #1817
-            e802523f5f38d92f811102243f62d275cb74b613  # paimon-rust #1818
-            3b361d8299bc7fe0e6b6beeaec7668b918ff6115  # paimon-rust #1504
-            6f24be313365a1eb9bcbcc91bde952ab2fbdc7ac  # paimon-rust #1798
-            6f166df53c8f8f6ef164707eb7844b50afdda725  # paimon-rust #1801
-            e9d4cf8463b8c46803ee1fe04f28d3d54683aebe  # paimon-rust #1819
-            cbda2cb813621289a3c513b76626a5cc5fbf4468  # paimon-rust #1820
-            7b510559d97a733878d958c45a10ca6e299253a9  # paimon-rust #1821
-            f21b343f17ba6adaba38b118cc700fea38a70d2f  # paimon-rust #1794
-            92e2072cd236c5f128d064b1e97d7da109621913  # paimon-rust #1822
-            bee4b05d418ee24833158bb1a5f5e1e720974f4a  # paimon-rust #1824
-            872e018ad32a9fa5e55aefe44402596e2a9a055f  # paimon-rust #1825
-            b1b8f759d3c798c2828660d12139f9bddf96542e  # paimon-rust #1826
-            d91c6871ecde892746508a5044b39c782eefe070  # paimon-rust #1827
-            4fe931864ad81fda2cd307cac70d314381b6e192  # paimon-rust #1829
-            924540cce9f0468dcb6eab00ee25a3103ecc2bf8  # paimon-rust #1830
-            fb3116ecbf8d7c7b231e360c83f480bf897b6a05  # paimon-rust #1831
-            f6a5a1a11f6e5420c900c38c3b4816d1118ec7d4  # paimon-rust #1832
-            2769406f45f2177253b0a0850f2a885295c65562  # paimon-rust #1833
-            35bb29074b9e9d906d611c719dcb5d45d4d1a146  # paimon-rust #1836
-            64b5667423e1a42e2feb45eb283442e9b0b646d1  # paimon-rust #1834
-            43beeeba9fc36d8cb1fa978e10900d61d10f2406  # paimon-rust #1835
-            d8ccdbf6e45028a56ea7ba68dd15f0e41c15b5aa  # paimon-rust #1837
-            c021c6230bf252f14d7d457f2e4c4179a27d1cfd  # paimon-rust #1838
-            d8b76b5d8613e23c2a33796398154d1e9b778411  # paimon-rust #1839
-            b2b67dc5f983f7b5ebaef1ee19716c09f78e85e9  # paimon-rust #1842
-            cb058e8b34064ead592e7bcc5117c5a2d6480f94  # paimon-rust #1843
-            d34e1fa5800b5ab29c32eab5692385ebc89a34a4  # paimon-rust #1844
-            e7838cf1d2d640b89de438aa03b412c8cf4d7d39  # paimon-rust #1762
-            33ac7c4f09a9631336193424af64f15cd355e020  # paimon-rust #1845
-            09f07b9a637bbd80fd1f30890081afc2f302b22d  # paimon-rust #1846
-            97ce495be51cdb026a4720922f50b5b9cecfb943  # paimon-rust #1848
-            ae2218667ae50336bfc75a3fe8ad0d3c5b72d2d7  # paimon-rust #1850
-            73526eab9537737b2abbfcc12b0b0be0abbffcbd  # paimon-rust #1851
-            4c48b9242445beeb99a280df871c8299b6fae075  # paimon-rust #1849
-            f3390fe758f5cdb3088d9688d083a1042ae9d0c6  # paimon-rust #1855
-            d10c0a5356d5109bde2b20c38c7f47870023b64b  # paimon-rust #1857
-            64992b7d4bb30acfb6d96d81907eee534e334657  # paimon-rust #1858
-            176ef761b77c633749c5912122efcf37739ed31d  # paimon-rust #1859
-            02c096e83a514ec337b5ae652fa6525fe858d5ca  # paimon-rust #1861
-            ea05d042ddde17821558c62eb49e899dcac203fe  # paimon-rust #1862
-            dcba1513ebfbd2584b4ca78ab623825c8a37bca4  # paimon-rust #1863
-            807b11b2ec09ccb9d843789e92bfdd83b148110c  # paimon-rust #1868
-            d586109c0e6b97adb9e6c7534aaaf0c07af8112e  # paimon-rust #1869
-            eb34fa0e3d9200db2c94db36204d35c78bdfd398  # paimon-rust #1870
-            be5d1a87f3eeb262e8834cceb98035ccfbdbcbc7  # paimon-rust #1871
-            4e8d361eb96f10d45ac9cd0f370e42725f6194e6  # paimon-rust #1872
-            6984b3d303da34614fb4ed0e602eb0b60a787b62  # paimon-rust #1874
-          )
-          # The container runs as a different user from the checkout owner.
-          git config --global --add safe.directory "$PWD"
-          git fetch --no-tags --depth=2 origin "${patches[@]}"
-          git cherry-pick --no-commit "${patches[@]}"
-          python scripts/python_release_version.py --tag v0.6.0-rc2 --pyproject bindings/python/pyproject.toml
           maturin build --locked --strip --compatibility linux -m bindings/python/Cargo.toml -i python --out wheels
           sha256sum wheels/*.whl
       - uses: actions/upload-artifact@v6
@@ -154,7 +88,7 @@ jobs:
           name: rust-backend
           path: ${{ runner.temp }}/rust-backend
       - &select-backend
-        name: Select the RC2 wheel for Python 3.10+
+        name: Select the native wheel for Python 3.10+
         if: env.LEGACY_PYTHON != 'true'
         shell: bash
         run: |
@@ -280,7 +214,7 @@ jobs:
               from packaging.version import Version
               import pypaimon_rust.datafusion
 
-              assert Version(version('pypaimon-rust')) == Version('0.6.0rc2')
+              assert Version(version('pypaimon-rust')) == Version('0.7.0')
               print('pypaimon-rust', version('pypaimon-rust'))
           else:
               assert importlib.util.find_spec('pypaimon_rust') is None
@@ -373,7 +307,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0']
+        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0', '24.0.0', '25.0.0']
     steps:
       - uses: actions/checkout@v6
       - *download-backend
@@ -393,7 +327,14 @@ jobs:
           python -m pytest -q pypaimon/tests/s3_delete_compatibility_test.py \
             pypaimon/tests/s3_client_compatibility_test.py pypaimon/tests/oss_legacy_mode_test.py \
             pypaimon/tests/file_io_test.py pypaimon/tests/filesystem_catalog_test.py \
-            pypaimon/tests/table_update_arrow_compatibility_test.py
+            pypaimon/tests/table_update_arrow_compatibility_test.py \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_map_with_blobs_accepts_encoded_binary \
+            pypaimon/tests/multimodal_table_test.py::MultimodalTableTest::test_fetch_bodies_keeps_inline_batch_without_gathering
+          PYPAIMON_TEST_EXECUTION=python python -m pytest -q \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_row_id_fetch_keeps_exact_ranges \
+            pypaimon/tests/multimodal_temporal_test.py::MultimodalTemporalTest::test_python_alignment_does_not_invoke_native_kernel \
+            pypaimon/tests/format_write_execution_test.py::test_format_task_casts_map_after_take \
+            pypaimon/tests/write/upsert_layout_test.py::test_upsert_large_strings_in_keys_partitions_and_nested_values
 
   native-timezones:
     needs: rust-backend
@@ -599,7 +540,9 @@ jobs:
           python -c 'import av; assert av.__version__ == "14.2.0"'
       - name: Test Episode remux
         working-directory: paimon-python
-        run: python -m pytest -q pypaimon/tests/video_remux_test.py
+        run: |
+          python -m pytest -q pypaimon/tests/video_remux_test.py
+          python -m pytest -q pypaimon/tests/multimodal_table_test.py -k "test_auto_video_raw_h264_ or test_add_video_raw_"
 
   torch:
     needs: rust-backend
@@ -666,12 +609,15 @@ jobs:
 
       # python:3.8-slim has no C or C++ compiler, so a dependency that has only an
       # sdist for 3.8 fails here instead of being built with build-essential.
-      - name: Verify core installation on Python 3.8 without a compiler
+      - name: Verify core installation and minimum Ray sink on Python 3.8
         run: |
           docker run --rm -v "$PWD/paimon-python:/src:ro" python:3.8-slim sh -ec '
             cp -r /src /tmp/paimon-python
             python -m pip install --upgrade pip
             python -m pip install /tmp/paimon-python
+            cd /tmp/paimon-python
+            python -m pip install "ray[data]==2.10.0" "pyarrow==16.0.0" "numpy<2" "pytest>=7,<8"
+            python -m pytest -q pypaimon/tests/ray_sink_test.py
           '
           echo "✓ Core package OK on Python 3.8"
 

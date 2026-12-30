@@ -15,16 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import TYPE_CHECKING, List, Optional
+from typing import List
 
 import pyarrow as pa
 
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.row_input import RowIdUpdateInputMixin
-
-if TYPE_CHECKING:
-    from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 
 
 class TableUpdateByRowId(RowIdUpdateInputMixin):
@@ -33,23 +30,12 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
     def __init__(self, table, commit_user: str, commit_identifier: int,
-                 _precomputed_files_info: Optional['RowIdFileIndex'] = None):
+                 _precomputed_files_info=None):
         self.table = table
         self.commit_user = commit_user
         self.commit_identifier = validate_commit_identifier(commit_identifier)
         self._execution = create_row_id_update_execution(
             table, commit_user, self.commit_identifier, _precomputed_files_info)
-
-    @classmethod
-    def _from_python(cls, table, commit_user, commit_identifier, _precomputed_files_info=None):
-        """Create within an operation that has already selected Python execution."""
-        owner = cls.__new__(cls)
-        owner.table = table
-        owner.commit_user = commit_user
-        owner.commit_identifier = validate_commit_identifier(commit_identifier)
-        owner._execution = create_python_row_id_update(
-            table, commit_user, owner.commit_identifier, _precomputed_files_info)
-        return owner
 
     @property
     def commit_messages(self):
@@ -62,17 +48,6 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
 
     def _write_row_columns(self, update_data, column_names, blob_object_columns):
         return self._execution._write_row_columns(update_data, column_names, blob_object_columns)
-
-    def _snapshot_files_info(self):
-        # Internal Python metadata coordinators select _from_python before
-        # requesting the broadcast index. Never initialize a second backend.
-        return self._execution._snapshot_files_info()
-
-
-def create_python_row_id_update(table, commit_user, commit_identifier, precomputed=None):
-    """Create an updater after Python execution has already been selected."""
-    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-    return PythonTableUpdateByRowId().initialize(table, commit_user, commit_identifier, precomputed)
 
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):

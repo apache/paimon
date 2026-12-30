@@ -75,6 +75,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.AGG_FUNCTION;
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
+import static org.apache.paimon.CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS;
 import static org.apache.paimon.CoreOptions.CLUSTERING_COLUMNS;
 import static org.apache.paimon.CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
@@ -178,7 +179,12 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                if (!unchanged || renamedStatsKeys.contains(setOption.key())) {
+                // an earlier rename may have changed these options, so set an equal value again
+                if (!unchanged
+                        || renamedStatsKeys.contains(setOption.key())
+                        || CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS
+                                .key()
+                                .equals(setOption.key())) {
                     newOptions.put(setOption.key(), setOption.value());
                     statsModeSources.remove(setOption.key());
                 }
@@ -327,6 +333,7 @@ final class SchemaManagerUtils {
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
+                applyRenameToRowDeduplicateIgnoreFields(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
                 dropColumnValidation(oldTableSchema, drop);
@@ -702,6 +709,40 @@ final class SchemaManagerUtils {
         }
     }
 
+    /**
+     * Renames the column in the current ignore list. This runs for each rename in order, so that a
+     * later SET or RESET of the option in the same schema change takes effect.
+     */
+    private static void applyRenameToRowDeduplicateIgnoreFields(
+            Map<String, String> options, RenameColumn rename) {
+        String key = CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key();
+        String ignoreFields = options.get(key);
+        if (rename.fieldNames().length != 1 || StringUtils.isNullOrWhitespaceOnly(ignoreFields)) {
+            return;
+        }
+
+        // reading this option splits at commas and trims the names
+        List<String> fields =
+                Arrays.stream(ignoreFields.split(","))
+                        .map(String::trim)
+                        .collect(Collectors.toList());
+        String oldName = rename.fieldNames()[0];
+        String newName = rename.newName();
+        if (!fields.contains(oldName)) {
+            return;
+        }
+        if (newName.isEmpty() || newName.contains(",") || !newName.equals(newName.trim())) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Cannot rename column '%s' to '%s', because it is listed in '%s', which "
+                                    + "does not support names that are empty, contain a comma, or "
+                                    + "start or end with whitespace.",
+                            oldName, newName, key));
+        }
+        Collections.replaceAll(fields, oldName, newName);
+        options.put(key, String.join(",", fields));
+    }
+
     static Map<String, String> applyRenameColumnsToOptions(
             Map<String, String> options, Iterable<SchemaChange> changes) {
         Iterable<RenameColumn> renameColumns =
@@ -751,6 +792,20 @@ final class SchemaManagerUtils {
                         fieldName ->
                                 FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + DISTINCT,
+                        fieldName ->
+                                FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.COUNT_LIMIT,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_SEQUENCE_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_KEY_NULL_STRATEGY,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD,
                         fieldName ->
@@ -992,7 +1047,7 @@ final class SchemaManagerUtils {
                     continue;
                 }
                 List<DataField> nestedFields = new ArrayList<>();
-                int newDepth = depth + extractRowDataFields(field.type(), nestedFields);
+                int newDepth = extractRowDataFields(field.type(), nestedFields, depth + 1);
                 updateIntermediateColumn(nestedFields, newFields, newDepth, depth);
                 field = newFields.get(i);
                 newFields.set(
@@ -1017,18 +1072,25 @@ final class SchemaManagerUtils {
             updateIntermediateColumn(newFields, newFields, depth, depth);
         }
 
-        private int extractRowDataFields(DataType type, List<DataField> nestedFields) {
+        private int extractRowDataFields(DataType type, List<DataField> nestedFields, int depth) {
             switch (type.getTypeRoot()) {
                 case ROW:
                     nestedFields.addAll(((RowType) type).getFields());
-                    return 1;
+                    return depth;
                 case ARRAY:
-                    return extractRowDataFields(((ArrayType) type).getElementType(), nestedFields)
-                            + 1;
+                    return extractRowDataFields(
+                            ((ArrayType) type).getElementType(), nestedFields, depth + 1);
                 case MAP:
-                    return extractRowDataFields(((MapType) type).getValueType(), nestedFields) + 1;
+                    // Some clients use placeholders other than "value" for map values.
+                    checkArgument(
+                            depth >= updateFieldNames.length
+                                    || !"key".equalsIgnoreCase(updateFieldNames[depth]),
+                            "Cannot alter a map key in column path '%s'.",
+                            String.join(".", updateFieldNames));
+                    return extractRowDataFields(
+                            ((MapType) type).getValueType(), nestedFields, depth + 1);
                 default:
-                    return 1;
+                    return depth;
             }
         }
 

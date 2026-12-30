@@ -20,7 +20,7 @@ from typing import List
 import pyarrow
 
 
-def build_options(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     schema = table.metadata_reader().latest_schema()
     options = schema.options if schema is not None else {}
     keys: List[str] = []

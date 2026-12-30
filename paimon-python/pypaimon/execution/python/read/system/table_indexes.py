@@ -30,7 +30,7 @@ _DV_RANGES_TYPE = pyarrow.list_(pyarrow.struct([
 ]))
 
 
-def build_table_indexes(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     entries = table.index_manifest_file_reader().read_snapshot(snapshot)
 
@@ -46,6 +46,7 @@ def build_table_indexes(table) -> pyarrow.Table:
         "row_range_end": [],
         "index_field_id": [],
         "index_field_name": [],
+        "scan_snapshot_id": [],
     }
 
     for entry in entries:
@@ -70,6 +71,7 @@ def build_table_indexes(table) -> pyarrow.Table:
         rows["index_field_name"].append(
             None if global_meta is None
             else _index_field_names(table, global_meta))
+        rows["scan_snapshot_id"].append(_scan_snapshot_id(global_meta))
 
     return pyarrow.table({
         "partition": pyarrow.array(
@@ -93,7 +95,18 @@ def build_table_indexes(table) -> pyarrow.Table:
             rows["index_field_id"], type=pyarrow.int32()),
         "index_field_name": pyarrow.array(
             rows["index_field_name"], type=pyarrow.string()),
+        "scan_snapshot_id": pyarrow.array(rows["scan_snapshot_id"], type=pyarrow.int64()),
     })
+
+
+def _scan_snapshot_id(meta):
+    from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    if meta is None or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
+        return None
+    try:
+        return DataEvolutionIndexSourceMeta.deserialize(meta.source_meta).scan_snapshot_id
+    except ValueError:
+        return None
 
 
 def _render_dv_ranges(dv_ranges) -> Optional[List[Dict[str, object]]]:

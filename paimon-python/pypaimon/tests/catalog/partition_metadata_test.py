@@ -62,8 +62,8 @@ def _append(table, rows, schema):
 def _assert_parity(table):
     expected = _read(_system(table, 'partitions', False))
     native = _system(table, 'partitions', True)
-    with patch.object(type(native), '_build_arrow_table',
-                      side_effect=AssertionError('Python partition aggregation ran')):
+    with patch('pypaimon.execution.python.read.system.reader.read_system_table',
+               side_effect=AssertionError('Python partition aggregation ran')):
         actual = _read(native)
     assert actual.schema == expected.schema
     assert _canonical(actual, 'partitions') == _canonical(expected, 'partitions')

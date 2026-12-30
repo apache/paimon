@@ -25,31 +25,57 @@ from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.snapshot.snapshot_manager import SnapshotPaths
+from pypaimon.schema.schema_manager import SchemaPaths
 from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag_manager import TagManager
 
 
 def _snapshot(value):
-    return None if value is None else JSON.from_json(value._to_json(), Snapshot)
+    if value is None:
+        return None
+    from copy import copy
+    from dataclasses import replace
+    snapshot = JSON.from_json(value._to_json(), Snapshot)
+    # Only the two maps are mutable. Keep an independent copy for the handle check.
+    original = replace(snapshot, properties=copy(snapshot.properties), log_offsets=copy(snapshot.log_offsets))
+    snapshot._source = (value, original)
+    return snapshot
 
 
 def _schema(value):
     return None if value is None else TableSchema.from_json(value.to_json())
 
 
+class _SnapshotCommit(SnapshotCommit):
+    def __init__(self, native):
+        self._native = native
+
+    def commit(self, base_snapshot_uuid, snapshot, statistics):
+        from pypaimon.execution.native.catalog.rust_catalog import json_array
+        return self._native.commit_snapshot(base_snapshot_uuid, _native_snapshot(snapshot), json_array(statistics))
+
+    def close(self):
+        # The table owns the catalog and FileIO.
+        pass
+
+
 class RustTableMetadata(TableMetadataReader):
+    def load_system_table(self, name):
+        from pypaimon.execution.native.read.system_table import RustSystemTable
+        return RustSystemTable(self._table, name)
+
+    def new_snapshot_commit(self):
+        if self._table.is_snapshot_pinned():
+            raise ValueError("Cannot commit through a pinned snapshot")
+        return _SnapshotCommit(self._table._native_table())
+
     def bind_split_stats(self, splits, snapshot_id):
         """Bind retained stats by field ID without reading another manifest."""
-        from pypaimon.execution.native.manifest import bind_stats
-        schema = self._table.schema()
-        schemas = {schema.id: schema}
-        for split in splits:
-            for file in split.files:
-                if file.schema_id not in schemas:
-                    schemas[file.schema_id] = self.schema(file.schema_id)
-                bind_stats(file, schemas[file.schema_id])
+        from pypaimon.execution.native.manifest import bind_file_stats
+        bind_file_stats(self._table, (file for split in splits for file in split.files))
         return ()
 
     def snapshot_manager(self):
@@ -64,21 +90,39 @@ class RustTableMetadata(TableMetadataReader):
     def changelog_manager(self):
         return RustChangelogManager(self._table)
 
-    def schema(self, schema_id):
-        return _schema(self._table._native_table().get_schema(schema_id))
 
-    def latest_schema(self):
-        return _schema(self._table._native_table().latest_schema())
+class RustSchemaManager(SchemaPaths):
+    def __init__(self, table, branch=None):
+        super().__init__(table.file_io, table.table_path, branch or table.current_branch())
+        self._table = table
 
-    def list_schemas(self, limit=None):
-        table = self._table._native_table()
-        if limit is None:
-            return [_schema(schema) for schema in table.list_schemas()]
-        schemas = (table.get_schema(i) for i in table.list_schema_ids()[:max(0, limit)])
-        return [_schema(s) for s in schemas if s is not None]
+    def copy_with_branch(self, branch_name):
+        return RustSchemaManager(self._table, branch_name or 'main')
+
+    def _manager(self):
+        manager = self._table._native_table().schema_manager()
+        return manager if self.branch == self._table.current_branch() else manager.copy_with_branch(self.branch)
+
+    def get_schema(self, schema_id):
+        return _schema(self._manager().schema(schema_id))
+
+    def latest(self):
+        return _schema(self._manager().latest())
+
+    def list_all(self, limit=None):
+        return [_schema(s) for s in self._manager().list_all(None if limit is None else max(0, limit))]
+
+    def earliest_creation_time(self):
+        return self._manager().earliest_creation_time()
+
+    def commit_changes(self, changes):
+        from pypaimon.execution.native.catalog.rust_catalog import json_array
+        if self._table.is_snapshot_pinned():
+            raise ValueError("Cannot change schema through a historical table")
+        return _schema(self._manager().commit_changes(json_array(changes)))
 
 
-class RustSnapshotManager(SnapshotManager):
+class RustSnapshotManager(SnapshotPaths):
     def __init__(self, table, branch=None):
         super().__init__(table.file_io, table.table_path, branch or table.current_branch())
         self._table = table
@@ -120,13 +164,18 @@ class RustSnapshotManager(SnapshotManager):
         return {key: _snapshot(value) for key, value in zip(snapshot_ids, snapshots)}
 
     def list_snapshots(self, limit=None):
-        ids = self.list_snapshot_ids()
-        if limit is not None:
-            ids = ids[:max(0, limit)]
-        return [s for s in self.get_snapshots_batch(ids).values() if s is not None]
+        snapshots = self._table._native_table().list_snapshots(
+            branch=self.branch, ascending=True, limit=None if limit is None else max(0, limit))
+        return [_snapshot(s) for s in snapshots]
 
 
 def _native_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    if '_source' in vars(snapshot):
+        native, original = snapshot._source
+        if original == snapshot:
+            return native
     from pypaimon_rust.datafusion import Snapshot
     return Snapshot._from_json(JSON.to_json(snapshot))
 

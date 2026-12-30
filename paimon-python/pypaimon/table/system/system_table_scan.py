@@ -29,6 +29,9 @@ from pypaimon.table.row.generic_row import GenericRow
 class SystemSplit(Split):
     """One metadata read task, matching Java SingletonSplit."""
 
+    def __init__(self, snapshot=None):
+        self.snapshot = snapshot
+
     @property
     def row_count(self) -> int:
         return 1
@@ -47,5 +50,11 @@ class SystemSplit(Split):
 
 
 class SystemTableScan(TableScan):
+    def __init__(self, base_table=None):
+        self._base = base_table
+
     def plan(self) -> Plan:
-        return Plan(_splits=[SystemSplit()])
+        if self._base is None:
+            return Plan(_splits=[SystemSplit()])
+        snapshot = self._base.resolve_snapshot()
+        return Plan(_splits=[SystemSplit(snapshot)] if snapshot is not None else [])

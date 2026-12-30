@@ -391,7 +391,7 @@ def test_whole_map_and_selected_key_share_the_reader(tmp_path, mode):
 
 
 def _masked_table(rest_catalog, mode, target):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog
@@ -437,7 +437,7 @@ def test_map_projection_preserves_masked_key_nullability(rest_catalog):
     # A logical NOT NULL key becomes nullable after masking. Test the captured
     # batch schema independently of the core's conservative read nullability.
     with patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
-            patch('pypaimon.read.read_support.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
+            patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
         splits = builder.new_scan().plan().splits()
         result = builder.new_read().to_arrow_batch_reader(splits).read_all()
     assert result.num_rows == 3

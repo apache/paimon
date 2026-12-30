@@ -98,11 +98,9 @@ def native_protocol(monkeypatch):
     core.plan.return_value = SimpleNamespace(shards=lambda: shards, replacement_messages=lambda: [])
     core.build_shard.side_effect = lambda shard: ['message-' + str(shard.ordinal)]
     native_table = SimpleNamespace(new_global_index_build_builder=lambda: core)
-    import pypaimon_rust.datafusion as sdk
     scheduler = _Ray()
     # Retain lazy imports between cases instead of restoring all of sys.modules,
     # which leaves stale package attributes for Python 3.10's mock resolver.
-    monkeypatch.setattr(sdk, 'GlobalIndexBuildBuilder', SimpleNamespace(supports_index_type=lambda kind: True))
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     with patch(module + '._native_table', return_value=native_table), \
             patch(module + '.from_native_commit_messages', side_effect=lambda table, messages: messages), \
@@ -163,8 +161,8 @@ def test_vector_index_authorization_belongs_to_rust(tmp_path, native_protocol, e
     core, _, scheduler = native_protocol
     request = _request(tmp_path)
     request._table = request._table.copy({'query-auth.enabled': 'true'})
-    with patch.object(request._table.catalog_environment, 'table_query_auth',
-                      side_effect=AssertionError('unexpected Python authorization')):
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
+               side_effect=AssertionError('unexpected Python authorization')):
         if execution == 'ray':
             assert request.build(execution='ray', concurrency=2) == ['message-0', 'message-1', 'message-2']
             core.plan.assert_called_once_with()
@@ -211,7 +209,26 @@ def test_ray_scheduler_import_does_not_load_python_execution():
                     raise AssertionError('Python execution imported: ' + fullname)
 
         sys.meta_path.insert(0, RejectPythonExecution())
-        from pypaimon.ray.vector_index_build import build_native_vector_index
-        assert callable(build_native_vector_index)
+        from pypaimon.ray.global_index_build import build_native_index
+        assert callable(build_native_index)
     """
     subprocess.run([sys.executable, '-c', textwrap.dedent(script)], check=True)
+
+
+@pytest.mark.parametrize('kind, columns', [
+    ('btree', ['id', 'name']), ('bitmap', ['id']), ('fm', ['name']), ('full-text', ['name']),
+])
+def test_distributed_scalar_index_build(tmp_path, monkeypatch, kind, columns):
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    table = indexes._create(catalog)
+    indexes._append(table, indexes.ROWS)
+    monkeypatch.setitem(sys.modules, 'ray', _Ray())
+    request = GlobalIndexBuilder(table, columns, kind)
+    messages = request.build(execution='ray', concurrency=2)
+    assert messages and not indexes._files(table)
+    indexes._commit(table, messages)
+    assert indexes._files(table)
+    assert request.build(execution='ray') == []
+    assert table.drop_global_index(columns, kind) > 0

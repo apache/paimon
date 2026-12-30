@@ -18,13 +18,10 @@
 import unittest
 from contextlib import closing
 from dataclasses import replace
-from unittest.mock import patch
+import pickle
 
 import pyarrow as pa
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 
 
@@ -65,7 +62,7 @@ class RowRangesTableTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         with closing(write.new_commit()) as commit:
             commit.commit(update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0, 1], 'v': [11, 22]})))
 
-        planned = builder.new_read().to_arrow(splits)
+        planned = builder.new_read().to_arrow(pickle.loads(pickle.dumps(splits)))
         self.assertEqual([0, 2], planned['start_row_id'].to_pylist())
         self.assertEqual([1, 1], planned['file_count'].to_pylist())
         self.assertEqual([2, 2], planned['snapshot_id'].to_pylist())
@@ -82,11 +79,9 @@ class RowRangesTableTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
             ('{}', 2, 3, 1, second_size, 3),
         ], list(zip(*latest.to_pydict().values())))
 
-        self.catalog.alter_table(name, [SchemaChange.set_option('scan.snapshot-id', '2')])
-        self.assertTrue(self._read_all(self.catalog.get_table(name + '$row_ranges')).equals(planned))
-        self.catalog.alter_table(name, [SchemaChange.set_option('scan.snapshot-id', '42')])
+        self.assertTrue(self._read_all(ranges.copy({'scan.snapshot-id': '2'})).equals(planned))
         with self.assertRaisesRegex(ValueError, '42'):
-            self._read_all(self.catalog.get_table(name + '$row_ranges'))
+            self._read_all(ranges.copy({'scan.snapshot-id': '42'}))
 
     def test_overwrite_removes_old_ranges(self):
         table = self._create_table()
@@ -100,9 +95,19 @@ class RowRangesTableTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         table = self._create_table(partition_keys=['id'])
         self._write_arrow(table, pa.table({'id': [1, 1, 2, 2], 'v': [10, 20, 30, 40]}))
         ranges = self.catalog.get_table(table.identifier.get_full_name() + '$row_ranges')
-        snapshot = table.snapshot_manager().get_latest_snapshot()
-        manifests = ManifestListManager(table).read_all(snapshot)
-        entries = ManifestFileManager(table).read_entries_parallel(manifests)
+        rows = self._read_all(ranges).to_pylist()
+        self.assertEqual(['{1}', '{2}'], sorted(row['partition'] for row in rows))
+        builder = ranges.new_read_builder()
+        predicate = builder.new_predicate_builder().equal('partition', '{2}')
+        builder.with_filter(predicate).with_projection(['partition', 'file_count']).with_limit(1)
+        splits = builder.new_scan().plan().splits()
+        self.assertEqual([{'partition': '{2}', 'file_count': 1}], list(builder.new_read().to_iterator(splits)))
+
+    def test_overlapping_file_metadata(self):
+        from pypaimon.execution.python.read.system.row_ranges import build_row_ranges
+        table = self._create_table(partition_keys=['id'])
+        self._write_arrow(table, pa.table({'id': [1, 1, 2, 2], 'v': [10, 20, 30, 40]}))
+        entries = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
         first, second = sorted(entries, key=lambda entry: entry.partition.values)
 
         # A file covering [1, 2] connects [0, 1] and [2, 3] only in partition 1.
@@ -114,20 +119,11 @@ class RowRangesTableTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
             entry_for(first, 2, 20), entry_for(second, 1, 40), entry_for(first, 0, 10),
             entry_for(first, 1, 30), entry_for(second, 3, 50),
         ]
-        with patch.object(ManifestFileManager, 'read_entries_parallel', return_value=entries):
-            result = self._read_all(ranges)
-            self.assertEqual([
-                ('{1}', 0, 3, 3, 60, 1),
-                ('{2}', 1, 2, 1, 40, 1),
-                ('{2}', 3, 4, 1, 50, 1),
-            ], sorted(zip(*result.to_pydict().values())))
-
-            builder = ranges.new_read_builder()
-            predicate = builder.new_predicate_builder().equal('partition', '{2}')
-            builder.with_filter(predicate).with_projection(['end_row_id', 'file_count']).with_limit(1)
-            splits = builder.new_scan().plan().splits()
-            self.assertEqual([{'end_row_id': 2, 'file_count': 1}], list(builder.new_read().to_iterator(splits)))
-
-        with patch.object(ManifestFileManager, 'read_entries_parallel', return_value=[entry_for(first, None, 10)]):
-            with self.assertRaisesRegex(ValueError, 'First row id'):
-                self._read_all(ranges)
+        result = build_row_ranges(entries, 1)
+        self.assertEqual([
+            ('{1}', 0, 3, 3, 60, 1),
+            ('{2}', 1, 2, 1, 40, 1),
+            ('{2}', 3, 4, 1, 50, 1),
+        ], sorted(zip(*result.to_pydict().values())))
+        with self.assertRaisesRegex(ValueError, 'First row id'):
+            build_row_ranges([entry_for(first, None, 10)], 1)

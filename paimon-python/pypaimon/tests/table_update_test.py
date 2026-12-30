@@ -75,7 +75,7 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
     assert updater.commit_identifier == commit_identifier
-    assert updater._snapshot_files_info().snapshot_id == 42
+    assert updater._execution.snapshot_id == 42
     table.new_read_builder.assert_not_called()
 
 
@@ -379,8 +379,6 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_update_by_predicate_processes_one_file_group_at_a_time(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
         table = self._create_seeded_table()
         self._do_update(
             table,
@@ -391,13 +389,13 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual(1, len(splits))
 
         group_sizes = []
-        original = TableUpdateByRowId.update_columns
+        original = PythonTableUpdateByRowId.update_columns
 
         def capture(updater, data, columns):
             group_sizes.append(data.num_rows)
             return original(updater, data, columns)
 
-        with mock.patch.object(TableUpdateByRowId, 'update_columns', capture):
+        with mock.patch.object(PythonTableUpdateByRowId, 'update_columns', capture):
             self._do_update_by_predicate(table, None, {'city': 'Updated'})
 
         self.assertEqual([2, 3], group_sizes)
@@ -412,8 +410,6 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_predicate_update_preserves_groups_after_later_failure(self):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-
         table = self._create_seeded_table()
         self._do_update(
             table,
@@ -422,7 +418,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         )
         before_files = self._list_table_files(table)
         calls = 0
-        original = TableUpdateByRowId.update_columns
+        original = PythonTableUpdateByRowId.update_columns
 
         def fail_second_group(updater, data, columns):
             nonlocal calls
@@ -433,7 +429,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             return messages
 
         with mock.patch.object(
-                TableUpdateByRowId, 'update_columns', fail_second_group):
+                PythonTableUpdateByRowId, 'update_columns', fail_second_group):
             with self.assertRaisesRegex(RuntimeError, "second group failed"):
                 self._do_update_by_predicate(
                     table,

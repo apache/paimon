@@ -21,7 +21,7 @@ Implementation classes are referenced by dotted path and imported
 lazily, so adding a new table is a single registry entry plus the
 new module.
 
-The following short names are intentionally not registered here yet:
+These names have no standalone Python implementation:
 
   audit_log, binlog, read_optimized, statistics,
   aggregation_fields, row_tracking, all_tables, all_partitions, all_table_options,
@@ -34,24 +34,6 @@ from typing import Callable, Dict, Optional, TYPE_CHECKING, Tuple
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
     from pypaimon.table.table import Table
     from pypaimon.table.system.system_table import SystemTable
-
-
-SYSTEM_TABLES: Tuple[str, ...] = (
-    "snapshots",
-    "schemas",
-    "options",
-    "manifests",
-    "files",
-    "partitions",
-    "buckets",
-    "tags",
-    "branches",
-    "file_key_ranges",
-    "row_ranges",
-    "file_indexes",
-    "table_indexes",
-    "consumers",
-)
 
 
 def _lazy(module_name: str, class_name: str) -> Callable[..., "SystemTable"]:
@@ -86,6 +68,8 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
 }
 
 
+SYSTEM_TABLES: Tuple[str, ...] = tuple(SYSTEM_TABLE_LOADERS)
+
 _PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "row_ranges", "file_indexes", "binlog", "statistics")
 
 
@@ -101,6 +85,8 @@ def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
             "System table '{}' is not supported on a query-auth table: it reports "
             "raw file statistics, which column masking cannot be applied to.".format(name))
     factory = SYSTEM_TABLE_LOADERS.get(name)
-    if factory is None:
-        return None
-    return factory(base_table)
+    if factory is not None:
+        return factory(base_table)
+    if base_table is not None and name in ('audit_log', 'binlog', 'physical_files_size'):
+        return base_table.metadata_reader().load_system_table(name)
+    return None

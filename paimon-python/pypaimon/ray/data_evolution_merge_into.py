@@ -573,7 +573,7 @@ def _execute_and_commit(
             num_inserted = sum(
                 f.row_count
                 for m in insert_msgs
-                for f in m.new_files
+                for f in m.written_files()
                 if not DataFileMeta.is_blob_file(f.file_name)
                 and not DataFileMeta.is_vector_file(f.file_name)
             )
@@ -674,14 +674,17 @@ def _reraise_inner(err: BaseException) -> None:
 
 
 def _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids) -> None:
-    seen = set()
-    for row_id in list(update_row_ids) + list(delete_row_ids):
-        if row_id in seen:
-            raise ValueError(
-                "MERGE matched multiple source rows to the same target "
-                "_ROW_ID. Deduplicate the source before merging."
-            )
-        seen.add(row_id)
+    import pyarrow.compute as pc
+
+    chunks = []
+    for ids in (update_row_ids, delete_row_ids):
+        chunks.extend(ids.chunks if isinstance(ids, pa.ChunkedArray) else [pa.array(ids, type=pa.int64())])
+    actions = pa.chunked_array(chunks, type=pa.int64())
+    if pc.count_distinct(actions).as_py() != len(actions):
+        raise ValueError(
+            "MERGE matched multiple source rows to the same target "
+            "_ROW_ID. Deduplicate the source before merging."
+        )
 
 
 def _union_update_cols(clauses: List[_NormalizedClause]) -> List[str]:

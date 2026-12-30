@@ -136,6 +136,15 @@ class WhereParserCastLiteralTest(unittest.TestCase):
             value = _cast_literal('2024-01-02 03:04:05.' + '123456'[:width], 'TIMESTAMP(6)')
             self.assertEqual(value, datetime.datetime(2024, 1, 2, 3, 4, 5, micros))
 
+    def test_sub_microsecond_timestamp_literals(self):
+        for precision in (7, 8, 9):
+            literal = '2025-01-01 00:00:00.' + '123456789'[:precision]
+            self.assertEqual(_cast_literal(literal, 'TIMESTAMP({})'.format(precision)), literal)
+        for literal in ('2025-01-01 00:00:00.1234567890', '2025-01-01 25:00:00.123456789',
+                        '2025-01-01 00:00:00.12345678Z'):
+            with self.assertRaisesRegex(ValueError, 'Invalid TIMESTAMP literal'):
+                _cast_literal(literal, 'TIMESTAMP(9)')
+
     def test_cast_boolean(self):
         for literal in ('t', 'true', 'True', 'y', 'yes', '1'):
             with self.subTest(literal=literal):

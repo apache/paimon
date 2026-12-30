@@ -32,6 +32,7 @@ from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 TableNotExistException)
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.catalog.rust_catalog import RustCatalog
@@ -64,6 +65,19 @@ class FileSystemCatalogTest(unittest.TestCase):
 
         database = catalog.get_database("test_db")
         self.assertEqual(database.name, "test_db")
+
+    def test_filesystem_pages_match_schema_backed_listings(self):
+        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog.create_database("db", False)
+        schema = Schema(fields=[DataField(0, "v", AtomicType("INT"))])
+        catalog.create_table(Identifier.create("db", ".hidden"), schema, False)
+        catalog.create_table("db.t", schema, False)
+        os.makedirs(os.path.join(self.warehouse, "db.db", "scratch"))
+        self.assertEqual([".hidden", "t"], catalog.list_tables("db"))
+        self.assertEqual(catalog.list_databases(), catalog.list_databases_paged(-1, "cursor").elements)
+        self.assertEqual(catalog.list_tables("db"), catalog.list_tables_paged("db", -1, "cursor").elements)
+        with self.assertRaises(NotImplementedError):
+            catalog.list_tables_paged("db", table_name_pattern="t*")
 
     def test_cascade_drop_preserves_table_created_during_drop(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse, "native.enabled": False})
@@ -142,8 +156,9 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(["target"], other.list_tables("db"))
 
     def test_s3_filesystem_catalog_with_paimon_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
+                "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
                 "s3.endpoint": "http://localhost:9000",
                 "s3.access-key": "access-key",
@@ -164,8 +179,9 @@ class FileSystemCatalogTest(unittest.TestCase):
             self.assertFalse(kwargs["force_virtual_addressing"])
 
     def test_s3_filesystem_catalog_with_legacy_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
+                "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
                 "fs.s3.endpoint": "http://localhost:9000",
                 "fs.s3.accessKeyId": "access-key",
@@ -774,7 +790,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                                  {p.spec['dt'] for p in partitions if p.record_count != 2})
 
     def test_list_partitions_preserves_colliding_specs(self):
-        from pypaimon.api.rest_exception import NotImplementedException
+        from pypaimon.execution.python.rest.rest_exception import NotImplementedException
         from pypaimon.catalog.rest.rest_catalog import RESTCatalog
         from pypaimon.common.options.core_options import CoreOptions
 

@@ -185,13 +185,20 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
-def _cast_timestamp(value_str: str) -> datetime.datetime:
-    """Parse a timestamp without a time zone, preserving microseconds."""
+def _cast_timestamp(value_str: str, precision: int) -> Any:
+    """Keep sub-microsecond literals as text for the typed reader."""
     parts = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:[ T](\S+))?', value_str.strip())
     if parts is not None:
         date_str, time_str = parts.groups()
         try:
             date = _cast_date(date_str)
+            if time_str and precision > 6:
+                clock, _, fraction = time_str.partition('.')
+                if 6 < len(fraction) <= min(precision, 9):
+                    if not fraction.isdigit():
+                        raise ValueError
+                    _cast_time(clock + '.' + fraction[:6])
+                    return value_str
             time = _cast_time(time_str) if time_str else datetime.time()
             return datetime.datetime.combine(date, time)
         except ValueError:
@@ -234,8 +241,9 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
         return _cast_date(value_str)
     if base_type == 'TIME':
         return _cast_time(value_str)
-    if re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*\d+\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name):
-        return _cast_timestamp(value_str)
+    timestamp = re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*(\d+)\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name)
+    if timestamp:
+        return _cast_timestamp(value_str, int(timestamp.group(1) or 6))
     return value_str
 
 

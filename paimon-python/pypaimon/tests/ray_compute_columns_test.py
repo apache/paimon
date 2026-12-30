@@ -73,7 +73,7 @@ def frames(tmp_path, request):
 def _prepare_without_replanning(context, splits):
     from pypaimon.ray.compute_columns import _prepare_shard
 
-    other = ("pypaimon.write.table_update.create_python_shard_updator"
+    other = ("pypaimon.execution.python.write.table_update.ShardTableUpdator"
              if is_rust_table(context[0])
              else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \

@@ -27,7 +27,7 @@ import struct
 import sys
 import types
 import unittest
-from typing import Iterator, List, Optional, Tuple
+from typing import List, Optional
 from unittest import mock
 
 import pytest
@@ -226,10 +226,9 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
                 "_ROW_ID": pa.array(row_ids, type=pa.int64()),
             })
 
-        def _new_arrow_batch_reader(self, splits):
+        def _to_managed_arrow_batch_reader(self, splits):
             table = self.to_arrow(splits)
-            batches = (batch for batch in table.to_batches(max_chunksize=2))
-            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+            return table.to_reader(max_chunksize=2)
 
     class _Builder:
         def with_partition_filter(self, predicate):
@@ -2664,6 +2663,18 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
                     ["vec-pt2.index"],
                     [f.file_name for f in splits[0].vector_index_files])
 
+    def test_none_keeps_full_text_and_hybrid_partition_filters(self):
+        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+
+        predicate = PredicateBuilder(self.table.fields).equal("pt", 2)
+        for builder_class in (FullTextSearchBuilderImpl, HybridSearchBuilderImpl):
+            builder = builder_class(self.table).with_partition_filter(predicate)
+            previous = builder._partition_filter
+            self.assertIsNotNone(previous)
+            self.assertIs(builder, builder.with_partition_filter(None))
+            self.assertIs(previous, builder._partition_filter)
+
     def test_with_partition_filter_rejects_non_partition_field(self):
         """Non-partition conjuncts would be silently dropped by the splitter,
         producing wrong results; the API must refuse them up front."""
@@ -3086,12 +3097,11 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
                 return 1
 
-            def _new_arrow_batch_reader(
+            def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]
-            ) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+            ) -> pa.RecordBatchReader:
                 table = self.to_arrow(splits)
-                batches = iter(table.to_batches())
-                return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+                return table.to_reader()
 
         class _Builder:
             def with_partition_filter(self_inner, predicate):

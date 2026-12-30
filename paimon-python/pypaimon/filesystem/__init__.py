@@ -14,3 +14,23 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+
+"""Public PVFS entry point and compatibility imports for Python filesystem implementations."""
+
+
+def _legacy_import(name, module):
+    import sys
+    from importlib import import_module
+
+    # Python 3.6 predates module __getattr__.
+    if sys.version_info < (3, 7):
+        sys.modules[name] = import_module(module)
+
+    def resolve(name):
+        if name == '__all__':
+            return [key for key in vars(import_module(module)) if not key.startswith('_')]
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return getattr(import_module(module), name)
+
+    return resolve

@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
@@ -249,7 +250,7 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq').build()
         self.assertEqual([], GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}).build())
         with self.assertRaisesRegex(ValueError, "extra_fields requires a centroid-sharded vector index"):
-            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
+            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={}).build()
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
         self._check_centroid_scalar_index_definition(b'B')
@@ -1439,7 +1440,6 @@ class GlobalIndexBuildTest(
         schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
-        table.schema_manager.schema_cache.pop(legacy_schema.id, None)
 
         legacy_table = self.catalog.get_table(name)
         self.assertEqual(bucket, legacy_table.options.bucket())
@@ -1495,7 +1495,8 @@ class GlobalIndexBuildTest(
                 build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
                 if enabled:
                     with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
+                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER,
+                                           options=build_options).build()
                 else:
                     self.assertEqual([], GlobalIndexBuilder(
                         table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())
@@ -1839,8 +1840,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
 
         # Retain the generator: cleanup must be explicit, not depend on GC.
         self.generator = generate()
-        reader = pa.RecordBatchReader.from_batches(self.schema, self.generator)
-        self.read._new_arrow_batch_reader.return_value = reader, self.generator
+        self.read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader.from_batches(
+            self.schema, self.generator)
         module = 'pypaimon.execution.python.globalindex.create_global_index'
         with patch(module + '._split_by_global_index_shard', return_value=[
             (_FakeSplit([]), Range(10, 19)),

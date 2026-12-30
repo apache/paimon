@@ -19,14 +19,12 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         RowType)
 from pypaimon.table.system.system_table import SystemTable
 
 
-_DV_RANGE_ROW_TYPE = RowType(False, [
+_DV_RANGE_ROW_TYPE = RowType(True, [
     DataField(0, "f0", AtomicType("STRING", nullable=False)),
     DataField(1, "f1", AtomicType("INT", nullable=False)),
     DataField(2, "f2", AtomicType("INT", nullable=False)),
@@ -50,6 +48,7 @@ TABLE_TYPE = RowType(False, [
     DataField(8, "row_range_end", AtomicType("BIGINT", nullable=True)),
     DataField(9, "index_field_id", AtomicType("INT", nullable=True)),
     DataField(10, "index_field_name", AtomicType("STRING", nullable=True)),
+    DataField(11, "scan_snapshot_id", AtomicType("BIGINT", nullable=True)),
 ])
 
 
@@ -59,13 +58,7 @@ class TableIndexesTable(SystemTable):
     def system_table_name(self) -> str:
         return "table_indexes"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
+    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["file_name"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.table_indexes import build_table_indexes
-
-        return build_table_indexes(self.base_table)
