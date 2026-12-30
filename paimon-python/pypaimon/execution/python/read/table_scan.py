@@ -25,8 +25,8 @@ from threading import local
 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.execution.python.read.auth_support import authorization_columns, authorize, prune_scanner_by_auth
-from pypaimon.read.query_auth_split import wrap_plan_with_auth
+from pypaimon.execution.python.read.auth_support import (
+    authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
 
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range

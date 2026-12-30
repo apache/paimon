@@ -27,7 +27,7 @@ from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import wrap_plan_with_auth
+from pypaimon.execution.python.read.auth_support import authorize, prune_scanner_by_auth, wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
 from pypaimon.execution.python.read.scanner.changelog_follow_up_scanner import \
@@ -337,7 +337,6 @@ class AsyncStreamingTableScan:
         return wrap_plan_with_auth(self.__auth_query(), plan)
 
     def __auth_query(self):
-        from pypaimon.execution.python.read.auth_support import authorize
         return authorize(self.table, self._query_auth_fn, self._read_type, self.predicate)
 
     def _start_prefetch(self, snapshot_id: int) -> None:
@@ -417,7 +416,6 @@ class AsyncStreamingTableScan:
             last_level = int(levels) - 1
             starting_scanner.level_filter = lambda level: level == last_level
         if auth_result is not None:
-            from pypaimon.execution.python.read.auth_support import prune_scanner_by_auth
             prune_scanner_by_auth(self.table, starting_scanner, auth_result)
         plan = starting_scanner.scan()
         if self._bucket_filter is not None:

@@ -47,7 +47,7 @@ pypaimon/
   common/
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
-    query_auth_projection.py    Check projections and resolve fields required by access rules
+    query_auth_split.py         Split and captured authorization result
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
@@ -81,6 +81,8 @@ pypaimon/
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         arrow_predicate.py      Arrow predicate and transform helpers
+        auth_support.py         Resolve access rules and attach them to planned splits
+        query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -232,11 +234,12 @@ URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
 and Vortex codec construction belongs to the selected Python executor, rather
 than to format-specific FileIO convenience methods.
 
-Python readers evaluate Arrow predicates and transforms in
-`execution/python/read/arrow_predicate`. JSON field-reference extraction and
-rule/schema validation remain independent of that evaluator. The public
-authorization result imports it only when a caller requests an Arrow filter.
-Native reads pass the original rules to Rust.
+The catalog returns a `TableQueryAuthResult` containing the original row filters
+and column masks. `QueryAuthSplit` carries that result across serialization.
+Python scans and readers use `QueryAuthRules` to validate schemas and projections.
+Python readers compile row filters in `execution/python/read/arrow_predicate`.
+Lance export shares the JSON mask parser to identify BLOB sources.
+Native execution evaluates the rules in Rust.
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
