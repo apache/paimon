@@ -18,17 +18,14 @@
 
 package org.apache.paimon.flink.clone.files;
 
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.hive.clone.HiveCloneUtils;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFileMetaSerializer;
-import org.apache.paimon.migrate.FileMetaUtils;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.table.Table;
-import org.apache.paimon.table.sink.BatchTableCommit;
-import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.FileStoreTable;
 
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.BoundedOneInput;
@@ -36,7 +33,6 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -81,25 +77,8 @@ public class CloneFilesCommitOperator extends AbstractStreamOperator<Long>
         try (Catalog catalog = createPaimonCatalog(Options.fromMap(catalogConfig))) {
             for (Map.Entry<Identifier, Map<BinaryRow, List<DataFileMeta>>> entry :
                     files.entrySet()) {
-                List<CommitMessage> commitMessages = new ArrayList<>();
-                for (Map.Entry<BinaryRow, List<DataFileMeta>> listEntry :
-                        entry.getValue().entrySet()) {
-                    commitMessages.add(
-                            FileMetaUtils.createCommitMessage(
-                                    listEntry.getKey(), 0, listEntry.getValue()));
-                }
-
-                // only the partitions which receive files are replaced
-                Table table =
-                        catalog.getTable(entry.getKey())
-                                .copy(
-                                        Collections.singletonMap(
-                                                CoreOptions.DYNAMIC_PARTITION_OVERWRITE.key(),
-                                                "true"));
-                try (BatchTableCommit commit =
-                        table.newBatchWriteBuilder().withOverwrite().newCommit()) {
-                    commit.commit(commitMessages);
-                }
+                HiveCloneUtils.commitFiles(
+                        (FileStoreTable) catalog.getTable(entry.getKey()), entry.getValue());
             }
         }
     }

@@ -19,18 +19,17 @@
 package org.apache.paimon.spark.catalyst.analysis.expressions
 
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
-import org.apache.paimon.spark.{SparkFilterConverter, SparkV2FilterConverter}
+import org.apache.paimon.spark.{SparkFilterConverter, SparkTypeUtils, SparkV2FilterConverter}
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.write.PaimonWriteBuilder
 import org.apache.paimon.types.RowType
 
 import org.apache.spark.sql.{Column, SparkSession}
-import org.apache.spark.sql.PaimonUtils.{normalizeExprs, translateFilterV2}
+import org.apache.spark.sql.PaimonUtils.{normalizeExprs, toAttributes, translateFilterV2}
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, Expression, GetStructField, Literal, PredicateHelper, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.sources.{AlwaysTrue, And => SourceAnd, EqualNullSafe, EqualTo, Filter => SourceFilter}
@@ -193,7 +192,7 @@ trait ExpressionHelperBase extends PredicateHelper {
 
   def resolveFilter(
       spark: SparkSession,
-      relation: DataSourceV2Relation,
+      relation: LogicalPlan,
       conditionSql: String): Expression = {
     val unResolvedExpression = spark.sessionState.sqlParser.parseExpression(conditionSql)
     val filter = Filter(unResolvedExpression, relation)
@@ -209,6 +208,13 @@ trait ExpressionHelperBase extends PredicateHelper {
           s"Could not resolve expression $conditionSql in relation: $relation")
     }
   }
+
+  /**
+   * A relation with the columns of a row type and no rows, to resolve a filter on columns of a
+   * table which Spark does not load.
+   */
+  def emptyRelation(rowType: RowType): LogicalPlan =
+    LocalRelation(toAttributes(SparkTypeUtils.fromPaimonRowType(rowType)))
 
   def isPredicatePartitionColumnsOnly(
       condition: Expression,

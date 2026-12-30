@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.flink.clone.schema;
+package org.apache.paimon.hive.clone;
 
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -28,12 +28,12 @@ import java.util.Arrays;
 import java.util.List;
 
 import static java.util.Collections.singletonList;
-import static org.apache.paimon.flink.clone.schema.CloneHiveSchemaFunction.checkReadableFields;
+import static org.apache.paimon.hive.clone.HiveCloneSchemaOperator.checkReadableFields;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for {@link CloneHiveSchemaFunction}. */
-public class CloneHiveSchemaFunctionTest {
+/** Tests for {@link HiveCloneSchemaOperator}. */
+public class HiveCloneSchemaOperatorTest {
 
     @Test
     public void testCheckReadableFieldsForCopiedFiles() {

@@ -33,7 +33,8 @@ partitions. Unlike [migration](./migration-from-hive), clone does not move sourc
 
 Clone runs as a Flink job, started from Flink SQL with the `sys.clone` procedure or with the
 `clone` action. Both support Hive and Paimon sources. This guide starts with Hive tables in ORC,
-Parquet, or Avro format, which become Paimon [append tables](../append-table/).
+Parquet, or Avro format, which become Paimon [append tables](../append-table/). Spark can also
+clone a Hive table by copying its data files, see [Copy Data Files](#copy-data-files).
 
 ## Before You Start
 
@@ -62,7 +63,9 @@ non-partitioned target, the copied data replaces the table contents.
 Re-running clone refreshes the copied partitions; it does not append a second copy. It also
 does not synchronize source deletions for partitions absent from the copied data. If an
 existing target sets `dynamic-partition-overwrite = false`, overwrite can replace the entire
-target table even when the source is filtered. Check this option before cloning a subset.
+target table even when the source is filtered. Check this option before cloning a subset. This
+does not apply to [Copy Data Files](#copy-data-files), which replaces only the partitions that
+receive files.
 
 ## Clone Hive Table
 
@@ -270,7 +273,30 @@ CALL sys.clone(
 ```
 
 </TabItem>
+<TabItem value="spark-sql" label="Spark SQL">
+
+```sql
+CALL paimon.sys.clone(
+    database => 'default',
+    `table` => 'hivetable',
+    catalog_conf => 'metastore=hive;uri=thrift://localhost:9083',
+    target_database => 'analytics',
+    target_table => 'hivetable_copy',
+    target_catalog_conf => 'warehouse=hdfs:///paimon-warehouse',
+    copy_files => true,
+    parallelism => 10
+);
+```
+
+</TabItem>
 </Tabs>
+
+The Spark procedure copies the files in Spark tasks and returns `true` when the clone is done,
+so it does not need `table.dml-sync`. It clones one Hive table, and `copy_files => true` is
+required. The other modes of the Flink procedure are not available in Spark: cloning a
+database or a catalog, Paimon sources, `meta_only`, `clone_if_exists`, `prefer_file_format` and
+`target_table_conf`. See the [Spark `clone` procedure](../spark/procedures/migration#clone) for
+its arguments.
 
 Copied files keep the columns they were written with, and Paimon reads them by column name:
 
@@ -281,12 +307,16 @@ Copied files keep the columns they were written with, and Paimon reads them by c
 - A partition with another format than the table, or whose metastore columns have other types
   than the table columns, fails the clone.
   Columns missing from a partition are read as null.
-- The column names inside the files must match the metastore columns exactly. Positional names,
-  such as `_col0` in old Hive ORC files, and names that differ only in case are not mapped to the
-  table columns.
+- The column names inside the files must match the metastore columns exactly, and so must the
+  field names of structs, also structs in arrays and maps. Positional column names, such as
+  `_col0` in old Hive ORC files, and names that differ only in case are not mapped to the table
+  columns, which would read as null. Clone fails when an ORC or Parquet file has such a name,
+  before the target is overwritten. Avro files are not checked. A Parquet column whose type
+  Paimon does not convert is checked by its own name only.
 
 Files are committed like any clone, by overwriting: a rerun replaces the partitions that receive
-files, or the whole table if it is not partitioned.
+files, or the whole table if it is not partitioned. A file without rows is not committed. If no
+file is committed, the target does not change.
 
 Only the partitions registered in the metastore are copied. A partitioned table without
 registered partitions copies nothing, even if its location holds files.
