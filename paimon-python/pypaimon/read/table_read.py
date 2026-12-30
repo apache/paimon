@@ -24,7 +24,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import Plan, resolve_read_input
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
@@ -73,7 +73,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._reader_type(self).read_rows(self._read_input(splits))
+            yield from self._reader_type(self).read_rows(resolve_read_input(splits))
 
     def to_arrow_batch_reader(
             self,
@@ -93,7 +93,7 @@ class TableRead(source.TableRead):
         and total worker budget described in :meth:`to_arrow`.
         """
         return self._reader_type(self).to_arrow_batch_reader(
-            self._read_input(splits), parallelism, blob_parallelism)
+            resolve_read_input(splits), parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -102,11 +102,7 @@ class TableRead(source.TableRead):
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
         return self._reader_type(self).managed_arrow_batch_reader(
-            self._read_input(splits), parallelism, blob_parallelism)
-
-    @staticmethod
-    def _read_input(splits):
-        return splits._read_input() if isinstance(splits, Plan) else splits
+            resolve_read_input(splits), parallelism, blob_parallelism)
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
@@ -146,7 +142,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(self._read_input(splits), parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(resolve_read_input(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -209,8 +205,10 @@ class TableRead(source.TableRead):
         for details.
         """
         from pypaimon.read.datasource.ray_datasource import create_ray_dataset
+        from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
         return create_ray_dataset(
-            self, splits, ray_remote_args=ray_remote_args, concurrency=concurrency,
+            PreResolvedSplitProvider.from_read(self, splits),
+            ray_remote_args=ray_remote_args, concurrency=concurrency,
             override_num_blocks=override_num_blocks, read_args=read_args)
 
     def to_torch(

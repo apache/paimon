@@ -173,10 +173,10 @@ class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon.read.plan import Plan
+        from pypaimon.read.plan import resolve_read_input
         from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
 
-        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        plan = resolve_read_input(splits)
         if not isinstance(plan, NativePlan):
             plan = [read_split(split, True) for split in plan]
         self._index = RowIdReadIndex(plan)

@@ -22,6 +22,11 @@ from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
 
 
+def resolve_read_input(splits):
+    """Keep captured plans lazy and pass explicit splits through unchanged."""
+    return splits._read_input() if isinstance(splits, Plan) else splits
+
+
 @dataclass(eq=False)
 class Plan:
     """A scan result whose public splits may be materialized on first access."""

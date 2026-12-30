@@ -54,6 +54,23 @@ def catalog_options(tmp_path):
     return options
 
 
+def test_empty_plan_preserves_ray_projection_schema(tmp_path):
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    catalog.create_database("default", True)
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(schema), False)
+    builder = catalog.get_table("default.data").new_read_builder().with_projection({"key": "id"})
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    with patch("ray.data.from_arrow", side_effect=lambda table: table):
+        empty = read.to_ray(plan)
+        with pytest.raises(ValueError, match="override_num_blocks"):
+            read.to_ray(plan, override_num_blocks=0)
+
+    assert empty.num_rows == 0
+    assert empty.schema == pa.schema([schema.field("id").with_name("key")])
+
+
 @pytest.mark.parametrize("limit,task_limit,expected", [
     (None, None, 5), (2, None, 2), (None, 2, 2),
     (4, 2, 2), (2, 4, 2), (0, None, 0), (None, 0, 0),

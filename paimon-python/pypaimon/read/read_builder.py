@@ -213,11 +213,11 @@ class ReadBuilder(source.ReadBuilder):
         fields = self._table_read_fields()
         resolve = _path_resolver(fields)
         indexes = [path for path in map(resolve, projection) if path is not None]
-        name_paths = Projection.of(indexes).to_name_paths(fields)
-        output_indexes = (indexes if any(len(path) > 1 for path in indexes)
-                          else [path[0] for path in indexes])
-        flat_fields = Projection.of(output_indexes).project(fields)
-        return [(field.name, path) for field, path in zip(flat_fields, name_paths)]
+        if all(len(path) == 1 for path in indexes):
+            indexes = [path[0] for path in indexes]
+        projector = Projection.of(indexes)
+        name_paths = projector.to_name_paths(fields)
+        return [(field.name, path) for field, path in zip(projector.project(fields), name_paths)]
 
     def _with_projection_columns(self, columns):
         paths = [path for _, path in columns]

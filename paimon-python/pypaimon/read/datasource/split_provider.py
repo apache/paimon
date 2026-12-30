@@ -33,7 +33,7 @@ from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import Plan, resolve_read_input
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
@@ -286,8 +286,7 @@ class CatalogSplitProvider(SplitProvider):
 
     def read_input(self):
         self._ensure_planned()
-        splits = self._splits_cached
-        return splits._read_input() if isinstance(splits, Plan) else splits
+        return resolve_read_input(self._splits_cached)
 
     def read_type(self):
         self._ensure_planned()
@@ -327,6 +326,11 @@ class PreResolvedSplitProvider(SplitProvider):
     skipped.
     """
 
+    @classmethod
+    def from_read(cls, read, splits):
+        return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
+                   output_projection=read.output_projection, include_row_kind=read.include_row_kind)
+
     def __init__(self, table, splits: Union[Plan, List[Split]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
@@ -346,8 +350,7 @@ class PreResolvedSplitProvider(SplitProvider):
         return splits.splits() if isinstance(splits, Plan) else splits
 
     def read_input(self):
-        splits = self._splits
-        return splits._read_input() if isinstance(splits, Plan) else splits
+        return resolve_read_input(self._splits)
 
     def read_type(self):
         return self._read_type
