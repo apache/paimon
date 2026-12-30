@@ -55,6 +55,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -79,6 +80,23 @@ public class AggregationFieldsTable implements ReadonlyTable {
                             new DataField(
                                     3, "function_options", SerializationUtils.newStringType(true)),
                             new DataField(4, "comment", SerializationUtils.newStringType(true))));
+
+    private static final List<String> NON_AGGREGATION_OPTIONS =
+            Arrays.asList(
+                    CoreOptions.STATS_MODE_SUFFIX,
+                    CoreOptions.MAP_STORAGE_LAYOUT,
+                    CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS,
+                    CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY,
+                    "index-options",
+                    // Legacy field overrides read by CoreOptions and VectorIndexOptions.
+                    "pk-btree.index.options",
+                    "pk-bitmap.index.options",
+                    "pk-multivalue.index.options",
+                    "pk-fm.index.options",
+                    "pk-full-text.index.options",
+                    "pk-vector.index.options",
+                    "pk-vector.index.type",
+                    "pk-vector.distance.metric");
 
     private final FileIO fileIO;
     private final Path location;
@@ -240,10 +258,18 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
 
         private Iterator<InternalRow> createInternalRowIterator(TableSchema schema) {
-            Multimap<String, String> function =
-                    extractFieldMultimap(schema.options(), Map.Entry::getValue);
+            Map<String, String> options = new LinkedHashMap<>(schema.options());
+            // Match complete keys because both column names and custom options can contain dots.
+            for (DataField field : schema.fields()) {
+                String prefix = CoreOptions.FIELDS_PREFIX + "." + field.name() + ".";
+                for (String option : NON_AGGREGATION_OPTIONS) {
+                    options.remove(prefix + option);
+                }
+            }
+
+            Multimap<String, String> function = extractFieldMultimap(options, Map.Entry::getValue);
             Multimap<String, String> functionOptions =
-                    extractFieldMultimap(schema.options(), Map.Entry::getKey);
+                    extractFieldMultimap(options, Map.Entry::getKey);
             List<InternalRow> internalRows = new ArrayList<>();
 
             GenericRow genericRow;
@@ -262,22 +288,12 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
     }
 
-    private static boolean isStatsOrMapStorageOption(String key) {
-        return key.endsWith("." + CoreOptions.STATS_MODE_SUFFIX)
-                || key.endsWith("." + CoreOptions.MAP_STORAGE_LAYOUT)
-                || key.endsWith("." + CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS)
-                || key.endsWith("." + CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY);
-    }
-
     protected static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
             Function<Map.Entry<String, String>, String> contentSelector) {
         Multimap<String, String> fieldMultimap = ArrayListMultimap.create();
 
         for (Map.Entry<String, String> entry : inputMap.entrySet()) {
-            if (isStatsOrMapStorageOption(entry.getKey())) {
-                continue;
-            }
             String[] keys = entry.getKey().split("\\.");
             if (keys.length > 2 && keys[0].equals("fields")) {
                 String fieldKey = keys[1];

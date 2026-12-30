@@ -120,6 +120,57 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExcludeIndexOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", "max")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.btree.index-columns", "amount")
+                        .option("fields.amount.index-options", "{\"block-size\":\"64 kb\"}")
+                        .option("fields.amount.pk-btree.index.options", "{\"block-size\":\"8 kb\"}")
+                        .option("pk-vector.index.columns", "embedding")
+                        .option("fields.embedding.pk-vector.index.type", "ivf-flat")
+                        .option("fields.embedding.pk-vector.index.options", "{\"nlist\":64}")
+                        .option("fields.embedding.pk-vector.distance.metric", "l2")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.amount.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testPreserveCustomOptionsWithMatchingSuffixes() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.aggregate-function", "custom")
+                        .option("fields.price.usd.index-options", "first")
+                        .option("fields.price.usd.stats-mode", "second")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        // Without a price.usd column, these keys belong to the custom aggregator on price.
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).contains("custom", "first", "second");
+        assertThat(rows.get(1).getString(3).toString())
+                .contains("fields.price.usd.index-options", "fields.price.usd.stats-mode");
+    }
+
+    @Test
     public void testExcludeOptionsForDottedColumns() throws Exception {
         Schema schema =
                 Schema.newBuilder()
@@ -131,6 +182,10 @@ public class AggregationFieldsTableTest extends TableTestBase {
                                 DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()))
                         .primaryKey("id")
                         .option("merge-engine", "aggregation")
+                        .option("bucket", "1")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.btree.index-columns", "price.usd")
+                        .option("fields.price.usd.index-options", "{\"block-size\":\"64 kb\"}")
                         .option("fields.price.usd.stats-mode", "none")
                         .option("fields.price.attrs.map.storage-layout", "default")
                         .build();
