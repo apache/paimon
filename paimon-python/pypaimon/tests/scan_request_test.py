@@ -264,7 +264,7 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
     scanner = SimpleNamespace(
-        table=_scan().table, start_pos_of_this_subtask=None, limit=None, _global_index_result=None,
+        table=_scan().table, _request=ScanRequest(), limit=None,
         _row_ranges=None, auth_has_non_partition_filter=False,
         _user_predicate=Predicate('equal', 0, 'payload', [1]))
     with pytest.raises(ValueError, match='only partition keys'):

@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
     from pypaimon.read.table_read import TableRead
 
     _BatchStream = Generator[pa.RecordBatch, None, None]

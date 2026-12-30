@@ -23,11 +23,11 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import pk_full_text_search_test as text

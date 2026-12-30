@@ -17,7 +17,7 @@
 
 """Select the PyTorch dataset after validating the requested read mode."""
 
-from pypaimon.read.plan import resolve_read_input, row_id_input
+from pypaimon.table.source.plan import resolve_read_input, row_id_input
 
 
 def create_torch_dataset(

@@ -22,7 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.execution.python.read import table_read
-from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
 from pypaimon.execution.python.read.table_read import PythonTableRead
 
 # Patching table_read.pyarrow.array also rebinds pa.array (same module object),

@@ -25,7 +25,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.execution.python.read.map_shared_shredding import assemble_normal_map_selected_keys
 from pypaimon.execution.python.read.reader.data_file_batch_reader import \
     cast_array_for_schema_evolution
-from pypaimon.read.read_type import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices, vector_field_indices)
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField

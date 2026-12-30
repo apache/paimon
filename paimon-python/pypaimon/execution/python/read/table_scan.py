@@ -17,7 +17,7 @@
 
 """Python file scanner construction for the public TableScan."""
 
-import pyarrow as pa
+from dataclasses import replace
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
@@ -64,12 +64,21 @@ class PythonTableScan:
         # Cached scanners close over local manifest loaders. Rebuild from the request.
         return dict(vars(self), _file_scanner_cache=None, _configuration=None)
 
+    def _request(self):
+        request = self._scan._scan_request()
+        # A borrowed scanner may still hold a textual partition spec. Bind it
+        # using the receiving table before authorization and file selection.
+        if isinstance(request.partition_filter, dict):
+            from pypaimon.execution.python.partition_spec import partition_spec_filter
+            return replace(request, partition_filter=partition_spec_filter(self._scan.table, request.partition_filter))
+        return request
+
     def _authorize(self, all_columns=False, *, request=None):
         scan = self._scan
         if self._query_auth_fn is None:
             return None
         if request is None:
-            request = scan._scan_request()
+            request = self._request()
         return authorize(scan.table, self._query_auth_fn, None if all_columns else request.read_type,
                          request.read_predicate, request.partition_filter)
 
@@ -189,44 +198,21 @@ class PythonTableScan:
         if public_scanner is not None and not isinstance(public_scanner, PublicFileScanner):
             return public_scanner
         if request is None:
-            request = scan._scan_request()
+            request = self._request()
         scanner = self._file_scanner_cache
         # Mutable public range/configuration containers can change without a
         # facade setter. Refresh this backend's scanner from the captured values
         # while retaining Python selection and applying authorization afterward.
         if scanner is None or self._configuration != request:
             scanner = self._create_file_scanner(request)
-            self._default_skip_level0 = scanner.skip_level0
-            self._default_real_buckets = scanner.only_read_real_buckets
-            self._apply_file_scanner_request(scanner, request)
+            scanner.bind_request(request)
             self._file_scanner_cache = scanner
             self._configuration = request
         return scanner
 
-    def _apply_file_scanner_request(self, scanner, request):
-        scanner.idx_of_this_subtask = scanner.number_of_para_subtasks = None
-        scanner.start_pos_of_this_subtask = scanner.end_pos_of_this_subtask = None
-        scanner._global_index_result = scanner._row_ranges = scanner.chunk_shuffle = None
-        if request.idx_of_this_subtask is not None:
-            scanner.with_shard(request.idx_of_this_subtask, request.number_of_para_subtasks)
-        if request.start_pos_of_this_subtask is not None:
-            scanner.with_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
-        if request.global_index_result is not None:
-            scanner.with_global_index_result(request.global_index_result)
-        if isinstance(request.row_ranges, pa.Int64Array):
-            scanner.with_row_ranges(request.row_ranges)
-        elif request.row_ranges is not None:
-            scanner.with_row_ranges([Range(start, end) for start, end in request.row_ranges])
-        if request.chunk_shuffle is not None:
-            scanner.with_chunk_shuffle(*request.chunk_shuffle)
-        # A hook can clear an override while the same scanner is in use.
-        scanner.skip_level0 = self._default_skip_level0 if request.skip_level0 is None else request.skip_level0
-        scanner.only_read_real_buckets = (self._default_real_buckets if request.only_read_real_buckets is None
-                                          else request.only_read_real_buckets)
-
     def _run_file_scan(self, method, *, base=False, all_files=False, file_view=None):
         scan = self._scan
-        request = scan._scan_request()
+        request = self._request()
         unrestricted = all_files or method == 'plan_files'
         auth_result = self._authorize(all_columns=unrestricted, request=request)
         if unrestricted and auth_result is not None:
@@ -252,7 +238,7 @@ class PythonTableScan:
             # Only a public hook calling its base method can have changed the
             # active request. Ordinary scans use the configuration captured above.
             nonlocal auth_result, authorized_scope, skip_level0
-            request = scan._scan_request()
+            request = self._request()
             scope = auth_scope(request)
             if scope != authorized_scope:
                 auth_result = self._authorize(request=request)
@@ -265,7 +251,7 @@ class PythonTableScan:
                 scanner._explicit_partition_filter = request.partition_filter is not None
                 scanner._set_predicate(request.read_predicate)
                 scanner.limit = request.read_limit
-                self._apply_file_scanner_request(scanner, request)
+                scanner.bind_request(request)
                 self._configuration = request
                 if all_files:
                     skip_level0 = scanner.skip_level0

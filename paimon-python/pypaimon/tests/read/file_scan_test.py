@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.split import split_files, split_partition
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -31,7 +31,7 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.read.plan import plan_snapshot_id, is_native_plan
+from pypaimon.table.source.plan import plan_snapshot_id, is_native_plan
 from pypaimon.schema.schema_change import SchemaChange
 
 

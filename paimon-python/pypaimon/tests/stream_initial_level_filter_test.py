@@ -22,7 +22,7 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager

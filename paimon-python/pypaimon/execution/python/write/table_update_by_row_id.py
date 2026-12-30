@@ -29,7 +29,7 @@ from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability

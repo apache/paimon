@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_raw
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.native.rust_table import RustTable

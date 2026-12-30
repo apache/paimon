@@ -36,8 +36,8 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
 
 

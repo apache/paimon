@@ -35,8 +35,8 @@ from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.plan import is_native_plan, plan_snapshot_id, row_id_input
-from pypaimon.read.query_auth_split import column_masking, split_auth
+from pypaimon.table.source.plan import is_native_plan, plan_snapshot_id, row_id_input
+from pypaimon.table.source.query_auth_split import column_masking, split_auth
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 

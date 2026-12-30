@@ -23,7 +23,7 @@ import pyarrow
 
 from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.table.system.system_table_scan import SystemSplit
 

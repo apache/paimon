@@ -39,7 +39,7 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id

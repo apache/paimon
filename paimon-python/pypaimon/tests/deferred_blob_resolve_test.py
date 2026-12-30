@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import D
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator)
 from pypaimon.table.row.blob import BlobDescriptor, BlobRef
 

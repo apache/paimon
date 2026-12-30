@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon.tests.split_utils import split_streaming
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor

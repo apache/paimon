@@ -27,12 +27,12 @@ from packaging.version import parse
 import ray
 from ray.data.datasource import Datasource
 
-from pypaimon.read.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source
 from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider, SplitProvider,
     _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
 )
-from pypaimon.read.split import PlannedSplit
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 
 __all__ = ["RayDatasource", "estimate_split_size"]
@@ -213,7 +213,3 @@ class RayDatasource(Datasource):
             read_tasks.append(ReadTask(**read_task_kwargs))
 
         return read_tasks
-
-
-# Keep pickled datasets readable on workers using the original import paths.
-RayDatasource.__module__ = 'pypaimon.read.datasource.ray_datasource'

@@ -528,9 +528,9 @@ def test_python_scanner_uses_private_cache_and_captured_configuration(table):
         assert execution._file_scanner() is scanner
         assert execution._file_scanner() is scanner
     create.assert_called_once()
-    scanner.with_shard.assert_called_once_with(1, 3)
-    ranges, = scanner.with_row_ranges.call_args.args
-    assert [(value.from_, value.to) for value in ranges] == [(7, 9)]
+    scanner.bind_request.assert_called_once_with(request)
+    assert request.idx_of_this_subtask == 1 and request.number_of_para_subtasks == 3
+    assert request.row_ranges == ((7, 9),)
     assert '_python_file_scanner' not in vars(scan)
     assert execution._file_scanner_cache is scanner
 
@@ -567,3 +567,73 @@ def test_conflict_rewrite_keeps_staged_plan_captured(tmp_path):
         assert read.call_args[0][0]._read_input() is plan
         assert update.call_args[1]['estimated_num_rows'] == 3
         assert update.call_args[1]['estimated_size_bytes'] > 0
+
+
+@pytest.mark.parametrize('wrapper,expected', [('slice', [1]), ('index', [2]), ('nested', [2])])
+@pytest.mark.parametrize('evolution', [False, True])
+def test_native_split_inside_python_selectors(tmp_path, wrapper, expected, evolution):
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
+    from pypaimon.table.source.split import split_files
+    from pypaimon.ray.split_provider import _chunk_metadata
+    from pypaimon.tests.table_utils import python_table
+
+    options = {'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'}
+    table = _table(tmp_path, native=True, options=options if evolution else None)
+    split, = table.new_read_builder().new_scan().plan().splits()
+    name = split_files(split)[0].file_name
+    if wrapper == 'slice':
+        selected = SlicedSplit(split, {name: (0, 1)})
+    elif wrapper == 'index':
+        selected = IndexedSplit(split, [Range(1, 1)])
+    else:
+        selected = IndexedSplit(SlicedSplit(split, {name: (1, 3)}), [Range(0, 1)])
+    for view in (table, python_table(table)):
+        read = view.new_read_builder().new_read()
+        assert read.to_arrow([selected])['id'].to_pylist() == expected
+        with read.to_arrow_batch_reader([selected]) as batches:
+            assert batches.read_all()['id'].to_pylist() == expected
+        assert [row.get_field(0) for row in read.to_iterator([selected])] == expected
+        count, size, paths = _chunk_metadata([selected], view)
+        assert count == len(expected)
+        assert size > 0
+        assert len(paths) == 1 and paths[0].endswith(name)
+    assert split.row_ranges() is None
+    assert table.new_read_builder().new_read().to_arrow([split])['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_torch_selectors_and_custom_read_constructor(tmp_path, native):
+    pytest.importorskip('torch')
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
+    from pypaimon.table.source.split import split_files
+    from pypaimon.tests.table_utils import python_table
+
+    class TaggedRead(TableRead):
+        def __init__(self, table, predicate, read_type, *, tag):
+            super().__init__(table, predicate, read_type)
+            self.tag = tag
+
+    table = _table(tmp_path, native=True, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    split, = table.new_read_builder().new_scan().plan().splits()
+    view = table if native else python_table(table)
+    reader = TaggedRead(view, None, view.new_read_builder().read_type(), tag='source')
+    assert reader.to_torch([IndexedSplit(split, [Range(1, 1)])])[0]['id'] == 2
+    sliced = SlicedSplit(split, {split_files(split)[0].file_name: (0, 1)})
+    limited = view.new_read_builder().with_limit(1).new_read()
+    assert list(limited.to_torch([sliced], streaming=True)) == [{'id': 1}]
+
+
+@pytest.mark.parametrize('ids, error', [
+    (pa.array([0], type=pa.int32()), TypeError),
+    (pa.array([None], type=pa.int64()), ValueError),
+])
+def test_python_scanner_revalidates_edited_arrow_ids(tmp_path, ids, error):
+    table = _table(tmp_path, native=False, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    scan = table.new_read_builder().new_scan()
+    scan.file_scanner._row_ranges = ids
+    with pytest.raises(error, match='int64 row IDs|cannot contain nulls'):
+        scan.plan()

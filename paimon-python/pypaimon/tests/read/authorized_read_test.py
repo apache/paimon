@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -34,7 +34,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.read import query_auth_test
 

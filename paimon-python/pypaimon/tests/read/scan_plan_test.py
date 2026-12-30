@@ -45,7 +45,7 @@ from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _native_table, _resolved_schema_json
 from pypaimon.read.table_scan import TableScan
-from pypaimon.read.variant_read_type import with_variant_extractions
+from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, MultisetType, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
@@ -384,8 +384,8 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.splits(), [])
 
     def test_scored_global_index_result_retains_core_scores(self):
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.table.source.split import DataSplit
 
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
@@ -539,7 +539,7 @@ class PlanTest(unittest.TestCase):
         native.assert_not_called()
 
     def test_scan_with_stats_preserves_native_empty_snapshot(self):
-        from pypaimon.read.scan_stats import ScanStats
+        from pypaimon.diagnostics.scan_stats import ScanStats
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
         native = Mock()

@@ -23,10 +23,10 @@ from copy import copy
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
-from pypaimon.read.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source
 from pypaimon.common.read_projection import table_read_fields
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -97,7 +97,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
-    from pypaimon.read.plan import policy_splits
+    from pypaimon.table.source.plan import policy_splits
     read_payloads = not query._table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
     plan = builder.new_scan().plan()
     blob_columns, descriptor_columns, unresolved_views = [], [], []
@@ -156,7 +156,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
                             or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
-    from pypaimon.read.query_auth_split import split_auth
+    from pypaimon.table.source.query_auth_split import split_auth
     policies = {id(auth): auth for auth in map(split_auth, splits)}
     result = None
     for policy in list(policies.values()) or [None]:

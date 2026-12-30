@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.scan_distribution import validate_shard, validate_slice
+from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.range import Range
@@ -66,8 +66,8 @@ class ScanOptions:
 
 
 def capture_row_ranges(ranges):
-    if ranges is None or isinstance(ranges, (tuple, pa.Array)):
-        return ranges
+    if isinstance(ranges, (pa.Array, pa.ChunkedArray)):
+        return as_array(ranges)
     return tuple((r.from_, r.to) for r in ranges)
 
 
@@ -105,9 +105,23 @@ class ScanRequest:
         if (not isinstance(selector, dict) and not isinstance(self.row_ranges, list)
                 and (self.read_type is None or isinstance(self.read_type, tuple))):
             return self
-        return replace(self, row_ranges=capture_row_ranges(self.row_ranges),
+        ranges = self.row_ranges
+        return replace(self, row_ranges=capture_row_ranges(ranges) if isinstance(ranges, list) else ranges,
                        partition_filter=dict(selector) if isinstance(selector, dict) else selector,
                        read_type=tuple(self.read_type) if self.read_type is not None else None)
+
+    def validate_selection(self, primary_key, data_evolution):
+        """Direct attribute edits and borrowed settings can bypass the fluent setters."""
+        if self.idx_of_this_subtask is not None:
+            validate_shard_selection(self.idx_of_this_subtask, self.number_of_para_subtasks,
+                                     self.start_pos_of_this_subtask)
+        if self.start_pos_of_this_subtask is not None:
+            validate_slice_selection(self.start_pos_of_this_subtask, self.end_pos_of_this_subtask,
+                                     primary_key, self.idx_of_this_subtask)
+        if self.row_ranges is not None:
+            validate_row_ranges(self.row_ranges, data_evolution, self.global_index_result)
+        if self.chunk_shuffle is not None:
+            validate_chunk_shuffle(*self.chunk_shuffle)
 
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)
@@ -122,8 +136,8 @@ class ScanRequest:
         return replace(self, global_index_result=result)
 
     def with_row_ranges(self, row_ranges, data_evolution):
-        ranges = normalize_row_ranges(row_ranges, data_evolution, self.global_index_result)
-        return replace(self, row_ranges=capture_row_ranges(ranges))
+        validate_row_ranges(row_ranges, data_evolution, self.global_index_result)
+        return replace(self, row_ranges=capture_row_ranges(row_ranges))
 
     def with_chunk_shuffle(self, seed, chunk_size):
         validate_chunk_shuffle(seed, chunk_size)
@@ -149,7 +163,7 @@ def validate_global_index_selection(row_ranges):
         raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
 
 
-def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
+def validate_row_ranges(row_ranges, data_evolution, global_index_result):
     if not data_evolution:
         raise ValueError("Row ranges are only supported for data evolution tables")
     if row_ranges is None:
@@ -162,8 +176,6 @@ def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
             raise TypeError("Expected int64 row IDs")
         if row_ranges.null_count:
             raise ValueError("Row IDs cannot contain nulls")
-        return as_array(row_ranges)
-    return list(row_ranges)
 
 
 def validate_chunk_shuffle(seed, chunk_size):

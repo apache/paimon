@@ -17,12 +17,13 @@
 
 """File and row distribution for the Python scan planner."""
 
+from copy import copy
 from typing import List
 
-from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection, split_selections
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import Split
+from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection, split_selections
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.table.source.split import Split
 from pypaimon.utils.range import Range
 
 
@@ -38,6 +39,31 @@ def java_file_name_shard(file_name: str, count: int) -> int:
     # Python integers do not overflow for Integer.MIN_VALUE. abs(hash) % count
     # therefore equals Java's abs(hash % count), including negative hashes.
     return abs(hash_code) % count
+
+
+def filter_files(split, keep):
+    """Select file positions once so deletion vectors stay aligned with the data files."""
+    positions = [i for i, file in enumerate(split.files) if keep(file)]
+    if not positions:
+        return None
+    selected = copy(split)
+    selected._files = [split.files[i] for i in positions]
+    if split.data_deletion_files is not None:
+        selected.data_deletion_files = [split.data_deletion_files[i] for i in positions]
+    return selected
+
+
+def slice_row_ranges(split: SlicedSplit, use_row_ids: bool) -> List[Range]:
+    ranges = []
+    offset = 0
+    for file, start, end in split.file_slices():
+        if start < end:
+            base = file.first_row_id if use_row_ids else offset
+            if base is None:
+                raise ValueError("Row-tracked file '%s' is missing first_row_id" % file.file_name)
+            ranges.append(Range(base + start, base + end - 1))
+        offset += file.row_count
+    return ranges
 
 
 def slice_append_splits(splits: List[Split], start: int, end: int) -> List[Split]:
@@ -62,7 +88,7 @@ def slice_append_splits(splits: List[Split], start: int, end: int) -> List[Split
                     ranges[file.file_name] = (begin, stop)
         if not keep_ids:
             continue
-        kept = split.filter_file(lambda file: id(file) in keep_ids)
+        kept = filter_files(split, lambda file: id(file) in keep_ids)
         selected.append(SlicedSplit(kept, ranges) if ranges else kept)
         if offset >= end:
             break
@@ -83,7 +109,7 @@ def normalize_file_slices(split, ranges_use_row_ids):
         if isinstance(selector, SlicedSplit):
             if ranges_use_row_ids is None:
                 raise ValueError('File-slice conversion requires the reader row-tracking mode')
-            current = selector.to_row_ranges(ranges_use_row_ids)
+            current = slice_row_ranges(selector, ranges_use_row_ids)
         else:
             current = selector.row_ranges()
         current = Range.sort_and_merge_overlap(current)

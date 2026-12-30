@@ -20,9 +20,9 @@ from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan
+from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.read_support import restore_state
+from pypaimon.common.read_support import restore_state
 from pypaimon.read.scan_request import ScanOptions, ScanRequest, scan_option
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source

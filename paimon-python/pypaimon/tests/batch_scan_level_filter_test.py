@@ -24,8 +24,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import split_files
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema

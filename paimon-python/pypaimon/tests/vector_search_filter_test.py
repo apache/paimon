@@ -37,7 +37,7 @@ from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchM
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
@@ -373,7 +373,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertIsNone(global_index_live_row_filter.live_rows(_Table()))
 
     def test_live_rows_subtracts_deletion_vector_positions(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 
@@ -451,7 +451,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertEqual([10, 12, 14], rows.to_list())
 
     def test_live_rows_does_not_readd_deleted_rows_across_overlapping_files(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 

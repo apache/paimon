@@ -16,6 +16,7 @@
 # under the License.
 
 from copy import copy
+from dataclasses import dataclass, fields
 from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pandas
@@ -23,43 +24,40 @@ import pyarrow
 
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan
-from pypaimon.read.split import PlannedSplit
-from pypaimon.common.read_projection import output_schema
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.table.source.split import PlannedSplit
+from pypaimon.common.read_projection import ROW_KIND_COLUMN, OutputProjection, output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
-from pypaimon.read import read_support
-from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.common import read_support
+from pypaimon.utils.arrow_utils import convert_rows_to_arrow_batch
 
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
+@dataclass(eq=False, repr=False)
 class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
     _row_kind_column = ROW_KIND_COLUMN
 
-    def __init__(
-        self,
-        table,
-        predicate: Optional[Predicate],
-        read_type: List[DataField],
-        include_row_kind: bool = False,
-        output_projection=None,
-        limit: Optional[int] = None,
-        update_read: bool = False,
-    ):
-        self.table: "Table" = table
-        self.predicate = predicate
-        self.read_type = read_type
-        self.output_projection = output_projection
-        self.include_row_kind = include_row_kind
-        self.limit = limit
-        self.update_read = update_read
-        self._execution = table._read_builder_type.prepare_read(self)
+    table: "Table"
+    predicate: Optional[Predicate]
+    read_type: List[DataField]
+    include_row_kind: bool = False
+    output_projection: Optional[OutputProjection] = None
+    limit: Optional[int] = None
+    update_read: bool = False
+
+    def __post_init__(self):
+        self._execution = self.table._read_builder_type.prepare_read(self)
+
+    def _read_options(self, **overrides):
+        """Capture constructor fields without the executor, caches or subclass state."""
+        return {field.name: overrides.get(field.name, getattr(self, field.name)) for field in fields(TableRead)}
 
     def __setstate__(self, state):
         read_support.restore_state(self, state)
@@ -281,7 +279,7 @@ class TableRead(source.TableRead):
             auto_detect_rank=auto_detect_rank, sharding_rank=sharding_rank,
             sharding_world_size=sharding_world_size)
 
-    convert_rows_to_arrow_batch = staticmethod(read_support.convert_rows_to_arrow_batch)
+    convert_rows_to_arrow_batch = staticmethod(convert_rows_to_arrow_batch)
 
 
 __all__ = ["TableRead", "ROW_KIND_COLUMN"]

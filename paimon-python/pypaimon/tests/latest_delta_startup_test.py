@@ -20,7 +20,7 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_streaming
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table

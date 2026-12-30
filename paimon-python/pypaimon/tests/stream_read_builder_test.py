@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 
 from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan

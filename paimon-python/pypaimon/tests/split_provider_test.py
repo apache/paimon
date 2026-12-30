@@ -21,12 +21,12 @@ import tempfile
 import unittest
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.datasource.split_provider import (
+from pypaimon.ray.split_provider import (
     CatalogSplitProvider,
     PreResolvedSplitProvider,
 )

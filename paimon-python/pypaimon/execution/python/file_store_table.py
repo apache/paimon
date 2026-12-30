@@ -21,6 +21,7 @@ from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.execution.python.read.split_adapter import read_split, read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -44,7 +45,7 @@ class PythonReadBuilder(ReadBuilder):
     def selected_row_count(table, split):
         use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                    or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        return normalize_file_slices(split, use_ids).merged_row_count()
+        return normalize_file_slices(read_split(table, split), use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -104,9 +105,6 @@ class PythonReadBuilder(ReadBuilder):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         validate_scan_options(scan.table)
-        # A shared ReadBuilder or a direct TableScan can supply a raw spec.
-        if isinstance(scan.partition_predicate, dict):
-            scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
         return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
@@ -411,7 +409,7 @@ class FileStoreTable(Table):
     _read_builder_type = PythonReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(splits)
+        return self._read_builder_type.row_id_index(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)

@@ -22,7 +22,7 @@
 def capture_row_id_plan(table, plan=None):
     """Reuse a matching scan or capture complete file groups in the selected backend."""
     if plan is not None:
-        from pypaimon.read.plan import plan_snapshot_id
+        from pypaimon.table.source.plan import plan_snapshot_id
         snapshot = table.resolve_snapshot()
         if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
             raise ValueError('Row-ID plan does not belong to the captured snapshot')

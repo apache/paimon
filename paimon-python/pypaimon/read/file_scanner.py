@@ -16,9 +16,8 @@
 
 """File-level configuration for the public table scanner."""
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_utils import bind_key_predicate, predicate_for_physical_fields
-from pypaimon.read.read_support import restore_state
+from pypaimon.common.read_support import restore_state
 from pypaimon.read.scan_request import ScanOptions, scan_option
 from pypaimon.utils.range import Range
 
@@ -44,8 +43,6 @@ class FileScanner(ScanOptions):
     def __init__(self, scan):
         self._scan = scan
         self.table = scan.table
-        self.data_evolution = self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
-        self.deletion_vectors_enabled = self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
     def __setstate__(self, state):
         restore_state(self, state)

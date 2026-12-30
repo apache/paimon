@@ -17,9 +17,9 @@
 
 """Pass native splits through and transport explicitly supplied Python splits."""
 
-from pypaimon.globalindex.indexed_split import split_selections
+from pypaimon.table.source.indexed_split import split_selections
 from pypaimon.common import split_serializer
-from pypaimon.read.split import DataSplit, is_native_split
+from pypaimon.table.source.split import DataSplit, is_native_split
 
 
 class _DataSplit(DataSplit):
@@ -28,7 +28,7 @@ class _DataSplit(DataSplit):
     def __setstate__(self, state):
         source = state.pop('_source', None)
         if source is not None:
-            from pypaimon.read.query_auth_split import QueryAuthSplit
+            from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
             # The old pickle already wraps this physical split with its selectors and auth.
             split = split_serializer.deserialize_split_v1(
@@ -53,7 +53,7 @@ def read_split(table, split):
     if is_native_split(split):
         return split
 
-    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
     base, selectors = split_selections(split)
     native = plan_split(base)
     if not selectors:
@@ -70,7 +70,7 @@ def read_split(table, split):
 def read_splits(table, splits):
     """Pass captured plans through and adapt explicit split lists once per read."""
     from pypaimon_rust import Plan
-    from pypaimon.read.plan import resolve_read_input
+    from pypaimon.table.source.plan import resolve_read_input
 
     splits = resolve_read_input(splits)
     if isinstance(splits, Plan):

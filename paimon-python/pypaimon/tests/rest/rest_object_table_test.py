@@ -20,7 +20,7 @@ import pyarrow as pa
 from pypaimon import PaimonVirtualFileSystem, Schema
 from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.execution.python.table.object.object_split import ObjectSplit
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
