@@ -774,6 +774,15 @@ use this method for batched reads. The default `get_item()` also calls it.
 If a requested mask key matches an existing feature, the LeRobot 0.7 adapter
 raises `ValueError` at dataset construction to avoid overwriting that feature.
 
+On LeRobot 0.7, use `dataset.get_raw_item(0)` on a single source when building
+your own training windows, as in LeRobot's action tokenizer. With the offsets
+above, `dataset[0]["action"]` contains three actions and
+`dataset.get_raw_item(0)["action"]` contains only the first.
+Positions are relative to the selected episodes. A list or slice returns a
+dictionary of lists in request order. Raw frames retain `task_index` and omit
+derived labels, padding masks and video columns. Stored images are decoded
+without augmentation or depth unit conversion.
+
 For datasets with `subtask_index`, `to_dataloader()` always returns integer
 `subtask_index` tensors and matching boolean `subtask_index_is_valid` masks,
 including time windows. Missing labels use `-1` with a false mask; individual
