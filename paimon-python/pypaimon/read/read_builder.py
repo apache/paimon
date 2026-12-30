@@ -175,16 +175,18 @@ class ReadBuilder(source.ReadBuilder):
         An empty dictionary clears the selector. Only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
-        if isinstance(partition_filter, dict):
-            self._partition_filter = dict(partition_filter) or None
-            return self
-        if partition_filter is not None and (
-                not self.table.partition_keys
-                or not predicate_matches_physical_names(partition_filter)
-                or not predicate_field_names(partition_filter).issubset(self.table.partition_keys)):
-            raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        self._partition_filter = _normalize_scalar_literals(partition_filter)
+        self._partition_filter = self._partition_selector(self.table, partition_filter)
         return self
+
+    @staticmethod
+    def _partition_selector(table, selector):
+        if isinstance(selector, dict):
+            return dict(selector) or None
+        if selector is not None and (
+                not table.partition_keys or not predicate_matches_physical_names(selector)
+                or not predicate_field_names(selector).issubset(table.partition_keys)):
+            raise ValueError('Partition filter must reference only partition keys of a partitioned table')
+        return _normalize_scalar_literals(selector)
 
     def with_projection(
         self,
@@ -198,8 +200,7 @@ class ReadBuilder(source.ReadBuilder):
         expressions require native reading.
         """
         if isinstance(projection, dict):
-            name_paths, variants, outputs = self._parse_expression_projection(projection)
-            read_type = project_read_type(self._table_read_fields(), name_paths)
+            read_type, variants, outputs = self._parse_expression_projection(projection)
             self.with_read_type(with_variant_extractions(read_type, variants))
             self._output_projection = OutputProjection(outputs, True)
             return self
@@ -210,7 +211,8 @@ class ReadBuilder(source.ReadBuilder):
     def _resolve_projection_columns(self, projection):
         """Resolve list selectors to ordered (output name, source path) pairs."""
         fields = self._table_read_fields()
-        indexes = self._resolve_projection_paths(projection) if projection else []
+        resolve = _path_resolver(fields)
+        indexes = [path for path in map(resolve, projection) if path is not None]
         name_paths = Projection.of(indexes).to_name_paths(fields)
         output_indexes = (indexes if any(len(path) > 1 for path in indexes)
                           else [path[0] for path in indexes])
@@ -256,15 +258,18 @@ class ReadBuilder(source.ReadBuilder):
         self._validate_map_key_filter()
         # An alias bound to a leaf must not become a different column after
         # with_projection changes the output, even if the names coincide.
+        projected_paths = None
         pending = [self._predicate] if self._predicate is not None else []
         while pending:
             node = pending.pop()
             if node.method in ('and', 'or'):
                 pending.extend(node.literals)
-            elif (node.field_path and len(node.field_path) > 1
-                  and node.field_path not in (self._output_name_paths() or [])):
-                raise ValueError("Predicate field %r with path %r is not in the reader projection"
-                                 % (node.field, node.field_path))
+            elif node.field_path and len(node.field_path) > 1:
+                if projected_paths is None:
+                    projected_paths = {tuple(path) for path in self._output_name_paths() or ()}
+                if tuple(node.field_path) not in projected_paths:
+                    raise ValueError("Predicate field %r with path %r is not in the reader projection"
+                                     % (node.field, node.field_path))
         return TableRead(
             table=self.table,
             predicate=self._predicate,
@@ -281,10 +286,7 @@ class ReadBuilder(source.ReadBuilder):
         return self._output_name_paths()
 
     def _output_name_paths(self):
-        if self._output_projection is None:
-            return None
-        paths = [path for _, path in self._output_projection.columns]
-        return paths if any(len(path) > 1 for path in paths) else None
+        return self._output_projection.nested_name_paths() if self._output_projection else None
 
     def new_predicate_builder(self) -> PredicateBuilder:
         fields = self.read_type()
@@ -342,6 +344,12 @@ class ReadBuilder(source.ReadBuilder):
         if not expressions:
             raise ValueError("Projection expression mapping must not be empty")
         table_fields = self._table_read_fields()
+        resolve = _path_resolver(table_fields)
+
+        def source_path(name):
+            indexes = resolve(name)
+            return Projection.of([indexes]).to_name_paths(table_fields)[0] if indexes else None
+
         projection = []
         variants = {}
         outputs = []
@@ -353,10 +361,9 @@ class ReadBuilder(source.ReadBuilder):
                 raise ValueError("Projection output name %r is reserved" % alias)
             if not isinstance(expression, str) or not expression:
                 raise TypeError("Projection expressions must be non-empty strings")
-            paths = self._resolve_projection_paths([expression])
-            if paths:
-                path = Projection.of(paths).to_name_paths(table_fields)[0]
-                source, child = path[0], None
+            reader_path = source_path(expression)
+            if reader_path:
+                path = reader_path
                 direct_columns.add(tuple(path))
             else:
                 try:
@@ -378,10 +385,8 @@ class ReadBuilder(source.ReadBuilder):
                     raise ValueError(
                         "Unsupported projection expression %r" % expression)
                 source = _source_expression(call.args[0])
-                source_indexes = self._resolve_projection_paths([source]) if source else []
-                source_paths = Projection.of(source_indexes).to_name_paths(table_fields)
-                reader_path = source_paths[0] if source_paths else []
-                field = _field_at_path(table_fields, reader_path)
+                reader_path = source_path(source) if source else None
+                field = _field_at_path(table_fields, reader_path) if reader_path else None
                 if (field is None or not isinstance(field.type, AtomicType)
                         or field.type.type.upper() != 'VARIANT'):
                     raise ValueError("Variant extraction requires a VARIANT column: %r" % source)
@@ -402,63 +407,12 @@ class ReadBuilder(source.ReadBuilder):
                 options['fail_on_error'].append(
                     call.func.id.lower() == 'variant_get')
                 path = reader_path + [str(child)]
-            if child is None:
-                reader_path = path
-            if reader_path not in projection:
-                projection.append(reader_path)
+            projection.append(reader_path)
             outputs.append((alias, path))
-        if any(variant[:len(direct)] == direct for direct in direct_columns for variant in variants):
+        if any(variant[:i] in direct_columns for variant in variants for i in range(1, len(variant) + 1)):
             raise ValueError(
                 "A VARIANT column cannot be read both whole and extracted")
-        return projection, variants or None, outputs
-
-    def _resolve_projection_paths(self, names: List[str]) -> List[ProjectionPath]:
-        """Translate ROW paths and MAP-key selectors into internal paths."""
-        table_fields = self._table_read_fields()
-        top_index = {f.name: i for i, f in enumerate(table_fields)}
-
-        paths: List[ProjectionPath] = []
-        for name in names:
-            # Dot can be part of a top-level field name, not only a struct path
-            # separator. Top-level match takes precedence over struct walk.
-            if name in top_index:
-                paths.append([top_index[name]])
-                continue
-
-            map_selector = _map_key_selector(name, table_fields)
-            if map_selector is not None:
-                map_path, key = map_selector
-                paths.append(map_path + [MapKey(key)])
-                continue
-
-            if "." not in name:
-                continue
-
-            # Preserve the original ROW-path semantics before considering a
-            # dotted top-level field name as the path prefix.
-            parts = name.split(".")
-            top = parts[0]
-            if top in top_index:
-                path = _resolve_row_path(table_fields, top_index[top], parts[1:])
-                if path is not None:
-                    paths.append(path)
-                    continue
-
-            candidates = [
-                field_name
-                for field_name in top_index
-                if name.startswith(field_name + ".")
-                and is_row_type(table_fields[top_index[field_name]].type)
-            ]
-            if not candidates:
-                continue
-            top = max(candidates, key=len)
-            prefix_length = len(top) + 1
-            parts = name[prefix_length:].split(".")
-            path = _resolve_row_path(table_fields, top_index[top], parts)
-            if path is not None:
-                paths.append(path)
-        return paths
+        return project_read_type(table_fields, projection), variants or None, outputs
 
     def _validate_map_key_filter(self):
         if self._predicate is None:
@@ -476,8 +430,38 @@ class ReadBuilder(source.ReadBuilder):
             return set()
         fields = self._table_read_fields()
         return {alias for alias, path in self._output_projection.columns
-                if any(isinstance(_field_at_path(fields, path[:i]).type, MapType)
-                       for i in range(1, len(path)))}
+                if len(path) > 1 and isinstance(_field_at_path(fields, path[:-1]).type, MapType)}
+
+
+def _path_resolver(table_fields):
+    """Resolve list selectors and named expressions against the same field index."""
+    top_index = {field.name: i for i, field in enumerate(table_fields)}
+
+    def resolve(name: str) -> Optional[ProjectionPath]:
+        # A literal top-level name can contain dots and takes precedence.
+        if name in top_index:
+            return [top_index[name]]
+        selector = _map_key_selector(name, table_fields)
+        if selector is not None:
+            path, key = selector
+            return path + [MapKey(key)]
+        if "." not in name:
+            return None
+
+        parts = name.split(".")
+        if parts[0] in top_index:
+            path = _resolve_row_path(table_fields, top_index[parts[0]], parts[1:])
+            if path is not None:
+                return path
+
+        # After an ordinary ROW path, try the longest dotted column prefix.
+        for i in range(len(parts) - 1, 1, -1):
+            index = top_index.get(".".join(parts[:i]))
+            if index is not None and is_row_type(table_fields[index].type):
+                return _resolve_row_path(table_fields, index, parts[i:])
+        return None
+
+    return resolve
 
 
 def _resolve_row_path(

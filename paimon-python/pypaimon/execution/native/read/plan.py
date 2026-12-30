@@ -167,7 +167,7 @@ class NativeTableScan:
         request = self._scan_request()
         builder = native_builder._configure_native_read_builder(
             native_builder._native_read_builder(self._scan.table),
-            request.predicate, None, None)
+            request.read_predicate, None, None)
         if request.partition_filter is not None:
             builder = _with_partition_filter(builder, request.partition_filter)
         return _new_scan(builder, request, batch_files=batch_files)

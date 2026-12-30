@@ -19,7 +19,6 @@
 from dataclasses import replace
 
 from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
-from pypaimon.read.scan_request import capture_row_ranges
 from pypaimon.utils.range import Range
 
 
@@ -34,14 +33,18 @@ def _option(name):
     return property(get, set_value)
 
 
+def _scan_option(name):
+    return property(lambda scanner: getattr(scanner._scan, name),
+                    lambda scanner, value: setattr(scanner._scan, name, value))
+
+
 class FileScanner:
     """A file-level view of the TableScan request."""
 
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
-    _user_predicate = _option('user_predicate')
-    _partition_predicate = _option('partition_filter')
-    auth_has_non_partition_filter = _option('auth_has_non_partition_filter')
-    limit = _option('limit')
+    predicate = _scan_option('predicate')
+    limit = _scan_option('limit')
+    _partition_predicate = _scan_option('partition_predicate')
     skip_level0 = _option('skip_level0')
     only_read_real_buckets = _option('only_read_real_buckets')
     data_evolution = _option('data_evolution')
@@ -58,20 +61,13 @@ class FileScanner:
         self.table = scan.table
         self.deletion_vectors_enabled = self.table.options.deletion_vectors_enabled()
         self.auth_partition_predicate = None
+        self.auth_has_non_partition_filter = False
         self.scan_stats = None
         self._scanned_snapshot = None
         self._scanned_snapshot_id = None
 
     def _update(self, **changes):
         self._scan._configure(replace(self._scan._scan_configuration, **changes))
-
-    @property
-    def predicate(self):
-        return self._scan._scan_configuration.predicate
-
-    @predicate.setter
-    def predicate(self, value):
-        self._update(predicate=value, user_predicate=value)
 
     @property
     def _explicit_partition_filter(self):
@@ -89,17 +85,10 @@ class FileScanner:
 
     @partition_key_predicate.setter
     def partition_key_predicate(self, value):
-        self._partition_predicate = value
+        self._partition_predicate = self.table._read_builder_type._partition_selector(self.table, value)
 
     def _set_row_ranges(self, ranges):
         self._row_ranges = [Range(start, end) for start, end in ranges] if isinstance(ranges, tuple) else ranges
-
-    def _request(self):
-        request = self._scan._scan_configuration
-        # The list and its Range objects remain mutable until planning.
-        return replace(request, row_ranges=capture_row_ranges(self._row_ranges),
-                       read_predicate=request.user_predicate, read_limit=request.limit,
-                       read_type=self._scan._read_type_tuple())
 
     def scan(self):
         return self._scan._planner().file_scanner_call(self, 'scan')

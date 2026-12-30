@@ -20,7 +20,8 @@ from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.file_scanner import FileScanner
+from pypaimon.read.scan_request import ScanRequest, capture_row_ranges
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.table import source
 
@@ -47,8 +48,9 @@ class TableScan(source.TableScan):
         self._file_scanner = None
         self._execution = None
         self._planner_type = table._read_builder_type.configure_scan(self)
-        self._scan_configuration = ScanRequest.for_table(
-            table, predicate, limit, self.partition_predicate)
+        self._scan_configuration = ScanRequest(
+            is_primary_key_table=table.is_primary_key_table,
+            data_evolution=table.options.data_evolution_enabled())
 
     @property
     def file_scanner(self):
@@ -63,17 +65,21 @@ class TableScan(source.TableScan):
         self._execution = None
 
     def _scan_request(self) -> ScanRequest:
-        if self._file_scanner is None:
-            request = self._scan_configuration
-            return replace(request, read_predicate=self.predicate, read_limit=self.limit,
-                           partition_filter=self.partition_predicate, read_type=self._read_type_tuple())
-        from pypaimon.read.file_scanner import FileScanner
-        if not isinstance(self._file_scanner, FileScanner):
-            return ScanRequest.from_custom_scanner(self, self._file_scanner)
-        return self._file_scanner._request()
-
-    def _read_type_tuple(self):
-        return tuple(self._read_type) if self._read_type is not None else None
+        scanner = self._file_scanner
+        if scanner is not None and not isinstance(scanner, FileScanner):
+            source = self
+            request = ScanRequest.from_custom_scanner(self, scanner)
+            ranges = request.row_ranges
+        else:
+            # A shared scanner contributes its live filters and mutable ranges.
+            # The receiving scan still owns the reader projection.
+            source = self if scanner is None else scanner._scan
+            request = source._scan_configuration
+            ranges = request.row_ranges if scanner is None else capture_row_ranges(scanner._row_ranges)
+        return replace(
+            request, read_predicate=source.predicate, read_limit=source.limit,
+            partition_filter=source.partition_predicate, row_ranges=ranges,
+            read_type=tuple(self._read_type) if self._read_type is not None else None)
 
     def _planner(self):
         if self._execution is None:
@@ -131,6 +137,5 @@ class TableScan(source.TableScan):
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
         return self._configure(self._scan_configuration.with_chunk_shuffle(seed, chunk_size))
 
-    def _create_file_scanner(self) -> "FileScanner":
-        from pypaimon.read.file_scanner import FileScanner
+    def _create_file_scanner(self) -> FileScanner:
         return FileScanner(self)

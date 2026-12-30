@@ -38,18 +38,12 @@ def capture_row_ranges(ranges):
 class ScanRequest:
     """One scan preparation's configuration, without an execution backend.
 
-    Scanner filters may have been changed by authorization or callers using
-    the public ``file_scanner``. Keep the reader's original predicate and LIMIT
-    separate from those effective scanner settings. Row ranges and projection
-    lists are copied into tuples; shared predicate and index-result values
-    retain their public identities.
+    The reader owns the projection. Any filters adjusted by authorization
+    stay on the executing scanner. Mutable ranges and fields are captured
+    as tuples for this planning call.
     """
 
     is_primary_key_table: bool = False
-    predicate: Optional[Predicate] = None
-    user_predicate: Optional[Predicate] = None
-    auth_has_non_partition_filter: bool = False
-    limit: Optional[int] = None
     data_evolution: bool = False
     idx_of_this_subtask: Optional[int] = None
     number_of_para_subtasks: Optional[int] = None
@@ -68,17 +62,6 @@ class ScanRequest:
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
 
-    @classmethod
-    def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):
-        return cls(
-            is_primary_key_table=table.is_primary_key_table,
-            predicate=predicate,
-            user_predicate=predicate,
-            partition_filter=partition_predicate,
-            limit=limit,
-            data_evolution=table.options.data_evolution_enabled(),
-        )
-
     @staticmethod
     def from_custom_scanner(scan, scanner):
         """Snapshot an externally supplied scanner without sharing its mutable ranges."""
@@ -86,10 +69,6 @@ class ScanRequest:
         chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
         return ScanRequest(
             is_primary_key_table=scan.table.is_primary_key_table,
-            predicate=scanner.predicate,
-            user_predicate=scanner._user_predicate,
-            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
-            limit=scanner.limit,
             data_evolution=scanner.data_evolution,
             idx_of_this_subtask=scanner.idx_of_this_subtask,
             number_of_para_subtasks=scanner.number_of_para_subtasks,
@@ -98,10 +77,6 @@ class ScanRequest:
             chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
             global_index_result=scanner._global_index_result,
             row_ranges=capture_row_ranges(row_ranges),
-            read_predicate=scan.predicate,
-            read_limit=scan.limit,
-            partition_filter=scan.partition_predicate,
-            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
         )
 
     def with_shard(self, index, count):

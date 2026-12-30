@@ -164,6 +164,55 @@ def test_raw_file_planning_ignores_query_only_shuffle_validation(table):
         scan.plan()
 
 
+@pytest.mark.python_only
+@pytest.mark.parametrize('inspect_scanner', [False, True])
+def test_python_planning_captures_one_request_without_hooks(table, inspect_scanner):
+    scan = table.new_read_builder().new_scan()
+    if inspect_scanner:
+        assert scan.file_scanner.limit is None
+    with patch.object(scan, '_scan_request', wraps=scan._scan_request) as capture:
+        scan.plan()
+    capture.assert_called_once()
+
+
+@pytest.mark.python_only
+def test_python_scan_converts_partition_specs_from_the_shared_builder(table):
+    from pypaimon.read.read_builder import ReadBuilder
+
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    scan = ReadBuilder(table).with_partition_filter({'pt': 'b'}).new_scan()
+    assert [split.partition.values[0] for split in scan.plan().splits()] == ['b']
+
+
+def test_file_scanner_validates_partition_selectors_before_pruning(table):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    builder = table.new_read_builder()
+    predicates = builder.new_predicate_builder()
+    scanner = builder.new_scan().file_scanner
+    spec = {'pt': 'b'}
+    scanner.partition_key_predicate = spec
+    spec['pt'] = 'a'
+    invalid = predicates.and_predicates([predicates.equal('pt', 'a'), predicates.equal('id', 1)])
+    with pytest.raises(ValueError, match='only partition keys'):
+        scanner.partition_key_predicate = invalid
+    assert [entry.partition.values[0] for entry in scanner.plan_files()] == ['b']
+    scanner.partition_key_predicate = {}
+    assert len(scanner.plan_files()) == 2
+
+
+def test_inspecting_file_scanner_preserves_live_scan_settings(table):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    builder = table.new_read_builder()
+    scan = builder.new_scan()
+    scan.predicate = builder.new_predicate_builder().equal('pt', 'b')
+    scan.limit = 1
+    before = scan._scan_request()
+    scanner = scan.file_scanner
+    assert scan._scan_request() == before
+    assert [entry.partition.values[0] for entry in scanner.plan_files()] == ['b']
+    assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [2]
+
+
 def test_file_filters_are_forwarded_only_after_explicit_configuration(table):
     scan = table.new_read_builder().new_scan()
     facade = scan.file_scanner

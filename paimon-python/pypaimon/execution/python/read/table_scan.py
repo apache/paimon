@@ -60,6 +60,8 @@ class PythonTableScan:
 
     def _authorize(self, all_columns=False):
         scan = self._scan
+        if scan._query_auth_fn is None:
+            return None
         request = scan._scan_request()
         return authorize(scan.table, scan._query_auth_fn, None if all_columns else scan._read_type,
                          request.read_predicate, request.partition_filter)
@@ -236,25 +238,18 @@ class PythonTableScan:
                 return hook()
         return call
 
-    def _scanner(self, auth_result):
-        scan = self._scan
-        scanner = self._file_scanner()
-        if scan._query_auth_fn is not None:
-            prune_scanner_by_auth(scan.table, scanner, auth_result)
-        return scanner
-
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
         scan = self._scan
-        scanner = self._scanner(auth_result)
+        scanner = self._file_scanner()
         configuration = scan._file_scanner
         from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-        captured_configuration = configuration is None or isinstance(configuration, PublicFileScanner)
-        if isinstance(configuration, PublicFileScanner):
+        public = isinstance(configuration, PublicFileScanner)
+        if public:
             self._configure_hooks(scanner, configuration)
         unrestricted = all_files or method == 'plan_files'
 
         def auth_scope(request):
-            if scan._query_auth_fn is None or unrestricted or not captured_configuration:
+            if scan._query_auth_fn is None or unrestricted:
                 return None
             columns = authorization_columns(scan.table, request.read_type,
                                             request.read_predicate, request.partition_filter)
@@ -262,18 +257,18 @@ class PythonTableScan:
                     frozenset(predicate_field_names(request.partition_filter))
                     if request.partition_filter is not None else None)
 
-        authorized_scope = auth_scope(scan._scan_request() if captured_configuration else None)
+        authorized_scope = auth_scope(self._configuration) if public else None
 
-        def run(method, base=False):
+        def delegate(method):
+            # Only a public hook calling its base method can have changed the
+            # active request. Ordinary scans use the configuration captured above.
             nonlocal auth_result, authorized_scope
-            request = scan._scan_request() if captured_configuration else None
+            request = scan._scan_request()
             scope = auth_scope(request)
             if scope != authorized_scope:
-                auth_result = self._authorize(all_columns=unrestricted)
+                auth_result = self._authorize()
                 authorized_scope = scope
-                if unrestricted and auth_result is not None:
-                    raise TableNoPermissionException(scan.table.identifier)
-            if captured_configuration and configuration is not None and self._configuration != request:
+            if self._configuration != request:
                 # Nested hooks share the scanner already executing scan()/stats;
                 # replacing it would lose its snapshot and active counters.
                 scanner._user_predicate = request.read_predicate
@@ -283,13 +278,16 @@ class PythonTableScan:
                 scanner.limit = request.read_limit
                 self._apply_file_scanner_request(scanner, request)
                 self._configuration = request
+            return run(method, base=True)
+
+        def run(method, base):
             if scan._query_auth_fn is not None:
                 prune_scanner_by_auth(scan.table, scanner, auth_result)
             skip_level0 = scanner.skip_level0 if all_files else None
             try:
                 if all_files:
                     scanner.skip_level0 = False
-                with file_scanner_execution(configuration, lambda method: run(method, base=True)):
+                with file_scanner_execution(configuration, delegate):
                     result = (getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)())
                 if configuration is not None and method == 'plan_files':
                     configuration._scanned_snapshot = scanner._scanned_snapshot

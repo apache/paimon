@@ -64,25 +64,21 @@ def _scan():
     return scan
 
 
-def test_request_recaptures_external_configuration_and_authorization_changes():
+def test_request_captures_mutable_ranges_and_keeps_authorization_changes_on_custom_scanner():
     scan = _scan()
     before = scan._scan_request()
     scanner = scan.file_scanner
     scanner._row_ranges[0].to = 8
     scanner.limit = 2
     scanner.predicate = None
-    scanner.auth_has_non_partition_filter = True
     scanner.idx_of_this_subtask, scanner.number_of_para_subtasks = 1, 3
     scan._read_type.append(DataField(1, 'extra', AtomicType('STRING')))
     after = scan._scan_request()
 
     assert before.row_ranges == ((1, 3),)
     assert after.row_ranges == ((1, 8),)
-    assert before.limit == 10 and after.limit == 2
-    assert after.read_limit == 10
-    assert after.predicate is None and after.read_predicate is scan.predicate
-    assert after.user_predicate is scan.predicate
-    assert not before.auth_has_non_partition_filter and after.auth_has_non_partition_filter
+    assert scanner.limit == 2 and before.read_limit == after.read_limit == 10
+    assert scanner.predicate is None and before.read_predicate is after.read_predicate is scan.predicate
     assert (after.idx_of_this_subtask, after.number_of_para_subtasks) == (1, 3)
     assert len(before.read_type) == 1 and len(after.read_type) == 2
 
@@ -111,7 +107,7 @@ def test_planner_receives_limit_with_shard_and_keeps_the_result():
             raise AssertionError('Native planning touched a Python scanner')
 
         def _scan_request(self):
-            return ScanRequest(limit=2, read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
+            return ScanRequest(read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
 
     result = Plan([_Split(2), _Split(8)], 7)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:

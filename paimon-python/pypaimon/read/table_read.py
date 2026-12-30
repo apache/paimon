@@ -155,10 +155,7 @@ class TableRead(source.TableRead):
 
     @property
     def nested_name_paths(self):
-        if self.output_projection is None:
-            return None
-        paths = [path for _, path in self.output_projection.columns]
-        return paths if any(len(path) > 1 for path in paths) else None
+        return self.output_projection.nested_name_paths() if self.output_projection else None
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""

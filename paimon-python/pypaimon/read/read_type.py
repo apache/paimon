@@ -34,6 +34,11 @@ class OutputProjection(NamedTuple):
     columns: list
     named: bool = False
 
+    def nested_name_paths(self):
+        if any(len(path) > 1 for _, path in self.columns):
+            return [path for _, path in self.columns]
+        return None
+
 
 def with_row_id(read):
     """Read the physical row ID last, independently of the user's visible columns."""
