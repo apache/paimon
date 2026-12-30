@@ -239,7 +239,8 @@ def test_same_file_name_in_different_buckets_has_distinct_rows(table, projection
 
 @pytest.mark.parametrize("projection", [["id", "id"], ["embedding", "id"], None])
 @pytest.mark.parametrize("deleted", [False, True])
-def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted):
+@pytest.mark.parametrize("predicate", [None, "id >= 3"])
+def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, predicate):
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.table.source.deletion_file import DeletionFile
 
@@ -258,6 +259,8 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted):
         source.data_deletion_files = [DeletionFile(str(path), 0, len(data) - 8, 1)]
     results = [result(plan.snapshot_id, source, rows) for rows in ([0, 2], [1, 2], [], [0, 2])]
     execution = query(table, projection=projection, limit=1)
+    if predicate is not None:
+        execution = execution.where(predicate)
     expected = [execution._read_global_index_result(r) for r in results]
     with patch.object(type(execution), "_read_global_index_result", side_effect=AssertionError("per-query read")):
         actual = execution._read_batch_results(results)
