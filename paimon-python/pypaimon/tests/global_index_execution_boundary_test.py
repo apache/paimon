@@ -124,7 +124,7 @@ class RustReader:
             raise failure
         return 'inner_product'
 
-    def search_results(self, vectors, limit, filter_bytes=None, options=None):
+    def _search_local_results(self, vectors, limit, filter_bytes=None, options=None):
         assert limit == 2 and filter_bytes is None
         assert options == dict(query_options, **{'ivf.nprobe': '3'})
         if self.failure_phase == 'search':
