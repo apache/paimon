@@ -96,7 +96,7 @@ def encode_merge_clause(clause, on_pairs=(), input_schema=None,
 
 class _NativeMergeTransform:
     def __init__(self, clauses, output_schema, mode, on_pairs=(),
-                 callable_input_columns=None, row_id_name='_ROW_ID'):
+                 callable_input_columns=None):
         # Require this release's protocol before consuming input. An installed
         # incompatible SDK must not silently select another executor.
         from pypaimon_rust.datafusion import (  # noqa: F401
@@ -108,7 +108,7 @@ class _NativeMergeTransform:
         self.mode = mode
         self.on_pairs = on_pairs
         self.callable_input_columns = callable_input_columns
-        self.row_id_name = row_id_name
+        self.row_id_name = output_schema.names[0] if mode != 'insert' else None
         self._execution = None
 
     def __getstate__(self):
@@ -153,21 +153,13 @@ class _NativeMergeTransform:
         return result
 
 
-def _build_matched_transform(
-    clauses, on_map, on_pairs, update_cols, row_id_name,
-    update_schema, callable_input_columns=None,
-):
-    return _NativeMergeTransform(
-        clauses, update_schema, 'update', on_pairs,
-        callable_input_columns, row_id_name,
-    )
+def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _NativeMergeTransform(clauses, output_schema, 'update', on_pairs, callable_input_columns)
 
 
-def _build_matched_delete_transform(clauses, on_map, row_id_name, delete_schema):
-    return _NativeMergeTransform(
-        clauses, delete_schema, 'delete', list(on_map.items()), row_id_name=row_id_name,
-    )
+def for_deletes(clauses, on_pairs, output_schema):
+    return _NativeMergeTransform(clauses, output_schema, 'delete', on_pairs)
 
 
-def _build_insert_transform(clauses, target_field_names, target_pa_schema):
-    return _NativeMergeTransform(clauses, target_pa_schema, 'insert')
+def for_inserts(clauses, output_schema):
+    return _NativeMergeTransform(clauses, output_schema, 'insert')

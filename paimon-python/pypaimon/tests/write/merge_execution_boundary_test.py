@@ -22,7 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.execution.python.write.merge_transform import _build_insert_transform
+from pypaimon.execution.python.write.merge_transform import for_inserts
 from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
@@ -50,10 +50,8 @@ def test_matched_actions_consume_first_match_and_preserve_null_fallthrough():
         _NormalizedClause(spec={'value': fallback}),
     ]
     update_schema = build_update_schema(pa.schema([('value', pa.int32())]), ['value'], '_ROW_ID')
-    update = execution._build_matched_transform(
-        clauses, {}, [], ['value'], '_ROW_ID', update_schema)(batch)
-    delete = execution._build_matched_delete_transform(
-        clauses, {}, '_ROW_ID', build_delete_schema('_ROW_ID'))(batch)
+    update = execution.for_updates(clauses, [], update_schema)(batch)
+    delete = execution.for_deletes(clauses, [], build_delete_schema('_ROW_ID'))(batch)
 
     assert update.to_pylist() == [
         {'_ROW_ID': 2, 'value': 15}, {'_ROW_ID': 0, 'value': 7}, {'_ROW_ID': 1, 'value': 7},
@@ -68,11 +66,11 @@ def test_insert_actions_choose_first_match_across_arrow_chunks():
         pa.array([None, 5], type=pa.int32()), pa.array([15, 25], type=pa.int32()),
     ])})
     schema = pa.schema([('value', pa.int32())])
-    transform = _build_insert_transform([
+    transform = for_inserts([
         _NormalizedClause(spec={'value': LiteralValue(20)}, condition='s.value >= 20'),
         _NormalizedClause(spec={'value': LiteralValue(10)}, condition='s.value >= 10'),
         _NormalizedClause(spec={'value': SourceColumnRef('value')}),
-    ], ['value'], schema)
+    ], schema)
 
     assert transform(batch).to_pylist() == [
         {'value': 20}, {'value': 10}, {'value': None}, {'value': 5},

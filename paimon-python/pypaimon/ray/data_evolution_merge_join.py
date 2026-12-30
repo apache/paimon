@@ -21,11 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pyarrow as pa
 
-from pypaimon.write.merge_transform import (
-    _NormalizedClause,
-    build_delete_schema,
-    build_update_schema,
-)
+from pypaimon.write.merge_types import _NormalizedClause
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _resolve_num_partitions,
@@ -67,23 +63,6 @@ def _resolve_matched_num_partitions(
 
 
 @dataclass(frozen=True)
-class _SelfMergeUpdatePlan:
-    """Pinned target file groups for self-merge update execution."""
-
-    table: Any
-    scan_table: Any
-    predicate: Any
-    read_type: list
-    clauses: List[_NormalizedClause]
-    update_cols: List[str]
-    update_schema: pa.Schema
-    row_id_name: str
-    snapshot_id: int
-    callable_input_columns: Optional[List[str]]
-    row_id_plan: Any
-
-
-@dataclass(frozen=True)
 class _SelfMergeUpdateContext:
     """Worker state shared by all file groups."""
 
@@ -92,20 +71,23 @@ class _SelfMergeUpdateContext:
     predicate: Any
     read_type: list
     clauses: List[_NormalizedClause]
-    update_cols: List[str]
     update_schema: pa.Schema
-    row_id_name: str
-    snapshot_id: int
     callable_input_columns: Optional[List[str]]
+
+
+@dataclass(frozen=True)
+class _SelfMergeUpdatePlan:
+    """Keep pinned groups on the driver and share only the worker context."""
+
+    context: _SelfMergeUpdateContext
+    row_id_plan: Any
 
 
 def build_self_merge_update_plan(
     *,
     table,
     clauses: List[_NormalizedClause],
-    projection: List[str],
-    target_pa_schema: pa.Schema,
-    update_cols: Sequence[str],
+    projection,
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
     read_columns: Sequence[str] = (),
@@ -113,10 +95,8 @@ def build_self_merge_update_plan(
     from pypaimon.common.options.core_options import (
         CoreOptions, GlobalIndexSearchMode,
     )
-    from pypaimon.table.special_fields import SpecialFields
     from pypaimon.write.row_id_plan import capture_row_id_plan
 
-    row_id_name = SpecialFields.ROW_ID.name
     dynamic_options = {}
     if snapshot_id is not None:
         dynamic_options[CoreOptions.SCAN_SNAPSHOT_ID.key()] = str(snapshot_id)
@@ -129,34 +109,23 @@ def build_self_merge_update_plan(
         if dynamic_options else table
     )
     scan_table = scan_table.copy_with_snapshot(scan_table.resolve_snapshot())
-    read_builder = scan_table.new_read_builder().with_projection(projection)
+    read_builder = scan_table.new_read_builder().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
     scan_plan = read_builder.new_scan().plan_all()
-    planned_snapshot_id = (
-        scan_plan.snapshot_id
-        if scan_plan.snapshot_id is not None else -1
-    )
     # A packed scan split may contain multiple logical row-id groups. Keep
     # each group intact, but do not materialize unrelated groups together.
     row_id_plan = capture_row_id_plan(scan_table, scan_plan)
-    update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
-    return _SelfMergeUpdatePlan(
+    context = _SelfMergeUpdateContext(
         table=table,
         scan_table=scan_table,
         predicate=scan_predicate,
         read_type=read_builder.read_type(),
         clauses=clauses,
-        update_cols=list(update_cols),
-        update_schema=update_schema,
-        row_id_name=row_id_name,
-        snapshot_id=planned_snapshot_id,
-        callable_input_columns=(
-            list(read_columns) + [row_id_name]
-            if read_columns else None
-        ),
-        row_id_plan=row_id_plan,
+        update_schema=projection.output_schema,
+        callable_input_columns=list(read_columns) + [projection.output_schema.names[0]] if read_columns else None,
     )
+    return _SelfMergeUpdatePlan(context, row_id_plan)
 
 
 def _self_merge_aliases(batch: pa.Table, row_id_name: str) -> pa.Table:
@@ -186,13 +155,11 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
         context.predicate,
         context.read_type,
     )
-    transform = context.table._write.merge_transforms()._build_matched_transform(
+    row_id_name, *update_columns = context.update_schema.names
+    transform = context.table._write.merge_transforms().for_updates(
         context.clauses,
-        on_map={context.row_id_name: context.row_id_name},
-        on_pairs=[(context.row_id_name, context.row_id_name)],
-        update_cols=context.update_cols,
-        row_id_name=context.row_id_name,
-        update_schema=context.update_schema,
+        [(row_id_name, row_id_name)],
+        context.update_schema,
         callable_input_columns=context.callable_input_columns,
     )
     update_parts = []
@@ -202,7 +169,7 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
                 continue
             matched = pa.Table.from_batches([batch])
             updates = transform(_self_merge_aliases(
-                matched, context.row_id_name,
+                matched, row_id_name,
             ))
             if updates.num_rows > 0:
                 update_parts.append(updates)
@@ -214,12 +181,12 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
         if len(update_parts) == 1 else pa.concat_tables(update_parts)
     )
 
-    row_ids = updates.column(context.row_id_name).chunks if collect_row_ids else []
+    row_ids = updates.column(row_id_name).chunks if collect_row_ids else []
 
     updater = context.table.new_batch_write_builder().new_update().new_update_by_row_id(
         _precomputed_files_info=group_plan)
     try:
-        messages = updater.update_columns(updates, context.update_cols)
+        messages = updater.update_columns(updates, update_columns)
     except Exception:
         # Never delete files from CommitMessage on failure.
         # A commit can succeed even when its response raises an exception.
@@ -246,18 +213,7 @@ def distributed_self_merge_update_apply(
         ray.remote(**remote_args)(_apply_self_merge_update_group)
         if remote_args else ray.remote(_apply_self_merge_update_group)
     )
-    context = ray.put(_SelfMergeUpdateContext(
-        table=plan.table,
-        scan_table=plan.scan_table,
-        predicate=plan.predicate,
-        read_type=plan.read_type,
-        clauses=plan.clauses,
-        update_cols=plan.update_cols,
-        update_schema=plan.update_schema,
-        row_id_name=plan.row_id_name,
-        snapshot_id=plan.snapshot_id,
-        callable_input_columns=plan.callable_input_columns,
-    ))
+    context = ray.put(plan.context)
     group_iter = captured.iter_groups()
     max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
@@ -307,7 +263,7 @@ def build_self_merge_delete_ds(
     *,
     target_identifier: str,
     clauses: List[_NormalizedClause],
-    projection: List[str],
+    projection,
     catalog_options: Dict[str, str],
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
@@ -330,11 +286,10 @@ def build_self_merge_delete_ds(
         }
     target_ds = read_paimon(
         target_identifier, catalog_options, _for_merge=True,
-        projection=projection, snapshot_id=snapshot_id,
+        projection=projection.target_columns, snapshot_id=snapshot_id,
         _preserve_current_schema=True,
         **read_kwargs,
     )
-    delete_schema = build_delete_schema(row_id_name)
 
     orig_names = target_ds.schema().names
     target_renamed = target_ds.rename_columns(
@@ -358,42 +313,33 @@ def build_self_merge_delete_ds(
         _add_source_aliases, **_map_kwargs(ray_remote_args),
     )
 
-    _transform = transforms._build_matched_delete_transform(
-        clauses,
-        on_map={row_id_name: row_id_name},
-        row_id_name=row_id_name,
-        delete_schema=delete_schema,
+    _transform = transforms.for_deletes(
+        clauses, [(row_id_name, row_id_name)], projection.output_schema,
     )
     return aliased.map_batches(_transform, **_map_kwargs(ray_remote_args))
 
 
-def build_matched_update_ds(
+def build_matched_ds(
     *,
     target_identifier: str,
     source_ds,
     target_on: Sequence[str],
     source_on: Sequence[str],
-    clauses: List[_NormalizedClause],
-    projection: List[str],
-    source_cols: List[str],
-    target_pa_schema: pa.Schema,
-    update_cols: Sequence[str],
+    projection,
+    transform,
     catalog_options: Dict[str, str],
     num_partitions: Optional[int],
     estimated_size_bytes: Optional[int] = None,
     snapshot_id: Optional[int] = None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
-    transforms,
 ) -> Tuple:
     from pypaimon.ray.ray_paimon import read_paimon
-    from pypaimon.table.special_fields import SpecialFields
 
-    row_id_name = SpecialFields.ROW_ID.name
+    source_cols = projection.source_columns
     target_ds = read_paimon(
         target_identifier, catalog_options, _for_merge=True,
-        projection=projection, snapshot_id=snapshot_id,
+        projection=projection.target_columns, snapshot_id=snapshot_id,
     )
-    update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
 
     target_renamed = target_ds.rename_columns(
         {c: f"t.{c}" for c in target_ds.schema().names}
@@ -414,75 +360,13 @@ def build_matched_update_ds(
         right_on=tuple(f"s.{c}" for c in source_on),
     )
 
-    _transform = transforms._build_matched_transform(
-        clauses,
-        on_map=dict(zip(source_on, target_on)),
-        on_pairs=list(zip(source_on, target_on)),
-        update_cols=list(update_cols),
-        row_id_name=row_id_name,
-        update_schema=update_schema,
-    )
-    return joined.map_batches(_transform, **_map_kwargs(ray_remote_args))
-
-
-def build_matched_delete_ds(
-    *,
-    target_identifier: str,
-    source_ds,
-    target_on: Sequence[str],
-    source_on: Sequence[str],
-    clauses: List[_NormalizedClause],
-    projection: List[str],
-    source_cols: List[str],
-    catalog_options: Dict[str, str],
-    num_partitions: Optional[int],
-    estimated_size_bytes: Optional[int] = None,
-    snapshot_id: Optional[int] = None,
-    ray_remote_args: Optional[Dict[str, Any]] = None,
-    transforms,
-) -> Tuple:
-    from pypaimon.ray.ray_paimon import read_paimon
-    from pypaimon.table.special_fields import SpecialFields
-
-    row_id_name = SpecialFields.ROW_ID.name
-    target_ds = read_paimon(
-        target_identifier, catalog_options, _for_merge=True,
-        projection=projection, snapshot_id=snapshot_id,
-    )
-    delete_schema = build_delete_schema(row_id_name)
-
-    target_renamed = target_ds.rename_columns(
-        {c: f"t.{c}" for c in target_ds.schema().names}
-    )
-    num_partitions = _resolve_matched_num_partitions(
-        num_partitions, estimated_size_bytes, target_renamed,
-    )
-    source_ds = source_ds.select_columns(source_cols)
-    source_renamed = source_ds.rename_columns(
-        {c: f"s.{c}" for c in source_cols}
-    )
-
-    joined = target_renamed.join(
-        source_renamed,
-        join_type="inner",
-        num_partitions=num_partitions,
-        on=tuple(f"t.{c}" for c in target_on),
-        right_on=tuple(f"s.{c}" for c in source_on),
-    )
-
-    _transform = transforms._build_matched_delete_transform(
-        clauses,
-        on_map=dict(zip(source_on, target_on)),
-        row_id_name=row_id_name,
-        delete_schema=delete_schema,
-    )
-    return joined.map_batches(_transform, **_map_kwargs(ray_remote_args))
+    return joined.map_batches(transform, **_map_kwargs(ray_remote_args))
 
 
 def distributed_update_apply(
     update_ds,
     table,
-    write_update_cols: Sequence[str],
+    update_schema: pa.Schema,
     *,
     num_partitions: Optional[int],
     ray_remote_args: Optional[Dict[str, Any]] = None,
@@ -502,7 +386,7 @@ def distributed_update_apply(
     from pypaimon.table.special_fields import SpecialFields
 
     row_id_name = SpecialFields.ROW_ID.name
-    cols = list(write_update_cols)
+    cols = update_schema.names[1:]
 
     for col in cols:
         if col not in table.field_names:
@@ -551,9 +435,6 @@ def distributed_update_apply(
     map_kwargs = _map_kwargs(ray_remote_args)
     with_frid = update_ds.map_batches(_assign_frid, **map_kwargs)
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
-    update_schema = build_update_schema(target_pa, cols, row_id_name)
     # Ray drops the schema of an empty shuffle input. A negative row id keeps
     # the group-by schema in a separate group that is never written.
     sentinel = pa.Table.from_arrays(
@@ -800,12 +681,9 @@ def build_not_matched_insert_ds(
     *,
     target_identifier: str,
     source_ds,
-    target_on: Sequence[str],
     source_on: Sequence[str],
     clauses: List[_NormalizedClause],
-    source_cols: List[str],
-    target_field_names: Sequence[str],
-    target_pa_schema: pa.Schema,
+    projection,
     catalog_options: Dict[str, str],
     num_partitions: int,
     target_empty: bool = False,
@@ -815,8 +693,9 @@ def build_not_matched_insert_ds(
 ):
     from pypaimon.ray.ray_paimon import read_paimon
 
-    captured_field_names = list(target_field_names)
-    out_schema = target_pa_schema
+    target_on = projection.target_columns
+    source_cols = projection.source_columns
+    out_schema = projection.output_schema
 
     source_ds = source_ds.select_columns(source_cols)
     source_renamed = source_ds.rename_columns(
@@ -841,7 +720,7 @@ def build_not_matched_insert_ds(
             right_on=tuple(f"t.{c}" for c in target_on),
         )
 
-    _transform = transforms._build_insert_transform(clauses, captured_field_names, out_schema)
+    _transform = transforms.for_inserts(clauses, out_schema)
 
     return unmatched.map_batches(
         _transform, **_map_kwargs(ray_remote_args)

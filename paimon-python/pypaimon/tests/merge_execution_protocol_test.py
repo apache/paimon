@@ -41,9 +41,9 @@ def native_protocol(monkeypatch, request):
 
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, update_schema, when_matched):
+        def for_updates(cls, input_schema, output_schema, when_matched):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
-            return cls((input_schema, update_schema, when_matched, 'update'))
+            return cls((input_schema, output_schema, when_matched, 'update'))
 
         @classmethod
         def for_deletes(cls, input_schema, when_matched):
@@ -52,9 +52,9 @@ def native_protocol(monkeypatch, request):
             return cls((input_schema, schema, when_matched, 'delete'))
 
         @classmethod
-        def for_inserts(cls, input_schema, target_schema, when_not_matched):
+        def for_inserts(cls, input_schema, output_schema, when_not_matched):
             assert all(isinstance(clause, WhenNotMatched) for clause in when_not_matched)
-            return cls((input_schema, target_schema, when_not_matched, 'insert'))
+            return cls((input_schema, output_schema, when_not_matched, 'insert'))
 
         def __init__(self, compiled):
             self.compiled = compiled
@@ -94,9 +94,8 @@ def _update_schema():
 
 
 def _native_update(clauses, callable_input_columns=None):
-    return transforms._build_matched_transform(
-        clauses, {'source_id': 'id'}, [('source_id', 'id')],
-        ['value'], '_ROW_ID', _update_schema(), callable_input_columns,
+    return transforms.for_updates(
+        clauses, [('source_id', 'id')], _update_schema(), callable_input_columns=callable_input_columns,
     )
 
 
@@ -172,14 +171,12 @@ def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, oper
     schema = pa.schema([pa.field('custom_id', pa.int64(), nullable=False)])
     if operation == 'update':
         schema = schema.append(pa.field('value', pa.int32()))
-        transform = transforms._build_matched_transform(
-            [_NormalizedClause({'value': values}, '"t.custom_id" > 0')], {}, [],
-            ['value'], 'custom_id', schema,
+        transform = transforms.for_updates(
+            [_NormalizedClause({'value': values}, '"t.custom_id" > 0')], [], schema,
         )
     else:
-        transform = transforms._build_matched_delete_transform(
-            [_NormalizedClause({}, '"t.custom_id" > 0', delete=True)], {},
-            'custom_id', schema,
+        transform = transforms.for_deletes(
+            [_NormalizedClause({}, '"t.custom_id" > 0', delete=True)], [], schema,
         )
     batch = pa.table({'t.custom_id': pa.array([7, 8], pa.int64()), 't.value': pa.array([10, 20], pa.int32())})
 
@@ -286,9 +283,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
 def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
-    transform = transforms._build_matched_delete_transform(
-        [_NormalizedClause({}, delete=True)], {}, '_ROW_ID', schema,
-    )
+    transform = transforms.for_deletes([_NormalizedClause({}, delete=True)], [], schema)
     native_protocol.execute.side_effect = lambda batch, compiled: pa.Table.from_arrays(
         [batch['t._ROW_ID']], schema=compiled[1])
     result = transform(_joined_batch())
@@ -309,9 +304,7 @@ def test_insert_callback_retains_source_aliases_and_dictionary_types(native_prot
         return view['s.value']
 
     schema = pa.schema([('value', pa.int32())])
-    transform = transforms._build_insert_transform(
-        [_NormalizedClause({'value': values})], ['value'], schema,
-    )
+    transform = transforms.for_inserts([_NormalizedClause({'value': values})], schema)
 
     def execute(rows, compiled):
         assert compiled[3] == 'insert'
@@ -331,14 +324,10 @@ def test_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, 
         transform = _native_update(clauses)
     elif operation == 'delete':
         schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-        transform = transforms._build_matched_delete_transform(
-            clauses, {'source_id': 'id'}, '_ROW_ID', schema,
-        )
+        transform = transforms.for_deletes(clauses, [('source_id', 'id')], schema)
     else:
         schema = pa.schema([pa.field('value', pa.int32())])
-        transform = transforms._build_insert_transform(
-            clauses, ['value'], schema,
-        )
+        transform = transforms.for_inserts(clauses, schema)
     batch = _joined_batch()
     empty = transform(batch.slice(0, 0))
     assert empty.schema == schema
@@ -367,7 +356,7 @@ def test_failure_preserves_exception_identity_without_python_replay(native_proto
         native_protocol.execute.side_effect = failure
     else:
         native_protocol.execute.side_effect = lambda rows, compiled: compiled[2][0].assignments['value'].value(rows)
-    with patch('pypaimon.execution.python.write.merge_transform._build_matched_transform') as python:
+    with patch('pypaimon.execution.python.write.merge_transform.for_updates') as python:
         transform = _native_update([_NormalizedClause({'value': callback})])
         with pytest.raises(ValueError) as caught:
             transform(_joined_batch())
@@ -379,20 +368,19 @@ def test_failure_preserves_exception_identity_without_python_replay(native_proto
 def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     from pypaimon.ray import data_evolution_merge_into as merge
 
-    transforms = object()
+    transforms = Mock()
     table = SimpleNamespace(_write=SimpleNamespace(merge_transforms=lambda: transforms))
+    updates = SimpleNamespace(output_schema=_update_schema())
+    deletes = SimpleNamespace(output_schema=pa.schema([('_ROW_ID', pa.int64())]))
     ctx = SimpleNamespace(
         is_self_merge=self_merge,
-        target_on_cols=['id'], source_on_cols=['source_id'], full_pa_schema=_update_schema(),
-        plan=SimpleNamespace(update_columns=['value'],
-                             update_target=['_ROW_ID', 'id'], update_source=['source_id'],
-                             delete_target=['_ROW_ID', 'id'], delete_source=['source_id'],
-                             insert_source=['source_id']),
+        target_on_cols=['id'], source_on_cols=['source_id'],
+        plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object()),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
         read_columns=('value',),
     )
     names = (['build_self_merge_update_plan', 'build_self_merge_delete_ds'] if self_merge else
-             ['build_matched_update_ds', 'build_matched_delete_ds', 'build_not_matched_insert_ds'])
+             ['build_matched_ds', 'build_not_matched_insert_ds'])
     builders = {name: Mock(return_value=object()) for name in names}
     matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
     with patch.multiple(merge, **builders):
@@ -401,6 +389,13 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
             ctx, SimpleNamespace(id=3, total_record_count=1), 2, None,
         )
     for name, builder in builders.items():
+        if name == 'build_matched_ds':
+            update, delete = builder.call_args_list
+            assert update.kwargs['projection'] is updates
+            assert delete.kwargs['projection'] is deletes
+            assert update.kwargs['transform'] is transforms.for_updates.return_value
+            assert delete.kwargs['transform'] is transforms.for_deletes.return_value
+            continue
         builder.assert_called_once()
         if name == 'build_self_merge_update_plan':
             assert builder.call_args.kwargs['table'] is table
@@ -452,22 +447,14 @@ def test_ray_preparation_does_not_require_python_datafusion(
     else:
         assert ctx.self_merge_scan_predicate is None
     if operation == 'update':
-        output_schema = _update_schema()
-        transform = transforms._build_matched_transform(
-            matched, dict(zip(ctx.source_on_cols, ctx.target_on_cols)),
-            list(zip(ctx.source_on_cols, ctx.target_on_cols)), ['value'],
-            '_ROW_ID', output_schema,
-        )
+        output_schema = ctx.plan.updates.output_schema
+        transform = transforms.for_updates(matched, list(zip(ctx.source_on_cols, ctx.target_on_cols)), output_schema)
     elif operation == 'delete':
-        output_schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-        transform = transforms._build_matched_delete_transform(
-            matched, {}, '_ROW_ID', output_schema,
-        )
+        output_schema = ctx.plan.deletes.output_schema
+        transform = transforms.for_deletes(matched, [], output_schema)
     else:
-        output_schema = schema
-        transform = transforms._build_insert_transform(
-            not_matched, schema.names, schema,
-        )
+        output_schema = ctx.plan.inserts.output_schema
+        transform = transforms.for_inserts(not_matched, output_schema)
     batch = (pa.table({'s.id': pa.array([1], pa.int32()), 's.value': pa.array([10], pa.int32())})
              if operation == 'insert' else _joined_batch())
     result = transform(batch)
@@ -487,23 +474,18 @@ def test_python_conditional_merge_requires_datafusion_before_batch_execution(
     )]
     with pytest.raises(ImportError, match='require DataFusion'):
         if operation == 'update':
-            transforms._build_matched_transform(
-                clauses, {}, [], ['value'], '_ROW_ID', _update_schema(),
-            )
+            transforms.for_updates(clauses, [], _update_schema())
         elif operation == 'delete':
-            transforms._build_matched_delete_transform(
-                clauses, {}, '_ROW_ID',
-                pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)]),
+            transforms.for_deletes(
+                clauses, [], pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)]),
             )
         else:
-            transforms._build_insert_transform(
-                clauses, ['value'], pa.schema([('value', pa.int32())]),
-            )
+            transforms.for_inserts(clauses, pa.schema([('value', pa.int32())]))
 
 
 def test_incompatible_installed_runtime_is_not_replayed_in_python(native_protocol):
     del native_protocol.module.MergeBatchExecution
-    with patch('pypaimon.execution.python.write.merge_transform._build_matched_transform') as python:
+    with patch('pypaimon.execution.python.write.merge_transform.for_updates') as python:
         with pytest.raises(ImportError):
             _native_update([_NormalizedClause({'value': LiteralValue(5)})])
         python.assert_not_called()
@@ -527,8 +509,8 @@ sys.meta_path.insert(0, RejectOtherBackend())
 if native:
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, update_schema, when_matched):
-            return cls(update_schema)
+        def for_updates(cls, input_schema, output_schema, when_matched):
+            return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema
         def execute(self, batch):
@@ -538,13 +520,12 @@ if native:
     module.MergeBatchExecution = MergeBatchExecution
     sys.modules['pypaimon_rust.datafusion'] = module
 if native:
-    from pypaimon.execution.native.write.merge_transform import _build_matched_transform
+    from pypaimon.execution.native.write.merge_transform import for_updates
 else:
-    from pypaimon.execution.python.write.merge_transform import _build_matched_transform
+    from pypaimon.execution.python.write.merge_transform import for_updates
 from pypaimon.write.merge_types import LiteralValue, _NormalizedClause
 schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), pa.field('value', pa.int32())])
-transform = _build_matched_transform([_NormalizedClause({'value': LiteralValue(5)})], {}, [],
-                                    ['value'], '_ROW_ID', schema)
+transform = for_updates([_NormalizedClause({'value': LiteralValue(5)})], [], schema)
 result = transform(pa.table({'t._ROW_ID': pa.array([7], pa.int64()), 't.value': pa.array([10], pa.int32())}))
 assert result.schema == schema
 assert result.num_rows == (0 if native else 1)
@@ -575,8 +556,8 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
     assert set(load.call_args.kwargs['projection']) == {'key', 'flag'}
-    assert ctx.plan.update_source == ['key', 'flag']
-    assert ctx.plan.update_target == ['_ROW_ID', 'id']
+    assert ctx.plan.updates.source_columns == ['key', 'flag']
+    assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id']
 
 
 def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
@@ -603,12 +584,12 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
             [WhenNotMatched({'a': SourceColumnRef('new_val')}, 's.key > 0')], {'id': 'key'})
 
     assert load.call_args.kwargs['projection'] == ['key', 'flag', 'val', 'new_val']
-    assert ctx.plan.update_columns == ['b', 'a']
-    assert ctx.plan.update_target == ['_ROW_ID', 'id', 'a', 'b', 'floor']
-    assert ctx.plan.update_source == ['key', 'flag', 'val']
-    assert ctx.plan.delete_target == ['_ROW_ID', 'id', 'floor']
-    assert ctx.plan.delete_source == ['key', 'flag']
-    assert ctx.plan.insert_source == ['key', 'new_val']
+    assert ctx.plan.updates.output_schema.names == ['_ROW_ID', 'a', 'b']
+    assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id', 'a', 'b', 'floor']
+    assert ctx.plan.updates.source_columns == ['key', 'flag', 'val']
+    assert ctx.plan.deletes.target_columns == ['_ROW_ID', 'id', 'floor']
+    assert ctx.plan.deletes.source_columns == ['key', 'flag']
+    assert ctx.plan.inserts.source_columns == ['key', 'new_val']
 
 
 def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp_path):

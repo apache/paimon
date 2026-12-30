@@ -28,8 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
-    build_matched_delete_ds,
-    build_matched_update_ds,
+    build_matched_ds,
     build_not_matched_insert_ds,
     build_self_merge_delete_ds,
     _SelfMergeUpdatePlan,
@@ -59,7 +58,6 @@ class _PrepareCtx:
     target_on_cols: List[str]
     source_on_cols: List[str]
     plan: Any
-    full_pa_schema: pa.Schema
     catalog_options: Dict[str, str]
     is_self_merge: bool = False
     self_merge_scan_predicate: Optional[Predicate] = None
@@ -118,7 +116,7 @@ def merge_into(
         data_context=data_context,
     )
 
-    update_ds, delete_ds, insert_ds, update_cols_union = _build_datasets(
+    update_ds, delete_ds, insert_ds = _build_datasets(
         table, target, source_ds, matched_specs, not_matched_specs,
         ctx, base_snapshot, source_num_partitions, ray_remote_args,
         requested_num_partitions=requested_num_partitions,
@@ -141,7 +139,7 @@ def merge_into(
             )
 
     return _execute_and_commit(
-        table, update_ds, delete_ds, insert_ds, update_cols_union,
+        table, update_ds, delete_ds, insert_ds, ctx.plan.updates,
         base_snapshot, source_num_partitions,
         ray_remote_args, concurrency,
         update_num_partitions=update_num_partitions,
@@ -227,7 +225,6 @@ def _prepare(
         target_on_cols=target_on_cols,
         source_on_cols=source_on_cols,
         plan=plan,
-        full_pa_schema=full_pa_schema,
         catalog_options=catalog_options,
         is_self_merge=is_self_merge,
         self_merge_scan_predicate=(
@@ -264,97 +261,54 @@ def _build_datasets(
     insert_ds = None
     plan = ctx.plan
     target_empty = _is_target_empty(base_snapshot)
-    update_cols_union = [] if target_empty else plan.update_columns
     transforms = table._write.merge_transforms()
+    updates = None if target_empty else plan.updates
+    deletes = None if target_empty else plan.deletes
 
     if ctx.is_self_merge:
-        if matched_specs and not target_empty:
-            if update_cols_union:
-                update_ds = build_self_merge_update_plan(
-                    table=table,
-                    clauses=matched_specs,
-                    target_pa_schema=ctx.full_pa_schema,
-                    update_cols=update_cols_union,
-                    projection=plan.update_target,
-                    snapshot_id=base_snapshot_id,
-                    scan_predicate=ctx.self_merge_scan_predicate,
-                    read_columns=ctx.read_columns,
-                )
-            if plan.delete_target is not None:
-                delete_ds = build_self_merge_delete_ds(
-                    target_identifier=target,
-                    clauses=matched_specs,
-                    catalog_options=ctx.catalog_options,
-                    projection=plan.delete_target,
-                    snapshot_id=base_snapshot_id,
-                    scan_predicate=ctx.self_merge_scan_predicate,
-                    ray_remote_args=ray_remote_args,
-                    transforms=transforms,
-                )
-        return update_ds, delete_ds, insert_ds, update_cols_union
-
-    # Mirror Spark: matched/not-matched run as two independent joins
-    # (inner / left_anti). One unified left_outer join would force
-    # joined.materialize() to feed both branches, which can OOM on large merges.
-    if matched_specs and not target_empty:
-        if update_cols_union:
-            update_ds = build_matched_update_ds(
-                target_identifier=target,
-                source_ds=source_ds,
-                target_on=ctx.target_on_cols,
-                source_on=ctx.source_on_cols,
-                clauses=matched_specs,
-                projection=plan.update_target,
-                source_cols=plan.update_source,
-                target_pa_schema=ctx.full_pa_schema,
-                update_cols=update_cols_union,
-                catalog_options=ctx.catalog_options,
-                num_partitions=requested_num_partitions,
-                estimated_size_bytes=estimated_size_bytes,
-                snapshot_id=base_snapshot_id,
-                ray_remote_args=ray_remote_args,
-                transforms=transforms,
+        if updates is not None:
+            update_ds = build_self_merge_update_plan(
+                table=table, clauses=matched_specs, projection=updates,
+                snapshot_id=base_snapshot_id, scan_predicate=ctx.self_merge_scan_predicate,
+                read_columns=ctx.read_columns,
             )
-        if plan.delete_target is not None:
-            delete_ds = build_matched_delete_ds(
-                target_identifier=target,
-                source_ds=source_ds,
-                target_on=ctx.target_on_cols,
-                source_on=ctx.source_on_cols,
-                clauses=matched_specs,
-                projection=plan.delete_target,
-                source_cols=plan.delete_source,
-                catalog_options=ctx.catalog_options,
-                num_partitions=requested_num_partitions,
-                estimated_size_bytes=estimated_size_bytes,
-                snapshot_id=base_snapshot_id,
-                ray_remote_args=ray_remote_args,
-                transforms=transforms,
+        if deletes is not None:
+            delete_ds = build_self_merge_delete_ds(
+                target_identifier=target, clauses=matched_specs, projection=deletes,
+                catalog_options=ctx.catalog_options, snapshot_id=base_snapshot_id,
+                scan_predicate=ctx.self_merge_scan_predicate,
+                ray_remote_args=ray_remote_args, transforms=transforms,
             )
+        return update_ds, delete_ds, insert_ds
 
-    if not_matched_specs:
-        insert_ds = build_not_matched_insert_ds(
-            target_identifier=target,
-            source_ds=source_ds,
-            target_on=ctx.target_on_cols,
-            source_on=ctx.source_on_cols,
-            clauses=not_matched_specs,
-            source_cols=plan.insert_source,
-            target_field_names=ctx.full_pa_schema.names,
-            target_pa_schema=ctx.full_pa_schema,
-            catalog_options=ctx.catalog_options,
-            num_partitions=source_num_partitions,
-            snapshot_id=base_snapshot_id,
-            target_empty=target_empty,
-            ray_remote_args=ray_remote_args,
-            transforms=transforms,
+    # Each action can read a different projection. Keep the ordered WHEN
+    # clauses on both matched paths so the first match consumes the row.
+    def matched_ds(projection, transform):
+        return build_matched_ds(
+            target_identifier=target, source_ds=source_ds,
+            target_on=ctx.target_on_cols, source_on=ctx.source_on_cols,
+            projection=projection, transform=transform, catalog_options=ctx.catalog_options,
+            num_partitions=requested_num_partitions, estimated_size_bytes=estimated_size_bytes,
+            snapshot_id=base_snapshot_id, ray_remote_args=ray_remote_args,
         )
 
-    return update_ds, delete_ds, insert_ds, update_cols_union
+    on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
+    if updates is not None:
+        update_ds = matched_ds(updates, transforms.for_updates(matched_specs, on_pairs, updates.output_schema))
+    if deletes is not None:
+        delete_ds = matched_ds(deletes, transforms.for_deletes(matched_specs, on_pairs, deletes.output_schema))
+    if plan.inserts is not None:
+        insert_ds = build_not_matched_insert_ds(
+            target_identifier=target, source_ds=source_ds, source_on=ctx.source_on_cols,
+            clauses=not_matched_specs, projection=plan.inserts, catalog_options=ctx.catalog_options,
+            num_partitions=source_num_partitions, snapshot_id=base_snapshot_id,
+            target_empty=target_empty, ray_remote_args=ray_remote_args, transforms=transforms,
+        )
+    return update_ds, delete_ds, insert_ds
 
 
 def _execute_and_commit(
-    table, update_ds, delete_ds, insert_ds, update_cols_union,
+    table, update_ds, delete_ds, insert_ds, updates,
     base_snapshot, num_partitions,
     ray_remote_args, concurrency,
     update_num_partitions=None,
@@ -398,7 +352,7 @@ def _execute_and_commit(
             else:
                 update_msgs, num_updated, update_row_ids = (
                     distributed_update_apply(
-                        update_ds, table, update_cols_union,
+                        update_ds, table, updates.output_schema,
                         num_partitions=update_num_partitions,
                         ray_remote_args=ray_remote_args,
                         base_snapshot_id=(

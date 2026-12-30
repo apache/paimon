@@ -294,9 +294,9 @@ def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])
     plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
-    assert plan.update_target == ['_ROW_ID', 'value']
+    assert plan.updates.target_columns == ['_ROW_ID', 'value']
     plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
-    assert plan.update_target == ['_ROW_ID'] + fields
+    assert plan.updates.target_columns == ['_ROW_ID'] + fields
 
 
 def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
