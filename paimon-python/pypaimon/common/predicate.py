@@ -155,3 +155,12 @@ class ArrayLiterals(list):
         if isinstance(value, time):
             return pyarrow.types.is_time(t) and value.utcoffset() is None
         return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
+
+
+def predicate_fields(predicate: Predicate) -> set:
+    if predicate.field is not None:
+        return {predicate.field}
+    fields = set()
+    for child in predicate.literals or []:
+        fields.update(predicate_fields(child))
+    return fields

@@ -58,7 +58,7 @@ def merge_into(
     """
     commit_identifier = validate_commit_identifier(commit_identifier)
     from pypaimon.table.table_factory import is_rust_table
-    from pypaimon.write.merge_inputs import _is_table_like
+    from pypaimon.execution.common.merge_inputs import _is_table_like
 
     if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
         raise ValueError('MERGE source and target tables must use the same execution backend')

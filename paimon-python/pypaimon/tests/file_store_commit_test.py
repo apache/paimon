@@ -44,7 +44,7 @@ from pypaimon.execution.python.write.file_store_commit import (
     _reject_compact_increment,
     _row_id_check_from_messages,
 )
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 
 
 class TestRowIdCheckFromMessages(unittest.TestCase):

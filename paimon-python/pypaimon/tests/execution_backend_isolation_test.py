@@ -134,6 +134,7 @@ for view in (table, Table.from_path(table.location(), {'native.enabled': sys.arg
     assert metadata.latest_schema().id == table.schema().id
     assert metadata.snapshot(1).id == 1
     assert metadata.path_factory().manifest_path() == table.path_factory().manifest_path()
+    assert metadata.path_factory().relative_bucket_path(('a/b',), 0, True) == 'pt=a%2Fb/bucket-0'
 
 class CustomTable(expected):
     pass

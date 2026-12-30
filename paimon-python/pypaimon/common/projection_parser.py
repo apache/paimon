@@ -81,9 +81,7 @@ def resolve_projection_columns(fields, projection):
     indexes = [path for path in map(resolve, projection) if path is not None]
     if all(len(path) == 1 for path in indexes):
         indexes = [path[0] for path in indexes]
-    projector = Projection.of(indexes)
-    name_paths = projector.to_name_paths(fields)
-    return [(field.name, path) for field, path in zip(projector.project(fields), name_paths)]
+    return Projection.of(indexes).columns(fields)
 
 
 def parse_expression_projection(table_fields, expressions: Dict[str, str]):

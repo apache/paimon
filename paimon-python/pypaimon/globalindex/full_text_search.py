@@ -21,9 +21,11 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Optional
 
+from pypaimon.globalindex.global_index_result import _RowIdFilter
+
 
 @dataclass
-class FullTextSearch:
+class FullTextSearch(_RowIdFilter):
     """
     FullTextSearch to perform full-text search with a query string.
 
@@ -50,30 +52,6 @@ class FullTextSearch:
     @property
     def column(self) -> str:
         return self.field_name
-
-    def with_include_row_ids(self, include_row_ids: 'RoaringBitmap64') -> 'FullTextSearch':
-        """Return a new FullTextSearch with the specified include_row_ids."""
-        return FullTextSearch(
-            field_name=self.field_name,
-            query=self.query,
-            limit=self.limit,
-            include_row_ids=include_row_ids,
-        )
-
-    def offset_range(self, from_: int, to: int) -> 'FullTextSearch':
-        """Offset include_row_ids into the given range."""
-        if self.include_row_ids is None:
-            return self
-
-        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-
-        range_bitmap = RoaringBitmap64()
-        range_bitmap.add_range(from_, to)
-        and_result = RoaringBitmap64.and_(range_bitmap, self.include_row_ids)
-        offset_bitmap = RoaringBitmap64()
-        for row_id in and_result:
-            offset_bitmap.add(row_id - from_)
-        return self.with_include_row_ids(offset_bitmap)
 
     def visit(self, visitor: 'GlobalIndexReader') -> 'Future[Optional[ScoredGlobalIndexResult]]':
         """Visit the global index reader with this full-text search."""

@@ -57,4 +57,4 @@ class RawVectorSearchSplit(VectorSearchSplit):
     row_ranges: List[Range]
     scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
     index_type: Optional[str] = None
-    _scalar_prefilter_ranges: List[Range] = field(default_factory=list, init=False, repr=False)
+    _scalar_prefilter_ranges: List[Range] = field(default_factory=list, repr=False)

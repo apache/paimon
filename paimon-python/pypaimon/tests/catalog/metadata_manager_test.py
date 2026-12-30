@@ -66,6 +66,53 @@ def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp
         assert stream.read(4) == b"PAR1"
 
 
+def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path):
+    from datetime import datetime
+    from decimal import Decimal
+
+    data = pa.table({'id': [1], 'created': [datetime(2024, 1, 2, 3, 4, 5, 123456)],
+                     'amount': [Decimal('2.30')], 'pt': ['a/b']})
+    table = _write_table(tmp_path, data, partition_keys=['pt', 'amount', 'created'],
+                         options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
+    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+    metadata = table.metadata_reader()
+    assert list(metadata.partition_spec(entry.partition).items()) == [
+        ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
+    paths = metadata.path_factory()
+    partition = tuple(entry.partition.values)
+    assert paths.relative_bucket_path(partition, entry.bucket, True) == (
+        'data/pt=a%2Fb/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0')
+    assert paths.bucket_path(partition, entry.bucket, True) == entry.file.file_path.rsplit('/', 1)[0]
+
+
+def test_native_prefilters_follow_raw_splits_after_edits(table):
+    from pypaimon_rust import RawVectorSearchSplit, VectorScanPlan
+    from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
+    from pypaimon.table.source.vector_search_split import RawVectorSearchSplit as RawSplit
+    from pypaimon.utils.range import Range
+
+    native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
+                            scalar_prefilter_ranges=[(2, 7)])
+    plan = _plan_from_native(table, native, full_text=False, primary_key=False)
+    with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')), \
+            patch.object(Range, 'exclude', side_effect=AssertionError('Python range subtraction')):
+        raw, = plan.splits()
+        assert 'row_ranges' not in vars(raw)
+        raw.row_ranges[:] = [Range(3, 9)]
+        plan.splits().insert(0, RawSplit([Range(5, 6)]))
+        rebuilt = _plan_to_native(plan, full_text=False)
+    assert rebuilt.scalar_prefilter_ranges() == [(3, 4), (7, 7)]
+    assert native.scalar_prefilter_ranges() == [(2, 7)]
+
+    # Removing the overlapping scoring split must restore the original filtering work.
+    import pickle
+    from dataclasses import replace
+    copied = _plan_from_native(table, pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
+    edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
+    copied.splits()[:] = [edited]
+    assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
+
+
 def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.execution.native.read import builder
     with patch.object(builder, "runtime_read_type", wraps=builder.runtime_read_type) as convert:
@@ -263,7 +310,6 @@ def test_unsorted_and_overlapping_row_ranges_are_frozen_at_selection(tmp_path):
 def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     import pickle
 
-    from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
     from pypaimon.utils.range import Range
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}), options={
@@ -284,7 +330,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
     assert reader.to_arrow(restored)["id"].to_pylist() == [20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
-    index = NativeRowIdReadIndex(splits)
+    index = table._row_id_index(splits)
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):

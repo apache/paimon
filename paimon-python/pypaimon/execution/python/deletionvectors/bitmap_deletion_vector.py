@@ -18,7 +18,7 @@
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 import struct
 import zlib
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
 
 
 class BitmapDeletionVector(DeletionVector):
@@ -83,7 +83,7 @@ class BitmapDeletionVector(DeletionVector):
             deletion_vector: The other DeletionVector to merge.
         """
         if isinstance(deletion_vector, BitmapDeletionVector):
-            self._bitmap |= deletion_vector._bitmap
+            self._bitmap.or_inplace(deletion_vector._bitmap)
         else:
             raise RuntimeError("Only instance with the same class type can be merged.")
 

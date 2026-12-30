@@ -26,7 +26,6 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType
-from pypaimon.utils.file_store_path_factory import _escape_partition_component
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict
@@ -248,12 +247,7 @@ class ConflictDetection:
         if not values:
             return "<non-partitioned>"
         try:
-            path_factory = self.table.path_factory()
-            partition_values = path_factory._canonical_partition(values)
-            return "/".join(
-                "{}={}".format(_escape_partition_component(key), _escape_partition_component(partition_values[i]))
-                for i, key in enumerate(path_factory.partition_keys)
-            )
+            return "/".join(self.table.path_factory().partition_path_components(values))
         except Exception:
             # Formatting diagnostics must not hide the original commit conflict.
             return str(values)

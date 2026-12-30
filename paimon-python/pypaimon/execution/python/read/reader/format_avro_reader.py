@@ -25,7 +25,7 @@ from pyarrow import RecordBatch
 from pypaimon.common.file_io import FileIO
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 class FormatAvroReader(RecordBatchReader):

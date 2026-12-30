@@ -70,6 +70,7 @@ def _prepare(writer):
 def _native_backend(forbid_python=True):
     """Use the real thin Native adapter without loading or building the SDK."""
     native_table, builder, core = Mock(), Mock(), Mock()
+    core.input_schema.return_value = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     for name in ('new_batch_write_builder', 'new_stream_write_builder',
                  'new_postpone_fixed_bucket_write_builder'):
         getattr(native_table, name).return_value = builder
@@ -216,6 +217,21 @@ def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class)
         commit.close()
     read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
+
+
+def test_pandas_reuses_native_layout_across_batches(tmp_path):
+    table, schema = _table(tmp_path, BatchTableWrite)
+    data = pa.table({'id': [1], 'value': [10]}, schema=schema).to_pandas()
+    with _native_backend() as (core, create):
+        writer = _construct(BatchTableWrite, table)
+        try:
+            writer.write_pandas(data)
+            writer.write_pandas(data)
+            create.assert_called_once_with(table)
+            core.input_schema.assert_called_once_with()
+            assert core.write_arrow.call_count == 2
+        finally:
+            writer.close()
 
 
 @pytest.mark.parametrize('writer_class', WRITERS)

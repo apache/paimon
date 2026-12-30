@@ -25,9 +25,12 @@ from pypaimon.table.row.generic_row import GenericRow
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
+    from pypaimon.execution.common.commit import conflict_baseline
+    if not isinstance(messages, (list, tuple)):
+        messages = list(messages)
     found = False
     for message in messages:
-        baseline = message.check_from_snapshot
+        baseline = conflict_baseline(message)
         if baseline is None:
             if all(file.first_row_id is None for file in message.new_files + message.deleted_files):
                 continue
@@ -37,6 +40,8 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
     if not found:
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
+    from pypaimon.execution.python.read.auth_support import _authorize_update
+    _authorize_update(table)
     if not table.options.data_evolution_enabled():
         raise NotImplementedError('Row-ID conflict checks require a data-evolution table')
     if any(message.compact_before or message.compact_after or message.compact_changelog_files

@@ -19,8 +19,11 @@
 
 from typing import List
 
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection, split_selections
+from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import Split
+from pypaimon.utils.range import Range
 
 
 def java_file_name_shard(file_name: str, count: int) -> int:
@@ -64,3 +67,27 @@ def slice_append_splits(splits: List[Split], start: int, end: int) -> List[Split
         if offset >= end:
             break
     return selected
+
+
+def normalize_file_slices(split, ranges_use_row_ids):
+    """Intersect selectors in the reader's coordinates, leaving scores on the original result."""
+    selected = split.split if isinstance(split, QueryAuthSplit) else split
+    if not isinstance(selected, SlicedSplit) and not has_nested_selection(split):
+        return split
+    base, selectors = split_selections(split)
+    # A slice already clips the selection to actual files. Indexes alone can span gaps.
+    if not any(isinstance(s, SlicedSplit) for s in selectors):
+        selectors.append(SlicedSplit(base, {}))
+    ranges = None
+    for selector in selectors:
+        if isinstance(selector, SlicedSplit):
+            if ranges_use_row_ids is None:
+                raise ValueError('File-slice conversion requires the reader row-tracking mode')
+            current = selector.to_row_ranges(ranges_use_row_ids)
+        else:
+            current = selector.row_ranges()
+        current = Range.sort_and_merge_overlap(current)
+        ranges = current if ranges is None else Range.and_(ranges, current)
+    if isinstance(base, QueryAuthSplit):
+        return QueryAuthSplit(IndexedSplit(base.split, ranges), base.auth_result)
+    return IndexedSplit(base, ranges)

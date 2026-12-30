@@ -26,7 +26,7 @@ import threading
 
 import numpy as np
 
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
+from pypaimon.globalindex.global_index_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.globalindex.index_types import (
     LUMINA_IDENTIFIER, LUMINA_VECTOR_ANN_IDENTIFIER, LUMINA_IDENTIFIERS,
@@ -69,7 +69,7 @@ def _collect_scored_result(distances, labels, base, k, index_metric):
     return DictBasedScoredIndexResult(id_to_scores)
 
 
-class LuminaVectorGlobalIndexReader(GlobalIndexReader):
+class LuminaVectorGlobalIndexReader(_BatchVectorReader):
     """Vector global index reader using Lumina."""
 
     def __init__(self, file_io, index_path, io_metas, options=None):
@@ -84,34 +84,11 @@ class LuminaVectorGlobalIndexReader(GlobalIndexReader):
         self._stream = None
         self._load_lock = threading.Lock()
 
-    def visit_vector_search(self, vector_search):
-        # Single-vector search is just the n == 1 case of the batch path.
-        results = self._run_search(
-            [vector_search.vector],
-            vector_search.limit,
-            vector_search.include_row_ids,
-            vector_search.options,
-        )
-        return _completed_future(results[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        results = self._run_search(
-            batch_vector_search.vectors,
-            batch_vector_search.limit,
-            batch_vector_search.include_row_ids,
-            batch_vector_search.options,
-        )
-        return _completed_future(results)
-
     def _run_search(self, vectors, limit, include_row_ids, query_options):
         """Run one native batch search; result ``i`` maps to ``vectors[i]`` (``None`` if
         no hits). Single search is the n == 1 case, shared by both visit paths.
         """
         n = len(vectors)
-        if include_row_ids is not None and include_row_ids.is_empty():
-            return [None] * n
-
-        self._ensure_loaded()
         expected_dim = self._index_meta.dim
         query_flat = []
         for vector in vectors:

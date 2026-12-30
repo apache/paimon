@@ -56,8 +56,10 @@ def _table_reader(read, blob_parallelism=None, *, internal_rows=False):
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None, internal_rows=False):
     """Apply the public read configuration once and stream from Rust."""
+    from pypaimon.execution.native.read.split_adapter import read_splits
+
     reader = _table_reader(read, blob_parallelism, internal_rows=internal_rows)
-    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    batches = reader.read_arrow(read_splits(read.table, splits), parallelism=parallelism, ordered=ordered)
     return project_reader(batches, read, internal_rows=internal_rows)
 
 
@@ -165,11 +167,6 @@ class NativeTableRead:
         read = self.request
         _resolve_blob_parallelism(blob_parallelism)
         parallelism = read._resolve_parallelism(parallelism)
-        from pypaimon_rust import Plan
-        if not isinstance(splits, Plan):
-            from pypaimon.execution.native.read.split_adapter import read_split
-            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
-            splits = [read_split(split, use_ids) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:

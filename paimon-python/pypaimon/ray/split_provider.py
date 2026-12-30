@@ -32,7 +32,7 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection
 from pypaimon.read.plan import Plan, resolve_read_input
 from pypaimon.read.read_support import _add_row_kind_to_schema
 from pypaimon.read.split import DataSplit, Split
@@ -60,25 +60,32 @@ def _estimated_size(splits):
     return sum(estimate_split_size(split) for split in splits)
 
 
+def _chunk_row_count(splits, table):
+    # Physical positions cannot count visible keys before a primary-key merge.
+    if table is not None and table.is_primary_key_table:
+        return None
+    if hasattr(splits, "estimated_size"):
+        return splits.merged_row_count()
+
+    total = 0
+    for split in splits:
+        if table is not None and has_nested_selection(split):
+            rows = table._read_builder_type.selected_row_count(table, split)
+        else:
+            count = getattr(split, "merged_row_count", None)
+            rows = count() if count is not None else None
+        if rows is None:
+            return None
+        total += rows
+    return total
+
+
 def _chunk_metadata(splits, table=None):
     if hasattr(splits, "estimated_size"):
         paths = [to_file_io_path(path) for path in splits.file_paths()]
-        return splits.merged_row_count(), splits.estimated_size(), paths
-
-    # Compatibility for callers supplying their own split list.
-    total_rows = 0
-    for split in splits:
-        if table is not None and has_indexed_slice(split):
-            use_ids = table.options.row_tracking_enabled() or table.options.data_evolution_enabled()
-            split = normalize_file_slices(split, use_ids)
-        count = getattr(split, "merged_row_count", None)
-        rows = count() if count is not None else None
-        if rows is None:
-            total_rows = None
-            break
-        total_rows += rows
-    return (total_rows, _estimated_size(splits),
-            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
+    else:
+        paths = [path for split in splits for path in (getattr(split, "file_paths", None) or [])]
+    return _chunk_row_count(splits, table), _estimated_size(splits), paths
 
 
 def _split_by_size(

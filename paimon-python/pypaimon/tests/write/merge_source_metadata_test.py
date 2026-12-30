@@ -97,6 +97,8 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
+            stack.enter_context(patch.object(source, 'new_read_builder',
+                                             side_effect=AssertionError('Python source schema lookup')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
@@ -119,6 +121,15 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
         expected.extend([{'key': second, 'value': 182, '_ROW_ID': 1},
                          {'key': third, 'value': 73, '_ROW_ID': 2}])
     assert sorted(_rows(target, ['_ROW_ID']), key=lambda row: row['_ROW_ID']) == expected
+
+
+@pytest.mark.parametrize('metadata', ['_ROW_ID', '_SEQUENCE_NUMBER'])
+def test_table_source_set_cannot_expose_unselected_metadata(rest_client, metadata):
+    source = _new_table(rest_client, 'default.metadata_source', evolution=False)
+    target = _new_table(rest_client, 'default.metadata_target')
+    with pytest.raises(ValueError, match=metadata):
+        target.new_batch_write_builder().new_update().merge_into(
+            source, on=['key'], when_matched=[WhenMatched.update({'value': source_col(metadata)})])
 
 
 @pytest.mark.parametrize('table_source', [False, True], ids=['arrow-source', 'table-source'])

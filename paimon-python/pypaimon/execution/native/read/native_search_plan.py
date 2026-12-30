@@ -34,7 +34,7 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResu
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.file_metadata import index_file
-from pypaimon.write.commit_message_serializer import _index_row
+from pypaimon.execution.common.commit_rows import _index_row
 
 
 def _range(value):
@@ -54,12 +54,10 @@ class _NativeSplit:
         split = object.__new__(cls)
         split._source = source
         split._layout = layout
-        if isinstance(split, RawVectorSearchSplit):
-            split._scalar_prefilter_ranges = []
         return split
 
     def _untouched(self):
-        return vars(self).keys() <= {'_source', '_layout', '_scalar_prefilter_ranges'}
+        return vars(self).keys() <= {'_source', '_layout'}
 
 
 class _PrimaryKeySplit(_NativeSplit):
@@ -101,6 +99,7 @@ class _RawText(_NativeSplit, RawFullTextSearchSplit):
 
 
 class _RawVector(_NativeSplit, RawVectorSearchSplit):
+    _scalar_prefilter_ranges = cached_property(lambda self: [_range(r) for r in self._source.scalar_only_ranges()])
     row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
     index_type = cached_property(lambda self: self._source.index_type())
     scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
@@ -140,13 +139,7 @@ def _key_layout(table):
 
 
 def _public_splits(table, native, full_text):
-    splits = [_split_from_native(table, split, full_text) for split in native.splits()]
-    if not full_text:
-        ranges = [_range(pair) for pair in native.scalar_prefilter_ranges()]
-        for split in splits:
-            if ranges and isinstance(split, RawVectorSearchSplit):
-                split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
-    return splits
+    return [_split_from_native(table, split, full_text) for split in native.splits()]
 
 
 def _split_to_native(split, full_text, snapshot=None):
@@ -183,7 +176,9 @@ def _split_to_native(split, full_text, snapshot=None):
         return sdk.IndexVectorSearchSplit(split.row_range_start, split.row_range_end,
                                           files(split.vector_index_files), files(split.scalar_index_files))
     if isinstance(split, RawVectorSearchSplit):
-        return sdk.RawVectorSearchSplit(ranges(split.row_ranges), files(split.scalar_index_files), split.index_type)
+        return sdk.RawVectorSearchSplit(
+            ranges(split.row_ranges), files(split.scalar_index_files), split.index_type,
+            scalar_only_ranges=ranges(split._scalar_prefilter_ranges))
     return sdk.RawFullTextSearchSplit(ranges(split.row_ranges))
 
 
@@ -197,24 +192,7 @@ def _plan_to_native(plan, full_text):
     splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
     if full_text:
         return sdk.FullTextScanPlan(splits, snapshot)
-    ranges = [(r.from_, r.to) for r in _scalar_prefilter_ranges(plan.splits())]
-    return sdk.VectorScanPlan(splits, snapshot, scalar_prefilter_ranges=ranges)
-
-
-def _scalar_prefilter_ranges(splits):
-    raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
-    if not any(getattr(split, '_scalar_prefilter_ranges', ()) for split in raw_splits):
-        return []
-    prefilter, scoring = [], []
-    for split in raw_splits:
-        ranges = Range.and_(split.row_ranges, getattr(split, '_scalar_prefilter_ranges', ()))
-        prefilter.extend(ranges)
-        for row_range in split.row_ranges:
-            scoring.extend(row_range.exclude(ranges))
-    # An explicitly supplied raw split can request scoring over a range that
-    # another split supplied only for scalar prefiltering.
-    scoring = Range.sort_and_merge_overlap(scoring, True, True)
-    return [uncovered for row_range in prefilter for uncovered in row_range.exclude(scoring)]
+    return sdk.VectorScanPlan(splits, snapshot)
 
 
 def _capture_builder(builder):
@@ -227,6 +205,9 @@ def _capture_builder(builder):
 
 
 class NativeScoredResult(DictBasedScoredIndexResult):
+    _score_source = None
+    _score_offset = 0
+
     def __init__(self, native):
         self._native_result = native
         self._bitmap = None
@@ -234,6 +215,44 @@ class NativeScoredResult(DictBasedScoredIndexResult):
     @cached_property
     def _id_to_scores(self):
         return self._native_result.row_ids()
+
+    def score_getter(self):
+        def get_score(row_id):
+            score = self._id_to_scores.get(row_id)
+            # A caller can add an original hit back to the mutable top-k bitmap.
+            if score is None and self._score_source is not None:
+                return self._score_source._id_to_scores.get(row_id - self._score_offset)
+            return score
+
+        return get_score
+
+    def is_empty(self):
+        return len(self._native_result) == 0 if self._native_result is not None else super().is_empty()
+
+    def offset(self, offset):
+        if not offset:
+            return self
+        if self._native_result is None or offset < 0:
+            return super().offset(offset)
+        from pypaimon_rust import ScoredRowIds
+
+        native = self._native_result
+        shifted = NativeScoredResult(native.to_global(offset) if isinstance(native, ScoredRowIds)
+                                     else native.offset(offset))
+        if self._score_source is not None:
+            shifted._score_source = self._score_source
+            shifted._score_offset = self._score_offset + offset
+        return shifted
+
+    def top_k(self, k):
+        if self._native_result is None or k < 0:
+            return super().top_k(k)
+        if len(self._native_result) <= k:
+            return self
+        best = NativeScoredResult(self._native_result.top_k(k))
+        best._score_source = self._score_source or self
+        best._score_offset = self._score_offset
+        return best
 
     def results(self):
         result = super().results()
@@ -249,7 +268,9 @@ def to_native_scored_result(result, *, default_score=None):
     if isinstance(result, GlobalIndexResult):
         return result
     if isinstance(result, NativeScoredResult) and result._bitmap is None:
-        return result._native_result
+        from pypaimon_rust import ScoredRowIds
+        native = result._native_result
+        return native.to_global(0) if isinstance(native, ScoredRowIds) else native
 
     rows = result.results()
     scores = {}
@@ -289,8 +310,7 @@ def to_native_index_result(table, result):
         return GlobalIndexResult.from_row_ranges([])
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
-    return GlobalIndexResult.from_row_ranges([
-        (item.from_, item.to) for item in result.results().to_range_list()])
+    return GlobalIndexResult.from_bitmap(result.results().serialize())
 
 
 class _NativePrimaryKeyScoredResult(PrimaryKeyScoredResult):
