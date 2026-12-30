@@ -185,6 +185,7 @@ final class DataEvolutionCompactRangePlanner {
                         candidateOptions.openFileCost,
                         candidateOptions.compactMinFileNum,
                         candidateOptions.largeFileThreshold,
+                        candidateOptions.splitLargeFiles,
                         candidateOptions.trackDeletionCounts(),
                         candidateOptions.blobDeletionRatio);
         try {
@@ -540,6 +541,7 @@ final class DataEvolutionCompactRangePlanner {
 
         private final boolean compactBlob;
         private final boolean compactVector;
+        private final boolean splitLargeFiles;
         private final long largeFileThreshold;
         private final long targetFileSize;
         private final long blobTargetFileSize;
@@ -559,7 +561,8 @@ final class DataEvolutionCompactRangePlanner {
                 long openFileCost,
                 long compactMinFileNum,
                 LongFunction<RowType> schemaFetcher,
-                @Nullable Set<Integer> currentBlobFieldIds) {
+                @Nullable Set<Integer> currentBlobFieldIds,
+                boolean splitLargeFiles) {
             this(
                     compactBlob,
                     compactVector,
@@ -570,6 +573,7 @@ final class DataEvolutionCompactRangePlanner {
                     compactMinFileNum,
                     schemaFetcher,
                     currentBlobFieldIds,
+                    splitLargeFiles,
                     Collections.emptyMap(),
                     1.0d);
         }
@@ -584,10 +588,12 @@ final class DataEvolutionCompactRangePlanner {
                 long compactMinFileNum,
                 LongFunction<RowType> schemaFetcher,
                 @Nullable Set<Integer> currentBlobFieldIds,
+                boolean splitLargeFiles,
                 Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition,
                 double blobDeletionRatio) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
+            this.splitLargeFiles = splitLargeFiles;
             this.largeFileThreshold = largeFileThreshold;
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;

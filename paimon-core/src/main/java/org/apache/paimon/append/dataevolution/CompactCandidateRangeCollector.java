@@ -57,6 +57,7 @@ final class CompactCandidateRangeCollector {
     private final long openFileCost;
     private final long compactMinFileNum;
     private final long largeFileThreshold;
+    private final boolean splitLargeFiles;
     private final boolean trackDeletionCounts;
     private final double blobDeletionRatio;
     private final int entryWords;
@@ -72,7 +73,8 @@ final class CompactCandidateRangeCollector {
             long blobTargetFileSize,
             long openFileCost,
             long compactMinFileNum,
-            long largeFileThreshold) {
+            long largeFileThreshold,
+            boolean splitLargeFiles) {
         this(
                 expectedFileCount,
                 targetFileSize,
@@ -80,6 +82,7 @@ final class CompactCandidateRangeCollector {
                 openFileCost,
                 compactMinFileNum,
                 largeFileThreshold,
+                splitLargeFiles,
                 false,
                 1.0d);
     }
@@ -91,6 +94,7 @@ final class CompactCandidateRangeCollector {
             long openFileCost,
             long compactMinFileNum,
             long largeFileThreshold,
+            boolean splitLargeFiles,
             boolean trackDeletionCounts,
             double blobDeletionRatio) {
         checkArgument(expectedFileCount >= 0, "Expected live file count cannot be negative.");
@@ -109,6 +113,7 @@ final class CompactCandidateRangeCollector {
         this.openFileCost = openFileCost;
         this.compactMinFileNum = compactMinFileNum;
         this.largeFileThreshold = largeFileThreshold;
+        this.splitLargeFiles = splitLargeFiles;
         this.trackDeletionCounts = trackDeletionCounts;
         this.blobDeletionRatio = blobDeletionRatio;
         this.entryWords = trackDeletionCounts ? DELETION_ENTRY_WORDS : BASE_ENTRY_WORDS;
@@ -192,6 +197,7 @@ final class CompactCandidateRangeCollector {
                             openFileCost,
                             compactMinFileNum,
                             largeFileThreshold,
+                            splitLargeFiles,
                             trackDeletionCounts,
                             blobDeletionRatio,
                             consumer);
@@ -466,6 +472,7 @@ final class CompactCandidateRangeCollector {
         private final long openFileCost;
         private final long compactMinFileNum;
         private final long largeFileThreshold;
+        private final boolean splitLargeFiles;
         private final boolean trackDeletionCounts;
         private final double blobDeletionRatio;
         private final CandidateRangeConsumer consumer;
@@ -493,6 +500,7 @@ final class CompactCandidateRangeCollector {
                 long openFileCost,
                 long compactMinFileNum,
                 long largeFileThreshold,
+                boolean splitLargeFiles,
                 boolean trackDeletionCounts,
                 double blobDeletionRatio,
                 CandidateRangeConsumer consumer) {
@@ -501,6 +509,7 @@ final class CompactCandidateRangeCollector {
             this.openFileCost = openFileCost;
             this.compactMinFileNum = compactMinFileNum;
             this.largeFileThreshold = largeFileThreshold;
+            this.splitLargeFiles = splitLargeFiles;
             this.trackDeletionCounts = trackDeletionCounts;
             this.blobDeletionRatio = blobDeletionRatio;
             this.consumer = consumer;
@@ -649,6 +658,9 @@ final class CompactCandidateRangeCollector {
 
         private void emitComponent(Component component) {
             if (component.normalFileCount >= compactMinFileNum
+                    || (!splitLargeFiles
+                            && component.normalFileCount > 1
+                            && component.normalWeight > targetFileSize)
                     || component.dedicatedCandidate
                     || component.largeFile) {
                 consumer.accept(component.start, component.end, component.fileCount);
@@ -656,7 +668,7 @@ final class CompactCandidateRangeCollector {
         }
 
         private void flushBin() {
-            bin.emit(compactMinFileNum, consumer);
+            bin.emit(compactMinFileNum, targetFileSize, splitLargeFiles, consumer);
             bin.clear();
         }
 
@@ -730,11 +742,16 @@ final class CompactCandidateRangeCollector {
             }
         }
 
-        private void emit(long compactMinFileNum, CandidateRangeConsumer consumer) {
+        private void emit(
+                long compactMinFileNum,
+                long targetFileSize,
+                boolean splitLargeFiles,
+                CandidateRangeConsumer consumer) {
             if (fileCount == 0) {
                 return;
             }
-            if (normalFileCount >= compactMinFileNum) {
+            if (normalFileCount >= compactMinFileNum
+                    || (!splitLargeFiles && normalFileCount > 1 && normalWeight > targetFileSize)) {
                 consumer.accept(start, end, fileCount);
                 return;
             }

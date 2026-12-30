@@ -169,6 +169,7 @@ public class DataEvolutionCompactCoordinator {
                         compactMinFileNum,
                         schemaFetcher,
                         currentBlobFieldIds,
+                        options.dataEvolutionCompactionSplitLargeFiles(),
                         deletionFilesByPartition,
                         blobDeletionRatio);
 
@@ -194,6 +195,7 @@ public class DataEvolutionCompactCoordinator {
                 new CompactPlanner(
                         compactBlob,
                         compactVector,
+                        options.dataEvolutionCompactionSplitLargeFiles(),
                         largeFileThreshold,
                         targetFileSize,
                         options.blobTargetFileSize(),
@@ -552,6 +554,7 @@ public class DataEvolutionCompactCoordinator {
 
         private final boolean compactBlob;
         private final boolean compactVector;
+        private final boolean splitLargeFiles;
         private final long largeFileThreshold;
         private final long targetFileSize;
         private final long blobTargetFileSize;
@@ -571,6 +574,7 @@ public class DataEvolutionCompactCoordinator {
         CompactPlanner(
                 boolean compactBlob,
                 boolean compactVector,
+                boolean splitLargeFiles,
                 long largeFileThreshold,
                 long targetFileSize,
                 long blobTargetFileSize,
@@ -584,6 +588,7 @@ public class DataEvolutionCompactCoordinator {
             this(
                     compactBlob,
                     compactVector,
+                    splitLargeFiles,
                     largeFileThreshold,
                     targetFileSize,
                     blobTargetFileSize,
@@ -602,6 +607,7 @@ public class DataEvolutionCompactCoordinator {
         CompactPlanner(
                 boolean compactBlob,
                 boolean compactVector,
+                boolean splitLargeFiles,
                 long largeFileThreshold,
                 long targetFileSize,
                 long blobTargetFileSize,
@@ -617,6 +623,7 @@ public class DataEvolutionCompactCoordinator {
                 @Nullable FileIO fileIO) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
+            this.splitLargeFiles = splitLargeFiles;
             this.largeFileThreshold = largeFileThreshold;
             this.targetFileSize = targetFileSize;
             this.blobTargetFileSize = blobTargetFileSize;
@@ -913,9 +920,14 @@ public class DataEvolutionCompactCoordinator {
                                                     file.fileSize() > largeFileThreshold
                                                             && !completedNormalFiles.contains(
                                                                     file.fileName()));
-            boolean triggerNormalFile =
-                    hasUncompactedFiles
-                            && (dataFiles.size() >= compactMinFileNum || splitLargeFile);
+            // Size-only merging is intentionally limited to tables with splitting disabled.
+            // Input bytes cannot predict re-encoded output size, so enabling both can cycle.
+            boolean mergeNormalFiles =
+                    dataFiles.size() >= compactMinFileNum
+                            || (!splitLargeFiles
+                                    && dataFiles.size() > 1
+                                    && compactBin.enoughContent());
+            boolean triggerNormalFile = hasUncompactedFiles && (mergeNormalFiles || splitLargeFile);
 
             if (compactBlob) {
                 Map<AnchorDeletionFile, DeletionVector> binDvCache = new HashMap<>();
@@ -981,7 +993,7 @@ public class DataEvolutionCompactCoordinator {
                 }
                 // Output may span several normal files only when they are merged in this batch.
                 List<DataFileMeta> selectedVectorFiles =
-                        triggerNormalFile && dataFiles.size() >= compactMinFileNum
+                        triggerNormalFile && mergeNormalFiles
                                 ? vectorStoreFilesToCompact(binVectorStoreFiles)
                                 : Collections.emptyList();
                 if (!selectedVectorFiles.isEmpty()) {
@@ -1006,14 +1018,16 @@ public class DataEvolutionCompactCoordinator {
                 for (DataEvolutionCompactTask task : tasks) {
                     protectedRanges.add(checkContiguousRowRange(task.compactBefore()));
                 }
-                if (dataFiles.size() >= compactMinFileNum
-                        || canSplit(normalRange, protectedRanges)) {
+                if (mergeNormalFiles || canSplit(normalRange, protectedRanges)) {
+                    // Size-triggered bins still honor incremental size-ratio and amplification
+                    // checks, so a retained large base is not rewritten with a tiny update.
+                    long minFileNum = dataFiles.size() < compactMinFileNum ? 2L : compactMinFileNum;
                     List<DataFileMeta> selected =
                             incrementalPlanner == null
                                             || (splitLargeFile
                                                     && canSplit(normalRange, protectedRanges))
                                     ? dataFiles
-                                    : incrementalPlanner.selectFiles(dataFiles, compactMinFileNum);
+                                    : incrementalPlanner.selectFiles(dataFiles, minFileNum);
                     if (!selected.isEmpty()
                             && selected.stream()
                                     .anyMatch(
