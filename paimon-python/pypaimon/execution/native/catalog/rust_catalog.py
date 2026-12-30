@@ -21,6 +21,7 @@ import json
 from typing import Dict, List, Optional, Union
 
 from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
@@ -61,13 +62,11 @@ def _main_table(value, operation):
 class RustCatalogLoader(CatalogLoader):
     """Share one PaimonCatalog across the catalog facade and its tables."""
 
-    def __init__(self, context, catalog):
-        self._context = context.with_options(catalog.options())
+    def __init__(self, catalog):
         self._catalog = catalog
 
     def context(self):
-        # Callers may edit the options without changing the bound catalog.
-        return self._context.with_options(self._context.options.copy())
+        return CatalogContext(self._catalog.options())
 
     def native_catalog(self):
         return self._catalog
@@ -88,10 +87,10 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self.file_io = RustFileIO(self._native, self.catalog_options)
 
     @staticmethod
-    def create(context):
+    def create(options):
         from pypaimon_rust.datafusion import PaimonCatalog
-        native = PaimonCatalog(_options_to_native(context.options.to_map()))
-        return RustCatalogLoader(context, native).load()
+        native = PaimonCatalog(_options_to_native(options.to_map()))
+        return RustCatalogLoader(native).load()
 
     def catalog_loader(self):
         return self._loader

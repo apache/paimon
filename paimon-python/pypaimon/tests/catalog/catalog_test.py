@@ -122,6 +122,22 @@ def test_native_context_uses_the_regular_catalog_constructor(tmp_path):
         create.assert_called_once_with(options)
 
 
+def test_native_loader_only_retains_the_bound_catalog(tmp_path):
+    from pypaimon.catalog.catalog_context import CatalogContext
+
+    options = {'warehouse': str(tmp_path), 'native.enabled': True,
+               'cache.blob-index.max-size': 'unused by Rust'}
+    context = CatalogContext.create_from_options(options)
+    assert vars(context) == {'options': context.options}
+    catalog = CatalogFactory.create_from_context(context)
+    loader = catalog.catalog_loader()
+    assert vars(loader) == {'_catalog': catalog._native}
+    catalog.create_database('db', False)
+    for view in (loader.load(), pickle.loads(pickle.dumps(catalog))):
+        assert 'db' in view.list_databases()
+        assert view.context.options.to_map() == view._native.options()
+
+
 def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalog):  # noqa: F811
     from pypaimon.schema.data_types import AtomicType
 

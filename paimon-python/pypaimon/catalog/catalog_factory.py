@@ -112,8 +112,7 @@ class CatalogFactory:
             from pypaimon.execution.native.runtime import native_runtime_available
             if not native_runtime_available():
                 unsupported_native('pypaimon-rust is unavailable')
-            context = context or CatalogContext.create_from_options(options)
-            return RustCatalog.create(context)
+            return RustCatalog.create(options)
 
         if identifier == "hive" and registry.is_builtin(identifier):
             raise NotImplementedError("Hive catalog requires native.enabled=true.")
@@ -121,7 +120,7 @@ class CatalogFactory:
         catalog_class = registry[identifier]
         if context is None:
             if identifier in ("rest", "jdbc"):
-                return catalog_class(CatalogContext.create_from_options(options))
+                return catalog_class(CatalogContext(options))
             return catalog_class(options)
         if identifier == "filesystem":
             return catalog_class(options, context)

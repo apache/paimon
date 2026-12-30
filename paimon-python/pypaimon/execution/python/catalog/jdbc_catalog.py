@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_utils import (
     check_not_branch,
@@ -255,7 +256,7 @@ class JdbcCatalog(Catalog):
         catalog_options = context.options
         if not catalog_options.contains(CatalogOptions.WAREHOUSE):
             raise ValueError(f"Paimon '{CatalogOptions.WAREHOUSE.key()}' path must be set")
-        self.context = context
+        self.context = PythonCatalogContext.from_context(context)
         self.catalog_options = catalog_options
         self.options = catalog_options.to_map()
         self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)

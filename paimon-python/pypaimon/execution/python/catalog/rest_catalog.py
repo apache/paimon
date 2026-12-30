@@ -31,6 +31,7 @@ from pypaimon.execution.python.rest.rest_permission_management import RESTPermis
 from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
@@ -83,7 +84,7 @@ ICEBERG_TABLE_TYPE = "iceberg-table"
 class RESTCatalog(Catalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.rest_api = RESTApi(context.options, config_required)
-        self.context = context.with_options(self.rest_api.options)
+        self.context = PythonCatalogContext(self.rest_api.options, context)
         self.warehouse = self.context.options.get(CatalogOptions.WAREHOUSE)
         self.data_token_enabled = self.context.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)

@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Union
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
@@ -60,9 +61,9 @@ class FileSystemCatalog(Catalog):
         self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)
         self.catalog_options = catalog_options
         self.catalog_context = (
-            catalog_context
+            PythonCatalogContext.from_context(catalog_context)
             if catalog_context is not None
-            else CatalogContext.create_from_options(catalog_options)
+            else PythonCatalogContext(catalog_options)
         )
         self._cache_manager = CachingFileIO.create_cache_manager(self.catalog_options)
         self.file_io = CachingFileIO.wrap_with_caching_if_needed(

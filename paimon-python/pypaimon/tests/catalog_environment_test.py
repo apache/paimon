@@ -23,6 +23,7 @@ from pypaimon.execution.python.read.blob_view_lookup import dependency_read_cont
 from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_factory import CatalogFactory
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.execution.python.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
 from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
@@ -105,30 +106,21 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertEqual(environment.copy(main).snapshot_commit(None).uuid, "loaded-uuid")
         self.assertIsNone(environment.copy(dev).snapshot_commit(None).uuid)
 
-    def test_cache_shared_before_first_read(self):
-        options = {"cache.blob-index.max-size": "2 mb"}
-        context = CatalogContext.create_from_options(options)
-        copy = context.with_options(options)
-        smaller = context.with_options({"cache.blob-index.max-size": "1 mb"})
-        self.assertIs(copy.blob_index_cache, context.blob_index_cache)
-        self.assertIsNot(smaller.blob_index_cache, context.blob_index_cache)
-        self.assertEqual(smaller.blob_index_cache.max_size_bytes, 1024 * 1024)
-
-    def test_catalog_context_restores_legacy_cache(self):
+    def test_restored_python_context_shares_an_empty_worker_cache(self):
         import pickle
-        context = CatalogContext.create_from_options({"cache.blob-index.max-size": "2 mb"})
-        cache = context.blob_index_cache
-        legacy = {key: val for key, val in vars(context).items() if not key.startswith('_')}
-        legacy['blob_index_cache'] = cache
-        context.__dict__ = legacy
-        restored = pickle.loads(pickle.dumps(context))
+        context = PythonCatalogContext({"cache.blob-index.max-size": "2 mb"})
+        context.blob_index_cache.put("file", (4,), (0,))
+        dependency = PythonCatalogContext(context.options.copy(), context)
+        restored, copied = pickle.loads(pickle.dumps((context, dependency)))
         self.assertEqual(restored.blob_index_cache.max_size_bytes, 2 * 1024 * 1024)
-        self.assertIs(restored.blob_index_cache, restored.with_options(restored.options).blob_index_cache)
+        self.assertIs(restored.blob_index_cache, copied.blob_index_cache)
+        self.assertEqual(len(restored.blob_index_cache), 0)
+        self.assertEqual(len(context.blob_index_cache), 1)
 
     def test_dependency_read_context_for_rest_catalog(self):
         root = Identifier.create("db", "root", branch="dev")
         options = Options({"other-option": "value"})
-        context = CatalogContext.create_from_options(options)
+        context = PythonCatalogContext(options)
         environment = CatalogEnvironment(
             identifier=root,
             catalog_loader=RESTCatalogLoader(context),
@@ -183,7 +175,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
     def test_dependency_read_context_for_external_rest_table(self):
         # Direct RESTCatalog construction is allowed without `metastore=rest` in
         # CatalogContext; URI and warehouse are the options RESTCatalog itself requires.
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext(Options({
             CatalogOptions.URI.key(): "http://127.0.0.1:1",
             CatalogOptions.WAREHOUSE.key(): "warehouse",
         }))
@@ -212,7 +204,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         )
 
     def test_filesystem_catalog_loader_preserves_context_cache(self):
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext(Options({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
         }))
 
@@ -224,23 +216,25 @@ class CatalogEnvironmentTest(unittest.TestCase):
             context.blob_index_cache,
         )
 
-    def test_rest_catalog_preserves_context_cache(self):
+    def test_rest_catalog_shares_cache_only_for_the_same_effective_size(self):
         from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
-        context = CatalogContext.create_from_options(Options({
+        context = PythonCatalogContext({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
             CatalogOptions.METASTORE.key(): "rest",
-        }))
+            "cache.blob-index.max-size": "2 mb",
+        })
         with mock.patch(
                 "pypaimon.execution.python.catalog.rest_catalog.RESTApi") as rest_api:
-            rest_api.return_value.options = context.options
-
+            rest_api.return_value.options = context.options.copy()
             catalog = RESTCatalog(context)
+            rest_api.return_value.options = context.options.copy()
+            rest_api.return_value.options.set(CatalogOptions.CACHE_BLOB_INDEX_MAX_SIZE, "1 mb")
+            smaller = RESTCatalog(context)
 
-        self.assertIs(
-            catalog.context.blob_index_cache,
-            context.blob_index_cache,
-        )
+        self.assertIs(catalog.context.blob_index_cache, context.blob_index_cache)
+        self.assertIsNot(smaller.context.blob_index_cache, context.blob_index_cache)
+        self.assertEqual(smaller.context.blob_index_cache.max_size_bytes, 1024 * 1024)
 
     def test_dependency_read_context_preserves_custom_rest_metastore(self):
         context = CatalogContext.create_from_options(Options({
