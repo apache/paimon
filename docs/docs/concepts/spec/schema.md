@@ -151,6 +151,12 @@ Generated columns are physical fields; readers use the stored values without eva
 expression. A cast from `TIMESTAMP WITHOUT TIME ZONE` to `DATE` uses the timestamp's calendar
 date, independently of the writer's default time zone.
 
+In generation expressions, casting `TIME` to `TIMESTAMP(0)`, `TIMESTAMP(1)`, or `TIMESTAMP(2)`
+preserves the input milliseconds on both new and existing tables. For example, a generated
+`CAST(t AS TIMESTAMP(0))` maps `12:34:56.987` to `1970-01-01 12:34:56.987`. This keeps generated
+keys and partitions stable when a writer is upgraded. Direct casts and schema evolution reads
+truncate to the target precision.
+
 This is a write-time column-filling feature, not a strict computed-column constraint. Adapted
 writers evaluate an expression only when the input schema omits its column. If the input schema
 includes the column, its supplied value is preserved without evaluating or checking the expression,
