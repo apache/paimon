@@ -53,11 +53,6 @@ class PythonReadBuilder(ReadBuilder):
 
         return builder, materialize, None
 
-    def plan_for_merge(self):
-        return self.new_scan().plan()
-
-    new_merge_read = ReadBuilder.new_read
-
     @staticmethod
     def indexed_lookup():
         from pypaimon.execution.python.read import indexed_lookup

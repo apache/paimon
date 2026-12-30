@@ -50,6 +50,7 @@ class TableRead(source.TableRead):
         include_row_kind: bool = False,
         output_projection=None,
         limit: Optional[int] = None,
+        update_read: bool = False,
     ):
         self.table: "Table" = table
         self.predicate = predicate
@@ -57,6 +58,7 @@ class TableRead(source.TableRead):
         self.output_projection = output_projection
         self.include_row_kind = include_row_kind
         self.limit = limit
+        self.update_read = update_read
         self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._execution = table._read_builder_type.prepare_read(self)
 

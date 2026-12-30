@@ -29,7 +29,8 @@ from pypaimon.read.scan_stats import ScanStats
 
 def _scan_builder(table, request, *, limit=None, projection=None):
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), request.read_predicate, limit, projection)
+        native_builder._native_read_builder(table, update_read=request.update_read),
+        request.read_predicate, limit, projection)
     selection = request.partition_filter
     if selection is None:
         return builder
@@ -82,15 +83,6 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
     scan = _native_scan(table, request)
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
-
-
-def plan_for_merge(builder):
-    """Use the mutation scan for the distributed MERGE inputs."""
-    scan = builder.new_scan()
-    native = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
-        read_type=builder.read_type())
-    return _from_native_plan(builder.table, native.new_scan()._plan_for_merge())
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -194,16 +186,14 @@ class NativeTableScan:
     def plan_all(self):
         return self._plan(all_files=True)
 
-    def plan_for_bucket_join(self, bucket_count):
-        table = self._scan.table
-        buckets = _native_scan(table, self._scan_request())._plan_for_bucket_join(bucket_count)
-        return {bucket: _from_native_plan(table, plan) for bucket, plan in buckets.items()}
+    def group_by_bucket(self):
+        plan = self.plan()._captured_plan()
+        return {bucket: _from_native_plan(self._scan.table, part) for bucket, part in plan.group_by_bucket().items()}
 
-    def plan_for_range_join(self, column):
-        table = self._scan.table
-        plan, bounds = _native_scan(table, self._scan_request()).plan_with_bounds(column)
-        splits = _from_native_plan(table, plan).splits()
-        return [(split, *(pair or (None, None))) for split, pair in zip(splits, bounds)]
+    def ranged_splits(self, column):
+        plan = self.plan()
+        bounds = plan._captured_plan().split_bounds(column)
+        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), bounds)]
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range

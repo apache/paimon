@@ -42,28 +42,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: apache/paimon-rust
-          ref: 45da76a449933ce709d19ad18a9c0b07706f5924  # paimon-rust #2027
+          # Use the combined wheel sources until all eight binding changes land on main.
+          repository: JingsongLi/paimon-rust
+          ref: 95f242aefad9ffdd95ed69aed07f87c60621165b
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
-          # Drop these picks when the combined changes land on paimon-rust main.
-          commits=(
-            03511b029a0971ab37406dad9bfb054cbdc1b56a  # paimon-rust #2051
-            83ef599f54c2e74c29fe01efdf552b88186ebb72  # paimon-rust #2052
-            2d345cbc5a648d010c421e80a11f8366e75a0809  # paimon-rust #2053
-            08e42e5aa5139767da806911a699adc6c4ec2360  # paimon-rust #2054
-            e1cfc3d6950184c216776c9b59e06fd86a8c34d9  # paimon-rust #2055
-            7f7784bcc1cb8f040bbaabf51f2d9d7a24999dca  # paimon-rust #2055
-            316161a8cfb6e695f70faa16cf4711c560b03257  # paimon-rust #2053
-            83a15bae386c5b14649f4881266f1dd5c134440a  # paimon-rust #2055
-            ae06e8cf3b07f4c8e525ca60fc2b42fa8bcf5253  # paimon-rust #2058
-            30a2cb1cbb8f7d4595180b4552b489c46458e2b4  # paimon-rust #2059
-            18592aed433146d4dfb5079af30ec8700a6f5447  # paimon-rust #2055
-          )
-          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
-          git -c safe.directory="$PWD" cherry-pick --no-commit "${commits[@]}"
           apt-get update
           apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
           python3 -m venv /tmp/packaging

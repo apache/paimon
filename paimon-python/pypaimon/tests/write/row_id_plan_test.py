@@ -51,6 +51,18 @@ def _append(table, ids):
     writer.close()
 
 
+def test_update_builder_reads_original_row_ids_from_worker_plan(table):
+    _append(table, [10, 20])
+    builder = table.new_read_builder().for_update().with_projection(['id', '_ROW_ID'])
+    plan = builder.new_scan().plan()
+    worker_plan = pickle.loads(pickle.dumps(plan))
+    _append(table, [30])
+
+    assert builder.new_read().to_arrow(worker_plan).to_pydict() == {
+        'id': [10, 20], '_ROW_ID': [0, 1]}
+    assert table.new_read_builder().new_scan().plan().snapshot_id > plan.snapshot_id
+
+
 @pytest.mark.execution_defaults
 def test_distributed_delete_restores_one_plan_per_worker_function(table):
     pytest.importorskip("ray")

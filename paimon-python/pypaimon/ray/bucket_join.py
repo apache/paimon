@@ -58,12 +58,14 @@ def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total
     """
     table = _get_table(table_id, catalog_options)  # fresh, latest schema
     schema_id = table.schema().id
+    if table.options.bucket() != expected_total_buckets:
+        raise ValueError("Bucket count changed before planning (rescale in progress)")
     table = pin_latest_snapshot(table)
     if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    return scan._execution.plan_for_bucket_join(expected_total_buckets), schema_id
+    return scan._execution.group_by_bucket(), schema_id
 
 
 def _read_splits(table_id, catalog_options, projection, splits, schema_id):

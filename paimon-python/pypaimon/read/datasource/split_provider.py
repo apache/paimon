@@ -261,6 +261,8 @@ class CatalogSplitProvider(SplitProvider):
         if self._splits_cached is not None and self._read_type_cached is not None:
             return
         rb = self._ensure_table().new_read_builder()
+        if self._for_merge:
+            rb.for_update()
         if self._predicate is not None:
             rb = rb.with_filter(self._predicate)
         if self._projection is not None:
@@ -269,7 +271,7 @@ class CatalogSplitProvider(SplitProvider):
             rb = rb.with_limit(self._limit)
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
-        plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
+        plan = rb.new_scan().plan()
         self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
 
     @property
@@ -306,7 +308,7 @@ class CatalogSplitProvider(SplitProvider):
         builder = self._read_builder
         if limit is not None:
             builder = copy(builder).with_limit(limit)
-        return builder.new_merge_read if self._for_merge else builder.new_read
+        return builder.new_read
 
     def predicate(self):
         return self._predicate

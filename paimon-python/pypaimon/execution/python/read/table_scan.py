@@ -290,7 +290,8 @@ class PythonTableScan:
     def plan(self):
         return self._run_file_scan('scan', self._authorize())
 
-    def plan_for_bucket_join(self, bucket_count):
+    def group_by_bucket(self):
+        bucket_count = self._scan.table.options.bucket()
         entries = self._scan.file_scanner.plan_files()
         stale = {entry.total_buckets for entry in entries if entry.total_buckets != bucket_count}
         if stale:
@@ -302,7 +303,7 @@ class PythonTableScan:
             buckets.setdefault(split.bucket, []).append(split)
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
-    def plan_for_range_join(self, column):
+    def ranged_splits(self, column):
         from pypaimon.execution.python.read.split_bounds import split_bounds
         return split_bounds(self._scan.table, self.plan(), column)
 

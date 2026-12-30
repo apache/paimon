@@ -57,7 +57,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    return rb.new_scan()._execution.plan_for_range_join(range_col), schema_id
+    return rb.new_scan()._execution.ranged_splits(range_col), schema_id
 
 
 def _cut_points(ranged_sides, num_ranges):

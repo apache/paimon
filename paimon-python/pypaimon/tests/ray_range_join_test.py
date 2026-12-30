@@ -403,7 +403,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
         planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()._execution
         for _ in range(2):
-            bounds = planner.plan_for_range_join("k")
+            bounds = planner.ranged_splits("k")
             self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])
 
     @pytest.mark.execution_defaults
