@@ -118,7 +118,7 @@ class _NativeMergeTransform:
         return state
 
     def __call__(self, batch):
-        if batch.num_rows == 0:
+        if batch.num_rows == 0 and self.mode != 'matched':
             return self.output_schema.empty_table()
         from pypaimon.write.merge_transform import restore_join_keys
 
@@ -139,18 +139,30 @@ class _NativeMergeTransform:
             ) for clause in self.clauses]
             if any(clause is None for clause in clauses):
                 raise TypeError('Unsupported normalized MERGE assignment')
-            if self.mode == 'update':
+            if self.mode == 'matched':
+                self._execution = MergeBatchExecution.for_matched(batch.schema, output_schema, clauses)
+            elif self.mode == 'update':
                 self._execution = MergeBatchExecution.for_updates(batch.schema, output_schema, clauses)
             elif self.mode == 'delete':
                 self._execution = MergeBatchExecution.for_deletes(batch.schema, clauses)
             else:
                 self._execution = MergeBatchExecution.for_inserts(batch.schema, output_schema, clauses)
         result = self._execution.execute(batch)
+        if self.mode == 'matched':
+            updates, deletes = result
+            if hidden_columns:
+                import pyarrow as pa
+                updates = pa.Table.from_arrays(updates.columns, schema=self.output_schema)
+            return updates, deletes
         if hidden_columns or (self.mode == 'delete' and not result.schema.equals(
                 self.output_schema, check_metadata=True)):
             import pyarrow as pa
             result = pa.Table.from_arrays(result.columns, schema=self.output_schema)
         return result
+
+
+def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _NativeMergeTransform(clauses, output_schema, 'matched', on_pairs, callable_input_columns)
 
 
 def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):

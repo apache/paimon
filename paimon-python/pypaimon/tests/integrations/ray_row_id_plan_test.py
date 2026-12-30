@@ -220,19 +220,18 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
             return selected
 
         with patch.object(CapturedRowIdPlan, "for_first_row_id", select_worker_group):
-            messages, count, row_ids = distributed_update_apply(
-                updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
+            messages, count, delete_ds = distributed_update_apply(
+                updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id)
         assert sorted(worker_keys) == [0, 2]
         assert count == 2
-        assert sorted(row_ids.to_pylist()) == [0, 3]
+        assert delete_ds is None
         assert all(message.check_from_snapshot == snapshot_id for message in messages)
         table.new_batch_write_builder().new_commit().commit(messages)
 
         deletes = _dataset(pa.table({'_ROW_ID': pa.array([1, 2], type=pa.int64())}))
-        messages, count, row_ids = distributed_delete_apply(
-            deletes, table, num_partitions=2, collect_row_ids=True)
+        messages, count = distributed_delete_apply(
+            deletes, table, num_partitions=2)
         assert count == 2
-        assert sorted(row_ids.to_pylist()) == [1, 2]
         assert _ArrowDataset.grouped_keys[-1] == ('_DELETE_GROUP_KEY', pa.int64(), [0])
         table.new_batch_write_builder().new_commit().commit(messages)
 
@@ -245,10 +244,9 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
 
 
 @pytest.mark.parametrize('native', _ENGINES)
-@pytest.mark.parametrize('collect_row_ids', [False, True])
 @pytest.mark.parametrize('selected_ids', [[], [0, 3]])
-def test_ray_delete_transports_arrow_ids_and_collects_only_requested_actions(
-        tmp_path, native, collect_row_ids, selected_ids, monkeypatch):
+def test_ray_delete_transports_arrow_ids_to_worker(
+        tmp_path, native, selected_ids, monkeypatch):
     from pypaimon.ray.data_evolution_merge_join import distributed_delete_apply
 
     table = _table(tmp_path, native)
@@ -269,11 +267,9 @@ def test_ray_delete_transports_arrow_ids_and_collects_only_requested_actions(
         return delete(worker, row_ids)
 
     with patch.object(TableDeleteByRowId, 'delete', delete_arrow):
-        messages, count, actions = distributed_delete_apply(
-            source, table, num_partitions=2, collect_row_ids=collect_row_ids)
+        messages, count = distributed_delete_apply(source, table, num_partitions=2)
     assert [ids.to_pylist() for ids in received] == ([selected_ids] if selected_ids else [])
     assert count == len(selected_ids)
-    assert (actions.to_pylist() if collect_row_ids else actions) == (selected_ids if collect_row_ids else [])
     assert all(message.check_from_snapshot == snapshot_id for message in messages)
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()

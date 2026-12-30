@@ -563,7 +563,15 @@ def score_rows(result, ids, *, sort_by_score, vector):
 
 
 def read_split_batch(query, results):
-    return [query._read_global_index_result(result) for result in results]
+    from pypaimon.execution.native.read.table_read import arrow_reader, project_reader, read_builder
+
+    read = query._configured_read_builder().new_read()
+    selections = [to_native_index_result(read.table, result) for result in results]
+    tables = []
+    for reader in read_builder(read).read_index_results(selections):
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            tables.append(batches.read_all())
+    return tables
 
 
 def read_batch(query, results):

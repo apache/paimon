@@ -53,52 +53,31 @@ def open_blob(table, descriptor):
 def fetch_blob_bodies(
         source, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=(), *, descriptor_cols=()):
     """Fetch all BLOB leaves in one read and restore ARRAY and MAP row boundaries."""
-    columns, lengths, keys = {}, {}, {}
+    columns = {}
     for name in blob_cols:
         column = as_array(data[name])
         if isinstance(column, pa.ExtensionArray):
             column = column.to_pylist()
         if name in map_blob_cols:
-            column, lengths[name], keys[name] = _map_values(column)
+            if not isinstance(column, pa.MapArray):
+                column = _map_array(column)
         elif name in array_blob_cols:
             if not isinstance(column, pa.Array) or pa.types.is_null(column.type):
                 column = pa.array(column, type=pa.list_(pa.large_binary()))
-            lengths[name] = pc.list_value_length(column).to_pylist()
-            column = column.flatten()
-        column = binary_array(column)
-        # Only declared descriptor fields can interpret headerless v0/v1 values.
-        if name in descriptor_cols:
-            column = blob_codec(source).deserialize_blob_descriptors(column)
+        else:
+            column = binary_array(column)
         columns[name] = column
-    bodies = read_payloads(source, columns, parallelism)
-    for name, sizes in lengths.items():
-        values = bodies[name]
-        if name in keys:
-            values = list(zip(keys[name], values))
-        offset = 0
-        rows = []
-        for size in sizes:
-            rows.append(None if size is None else values[offset:offset + size])
-            offset += size or 0
-        bodies[name] = rows
-    return bodies
+    return read_payloads(source, columns, parallelism, descriptor_cols)
 
 
-def _map_values(column):
-    if isinstance(column, pa.MapArray):
-        rows = map_entries(column)
-        entries = rows.flatten()
-        return entries.field(1), pc.list_value_length(rows).to_pylist(), entries.field(0).to_pylist()
-
-    # Python MAPs and Ray row transforms can supply dicts or lists of pairs.
-    values, sizes, keys = [], [], []
-    for cell in column.to_pylist() if isinstance(column, pa.Array) else column:
-        sizes.append(None if cell is None else len(cell))
-        if cell is not None:
-            for key, value in cell.items() if isinstance(cell, dict) else cell:
-                keys.append(key)
-                values.append(value.encode() if isinstance(value, str) else value)
-    return values, sizes, keys
+def _map_array(column):
+    # Ray row transforms may replace Arrow MAPs with dicts or lists of pairs.
+    if isinstance(column, pa.Array):
+        column = column.to_pylist()
+    rows = [None if row is None else [(key, value) for key, value in (
+        row.items() if isinstance(row, dict) else row)] for row in column]
+    keys = pa.array([key for row in rows if row for key, _ in row])
+    return pa.array(rows, type=pa.map_(keys.type if len(keys) else pa.string(), pa.large_binary()))
 
 
 def binary_array(column):
@@ -117,13 +96,13 @@ def binary_array(column):
     return column
 
 
-def read_payloads(source, columns, parallelism):
+def read_payloads(source, columns, parallelism, descriptor_cols=()):
     """Read all leaf arrays together, then restore the column boundaries."""
     arrays = list(columns.values())
-    if isinstance(source, FileIO):
-        values = source._read_blob_batch(arrays, parallelism)
-    else:
-        values = blob_codec(source).read_batch(source, arrays, parallelism)
+    known = [i for i, name in enumerate(columns) if name in descriptor_cols]
+    kwargs = {"descriptor_columns": known} if known else {}
+    values = (source._read_blob_batch(arrays, parallelism, **kwargs) if isinstance(source, FileIO)
+              else blob_codec(source).read_batch(source, arrays, parallelism, **kwargs))
     bodies, start = {}, 0
     for name, column in columns.items():
         bodies[name] = values[start:start + len(column)]

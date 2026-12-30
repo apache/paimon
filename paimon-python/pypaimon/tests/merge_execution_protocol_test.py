@@ -384,23 +384,24 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     builders = {name: Mock(return_value=object()) for name in names}
     matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
     with patch.multiple(merge, **builders):
-        merge._build_datasets(
+        update_plan, delete_plan, _ = merge._build_datasets(
             table, 'default.t', object(), matched, [_NormalizedClause({'value': LiteralValue(2)})],
             ctx, SimpleNamespace(id=3, total_record_count=1), 2, None,
         )
-    for name, builder in builders.items():
-        if name == 'build_matched_ds':
-            update, delete = builder.call_args_list
-            assert update.kwargs['projection'] is updates
-            assert delete.kwargs['projection'] is deletes
-            assert update.kwargs['transform'] is transforms.for_updates.return_value
-            assert delete.kwargs['transform'] is transforms.for_deletes.return_value
-            continue
+    assert delete_plan is None
+    if self_merge:
+        builders['build_self_merge_delete_ds'].assert_not_called()
+        builder = builders['build_self_merge_update_plan']
         builder.assert_called_once()
-        if name == 'build_self_merge_update_plan':
-            assert builder.call_args.kwargs['table'] is table
-        else:
-            assert builder.call_args.kwargs['transforms'] is transforms
+        assert builder.call_args.kwargs['table'] is table
+        assert builder.call_args.kwargs['clauses'] is matched
+    else:
+        builder = builders['build_matched_ds']
+        builder.assert_called_once()
+        assert builder.call_args.kwargs['projection'] is updates
+        assert update_plan.transform is transforms.for_matched.return_value
+        assert update_plan.joined is builder.return_value
+        assert builders['build_not_matched_insert_ds'].call_args.kwargs['transforms'] is transforms
 
 
 def test_native_merge_does_not_probe_the_runtime_again(native_protocol):
@@ -618,3 +619,17 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
             merge._prepare('default.t', object(), options, [action], [], ['id'], ['value'])
         *_, ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
         assert ctx.self_merge_scan_predicate is None
+
+
+def test_python_mixed_merge_evaluates_each_condition_once():
+    pytest.importorskip("datafusion")
+    from pypaimon.execution.python.write import merge_condition, merge_transform
+
+    clauses = [_NormalizedClause({}, 's.v < 0', delete=True), _NormalizedClause({'value': LiteralValue(3)})]
+    joined = pa.table({'t._ROW_ID': [1, 2, 3], 's.v': [-1, None, 0]})
+    transform = merge_transform.for_matched(clauses, [], _update_schema())
+    with patch.object(merge_condition, "filter_batch", wraps=merge_condition.filter_batch) as evaluate:
+        updates, deletes = transform(joined)
+    evaluate.assert_called_once()
+    assert updates.column(0).to_pylist() == [2, 3]
+    assert deletes.to_pylist() == [1]

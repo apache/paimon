@@ -145,7 +145,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     _append(table, [5])
     submitted = []
 
-    def submit(context, captured, collect_row_ids):
+    def submit(context, captured):
         assert not hasattr(context, 'row_id_plan'), 'shared context includes whole-table metadata'
         assert isinstance(captured, CapturedRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
@@ -159,9 +159,9 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
     scheduler = SimpleNamespace(
         put=lambda value: value, remote=lambda function: SimpleNamespace(remote=submit),
-        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, []))
+        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, None))
     with patch.dict(sys.modules, {'ray': scheduler}):
-        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, [])
+        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, None)
     assert submitted == list(expected)
 
 

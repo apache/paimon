@@ -62,7 +62,46 @@ def _locations(values):
     ], names=["file", "offset", "length"], mask=files.is_null())
 
 
-def read_batch(file_io, arrays, parallelism):
+def read_batch(file_io, arrays, parallelism, descriptor_columns=()):
+    import pyarrow.compute as pc
+    from pypaimon.multimodal.blob_read import map_entries
+
+    columns, layouts = [], []
+    for index, array in enumerate(arrays):
+        keys = sizes = None
+        if isinstance(array, pa.MapArray):
+            rows = map_entries(array)
+            entries = rows.flatten()
+            sizes = pc.list_value_length(rows).to_pylist()
+            keys = entries.field(0).to_pylist()
+            array = entries.field(1)
+        elif (isinstance(array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray))
+              or (hasattr(pa, "ListViewArray") and isinstance(array, (pa.ListViewArray, pa.LargeListViewArray)))):
+            sizes = pc.list_value_length(array).to_pylist()
+            array = array.flatten()
+        layouts.append((sizes, keys))
+        columns.append(deserialize_blob_descriptors(array) if index in descriptor_columns else array)
+
+    values = _read_leaves(file_io, columns, parallelism)
+    if all(sizes is None for sizes, _ in layouts):
+        return values
+    rows, start = [], 0
+    for array, (sizes, keys) in zip(columns, layouts):
+        items = values[start:start + len(array)]
+        start += len(array)
+        if sizes is None:
+            rows.extend(items)
+            continue
+        if keys is not None:
+            items = list(zip(keys, items))
+        offset = 0
+        for size in sizes:
+            rows.append(None if size is None else items[offset:offset + size])
+            offset += size or 0
+    return rows
+
+
+def _read_leaves(file_io, arrays, parallelism):
     values, ranges, positions = [], [], []
     for array in arrays:
         locations = pa.types.is_struct(array.type)

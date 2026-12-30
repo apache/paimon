@@ -17,7 +17,7 @@
 ################################################################################
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
@@ -27,7 +27,6 @@ from pypaimon.ray.partitioning import (
     _resolve_num_partitions,
     _resolve_row_id_num_partitions,
 )
-from pypaimon.utils.arrow_utils import as_array
 
 
 def _map_kwargs(
@@ -140,13 +139,12 @@ def _self_merge_aliases(batch: pa.Table, row_id_name: str) -> pa.Table:
     return pa.table(columns, names=names)
 
 
-def _action_rows(column, collect):
-    """One Arrow list per worker result, including an empty list when IDs are unnecessary."""
-    values = as_array(column) if collect else pa.array([], type=pa.int64())
+def _delete_rows(ids):
+    values = ids if ids is not None else pa.array([], type=pa.int64())
     return pa.LargeListArray.from_arrays(pa.array([0, len(values)], type=pa.int64()), values)
 
 
-def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
+def _apply_self_merge_update_group(context, group_plan):
     """Read, transform, and stage one complete first-row-id file group."""
     from pypaimon.read.table_read import TableRead
 
@@ -156,13 +154,16 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
         context.read_type,
     )
     row_id_name, *update_columns = context.update_schema.names
-    transform = context.table._write.merge_transforms().for_updates(
+    transforms = context.table._write.merge_transforms()
+    mixed = any(clause.delete for clause in context.clauses)
+    factory = transforms.for_matched if mixed else transforms.for_updates
+    transform = factory(
         context.clauses,
         [(row_id_name, row_id_name)],
         context.update_schema,
         callable_input_columns=context.callable_input_columns,
     )
-    update_parts = []
+    update_parts, delete_parts = [], []
     with table_read._to_managed_arrow_batch_reader(group_plan.plan) as batch_reader:
         for batch in batch_reader:
             if batch.num_rows == 0:
@@ -171,27 +172,28 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
             updates = transform(_self_merge_aliases(
                 matched, row_id_name,
             ))
+            if mixed:
+                updates, ids = updates
+                if len(ids):
+                    delete_parts.append(ids)
             if updates.num_rows > 0:
                 update_parts.append(updates)
 
+    delete_ref = None
+    if delete_parts:
+        import ray
+        delete_ref = ray.put(pa.table({row_id_name: pa.chunked_array(delete_parts)}))
     if not update_parts:
-        return [], 0, []
+        return [], 0, delete_ref
     updates = (
         update_parts[0]
         if len(update_parts) == 1 else pa.concat_tables(update_parts)
     )
 
-    row_ids = updates.column(row_id_name).chunks if collect_row_ids else []
-
     updater = context.table.new_batch_write_builder().new_update().new_update_by_row_id(
         _precomputed_files_info=group_plan)
-    try:
-        messages = updater.update_columns(updates, update_columns)
-    except Exception:
-        # Never delete files from CommitMessage on failure.
-        # A commit can succeed even when its response raises an exception.
-        raise
-    return messages, updates.num_rows, row_ids
+    messages = updater.update_columns(updates, update_columns)
+    return messages, updates.num_rows, delete_ref
 
 
 def distributed_self_merge_update_apply(
@@ -199,14 +201,13 @@ def distributed_self_merge_update_apply(
     *,
     num_partitions: int,
     ray_remote_args: Optional[Dict[str, Any]] = None,
-    collect_row_ids: bool = False,
-) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
+) -> Tuple[list, int, Optional[Any]]:
     """Stage self-merge updates in scan tasks without a routing shuffle."""
     import ray
 
     captured = plan.row_id_plan
     if not captured:
-        return [], 0, []
+        return [], 0, None
 
     remote_args = dict(ray_remote_args or {})
     apply_remote = (
@@ -219,7 +220,7 @@ def distributed_self_merge_update_apply(
     pending = set()
     messages = []
     num_updated = 0
-    row_ids = []
+    delete_refs = []
     first_error = None
 
     def submit_next():
@@ -229,9 +230,7 @@ def distributed_self_merge_update_apply(
             return False
         # Transport only this canonical group. Ray deserializes shared Python
         # objects per task, so broadcasting the full plan repeats all metadata.
-        pending.add(apply_remote.remote(
-            context, group_plan, collect_row_ids
-        ))
+        pending.add(apply_remote.remote(context, group_plan))
         return True
 
     for _ in range(max_in_flight):
@@ -242,10 +241,11 @@ def distributed_self_merge_update_apply(
         pending = set(remaining)
         ref = ready[0]
         try:
-            split_messages, split_count, split_row_ids = ray.get(ref)
+            split_messages, split_count, delete_ref = ray.get(ref)
             messages.extend(split_messages)
             num_updated += split_count
-            row_ids.extend(split_row_ids)
+            if delete_ref is not None:
+                delete_refs.append(delete_ref)
         except Exception as error:
             if first_error is None:
                 first_error = error
@@ -256,7 +256,7 @@ def distributed_self_merge_update_apply(
         # Never delete files from CommitMessage on failure.
         # A commit can succeed even when its response raises an exception.
         raise first_error
-    return messages, num_updated, pa.chunked_array(row_ids, type=pa.int64()) if collect_row_ids else []
+    return messages, num_updated, ray.data.from_arrow_refs(delete_refs) if delete_refs else None
 
 
 def build_self_merge_delete_ds(
@@ -319,6 +319,16 @@ def build_self_merge_delete_ds(
     return aliased.map_batches(_transform, **_map_kwargs(ray_remote_args))
 
 
+@dataclass(frozen=True)
+class _MatchedJoin:
+    joined: Any
+    transform: Any
+
+    @property
+    def context(self):
+        return self.joined.context
+
+
 def build_matched_ds(
     *,
     target_identifier: str,
@@ -360,7 +370,7 @@ def build_matched_ds(
         right_on=tuple(f"s.{c}" for c in source_on),
     )
 
-    return joined.map_batches(transform, **_map_kwargs(ray_remote_args))
+    return joined if transform is None else joined.map_batches(transform, **_map_kwargs(ray_remote_args))
 
 
 def distributed_update_apply(
@@ -371,13 +381,12 @@ def distributed_update_apply(
     num_partitions: Optional[int],
     ray_remote_args: Optional[Dict[str, Any]] = None,
     base_snapshot_id: Optional[int] = None,
-    collect_row_ids: bool = False,
     estimated_size_bytes: Optional[int] = None,
     estimated_num_rows: Optional[int] = None,
     data_context=None,
     materialize_before_routing: bool = False,
     scan_plan=None,
-) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
+) -> Tuple[list, int, Optional[Any]]:
     import pickle
 
     import pyarrow.compute as pc
@@ -408,7 +417,7 @@ def distributed_update_apply(
     planner = capture_row_id_plan(scan_table, scan_plan)
     group_count = len(planner)
     if not group_count:
-        return [], 0, []
+        return [], 0, None
 
     num_partitions = _resolve_row_id_num_partitions(
         num_partitions,
@@ -417,8 +426,23 @@ def distributed_update_apply(
         group_count,
         data_context=data_context,
     )
-    if materialize_before_routing:
-        # Keep the matched join and file-routing shuffle in separate Ray jobs.
+    transform = None
+    input_schema = update_schema
+    key = row_id_name
+    if isinstance(update_ds, _MatchedJoin):
+        transform = update_ds.transform
+        update_ds = update_ds.joined
+        key = f"t.{row_id_name}"
+        # An implicit schema probe can run the join a second time. Materialize
+        # once if Ray cannot infer the qualified schema without executing it.
+        schema = update_ds.schema(fetch_if_missing=False)
+        if schema is None or materialize_before_routing:
+            update_ds = update_ds.materialize()
+            if not update_ds.count():
+                return [], 0, None
+            schema = update_ds.schema()
+        input_schema = schema.base_schema
+    elif materialize_before_routing:
         update_ds = update_ds.materialize()
 
     # Capture files and the resolved snapshot together. Workers must not plan
@@ -429,20 +453,16 @@ def distributed_update_apply(
     sentinel_row_id = -1
 
     def _assign_frid(batch: pa.Table) -> pa.Table:
-        return batch.append_column(frid_col, planner.route(batch.column(row_id_name)))
+        return batch.append_column(frid_col, planner.route(batch.column(key)))
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_frid = update_ds.map_batches(_assign_frid, **map_kwargs)
 
-    # Ray drops the schema of an empty shuffle input. A negative row id keeps
-    # the group-by schema in a separate group that is never written.
+    # Mixed joins carry qualified input columns until the worker can evaluate
+    # the complete file group. The sentinel is never passed to an assignment.
     sentinel = pa.Table.from_arrays(
-        [pa.array([sentinel_row_id], type=pa.int64())]
-        + [pa.nulls(1, type=update_schema.field(col).type) for col in cols],
-        schema=update_schema,
-    ).append_column(
-        frid_col, pa.array([sentinel_row_id], type=pa.int64())
-    )
+        [pa.nulls(1, type=field.type) for field in input_schema], schema=input_schema,
+    ).append_column(frid_col, pa.array([sentinel_row_id], type=pa.int64()))
     with_frid = with_frid.union(ray.data.from_arrow(sentinel))
 
     captured_table = planner.table
@@ -457,27 +477,25 @@ def distributed_update_apply(
                 "row_ids": pa.array([], type=pa.large_list(pa.int64())),
             })
 
-        if (
-            pc.count_distinct(group.column(row_id_name)).as_py()
-            != group.num_rows
-        ):
-            raise ValueError(
-                "MERGE matched multiple source rows to the same "
-                "target _ROW_ID. Deduplicate the source before "
-                "merging."
-            )
-
         for_update = group.drop_columns([frid_col])
-        info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
-        update = captured_table.new_batch_write_builder().new_update()
-        worker = update.new_update_by_row_id(_precomputed_files_info=info)
-        msgs = worker.update_columns(for_update, list(captured_cols))
+        deletes = None
+        if transform is not None:
+            for_update, deletes = transform(for_update)
+        elif pc.count_distinct(for_update.column(row_id_name)).as_py() != for_update.num_rows:
+            raise ValueError("MERGE matched multiple source rows to the same target _ROW_ID. "
+                             "Deduplicate the source before merging.")
+        msgs = []
+        if for_update.num_rows:
+            info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
+            update = captured_table.new_batch_write_builder().new_update()
+            worker = update.new_update_by_row_id(_precomputed_files_info=info)
+            msgs = worker.update_columns(for_update, list(captured_cols))
         return pa.Table.from_pydict({
             "msgs_blob": [pickle.dumps(msgs)],
             "n_updated": pa.array(
                 [for_update.num_rows], type=pa.int64()
             ),
-            "row_ids": _action_rows(for_update.column(row_id_name), collect_row_ids),
+            "row_ids": _delete_rows(deletes),
         })
 
     # One group per target data file; bounded by file count and num_partitions.
@@ -488,17 +506,24 @@ def distributed_update_apply(
         frid_col, num_partitions=group_partitions
     ).map_groups(_apply_group, **map_kwargs)
 
-    all_msgs: list = []
-    num_updated = 0
-    action_row_ids = []
+    delete_ds = None
+    if transform is not None:
+        # The grouped writes must run once. Keep deletion IDs on workers and
+        # send only commit messages and counts back to the driver.
+        msgs_ds = msgs_ds.materialize()
+
+        def delete_rows(batch):
+            import pyarrow.compute as pc
+            return pa.table({row_id_name: pc.list_flatten(batch.column("row_ids"))})
+
+        delete_ds = msgs_ds.select_columns(["row_ids"]).map_batches(delete_rows, **map_kwargs)
+        msgs_ds = msgs_ds.select_columns(["msgs_blob", "n_updated"])
+    all_msgs, num_updated = [], 0
     for batch in msgs_ds.iter_batches(batch_format="pyarrow"):
         for blob in batch.column("msgs_blob").to_pylist():
             all_msgs.extend(pickle.loads(blob))
-        for n in batch.column("n_updated").to_pylist():
-            num_updated += n
-        if collect_row_ids:
-            action_row_ids.extend(chunk.flatten() for chunk in batch.column("row_ids").chunks)
-    return all_msgs, num_updated, pa.chunked_array(action_row_ids, type=pa.int64()) if collect_row_ids else []
+        num_updated += sum(batch.column("n_updated").to_pylist())
+    return all_msgs, num_updated, delete_ds
 
 
 def _read_output_schema(table, read_cols: Sequence[str]) -> "pa.Schema":
@@ -590,9 +615,8 @@ def distributed_delete_apply(
     num_partitions: int,
     ray_remote_args: Optional[Dict[str, Any]] = None,
     base_snapshot_id: Optional[int] = None,
-    collect_row_ids: bool = False,
     materialize_before_routing: bool = False,
-) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
+) -> Tuple[list, int]:
     import pickle
 
     import pyarrow.compute as pc
@@ -612,7 +636,7 @@ def distributed_delete_apply(
     anchor_info = capture_row_id_plan(scan_table)
     unique_group_count = anchor_info.bucket_count
     if not unique_group_count:
-        return [], 0, []
+        return [], 0
 
     if materialize_before_routing:
         # Keep the matched join and file-routing shuffle in separate Ray jobs.
@@ -634,7 +658,6 @@ def distributed_delete_apply(
             return pa.Table.from_pydict({
                 "msgs_blob": pa.array([], type=pa.binary()),
                 "n_deleted": pa.array([], type=pa.int64()),
-                "row_ids": pa.array([], type=pa.large_list(pa.int64())),
             })
 
         if (
@@ -656,7 +679,6 @@ def distributed_delete_apply(
         return pa.Table.from_pydict({
             "msgs_blob": pa.array([pickle.dumps(msgs)], type=pa.binary()),
             "n_deleted": pa.array([len(row_ids)], type=pa.int64()),
-            "row_ids": _action_rows(row_ids, collect_row_ids),
         })
 
     group_partitions = max(1, min(unique_group_count, num_partitions))
@@ -666,15 +688,12 @@ def distributed_delete_apply(
 
     all_msgs: list = []
     num_deleted = 0
-    action_row_ids = []
     for batch in msgs_ds.iter_batches(batch_format="pyarrow"):
         for blob in batch.column("msgs_blob").to_pylist():
             all_msgs.extend(pickle.loads(blob))
         for n in batch.column("n_deleted").to_pylist():
             num_deleted += n
-        if collect_row_ids:
-            action_row_ids.extend(chunk.flatten() for chunk in batch.column("row_ids").chunks)
-    return all_msgs, num_deleted, pa.chunked_array(action_row_ids, type=pa.int64()) if collect_row_ids else []
+    return all_msgs, num_deleted
 
 
 def build_not_matched_insert_ds(

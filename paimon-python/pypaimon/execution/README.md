@@ -276,8 +276,17 @@ Native execution evaluates the rules in Rust.
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
-Local and Ray MERGE take their executors from the target table. Ray prepares
-the update, delete and insert transforms before sending work to workers.
+Local and Ray MERGE use the target table's executor. A mixed UPDATE and
+DELETE joins the target and source once. Ray routes the joined rows by target
+file group so each worker can validate the selected actions before staging
+updates. Only deletion IDs continue to bucket routing. Self-merges read the
+captured group once and return references to the deletion batches.
+
+Native primary-key batch searches pass all selections to Rust. Compatible
+lookups share reads of overlapping files and retain per-query row limits.
+Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
+The backend reads visible children and restores row boundaries and MAP keys.
+
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters
 before projection and limit. Native readers pass these operations to Rust.

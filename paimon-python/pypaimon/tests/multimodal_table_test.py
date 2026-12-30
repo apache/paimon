@@ -4010,6 +4010,23 @@ class MultimodalTableTest(unittest.TestCase):
             "assets": [[("cover", b"234"), ("missing", None)]],
         }, bodies)
 
+    def test_nested_blob_input_preserves_decimal_keys_and_visible_children(self):
+        from decimal import Decimal
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "child.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"abc")
+        ref = BlobDescriptor(path, 1, 2).serialize()
+        cells = {"m": [[(Decimal("1.2"), ref)], [(Decimal("123.4"), None)]]}
+        if hasattr(pa, "list_view"):
+            cells["v"] = pa.array([None, [ref]], type=pa.list_view(pa.binary()))
+        result = fetch_blob_bodies(self.conn.catalog.file_io, cells, list(cells), 2, ["m"], ["v"])
+        self.assertEqual(result["m"], [[(Decimal("1.2"), b"bc")], [(Decimal("123.4"), None)]])
+        if "v" in cells:
+            self.assertEqual(result["v"], [None, [b"bc"]])
+
     def test_fetch_bodies_only_decodes_legacy_bytes_in_descriptor_fields(self):
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobDescriptor

@@ -131,6 +131,25 @@ def filter_batch(
     return pa.Table.from_batches(output_batches)
 
 
+def partition_batch(batch, condition):
+    """Evaluate WHEN once, keeping NULL and false rows for later clauses."""
+    if condition is None:
+        return batch, batch.slice(0, 0)
+    import pyarrow.compute as pc
+
+    position = "__merge_ordinal"
+    while position in batch.column_names:
+        position += "_"
+    indices = pa.array(range(batch.num_rows), type=pa.int64())
+    selected = filter_batch(batch.append_column(position, indices), condition, _pre_rewritten=True)
+    if not selected.num_rows:
+        return batch.slice(0, 0), batch
+    if selected.num_rows == batch.num_rows:
+        return batch, batch.slice(0, 0)
+    remaining = pc.invert(pc.is_in(indices, value_set=selected.column(position)))
+    return selected.drop_columns([position]), batch.filter(remaining)
+
+
 def apply_condition(
     batch: pa.Table, rewritten: str, empty_schema: pa.Schema,
 ) -> pa.Table:
