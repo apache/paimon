@@ -447,7 +447,7 @@ class PredicateTest(unittest.TestCase):
                     self.assertTrue(read.to_arrow_batch_reader(splits).read_all().equals(result))
 
     def test_exclude_predicate_with_fields(self):
-        from pypaimon.read.push_down_utils import exclude_predicate_with_fields
+        from pypaimon.execution.python.read.push_down_utils import exclude_predicate_with_fields
         pb = self.catalog.get_table('default.test_append').new_read_builder().new_predicate_builder()
         f0 = pb.is_null('f0')
         f1 = pb.is_null('f1')

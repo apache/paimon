@@ -73,6 +73,10 @@ class CapturedRowIdPlan:
         for index in range(len(self)):
             yield self.for_group(index)
 
+    def for_first_row_id(self, first_row_id):
+        """Select the complete file group for a routing key returned by route()."""
+        return CapturedRowIdPlan(self.table, self._execution.for_first_row_id(first_row_id))
+
     def for_group(self, group):
         """Select by position, accepting a legacy (start, end, split) tuple as well."""
         if isinstance(group, tuple):

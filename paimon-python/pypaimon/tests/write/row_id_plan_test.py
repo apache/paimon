@@ -310,7 +310,9 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     # A caller requesting a group by its unwrapped split cannot discard its grant.
     group = captured.groups[0][2]
     retained = captured.for_split(original).plan.splits()[0]
-    for routed in (captured.plan.splits()[0], group, retained):
+    key = captured.route(pa.array([1]))[0].as_py()
+    by_key = captured.for_first_row_id(key).plan.splits()[0]
+    for routed in (captured.plan.splits()[0], group, retained, by_key):
         assert isinstance(routed, QueryAuthSplit)
         assert routed.auth_result.filter == grant.filter
         assert routed.auth_result.column_masking == grant.column_masking

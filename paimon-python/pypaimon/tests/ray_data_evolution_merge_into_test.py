@@ -3530,7 +3530,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_rejects_invalid_result(self):
-        from pypaimon.ray.data_evolution_merge_transform import (
+        from pypaimon.execution.python.write.merge_transform import (
             _resolve_spec_array,
         )
 
@@ -3562,7 +3562,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_preserves_chunked_result(self):
-        from pypaimon.ray.data_evolution_merge_transform import (
+        from pypaimon.execution.python.write.merge_transform import (
             _resolve_spec_array,
         )
 
@@ -4564,7 +4564,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_matched_update_selects_needed_source_cols(self):
         from pypaimon.ray.data_evolution_merge_join import build_matched_ds
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4622,7 +4622,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_matched_ds,
         )
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4685,7 +4685,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_not_matched_insert_ds,
         )
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([

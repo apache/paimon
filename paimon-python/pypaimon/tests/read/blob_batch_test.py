@@ -273,3 +273,22 @@ def test_audio_headers_and_windows_use_table_ranges(images, tmp_path):
         rows = reader.read_batch([descriptor, descriptor.serialize()], start_frame=[3, 1], frame_count=1)
         assert [samples.item() for samples, rate in rows] == [0.75, 0.25]
         ranges.assert_called_once_with([(descriptor.uri, 52, 2), (descriptor.uri, 56, 2)], 2)
+
+
+@pytest.mark.parametrize("count,start", [(0, 0), (4, 13), (2, 2**40)])
+def test_video_frame_batches_use_the_table_codec(images, count, start):
+    from pypaimon.multimodal.table import _video_frame_descriptors
+
+    source = images.raw_table.file_io
+    payload = BlobDescriptor("file:///片段.mp4", 19, 1234)
+    expected = [VideoFrameDescriptor(payload.uri, 19, 1234, i).serialize() for i in range(start, start + count)]
+    with patch.object(VideoFrameDescriptor, "serialize", side_effect=AssertionError("per-frame Python encoding")):
+        frames = _video_frame_descriptors(source, payload, count, start)
+    assert frames.equals(pa.array(expected, type=pa.large_binary()))
+
+
+def test_video_frame_index_overflow_does_not_wrap(images):
+    from pypaimon.multimodal.table import _video_frame_descriptors
+
+    with pytest.raises(pa.ArrowInvalid, match="overflow"):
+        _video_frame_descriptors(images.raw_table.file_io, BlobDescriptor("file:///a.mp4", 0, 40), 2, 2**63 - 1)

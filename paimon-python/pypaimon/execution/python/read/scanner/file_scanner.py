@@ -38,14 +38,11 @@ from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
-from pypaimon.read.push_down_utils import (
-    exclude_predicate_with_fields,
-    predicate_for_physical_fields,
-    remove_row_id_filter,
-    trim_and_transform_predicate)
+from pypaimon.execution.python.read.push_down_utils import (
+    exclude_predicate_with_fields, has_non_partition_filter, remove_row_id_filter)
+from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    has_non_partition_filter,
     normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \

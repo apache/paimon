@@ -24,6 +24,15 @@ import pyarrow as pa
 from pypaimon.table.row.blob import BlobDescriptorSerde, BlobViewStruct
 
 
+def video_frame_descriptors(uri, offset, length, frame_indices):
+    from pypaimon.table.row.blob import VideoFrameDescriptor
+
+    return pa.array([
+        VideoFrameDescriptor(uri, offset, length, index).serialize()
+        for index in frame_indices.to_pylist()
+    ], type=pa.large_binary())
+
+
 def contains_blob_descriptor(column):
     return any(v.is_valid and BlobDescriptorSerde.is_descriptor(v.as_py()) for v in column)
 

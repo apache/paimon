@@ -233,7 +233,8 @@ class MultimodalTable:
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))
                             values.update({name: repeated[name] for name in repeated.column_names})
-                        yield _video_frame_table(video, pa.table(values), column, start, schema)
+                        yield _video_frame_table(
+                            self.raw_table.file_io, video, pa.table(values), column, start, schema)
                     # Check again before commit.
                     check_source()
 
@@ -336,7 +337,7 @@ class MultimodalTable:
                             row_count=frame_table.num_rows,
                         )
                     yield _video_frame_table_from_prepared(
-                        payload,
+                        self.raw_table.file_io, payload,
                         frame_table,
                         column,
                         first_frame,
@@ -494,11 +495,10 @@ class MultimodalTable:
             .where(where)
             .select([])
             .with_row_id()
-            .to_arrow()[SpecialFields.ROW_ID.name]
-            .to_pylist()
+            .to_arrow()
+            .sort_by(SpecialFields.ROW_ID.name)[SpecialFields.ROW_ID.name]
         )
-        row_ids.sort()
-        if not row_ids:
+        if not len(row_ids):
             return self
 
         with _RawVideoRemuxSession(self.raw_table) as remux_session:
@@ -506,11 +506,11 @@ class MultimodalTable:
                 payload, first_frame=first_frame, row_count=len(row_ids)
             )
             descriptors = _video_frame_descriptors(
-                payload, len(row_ids), first_frame)
+                self.raw_table.file_io, payload, len(row_ids), first_frame)
             update_data = pa.Table.from_arrays(
                 [
-                    pa.array(row_ids, type=pa.int64()),
-                    pa.array(descriptors, type=target_schema.field(column).type),
+                    row_ids,
+                    descriptors.cast(target_schema.field(column).type),
                 ],
                 names=[SpecialFields.ROW_ID.name, column],
             )
@@ -1154,34 +1154,31 @@ def _video_payload(video, first_frame):
     return payload, first_frame
 
 
-def _video_frame_descriptors(payload, count, first_frame):
-    from pypaimon.table.row.blob import VideoFrameDescriptor
+def _video_frame_descriptors(file_io, payload, count, first_frame):
+    import numpy as np
 
-    return [
-        VideoFrameDescriptor(
-            payload.uri,
-            payload.offset,
-            payload.length,
-            first_frame + index,
-        ).serialize()
-        for index in range(count)
-    ]
+    indices = pa.array(np.arange(count, dtype=np.int64))
+    if count and first_frame:
+        import pyarrow.compute as pc
+        indices = pc.add_checked(indices, first_frame)
+    return file_io._blob_codec().video_frame_descriptors(
+        payload.uri, payload.offset, payload.length, indices)
 
 
 def _video_frame_table_from_prepared(
-        payload, frame_table, video_column, first_frame, target_schema):
+        file_io, payload, frame_table, video_column, first_frame, target_schema):
     descriptor_values = _video_frame_descriptors(
-        payload, frame_table.num_rows, first_frame)
+        file_io, payload, frame_table.num_rows, first_frame)
     arrays = []
     for field in target_schema:
         if field.name == video_column:
-            arrays.append(pa.array(descriptor_values, type=field.type))
+            arrays.append(descriptor_values.cast(field.type))
         else:
             arrays.append(frame_table[field.name])
     return pa.Table.from_arrays(arrays, schema=target_schema)
 
 
-def _video_frame_table(video, frames, video_column, first_frame, target_schema):
+def _video_frame_table(file_io, video, frames, video_column, first_frame, target_schema):
     payload, first_frame = _video_payload(video, first_frame)
 
     non_video_schema = pa.schema([
@@ -1189,7 +1186,7 @@ def _video_frame_table(video, frames, video_column, first_frame, target_schema):
     ])
     frame_table = _to_arrow_table(frames, non_video_schema)
     return _video_frame_table_from_prepared(
-        payload, frame_table, video_column, first_frame, target_schema)
+        file_io, payload, frame_table, video_column, first_frame, target_schema)
 
 
 def _align_to_schema(

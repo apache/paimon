@@ -58,6 +58,20 @@ def _append(table, rows):
         commit.close()
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
+def test_partition_filter_is_bound_by_the_native_scan(table):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    builder = table.new_read_builder().with_projection(['id'])
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', 'b')
+    scan = builder.with_partition_filter(predicate).new_scan()
+    assert scan._scan_request().partition_key_predicate is predicate
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2]}
+    # The file-level API still exposes positions within the partition schema.
+    assert scan.file_scanner.partition_key_predicate == predicate.new_index(0)
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2]}
+
+
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")

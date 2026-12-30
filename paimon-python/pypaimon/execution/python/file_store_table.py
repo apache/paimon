@@ -100,12 +100,10 @@ class PythonReadBuilder(ReadBuilder):
         if isinstance(scan.partition_predicate, dict):
             from pypaimon.execution.python.partition_spec import partition_spec_filter
             scan.partition_predicate = partition_spec_filter(scan.table, scan.partition_predicate)
-            scan._scan_configuration = replace(
-                scan._scan_configuration, partition_key_predicate=scan.partition_predicate)
-        elif scan.partition_predicate is None and scan.predicate is not None:
+        if scan.partition_predicate is not None or scan.predicate is not None:
             scan._scan_configuration = replace(
                 scan._scan_configuration,
-                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, None))
+                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, scan.partition_predicate))
         return PythonTableScan
 
     @staticmethod

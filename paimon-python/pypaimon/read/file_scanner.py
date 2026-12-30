@@ -18,6 +18,7 @@
 
 from dataclasses import replace
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.read.scan_request import capture_row_ranges, scan_partition_predicate
 from pypaimon.utils.range import Range
 
@@ -54,6 +55,10 @@ class FileScanner:
 
     def __init__(self, scan):
         self._scan = scan
+        # Only the file-level API exposes a predicate indexed by partition position.
+        if isinstance(scan.partition_predicate, Predicate):
+            self._update(partition_key_predicate=scan_partition_predicate(
+                scan.table, scan.predicate, scan.partition_predicate))
         self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
         self._partition_predicate = scan.partition_predicate

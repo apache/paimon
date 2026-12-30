@@ -56,7 +56,8 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     input_adapter.py            Pandas transport and distributed input conversion
-    merge_transform.py          Shared Arrow assignments and callable inputs
+    merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
+    merge_transform.py          MERGE callback inputs and update schemas
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
@@ -78,7 +79,7 @@ pypaimon/
         external_path_provider.py Placement of new data and index files
         options.py              Python catalog, storage and per-field options
         table_options.py        Python scan, writer, cache and index settings
-      schema/                   Type casts and field defaults
+      schema/                   Type casts, field defaults, column directives and physical schemas
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
       partition_spec.py         Typed partition values for reads and commits
@@ -88,6 +89,7 @@ pypaimon/
       read/                     File scanners, readers, predicate evaluation and merge execution
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
+        push_down_utils.py      File statistics, partition and Arrow filter selection
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
@@ -98,9 +100,10 @@ pypaimon/
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
-      globalindex/              Index file codecs, readers, writers and build algorithms
-      index/                    Primary-key index definitions, source selection and sorted-index grouping
+      write/                    Row-kind filtering, file writers, commits and updates
+        merge_transform.py      Python MERGE action selection and Arrow assignments
+      globalindex/              Index file codecs, option translation, readers and writers
+      index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
@@ -126,8 +129,8 @@ The public factory selects the backend before loading a built-in catalog.
 `CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
 An entry overrides the built-in catalog with the same name. Removing the entry
 restores the default selection based on `native.enabled`. Native passes the
-metastore to Rust, including JDBC. Python execution handles Python and custom
-catalog constructors.
+metastore to Rust, including JDBC connections for SQLite, MySQL and PostgreSQL.
+Set `native.enabled=false` to use Python DB-API drivers for JDBC catalogs.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 
@@ -219,11 +222,16 @@ type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
 
-Physical MAP/VARIANT codecs and Blob View resolution belong to Python
-execution. Public value objects, schema/spec parsing and selected-key metadata
-stay in `data`. Table MERGE action selection belongs to the selected backend.
-Standalone Arrow condition filtering, SQL rewriting, callable transport and
-shared Arrow assignment adapters stay in `write`.
+Public MAP projections and VARIANT values remain in `data`. The Python
+executor owns Parquet shredding schemas, physical field IDs, offset handling
+and column comment conversion. Native execution uses the Rust schema and
+file reader. The shared MERGE layer defines callback inputs and the update
+schema. Each backend selects actions and builds its own result batches.
+
+Ray routes Data Evolution updates by the first row ID of each captured file
+group. The worker passes the complete group and its snapshot to the updater.
+Deletion vectors are shared within a partition and bucket, so deletes keep
+their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Dynamic bucket HASH index publication and writer-owned pending state belong
 to the Python writer. The shared input bucket assigner remains in `index`:

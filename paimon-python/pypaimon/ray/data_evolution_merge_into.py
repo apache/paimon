@@ -467,14 +467,16 @@ def _require_ray_join() -> None:
 def _reraise_inner(err: BaseException) -> None:
     """Unwrap only RayTaskError layers and preserve ordinary exception chains."""
     try:
-        from ray.exceptions import RayTaskError
+        from ray.exceptions import RayTaskError, UserCodeException
     except ImportError:
         raise err
 
     inner = err
     while isinstance(inner, RayTaskError):
         cause = getattr(inner, "cause", None)
-        if cause is None or cause is inner:
+        # Ray Data sometimes ships only a generic UDF error as the cause.
+        # The outer task error still carries the actual worker traceback.
+        if cause is None or cause is inner or isinstance(cause, UserCodeException):
             break
         inner = cause
     if inner is err:

@@ -423,8 +423,7 @@ def distributed_update_apply(
 
     # Capture files and the resolved snapshot together. Workers must not plan
     # again after later append/compaction commits.
-    files_info = planner
-    precomputed_info_ref = ray.put(files_info)
+    precomputed_info_ref = ray.put(planner)
 
     frid_col = "_FIRST_ROW_ID"
     sentinel_row_id = -1
@@ -450,7 +449,8 @@ def distributed_update_apply(
     captured_cols = cols
 
     def _apply_group(group: pa.Table) -> pa.Table:
-        if group.column(frid_col)[0].as_py() == sentinel_row_id:
+        first_row_id = group.column(frid_col)[0].as_py()
+        if first_row_id == sentinel_row_id:
             return pa.Table.from_pydict({
                 "msgs_blob": pa.array([], type=pa.binary()),
                 "n_updated": pa.array([], type=pa.int64()),
@@ -468,7 +468,7 @@ def distributed_update_apply(
             )
 
         for_update = group.drop_columns([frid_col])
-        info = ray.get(precomputed_info_ref)
+        info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
         update = captured_table.new_batch_write_builder().new_update()
         worker = update.new_update_by_row_id(_precomputed_files_info=info)
         msgs = worker.update_columns(for_update, list(captured_cols))

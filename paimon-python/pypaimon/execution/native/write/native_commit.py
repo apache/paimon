@@ -61,13 +61,12 @@ def to_native_commit_messages(table, messages):
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
 
     def convert(message):
-        if isinstance(message, _PreparedMessage) and message._native is not None:
-            # Java v14 does not carry the source table of a worker message.
-            if message._table is None:
-                target = canonical_data_file_path(table, message.partition, message.bucket, "")
-                if target.rstrip("/") != message._bucket_path:
-                    raise ValueError("Commit message belongs to a different table")
-            return message._native
+        if isinstance(message, _PreparedMessage):
+            # Distinct tables can share a data directory. Java v14 omits the table location.
+            if message._table_location is not None and message._table_location != table.location():
+                raise ValueError("Commit message belongs to a different table")
+            if message._native is not None:
+                return message._native
         validate_file_store_messages(table, [message])
         payload = serialize_commit_message(message, table.partition_keys_fields)
         return NativeCommitMessage.deserialize(payload, version=14)
@@ -81,6 +80,7 @@ class _PreparedMessage(CommitMessage):
     # dataclasses.replace reconstructs a message from its public fields.
     # Keep CommitMessage.__init__ for that path.
     _native = None
+    _table_location = None
 
     @classmethod
     def from_native(cls, table, message):
@@ -88,6 +88,7 @@ class _PreparedMessage(CommitMessage):
         prepared._partition_fields = table.partition_keys_fields
         prepared._key_fields = table.trimmed_primary_keys_fields
         prepared._table = table
+        prepared._table_location = table.location()
         prepared._native = message
         return prepared
 
@@ -152,10 +153,12 @@ class _PreparedMessage(CommitMessage):
 
     def __getstate__(self):
         if self._native is None:
-            return {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
+            state = {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
+            state["_table_location"] = self._table_location
+            return state
         # Transport only the Java v14 body and the layout needed for field access.
         # Neither the catalog nor its credentials belong in a commit message.
-        return dict(_native=self._native.serialize(), _table=None,
+        return dict(_native=self._native.serialize(), _table=None, _table_location=self._table_location,
                     _partition_fields=self._partition_fields, _key_fields=self._key_fields,
                     _bucket_path=self._path("").rstrip("/"))
 

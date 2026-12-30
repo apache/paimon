@@ -59,6 +59,23 @@ def _append(table, ids):
 
 
 @pytest.mark.parametrize('native', _ENGINES)
+def test_routing_key_selects_only_the_captured_file_group(tmp_path, native):
+    table = _table(tmp_path, native)
+    _append(table, [1, 2])
+    _append(table, [3, 4])
+    plan = capture_row_id_plan(table)
+    _append(table, [5])
+    for invalid in (-1, 1, 3, 4):
+        with pytest.raises(KeyError):
+            plan.for_first_row_id(invalid)
+    key = plan.route(pa.array([3], type=pa.int32()))[0].as_py()
+    worker = pickle.loads(pickle.dumps(plan.for_first_row_id(key)))
+    assert worker.snapshot_id == plan.snapshot_id
+    assert worker.first_row_ids == [2]
+    assert worker.route(pa.array([2, 3])).to_pylist() == [2, 2]
+
+
+@pytest.mark.parametrize('native', _ENGINES)
 def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, native):
     table = _table(tmp_path, native)
     _append(table, [1, 2])
@@ -191,8 +208,21 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
 
         update_schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
         updates = _dataset(pa.table({'_ROW_ID': [3, 0], 'value': [9, 8]}, schema=update_schema))
-        messages, count, row_ids = distributed_update_apply(
-            updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
+        from pypaimon.write.row_id_plan import CapturedRowIdPlan
+        select_group = CapturedRowIdPlan.for_first_row_id
+        worker_keys = []
+
+        def select_worker_group(plan, key):
+            selected = select_group(plan, key)
+            assert selected.snapshot_id == snapshot_id
+            assert len(plan) == 2 and len(selected) == 1
+            worker_keys.append(key)
+            return selected
+
+        with patch.object(CapturedRowIdPlan, "for_first_row_id", select_worker_group):
+            messages, count, row_ids = distributed_update_apply(
+                updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
+        assert sorted(worker_keys) == [0, 2]
         assert count == 2
         assert sorted(row_ids.to_pylist()) == [0, 3]
         assert all(message.check_from_snapshot == snapshot_id for message in messages)

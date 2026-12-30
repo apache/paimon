@@ -116,7 +116,7 @@ def test_remux_reuses_remote_source_blocks_between_episodes(video):
     for start, end in ((0.7, 2.3), (2.3, 4.4)):
         sources.next_episode()
         descriptors = sources.descriptors(uri, start, end, [start], source_length=len(source))
-        descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+        descriptor = VideoFrameDescriptor.deserialize(descriptors[0].as_py())
         expected, mapping = remux_video_interval(str(video), start, end)
         with sources.new_input_stream(descriptor.uri) as clip:
             assert clip.read() == expected
@@ -176,7 +176,7 @@ def test_task_remux_copies_original_when_clip_is_unsafe(video, monkeypatch, fail
             descriptors = _video_frame_descriptors(
                 dataset, {"fps": 10}, episode, [(frame, frame / 10)], "camera", {},
                 frame, frame + 1, cache, pa.float32())
-            descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+            descriptor = VideoFrameDescriptor.deserialize(descriptors[0].as_py())
             assert descriptor.uri == uri
             assert descriptor.length == video.stat().st_size
             assert descriptor.frame_index == frame
@@ -242,7 +242,7 @@ def test_remux_preserves_float32_episode_bounds(tmp_path, b_frames):
     try:
         # Split calls also exercise reuse of the Episode mapping across batches.
         rows = [sources.descriptors(path.as_uri(), start, end, [times[i]])[0] for i in ordinals]
-        descriptors = [VideoFrameDescriptor.deserialize(row) for row in rows]
+        descriptors = [VideoFrameDescriptor.deserialize(row.as_py()) for row in rows]
         payload = sources.payloads[descriptors[0].uri][:descriptors[0].length]
         with av.open(io.BytesIO(payload)) as container:
             decoded = list(container.decode(video=0))

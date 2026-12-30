@@ -19,7 +19,7 @@ from typing import List, Optional
 
 from pypaimon.table.source import ReadBuilder, TableRead
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate
+from pypaimon.execution.python.read.push_down_utils import extract_partition_spec_from_predicate
 from pypaimon.schema.data_types import ArrayType, DataField, MapType, RowType
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.format.format_table_scan import FormatTableScan

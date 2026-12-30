@@ -25,7 +25,7 @@ import pyarrow as pa
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
 from pypaimon.execution.python.write.writer.format_row_writer import FormatRowWriter
-from pypaimon.schema.arrow_schema import parquet_storage_schema
+from pypaimon.execution.python.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
 

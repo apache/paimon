@@ -378,7 +378,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertIsNone(rewrite_predicate_indices(None, []))
 
     def test_arrow_filter_support_marks_only_unsafe_string_predicates(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down_utils import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         safe = pb.greater_than('c', 1)
@@ -390,7 +390,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertFalse(predicate_supports_arrow_filter(mixed))
 
     def test_arrow_filter_support_rejects_large_boolean_expression(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down_utils import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         large = pb.or_predicates([
