@@ -42,9 +42,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # Use the combined wheel sources until the remaining changes land on main.
-          repository: JingsongLi/paimon-rust
-          ref: e56c309281f2827f0818fb504658cfb8dcfab960
+          repository: apache/paimon-rust
+          ref: a3cbf61d349e2b1cf78b7ce1fcf937e0b3956354  # paimon-rust #2067
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
