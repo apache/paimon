@@ -266,10 +266,13 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     ray_get = ray.get
 
     def pause_before_writing(context, plan):
-        (tmp_path / ("worker-%s" % ray.get_runtime_context().get_task_id())).touch()
-        # Keep the CPU slot occupied until cancellation, even on a busy driver.
+        worker = ray.get_runtime_context()
+        (tmp_path / ("worker-%s" % worker.get_task_id())).touch()
+        # A reused worker can observe the cancellation before receiving SIGINT.
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
+            if worker.is_canceled():
+                return "observed cancellation"
             time.sleep(0.02)
         raise AssertionError("running shard was not cancelled")
 
@@ -290,8 +293,10 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     assert len(submitted) == 2
     assert not drained
     for ref in submitted:
-        with pytest.raises(ray.exceptions.TaskCancelledError):
-            ray_get(ref, timeout=15)
+        try:
+            assert ray_get(ref, timeout=15) == "observed cancellation"
+        except ray.exceptions.TaskCancelledError:
+            pass
     assert len(list(tmp_path.glob("worker-*"))) == 1
     assert _snapshot(frames) == source
 
