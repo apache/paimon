@@ -15,8 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import ast
-from typing import Dict, List, Optional, Sequence, Union, TYPE_CHECKING
+from typing import Dict, List, Optional, Union, TYPE_CHECKING
 
 import pyarrow
 
@@ -25,64 +24,17 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.read.explain import ExplainResult
 from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
-from pypaimon.read.table_read import ROW_KIND_COLUMN, TableRead
+from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type
-from pypaimon.read.variant_read_type import with_variant_extractions
-from pypaimon.schema.data_types import AtomicType, DataField, MapType
+from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, table_read_fields
+from pypaimon.read.projection_parser import (
+    map_key_output_names, parse_expression_projection, resolve_projection_columns)
+from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.projection import MapKey, Projection, is_row_type
 
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
-
-ProjectionPath = Sequence[Union[int, MapKey]]
-
-
-def _string_literal(node: ast.AST) -> Optional[str]:
-    if isinstance(node, ast.Str):
-        return node.s
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    return None
-
-
-def _normalize_sql_literals(expression: str) -> str:
-    """Decode SQL doubled quotes before validating the expression with AST."""
-    normalized = []
-    index = 0
-    previous_was_literal = False
-    while index < len(expression):
-        quote = expression[index]
-        if quote not in ("'", '"'):
-            normalized.append(quote)
-            if not quote.isspace():
-                previous_was_literal = False
-            index += 1
-            continue
-        if previous_was_literal:
-            raise ValueError("Adjacent string literals are not supported")
-        index += 1
-        literal = []
-        while index < len(expression):
-            char = expression[index]
-            if char == quote:
-                if index + 1 < len(expression) and expression[index + 1] == quote:
-                    literal.append(quote)
-                    index += 2
-                else:
-                    index += 1
-                    break
-            else:
-                literal.append(char)
-                index += 1
-        else:
-            raise ValueError("Unterminated string literal in projection expression")
-        normalized.append(repr(''.join(literal)))
-        previous_was_literal = True
-    return ''.join(normalized)
 
 
 def _normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
@@ -200,26 +152,20 @@ class ReadBuilder(source.ReadBuilder):
         expressions require native reading.
         """
         if isinstance(projection, dict):
-            read_type, variants, outputs = self._parse_expression_projection(projection)
-            self.with_read_type(with_variant_extractions(read_type, variants))
-            self._output_projection = OutputProjection(outputs, True)
+            read_type, output = parse_expression_projection(table_read_fields(self.table), projection)
+            self.with_read_type(read_type)
+            self._output_projection = output
             return self
         if projection is None:
             return self.with_read_type(self.table.fields)
         return self._with_projection_columns(self._resolve_projection_columns(projection))
 
     def _resolve_projection_columns(self, projection):
-        """Resolve list selectors to ordered (output name, source path) pairs."""
-        fields = self._table_read_fields()
-        resolve = _path_resolver(fields)
-        indexes = [path for path in map(resolve, projection) if path is not None]
-        if all(len(path) == 1 for path in indexes):
-            indexes = [path[0] for path in indexes]
-        return Projection.of(indexes).columns(fields)
+        return resolve_projection_columns(table_read_fields(self.table), projection)
 
     def _with_projection_columns(self, columns):
         paths = [path for _, path in columns]
-        self.with_read_type(project_read_type(self._table_read_fields(), paths))
+        self.with_read_type(project_read_type(table_read_fields(self.table), paths))
         self._output_projection = OutputProjection(columns)
         return self
 
@@ -228,11 +174,6 @@ class ReadBuilder(source.ReadBuilder):
         self._read_type = read_type
         self._output_projection = None
         return self
-
-    def _table_read_fields(self):
-        fields = self.table.fields
-        return (SpecialFields.row_type_with_row_tracking(fields)
-                if self.table.options.row_tracking_enabled() else fields)
 
     def with_limit(self, limit: int) -> 'ReadBuilder':
         self._limit = limit
@@ -334,84 +275,6 @@ class ReadBuilder(source.ReadBuilder):
     def _output_fields(self):
         return output_fields(self.read_type(), self._output_projection)
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _parse_expression_projection(self, expressions: Dict[str, str]):
-        if not expressions:
-            raise ValueError("Projection expression mapping must not be empty")
-        table_fields = self._table_read_fields()
-        resolve = _path_resolver(table_fields)
-
-        def source_path(name):
-            indexes = resolve(name)
-            return Projection.of([indexes]).to_name_paths(table_fields)[0] if indexes else None
-
-        projection = []
-        variants = {}
-        outputs = []
-        direct_columns = set()
-        for alias, expression in expressions.items():
-            if not isinstance(alias, str) or not alias:
-                raise TypeError("Projection output names must be non-empty strings")
-            if alias == ROW_KIND_COLUMN:
-                raise ValueError("Projection output name %r is reserved" % alias)
-            if not isinstance(expression, str) or not expression:
-                raise TypeError("Projection expressions must be non-empty strings")
-            reader_path = source_path(expression)
-            if reader_path:
-                path = reader_path
-                direct_columns.add(tuple(path))
-            else:
-                try:
-                    call = ast.parse(
-                        _normalize_sql_literals(expression), mode='eval').body
-                except SyntaxError as error:
-                    raise ValueError(
-                        "Unsupported projection expression %r" % expression
-                    ) from error
-                if (not isinstance(call, ast.Call)
-                        or not isinstance(call.func, ast.Name)
-                        or call.func.id.lower() not in ('variant_get', 'try_variant_get')
-                        or len(call.args) != 3 or call.keywords
-                        or not (isinstance(call.args[0], ast.Name)
-                                or isinstance(call.args[0], ast.Attribute)
-                                or _string_literal(call.args[0]) is not None)
-                        or any(_string_literal(arg) is None
-                               for arg in call.args[1:])):
-                    raise ValueError(
-                        "Unsupported projection expression %r" % expression)
-                source = _source_expression(call.args[0])
-                reader_path = source_path(source) if source else None
-                field = _field_at_path(table_fields, reader_path) if reader_path else None
-                if (field is None or not isinstance(field.type, AtomicType)
-                        or field.type.type.upper() != 'VARIANT'):
-                    raise ValueError("Variant extraction requires a VARIANT column: %r" % source)
-                path, target_type = (_string_literal(arg) for arg in call.args[1:])
-                if ';' in path:
-                    raise ValueError(
-                        "Variant extraction path must not contain ';': %s"
-                        % path)
-                if target_type.lower() != 'float':
-                    raise ValueError(
-                        "Only float32 Variant extractions are supported")
-                options = variants.setdefault(tuple(reader_path), {
-                    'paths': [], 'target_type': pyarrow.float32(),
-                    'fail_on_error': [],
-                })
-                child = len(options['paths'])
-                options['paths'].append(path)
-                options['fail_on_error'].append(
-                    call.func.id.lower() == 'variant_get')
-                path = reader_path + [str(child)]
-            projection.append(reader_path)
-            outputs.append((alias, path))
-        if any(variant[:i] in direct_columns for variant in variants for i in range(1, len(variant) + 1)):
-            raise ValueError(
-                "A VARIANT column cannot be read both whole and extracted")
-        return project_read_type(table_fields, projection), variants or None, outputs
-
     def _validate_map_key_filter(self):
         if self._predicate is None:
             return
@@ -423,109 +286,8 @@ class ReadBuilder(source.ReadBuilder):
             raise NotImplementedError("Filtering projected MAP keys is not supported: {}".format(sorted(unsupported)))
 
     def _map_key_output_names(self):
-        if self._output_projection is None or self._output_projection.named:
+        projection = self._output_projection
+        if projection is None or projection.named:
             # Named result aliases do not participate in source predicates.
             return set()
-        fields = self._table_read_fields()
-        return {alias for alias, path in self._output_projection.columns
-                if len(path) > 1 and isinstance(_field_at_path(fields, path[:-1]).type, MapType)}
-
-
-def _path_resolver(table_fields):
-    """Resolve list selectors and named expressions against the same field index."""
-    top_index = {field.name: i for i, field in enumerate(table_fields)}
-
-    def resolve(name: str) -> Optional[ProjectionPath]:
-        # A literal top-level name can contain dots and takes precedence.
-        if name in top_index:
-            return [top_index[name]]
-        selector = _map_key_selector(name, table_fields)
-        if selector is not None:
-            path, key = selector
-            return path + [MapKey(key)]
-        if "." not in name:
-            return None
-
-        parts = name.split(".")
-        if parts[0] in top_index:
-            path = _resolve_row_path(table_fields, top_index[parts[0]], parts[1:])
-            if path is not None:
-                return path
-
-        # After an ordinary ROW path, try the longest dotted column prefix.
-        for i in range(len(parts) - 1, 1, -1):
-            index = top_index.get(".".join(parts[:i]))
-            if index is not None and is_row_type(table_fields[index].type):
-                return _resolve_row_path(table_fields, index, parts[i:])
-        return None
-
-    return resolve
-
-
-def _resolve_row_path(
-    table_fields: List[DataField], top_index: int, parts: List[str]
-) -> Optional[List[int]]:
-    """Walk ROW children from a top-level field; return None for invalid paths."""
-    path = [top_index]
-    current_field = table_fields[top_index]
-    for part in parts:
-        if not is_row_type(current_field.type):
-            return None
-        child_fields = current_field.type.fields
-        child_idx = next((i for i, f in enumerate(child_fields) if f.name == part), -1)
-        if child_idx < 0:
-            return None
-        path.append(child_idx)
-        current_field = child_fields[child_idx]
-    return path
-
-
-def _field_at_path(fields, path):
-    field = None
-    for name in path:
-        field = next((field for field in fields if field.name == name), None)
-        if field is None:
-            return None
-        fields = field.type.fields if is_row_type(field.type) else []
-    return field
-
-
-def _source_expression(node):
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _source_expression(node.value)
-        return parent + '.' + node.attr if parent else None
-    return _string_literal(node)
-
-
-def _map_key_selector(name, table_fields):
-    if not name.endswith("]"):
-        return None
-    candidates = []
-
-    def visit(fields, prefix, indexes):
-        for index, field in enumerate(fields):
-            full = prefix + field.name
-            path = indexes + [index]
-            if _is_string_key_map(field.type) and name.startswith(full + "["):
-                candidates.append((full, path))
-            elif is_row_type(field.type):
-                visit(field.type.fields, full + '.', path)
-    visit(table_fields, '', [])
-    for full, path in sorted(candidates, key=lambda pair: len(pair[0]), reverse=True):
-        try:
-            key = ast.literal_eval(name[len(full) + 1:-1])
-        except (SyntaxError, ValueError):
-            continue
-        if isinstance(key, str):
-            return path, key
-    return None
-
-
-def _is_string_key_map(data_type) -> bool:
-    return (
-        isinstance(data_type, MapType)
-        and isinstance(data_type.key, AtomicType)
-        and data_type.key.type.upper() == 'STRING'
-    )
+        return map_key_output_names(table_read_fields(self.table), projection)

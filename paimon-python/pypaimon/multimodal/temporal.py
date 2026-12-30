@@ -817,7 +817,14 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        arrow = self._row_id_index.read(self._read, row_ids)
+        try:
+            arrow = self._row_id_index.read(self._read, row_ids)
+        except KeyError as error:
+            # Temporal keys already came from this snapshot. A missing payload
+            # row is a consistency error, unlike an arbitrary point lookup.
+            if not error.args or not str(error.args[0]).startswith(("Row IDs not found:", "Row ID outside Dataset:")):
+                raise
+            raise RuntimeError("Row id disappeared during temporal lookup: %s" % error.args[0]) from error
         return pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,

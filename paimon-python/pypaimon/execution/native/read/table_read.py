@@ -22,11 +22,12 @@ from typing import List, Optional
 import pyarrow as pa
 
 from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
 def read_builder(read):
@@ -166,7 +167,7 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        read._resolve_blob_parallelism(blob_parallelism)
+        _resolve_blob_parallelism(blob_parallelism)
         parallelism = read._resolve_parallelism(parallelism)
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
@@ -207,3 +208,18 @@ class NativeTableRead:
                 close_read_source(batches, failure)
 
         return rows()
+
+
+class NativeReadState:
+    """Output layout for Core reads, independent of the current limit and row kind."""
+
+    reader_type = NativeTableRead
+
+    def __init__(self, read):
+        from pypaimon_rust import TableType
+        self.schema_for_read = (PyarrowFieldParser.from_paimon_schema
+                                if read.table.table_type is TableType.OBJECT_TABLE else read_arrow_schema)
+
+    def configure_lance_export(self, columns, validate):
+        # Core never expands legacy video descriptors in ordinary BLOB columns.
+        pass

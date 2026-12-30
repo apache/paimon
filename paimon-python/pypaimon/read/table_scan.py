@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from copy import copy
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.scan_request import ScanRequest, capture_row_ranges
+from pypaimon.read.scan_request import ScanRequest, capture_row_ranges, scan_option
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.table import source
 
@@ -33,6 +34,10 @@ if TYPE_CHECKING:
 class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
+    predicate = scan_option('read_predicate')
+    limit = scan_option('read_limit')
+    partition_predicate = scan_option('partition_filter')
+
     def __init__(
         self,
         table,
@@ -41,16 +46,23 @@ class TableScan(source.TableScan):
         partition_predicate: Optional[Predicate] = None,
     ):
         self.table: "Table" = table
-        self.predicate = predicate
-        self.limit = limit
-        self.partition_predicate = partition_predicate
         self._read_type = None
         self._file_scanner = None
-        self._execution = None
-        self._planner_type = table._read_builder_type.configure_scan(self)
         self._scan_configuration = ScanRequest(
+            read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate,
             is_primary_key_table=table.is_primary_key_table,
             data_evolution=table.options.data_evolution_enabled())
+        self._execution = table._read_builder_type.create_scan(self)
+
+    def __copy__(self):
+        scan = type(self).__new__(type(self))
+        scan.__dict__ = vars(self).copy()
+        if isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is self:
+            scan._file_scanner = copy(self._file_scanner)
+            scan._file_scanner._scan = scan
+            scan._file_scanner._set_row_ranges(capture_row_ranges(self._file_scanner._row_ranges))
+        scan._execution = scan.table._read_builder_type.create_scan(scan)
+        return scan
 
     @property
     def file_scanner(self):
@@ -62,39 +74,24 @@ class TableScan(source.TableScan):
     @file_scanner.setter
     def file_scanner(self, scanner):
         self._file_scanner = scanner
-        self._execution = None
 
     def _scan_request(self) -> ScanRequest:
         scanner = self._file_scanner
-        if scanner is not None and not isinstance(scanner, FileScanner):
-            source = self
-            request = ScanRequest.from_custom_scanner(self, scanner)
-            ranges = request.row_ranges
-        else:
-            # A shared scanner contributes its live filters and mutable ranges.
-            # The receiving scan still owns the reader projection.
-            source = self if scanner is None else scanner._scan
-            request = source._scan_configuration
-            ranges = request.row_ranges if scanner is None else capture_row_ranges(scanner._row_ranges)
-        return replace(
-            request, read_predicate=source.predicate, read_limit=source.limit,
-            partition_filter=source.partition_predicate, row_ranges=ranges,
-            read_type=tuple(self._read_type) if self._read_type is not None else None)
-
-    def _planner(self):
-        if self._execution is None:
-            self._execution = self._planner_type(self)
-        return self._execution
+        # A shared scanner contributes filters and ranges, but not its projection.
+        request = self._scan_configuration
+        if isinstance(scanner, FileScanner):
+            request = replace(scanner._scan_configuration, row_ranges=capture_row_ranges(scanner._row_ranges))
+        return replace(request, read_type=tuple(self._read_type)) if self._read_type is not None else request
 
     def plan(self) -> Plan:
-        return self._planner().plan()
+        return self._execution.plan()
 
     def list_partition_entries(self):
-        return self._planner().list_partition_entries()
+        return self._execution.list_partition_entries()
 
     def file_group_ranges(self):
         """List overlapping row-ID ranges before projection, row selection and LIMIT."""
-        return self._planner().file_group_ranges()
+        return self._execution.file_group_ranges()
 
     def plan_all(self) -> Plan:
         """Plan splits including L0 and all matching data-evolution column files.
@@ -102,7 +99,7 @@ class TableScan(source.TableScan):
         Existing filters and limits still apply. Query authorization must be
         unrestricted, as required by writer restore, overwrite and indexing.
         """
-        return self._planner().plan_all()
+        return self._execution.plan_all()
 
     def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
@@ -111,10 +108,9 @@ class TableScan(source.TableScan):
         keeps going through :meth:`plan`. Native scans always collect lightweight
         counters in the same core planning pass, without opening data files.
         """
-        return self._planner().scan_with_stats()
+        return self._execution.scan_with_stats()
 
     def _configure(self, request):
-        self._execution = None
         self._scan_configuration = request
         return self
 

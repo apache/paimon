@@ -135,7 +135,7 @@ def test_scanner_base_delegate_keeps_one_query_authorization(
     calls = []
     scan, scanner = _scanner(builder, method, wrapper, calls)
     rules = _rules(restriction)
-    authorize = scan._query_auth_fn = Mock(return_value=rules)
+    authorize = scan._execution._query_auth_fn = Mock(return_value=rules)
     with _forbid_native():
         result = _execute(scan, scanner, method, entry)
         plan = _plan(result, method)
@@ -158,7 +158,7 @@ def test_raw_base_delegate_still_requires_unrestricted_authorization(search_tabl
     builder = _table(search_table).new_read_builder()
     calls = []
     scan, scanner = _scanner(builder, 'plan_files', wrapper, calls)
-    authorize = scan._query_auth_fn = Mock(return_value=_rules(restriction))
+    authorize = scan._execution._query_auth_fn = Mock(return_value=_rules(restriction))
     with _forbid_native(), pytest.raises(TableNoPermissionException):
         _execute(scan, scanner, 'plan_files', entry)
     authorize.assert_called_once_with(None)
@@ -250,7 +250,7 @@ def test_base_delegation_keeps_cross_method_hooks_and_one_authorization(search_t
     scanner = WrappedScanner(scan)
     scan.file_scanner = scanner
     scan.with_chunk_shuffle(7, 1)
-    authorize = scan._query_auth_fn = Mock(return_value=None)
+    authorize = scan._execution._query_auth_fn = Mock(return_value=None)
     with _forbid_native():
         plan, stats = scan.scan_with_stats()
         rows = builder.new_read().to_arrow(plan.splits())['id'].to_pylist()
@@ -278,7 +278,7 @@ def test_row_scan_wrapper_cannot_reuse_projected_grant_for_raw_files(search_tabl
         # not. A row-query grant cannot authorize the raw-file metadata API.
         return None if select == ['id'] else _rules('mask')
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     with _forbid_native():
         result = scan.plan()
         _assert_rows(builder, result, 'scan')
@@ -303,7 +303,7 @@ def test_wrapper_cannot_reuse_grant_after_adding_a_protected_filter_field(search
             raise failure
         return None
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     with _forbid_native(), pytest.raises(TableNoPermissionException) as caught:
         _execute(scan, scanner, 'scan', entry)
     assert caught.value is failure
@@ -325,7 +325,7 @@ def test_base_delegate_applies_the_grant_for_its_expanded_query(search_table):
         selections.append(select)
         return None if select == ['id'] else rules
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     with _forbid_native():
         result = scan.plan()
         assert result.splits()

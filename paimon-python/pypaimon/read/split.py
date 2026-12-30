@@ -150,22 +150,22 @@ class DataSplit(Split):
         return self._files
 
     def filter_file(self, func: Callable[[DataFileMeta], bool]) -> Optional['DataSplit']:
-        """Keep each selected file paired with its own deletion vector."""
-        files = []
-        deletions = [] if self.data_deletion_files is not None else None
-        for index, file in enumerate(self._files):
+        """Evaluate each file once and keep its deletion vector at the same position."""
+        filtered_files = []
+        filtered_data_deletion_files = [] if self.data_deletion_files is not None else None
+        for i, file in enumerate(self._files):
             if func(file):
-                files.append(file)
-                if deletions is not None:
-                    deletions.append(self.data_deletion_files[index])
-        if not files:
+                filtered_files.append(file)
+                if filtered_data_deletion_files is not None:
+                    filtered_data_deletion_files.append(self.data_deletion_files[i])
+        if not filtered_files:
             return None
         return DataSplit(
-            files=files,
+            files=filtered_files,
             partition=self._partition,
             bucket=self._bucket,
             raw_convertible=self.raw_convertible,
-            data_deletion_files=deletions,
+            data_deletion_files=filtered_data_deletion_files,
             snapshot_id=self.snapshot_id,
             is_streaming=self.is_streaming,
             bucket_path=self.bucket_path,

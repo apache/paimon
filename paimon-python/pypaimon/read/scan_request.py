@@ -28,6 +28,17 @@ from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
 
 
+def scan_option(name):
+    """Expose one field of the immutable request on either public scan view."""
+    def get(view):
+        return getattr(view._scan_configuration, name)
+
+    def set_value(view, value):
+        view._scan_configuration = replace(view._scan_configuration, **{name: value})
+
+    return property(get, set_value)
+
+
 def capture_row_ranges(ranges):
     if ranges is None or isinstance(ranges, pa.Array):
         return ranges
@@ -61,23 +72,6 @@ class ScanRequest:
     # None lets the planner choose each filter independently.
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
-
-    @staticmethod
-    def from_custom_scanner(scan, scanner):
-        """Snapshot an externally supplied scanner without sharing its mutable ranges."""
-        row_ranges = getattr(scanner, '_row_ranges', None)
-        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
-        return ScanRequest(
-            is_primary_key_table=scan.table.is_primary_key_table,
-            data_evolution=scanner.data_evolution,
-            idx_of_this_subtask=scanner.idx_of_this_subtask,
-            number_of_para_subtasks=scanner.number_of_para_subtasks,
-            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
-            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
-            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
-            global_index_result=scanner._global_index_result,
-            row_ranges=capture_row_ranges(row_ranges),
-        )
 
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)

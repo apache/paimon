@@ -17,10 +17,14 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
+from dataclasses import replace
+from functools import partial
+
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.scan_stats import ScanStats
 
 
 def _scan_builder(table, request, *, limit=None, projection=None):
@@ -128,9 +132,39 @@ class _NativeSplits:
         return [from_native_split(table, split) for split in splits]
 
 
+class NativeScanStats(ScanStats):
+    def _for_splits(self, plan):
+        # Preserve the original pruning work, replacing only the output counters.
+        splits = plan._captured_plan()
+        if splits is not None:
+            selected = splits.stats()
+            files, data_bytes = selected.final_files, selected.planned_data_file_bytes
+        else:
+            splits = plan.splits()
+            files = data_bytes = 0
+            for split in splits:
+                for file in split.files:
+                    files += 1
+                    data_bytes += max(0, file.file_size)
+        counters = dict(self.planning_counters, final_splits=len(splits), splits_after_limit=len(splits),
+                        final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
+        return replace(self, planning_counters=counters)
+
+
+def _scan_stats(stats) -> NativeScanStats:
+    counters = stats.to_dict()
+    return NativeScanStats(
+        manifest_files_total=counters['manifest_files_before_partition_pruning'],
+        manifest_files_after_partition=counters['manifest_files_after_partition_pruning'],
+        entries_total=counters['manifest_entries_read'],
+        entries_potential_total=None, entries_after_partition=None,
+        entries_after_bucket=None, entries_after_stats=None,
+        planning_counters=counters, native_planned=True)
+
+
 def _from_native_plan(table, rust_plan) -> Plan:
     return Plan(_NativeSplits(table, rust_plan), snapshot_id=rust_plan.snapshot_id(),
-                _native_stats=rust_plan.stats())
+                _scan_stats=partial(_scan_stats, rust_plan.stats()))
 
 
 class NativeTableScan:
