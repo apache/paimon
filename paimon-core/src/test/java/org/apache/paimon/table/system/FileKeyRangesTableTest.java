@@ -34,8 +34,10 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -96,6 +98,27 @@ public class FileKeyRangesTableTest extends TableTestBase {
                                         Collections.singletonMap("scan.tag-name", "first"))))
                 .extracting(row -> row.getString(0).toString())
                 .containsExactlyInAnyOrder("{1}", "{2}");
+    }
+
+    @Test
+    public void testReadOnlyFilesSelectedAtPlanning() throws Exception {
+        ReadBuilder reader =
+                fileKeyRangesTable
+                        .copy(
+                                Collections.singletonMap(
+                                        "scan.timestamp-millis", String.valueOf(Long.MAX_VALUE)))
+                        .newReadBuilder();
+        List<Split> splits = reader.newScan().plan().splits();
+        write(table, GenericRow.of(3, 1, 50), GenericRow.of(3, 3, 60));
+
+        List<String> partitions = new ArrayList<>();
+        for (Split split : splits) {
+            Split restored = InstantiationUtil.clone(split);
+            reader.newRead()
+                    .createReader(restored)
+                    .forEachRemaining(row -> partitions.add(row.getString(0).toString()));
+        }
+        assertThat(partitions).containsExactlyInAnyOrder("{1}", "{1}", "{2}", "{2}");
     }
 
     @Test

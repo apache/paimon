@@ -68,7 +68,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 
@@ -182,10 +181,10 @@ public class FileKeyRangesTable implements ReadonlyTable {
                 return Collections::emptyList;
             }
 
-            return () ->
-                    FilesTable.listFileMetadataPartitions(fileStoreTable, snapshotReader).stream()
-                            .map(p -> new FilesTable.FilesSplit(p, bucketPredicate, levelPredicate))
-                            .collect(Collectors.toList());
+            List<Split> splits =
+                    FilesTable.planFileMetadata(
+                            fileStoreTable, snapshotReader, bucketPredicate, levelPredicate);
+            return () -> splits;
         }
     }
 
