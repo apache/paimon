@@ -95,7 +95,7 @@ def test_merge_into_counts_logical_inserted_rows(
                 'distributed_write_collect_msgs', return_value=messages):
             result = _execute_and_commit(
                 table=table, update_ds=None, delete_ds=None,
-                insert_ds=object(), update_cols_union=[], base_snapshot=None,
+                insert_ds=object(), updates=None, base_snapshot=None,
                 num_partitions=1, ray_remote_args=None, concurrency=None)
 
         read_builder = table.new_read_builder()

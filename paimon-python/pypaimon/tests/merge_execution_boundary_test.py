@@ -93,7 +93,7 @@ else:
     writer.merge_into.assert_called_once()
     callback = writer.merge_into.call_args[1]['when_matched'][0].assignments['value'].value
     assert callback(pa.table({'t.id': [1], 't.value': [3], 's.value': [9]})).to_pylist() == [9]
-    assert writer.merge_into.call_args[1]['when_matched'][0].condition == '\"s.value\" > \"t.value\"'
+    assert writer.merge_into.call_args[1]['when_matched'][0].condition == 's.value > t.value'
 assert not any(name.startswith('pypaimon.ray') or name == blocked
                or name.startswith(blocked + '.') for name in sys.modules)
 """

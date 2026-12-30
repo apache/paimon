@@ -142,3 +142,45 @@ class RustFileIO(FileIO):
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
         return self._io.create_temporary_presigned_blob(
             str(table_root), descriptor.serialize(), validity, **options)
+
+
+class RustSourceFileIO:
+    """Resolve each source filesystem once without using the destination's storage."""
+
+    def __init__(self, options):
+        self._options = options
+        self._filesystems = {}
+
+    @staticmethod
+    def to_filesystem_path(path):
+        from urllib.parse import unquote
+        from pypaimon.common.uri_utils import local_path
+        return str(local_path(path)) if path.startswith("file:") else unquote(path)
+
+    def _resolve(self, path):
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(path)
+        key = parts.scheme, parts.netloc
+        if parts.netloc and not parts.path and parts.scheme in ('s3', 's3a', 'oss', 'gs', 'gcs', 'cos', 'cosn', 'obs'):
+            path = parts._replace(path='/').geturl()
+        path = self.to_filesystem_path(path)
+        if key not in self._filesystems:
+            from pypaimon_rust import FileIO
+            self._filesystems[key] = FileIO.from_path(path, options=self._options)
+        return self._filesystems[key], path
+
+    def get_file_status(self, path):
+        io, path = self._resolve(path)
+        return io.get_file_status(path)
+
+    def list_status(self, path):
+        io, path = self._resolve(path)
+        return io.list_status(path)
+
+    def new_input_stream(self, path):
+        io, path = self._resolve(path)
+        return io.new_input_stream(path)
+
+    def close(self):
+        self._filesystems.clear()

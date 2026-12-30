@@ -30,7 +30,7 @@ def _with_partition_filter(builder, selection):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False) -> Plan:
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None) -> Plan:
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -63,6 +63,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
             scan = scan.with_row_position_shard(*shard)
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
+    if bucket_count is not None:
+        return _from_native_plan(table, scan._plan_for_bucket_join(bucket_count))
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
 
@@ -146,6 +148,9 @@ class NativeTableScan:
 
     def plan_all(self):
         return self._plan(all_files=True)
+
+    def plan_for_bucket_join(self, bucket_count):
+        return native_plan(self._scan.table, self._scan_request(), bucket_count=bucket_count)
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range

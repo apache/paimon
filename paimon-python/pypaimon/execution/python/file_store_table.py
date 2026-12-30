@@ -17,7 +17,8 @@
 
 from typing import List, Optional, Set
 
-from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -33,10 +34,7 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
-        return PythonRowIdReadIndex(splits)
+    row_id_index = PythonRowIdReadIndex
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):

@@ -47,7 +47,7 @@ def drop_global_index(
         partitions=partitions,
     )
     messages = dropper.build()
-    dropped = sum(len(message.index_deletes) for message in messages)
+    dropped = sum(message._deleted_index_count() for message in messages)
     if dry_run or not messages:
         return dropped
 

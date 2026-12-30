@@ -192,7 +192,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
         update_schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
         updates = _dataset(pa.table({'_ROW_ID': [3, 0], 'value': [9, 8]}, schema=update_schema))
         messages, count, row_ids = distributed_update_apply(
-            updates, table, ['value'], num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
+            updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
         assert count == 2
         assert sorted(row_ids.to_pylist()) == [0, 3]
         assert all(message.check_from_snapshot == snapshot_id for message in messages)

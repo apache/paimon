@@ -189,10 +189,7 @@ class BlobStore:
             return []
         self._validate_unique_keys(keys)
         self._commit_column_updates(updates)
-        return [
-            self.head_object(key)
-            for key in keys
-        ]
+        return self._head_objects(keys)
 
     def get_object(
             self,
@@ -218,16 +215,25 @@ class BlobStore:
             key,
             *,
             columns: Optional[Sequence[str]] = None) -> ObjectInfo:
-        rows = self._read_rows(
-            keys=[key],
-            include_blob=True,
-            columns=columns,
-        )
+        rows = self._read_rows(keys=[key], include_blob=True, columns=columns)
         if not rows:
             raise NoSuchKey(key)
         if len(rows) > 1:
             raise ValueError("Multiple rows found for blob key %r." % key)
         return self._row_to_info(rows[0])
+
+    def _head_objects(self, keys):
+        rows = self._read_rows(keys=keys, include_blob=True)
+        by_key = {}
+        for row in rows:
+            key = row[self.key_column]
+            if key in by_key:
+                raise ValueError("Multiple rows found for blob key %r." % key)
+            by_key[key] = row
+        for key in keys:
+            if key not in by_key:
+                raise NoSuchKey(key)
+        return [self._row_to_info(by_key[key]) for key in keys]
 
     def list_objects(
             self,
@@ -322,23 +328,28 @@ class BlobStore:
         return unique_keys
 
     def _commit_upsert_once(self, rows: List[Mapping[str, object]]) -> None:
-        generic_rows = self._rows_to_generic_rows(rows)
+        # PUT replaces the entire object, including omitted metadata.
+        rows = [{name: row.get(name) for name in self._raw_table.field_names} for row in rows]
         write_builder = self._raw_table.new_batch_write_builder()
         table_update = write_builder.new_update()
         table_commit = write_builder.new_commit()
         try:
             messages = table_update.upsert_by_key(
-                generic_rows, [self.key_column])
+                rows, [self.key_column])
             table_commit.commit(messages)
         finally:
             table_commit.close()
 
     def _commit_column_updates(self, updates: Sequence[tuple]) -> None:
+        from pypaimon.write.row_id_plan import capture_row_id_plan
+
         update_columns = self._column_update_names(updates)
-        targets = self._read_update_targets(
+        targets, plan = self._read_update_targets(
             [key for key, _ in updates],
             update_columns,
         )
+        # Bind the update to the snapshot that supplied the keys and unchanged values.
+        captured = capture_row_id_plan(self._raw_table, plan)
         rows = []
         row_ids_by_row = []
         for key, columns in updates:
@@ -352,7 +363,7 @@ class BlobStore:
         write_builder = self._raw_table.new_batch_write_builder()
         table_commit = write_builder.new_commit()
         try:
-            updater = write_builder.new_update().new_update_by_row_id()
+            updater = write_builder.new_update().new_update_by_row_id(captured)
             messages = updater.update_rows_columns(
                 rows, row_ids_by_row, update_columns)
             if messages:
@@ -372,7 +383,8 @@ class BlobStore:
     def _read_update_targets(
             self,
             keys: Sequence[object],
-            columns: Sequence[str]) -> Dict[object, dict]:
+            columns: Sequence[str]):
+
         read_builder = self._raw_table.new_read_builder()
         projection = [self.key_column, SpecialFields.ROW_ID.name]
         projection.extend(columns)
@@ -402,7 +414,7 @@ class BlobStore:
             raise NoSuchKey(missing[0])
         if duplicates:
             raise ValueError("Multiple rows found for blob keys: %s" % duplicates)
-        return targets
+        return targets, plan
 
     def _put_result_from_row(self, row: Mapping[str, object]) -> PutObjectResult:
         blob = row.get(self.column)
@@ -410,12 +422,6 @@ class BlobStore:
             key=row[self.key_column],
             size=_blob_size(blob),
         )
-
-    def _rows_to_generic_rows(self, rows: List[Mapping[str, object]]) -> List[GenericRow]:
-        return [
-            self._row_to_generic_row(row)
-            for row in rows
-        ]
 
     def _row_to_generic_row(self, row: Mapping[str, object]) -> GenericRow:
         return GenericRow(

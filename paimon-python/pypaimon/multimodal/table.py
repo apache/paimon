@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
@@ -746,11 +745,7 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-
-        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
-        if positions.null_count:
-            missing = requested.filter(pc.is_null(positions)).to_pylist()
-            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
+        positions = builder.row_id_index.take_indices(batch.column(0), requested)
         return batch.take(positions).select(columns)
 
     def video_clip(self, frames):

@@ -1744,8 +1744,8 @@ class LeRobotValidationTest(unittest.TestCase):
             pq.write_table(frames, source / "data" / "file.parquet")
             connection = pmm.connect(options={"warehouse": str(root / "wh")})
             remote = "oss://source-bucket/robot"
-            with patch(
-                    "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 self.assertIsNone(connection.load_from_lerobot("robot", remote))
 
@@ -1810,8 +1810,8 @@ class LeRobotValidationTest(unittest.TestCase):
             create_tag.assert_not_called()
 
             (source / "meta" / "stats.json").unlink()
-            with patch(
-                    "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 connection.load_from_lerobot("no_stats", remote, tag_name="ready")
             with raises_catalog_error(connection.catalog, TableNotExistException, 404):
@@ -3443,8 +3443,8 @@ class LeRobotValidationTest(unittest.TestCase):
             pq.write_table(Dataset.rows, data_path)
             remote = "oss://source-bucket/robot-videos"
             source_file_io = _RemoteLeRobotFileIO(temp_dir, remote)
-            with patch(
-                    "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+            with patch.object(
+                    connection.catalog, "_source_file_io",
                     return_value=source_file_io,
             ), patch(
                     "pypaimon.multimodal.lerobot.aggregate."
@@ -5064,8 +5064,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/robot-images"
         source_file_io = _RemoteLeRobotFileIO(self.image_source, source)
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             result = self.connection.load_from_lerobot(
                 "oss_images",
@@ -5104,8 +5104,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/custom-task-index"
         source_file_io = _RemoteLeRobotFileIO(local_source, source)
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             self.connection.load_from_lerobot(
                 "custom_task_index", source)
@@ -5133,8 +5133,8 @@ class LeRobotImportTest(unittest.TestCase):
         source = "oss://source-bucket/empty-robot"
         source_file_io = _RemoteLeRobotFileIO(local_source, source)
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+        with patch.object(
+                self.connection.catalog, "_source_file_io",
                 return_value=source_file_io):
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 self.connection.load_from_lerobot("empty_oss", source)
@@ -5268,8 +5268,8 @@ class LeRobotImportTest(unittest.TestCase):
 
         with self.assertLogs(
                 "pypaimon.multimodal.lerobot.source", level="WARNING"):
-            with patch(
-                    "pypaimon.execution.python.filesystem.source_file_io.SourceFileIO",
+            with patch.object(
+                    self.connection.catalog, "_source_file_io",
                     return_value=source_file_io):
                 result = self.connection.load_from_lerobot(
                     "source_close_failure", source)

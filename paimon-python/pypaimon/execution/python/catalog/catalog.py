@@ -23,6 +23,12 @@ from pypaimon.table.table import Table
 
 
 class PythonCatalog(Catalog):
+    @staticmethod
+    def _source_file_io(options):
+        from pypaimon.common.options import Options
+        from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
+        return SourceFileIO(Options(options))
+
     def _validate_table_schema(self, schema: Schema) -> None:
         """Validate a proposed table without creating it, including dry runs."""
         validate_table_schema(schema)

@@ -17,9 +17,7 @@
 ################################################################################
 
 import logging
-import re
-import sys
-from typing import Mapping, Optional, Set
+from typing import Optional
 
 import pyarrow as pa
 
@@ -28,67 +26,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import AtomicType
 
 
-_COL_REF_PATTERN = re.compile(r'\b([st])\.(\w+)\b')
 logger = logging.getLogger(__name__)
-
-
-def _load_datafusion():
-    if sys.version_info[:2] < (3, 10):
-        raise ImportError(
-            "merge_into condition expressions require Python 3.10 or newer"
-        )
-    try:
-        import datafusion
-        return datafusion
-    except ImportError:
-        raise ImportError(
-            "merge_into condition expressions require DataFusion. "
-            "Install it with: pip install 'pypaimon[datafusion]'"
-        )
-
-
-_STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
-
-
-def _strip_string_literals(condition: str) -> str:
-    return _STRING_LITERAL.sub('', condition)
-
-
-def rewrite_condition(condition: str) -> str:
-    parts, last = [], 0
-    for m in _STRING_LITERAL.finditer(condition):
-        parts.append(_COL_REF_PATTERN.sub(r'"\1.\2"', condition[last:m.start()]))
-        parts.append(m.group())
-        last = m.end()
-    parts.append(_COL_REF_PATTERN.sub(r'"\1.\2"', condition[last:]))
-    return ''.join(parts)
-
-
-def remap_source_on_keys(
-    rewritten: str, on_map: Mapping[str, str],
-) -> str:
-    for s_col, t_col in on_map.items():
-        old, new = f'"s.{s_col}"', f'"t.{t_col}"'
-        parts, last = [], 0
-        for m in _STRING_LITERAL.finditer(rewritten):
-            parts.append(rewritten[last:m.start()].replace(old, new))
-            parts.append(m.group())
-            last = m.end()
-        parts.append(rewritten[last:].replace(old, new))
-        rewritten = ''.join(parts)
-    return rewritten
-
-
-def extract_columns(condition: str) -> Set[str]:
-    stripped = _strip_string_literals(condition)
-    return {f"{m.group(1)}.{m.group(2)}"
-            for m in _COL_REF_PATTERN.finditer(stripped)}
-
-
-def extract_target_columns(condition: str) -> Set[str]:
-    stripped = _strip_string_literals(condition)
-    return {m.group(2) for m in _COL_REF_PATTERN.finditer(stripped)
-            if m.group(1) == "t"}
 
 
 def try_parse_self_merge_predicate(condition, fields) -> Optional[Predicate]:
@@ -127,12 +65,13 @@ def _parse_self_merge_expression(condition, fields):
         names.append('{}.{}'.format(alias, SpecialFields.ROW_ID.name))
 
     batch = pa.RecordBatch.from_arrays(arrays, names)
-    context = _load_datafusion().SessionContext()
+    import datafusion
+    context = datafusion.SessionContext()
     context.register_record_batches('_self_merge', [[batch]])
     df_schema = context.table(
         '_self_merge'
     ).logical_plan().to_variant().schema()
-    return context.parse_sql_expr(rewrite_condition(condition), df_schema)
+    return context.parse_sql_expr(condition, df_schema)
 
 
 def _to_paimon_predicate(expression, builder, fields_by_name):
@@ -250,42 +189,3 @@ def _safe_literals(field, literals) -> bool:
     if type_name in {'STRING', 'CHAR', 'VARCHAR'}:
         return all(isinstance(literal, str) for literal in literals)
     return False
-
-
-def filter_batch(
-    batch: pa.Table, condition: str, _pre_rewritten: bool = False,
-) -> pa.Table:
-    if batch.num_rows == 0:
-        return batch
-    datafusion = _load_datafusion()
-    rewritten = condition if _pre_rewritten else rewrite_condition(condition)
-    config = datafusion.SessionConfig().set(
-        "datafusion.optimizer.enable_round_robin_repartition", "false"
-    )
-    ctx = datafusion.SessionContext(config)
-    input_batches = batch.to_batches()
-    # Use one batch per partition and rebuild from partitioned batches so
-    # DataFusion neither concatenates 32-bit offsets nor reorders the input.
-    ctx.register_record_batches(
-        "_batch", [[record_batch] for record_batch in input_batches]
-    )
-    result = ctx.sql(
-        f'SELECT * FROM _batch WHERE {rewritten}'
-    )
-    output_batches = [
-        record_batch
-        for partition in result.collect_partitioned()
-        for record_batch in partition
-    ]
-    if not output_batches:
-        return batch.schema.empty_table()
-    return pa.Table.from_batches(output_batches)
-
-
-def apply_condition(
-    batch: pa.Table, rewritten: str, empty_schema: pa.Schema,
-) -> pa.Table:
-    batch = filter_batch(batch, rewritten, _pre_rewritten=True)
-    if batch.num_rows == 0:
-        return empty_schema.empty_table()
-    return batch

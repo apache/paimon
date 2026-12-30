@@ -170,6 +170,16 @@ class _PreparedMessage(CommitMessage):
             return super().is_empty()
         return self._native.is_empty()
 
+    def _added_index_count(self):
+        if self._native is None:
+            return super()._added_index_count()
+        return len(self._native.new_files_increment().new_index_files())
+
+    def _deleted_index_count(self):
+        if self._native is None:
+            return super()._deleted_index_count()
+        return len(self._native.new_files_increment().deleted_index_files())
+
     def written_files(self):
         if self._native is None:
             return super().written_files()

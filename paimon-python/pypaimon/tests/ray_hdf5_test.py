@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.catalog.catalog import PythonCatalog
 from pypaimon.ray.hdf5 import _TransformHdf5File
 
 
@@ -31,7 +32,7 @@ def test_ray_hdf5_worker_uses_shared_file_transform():
     transform = object()
     worker = _TransformHdf5File(
         transform=transform,
-        source_options={},
+        open_source=lambda: PythonCatalog._source_file_io({}),
         target_schema=schema,
     )
 
@@ -51,7 +52,7 @@ def test_ray_hdf5_worker_uses_shared_file_transform():
 def test_ray_hdf5_worker_requires_one_source_per_batch():
     worker = _TransformHdf5File(
         transform=object(),
-        source_options={},
+        open_source=lambda: PythonCatalog._source_file_io({}),
         target_schema=pa.schema([pa.field("value", pa.int64())]),
     )
 
@@ -65,7 +66,7 @@ def test_ray_hdf5_worker_filters_empty_transform_batches():
     expected = pa.table({"value": [1]}, schema=schema)
     worker = _TransformHdf5File(
         transform=object(),
-        source_options={},
+        open_source=lambda: PythonCatalog._source_file_io({}),
         target_schema=schema,
     )
 

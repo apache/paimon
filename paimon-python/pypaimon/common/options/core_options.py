@@ -914,6 +914,13 @@ class CoreOptions:
         .with_description("Whether to enable data evolution.")
     )
 
+    DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = (
+        ConfigOptions.key("data-evolution.merge-into.file-pruning")
+        .boolean_type()
+        .default_value(True)
+        .with_description("Whether MERGE INTO can prune files using matched conditions.")
+    )
+
     DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED: ConfigOption[bool] = (
         ConfigOptions.key("data-evolution.write-cols-optimization.enabled")
         .boolean_type()
@@ -1716,6 +1723,9 @@ class CoreOptions:
 
     def data_evolution_enabled(self, default=None):
         return self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED, default)
+
+    def data_evolution_merge_into_file_pruning(self):
+        return self.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING)
 
     def data_evolution_write_cols_optimization_enabled(self, default=None):
         return self.options.get(

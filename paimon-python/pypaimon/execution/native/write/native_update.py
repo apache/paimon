@@ -27,7 +27,6 @@ from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
-from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_utils import row_to_named_values
 
@@ -144,16 +143,7 @@ def create_native_delete(table, commit_user, plan=None):
 def create_native_row_id_delete(table, plan=None):
     """Adapt the direct deletion API to the existing core table updater."""
     operation = create_native_delete(table, table.new_batch_write_builder().commit_user, plan)
-    return NativeTableDeleteByRowId(operation)
-
-
-class NativeTableDeleteByRowId:
-
-    def __init__(self, operation):
-        self._operation = operation
-
-    def delete(self, row_ids):
-        return self._operation.delete_by_row_id(row_ids)
+    return operation
 
 
 class NativeBatchTableUpdate:
@@ -171,9 +161,11 @@ class NativeBatchTableUpdate:
         messages = self.writer.update_by_arrow_batches_with_row_id(tables)
         return from_native_commit_messages(self.table, messages)
 
+    def delete(self, row_ids):
+        return self.delete_by_row_id(row_ids)
+
     def delete_by_row_id(self, row_ids):
-        ids = normalize_row_ids(row_ids)
-        messages = self.writer.delete_by_row_id(ids)
+        messages = self.writer.delete_by_row_id(row_ids)
         return from_native_commit_messages(self.table, messages)
 
 
@@ -233,9 +225,12 @@ class NativeTableUpsert:
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
-        if not isinstance(data, pa.Table):
-            data = [row_to_named_values(row, self.table.fields) for row in data]
+        if not isinstance(data, pa.Table) and not isinstance(data[0], pa.RecordBatch):
             fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
+            if not isinstance(data[0], dict):
+                data = [row_to_named_values(row, self.table.fields) for row in data]
+            elif fields:
+                data = [row.copy() for row in data]
             if fields:
                 blobs = NativeBlobRows()
                 blobs.encode_rows(self.table, data, fields)

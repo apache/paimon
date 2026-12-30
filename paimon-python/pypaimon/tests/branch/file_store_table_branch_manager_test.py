@@ -18,7 +18,7 @@
 import unittest
 from unittest.mock import MagicMock
 
-from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_loader import CatalogLoader

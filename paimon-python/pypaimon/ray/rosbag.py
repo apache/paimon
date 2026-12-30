@@ -56,8 +56,8 @@ def load_from_rosbag(
     if typestore_factory is not None and not callable(typestore_factory):
         raise ValueError("typestore_factory must be callable.")
 
+    from functools import partial
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.common.options import Options
     from pypaimon.multimodal.rosbag.api import (
         RosbagLoadResult,
         RosbagStagingConfig,
@@ -65,7 +65,6 @@ def load_from_rosbag(
         _validate_staging_config,
     )
     from pypaimon.multimodal.rosbag.source import _discover_rosbag_sources
-    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
     from pypaimon.multimodal.source_utils import (
         _validated_source_options,
         _validate_source_kerberos,
@@ -81,7 +80,9 @@ def load_from_rosbag(
     options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, options, source_name="ROSBag")
-    source_file_io = SourceFileIO(Options(options))
+    catalog = CatalogFactory.create(catalog_options)
+    open_source = partial(catalog._source_file_io, options)
+    source_file_io = open_source()
     try:
         manifests = _discover_rosbag_sources(
             path_values,
@@ -99,7 +100,7 @@ def load_from_rosbag(
         _require_ray_serializable("default_typestore", default_typestore)
     if typestore_factory is not None:
         _require_ray_serializable("typestore_factory", typestore_factory)
-    table = CatalogFactory.create(catalog_options).get_table(table_identifier)
+    table = catalog.get_table(table_identifier)
     target_schema = _target_schema(table)
     inputs = ray_data.from_items(
         [{"manifest": pickle.dumps(manifest)} for manifest in manifests],
@@ -111,7 +112,7 @@ def load_from_rosbag(
             "transform": transform,
             "default_typestore": default_typestore,
             "typestore_factory": typestore_factory,
-            "source_options": options,
+            "open_source": open_source,
             "staging": staging,
             "target_schema": target_schema,
         },
@@ -122,7 +123,7 @@ def load_from_rosbag(
     )
     validated = transformed.materialize()
     from pypaimon.multimodal.rosbag.staging import _verify_manifest_members
-    source_file_io = SourceFileIO(Options(options))
+    source_file_io = open_source()
     try:
         for manifest in manifests:
             _verify_manifest_members(manifest, source_file_io)
@@ -163,13 +164,13 @@ class _TransformRosbagSource:
             transform,
             default_typestore,
             typestore_factory,
-            source_options,
+            open_source,
             staging,
             target_schema):
         self.transform = transform
         self.default_typestore = default_typestore
         self.typestore_factory = typestore_factory
-        self.source_options = source_options
+        self.open_source = open_source
         self.staging = staging
         self.target_schema = target_schema
 
@@ -178,11 +179,9 @@ class _TransformRosbagSource:
             raise ValueError(
                 "Ray ROSBag transform requires one source per batch.")
 
-        from pypaimon.common.options import Options
         from pypaimon.multimodal.rosbag.loader import (
             _transform_rosbag_manifest,
         )
-        from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
         try:
             from rosbags.highlevel import AnyReader
         except ImportError as error:
@@ -191,7 +190,7 @@ class _TransformRosbagSource:
                 "install 'pypaimon[ray,rosbag]'.") from error
 
         manifest = pickle.loads(batch["manifest"][0].as_py())
-        source_file_io = SourceFileIO(Options(self.source_options))
+        source_file_io = self.open_source()
         try:
             with TemporaryDirectory(
                     prefix="pypaimon_ray_rosbag_",
