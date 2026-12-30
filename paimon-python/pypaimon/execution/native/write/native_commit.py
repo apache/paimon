@@ -21,7 +21,7 @@
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.utils.path import to_file_io_path
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
 
@@ -32,14 +32,20 @@ def validate_file_store_messages(table, messages):
                 or message.compact_changelog_files
                 or message.compact_index_adds or message.compact_index_deletes):
             unsupported_native("compaction commit messages")
-        partition = tuple(message.partition)
+        parent = None
         for file in message.new_files + message.changelog_files:
-            if file.external_path:
+            if file.external_path or not file.file_path:
                 continue
-            expected = canonical_data_file_path(
-                table, partition, message.bucket, file.file_name)
-            if file.file_path and str(file.file_path) != expected:
+            if parent is None:
+                parent = table.path_factory().bucket_path(
+                    message.partition, message.bucket, canonical_partition=True)
+            if str(file.file_path) != to_file_io_path(parent + "/" + file.file_name):
                 unsupported_native("non-canonical data file path")
+
+
+def _native_bucket_path(table, message):
+    # The SDK already has the serialized partition, including its exact timestamp precision.
+    return to_file_io_path(table._native_table().bucket_path(message.partition(), message.bucket()))
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
@@ -64,8 +70,7 @@ def to_native_commit_messages(table, messages):
         if isinstance(message, _PreparedMessage) and message._native is not None:
             # Java v14 does not carry the source table of a worker message.
             if message._table is None:
-                target = canonical_data_file_path(table, message.partition, message.bucket, "")
-                if target.rstrip("/") != message._bucket_path:
+                if _native_bucket_path(table, message._native) != message._bucket_path:
                     raise ValueError("Commit message belongs to a different table")
             return message._native
         validate_file_store_messages(table, [message])
@@ -103,22 +108,20 @@ class _PreparedMessage(CommitMessage):
         data = message.new_files_increment()
         compact = message.compact_increment()
 
-        def files(values):
-            return [data_file(file, self._key_fields) for file in values]
+        def files(values, parent=None):
+            return [data_file(file, self._key_fields, parent) for file in values]
 
         def indexes(kind, values):
             return [IndexManifestEntry(kind, GenericRow(list(partition), self._partition_fields),
                                        bucket, index_file(file)) for file in values]
 
-        new_files = files(data.new_files())
-        changelog_files = files(data.changelog_files())
-        for file in new_files + changelog_files:
-            if not file.external_path:
-                file.file_path = self._path(file.file_name)
+        new_files, changelog = data.new_files(), data.changelog_files()
+        parent = self._message_bucket() if new_files or changelog else None
+
         converted = CommitMessage(
             partition=partition, bucket=bucket, total_buckets=message.total_buckets(),
-            check_from_snapshot=message.check_from_snapshot(), new_files=new_files,
-            deleted_files=files(data.deleted_files()), changelog_files=changelog_files,
+            check_from_snapshot=message.check_from_snapshot(), new_files=files(new_files, parent),
+            deleted_files=files(data.deleted_files()), changelog_files=files(changelog, parent),
             index_adds=indexes(0, data.new_index_files()), index_deletes=indexes(1, data.deleted_index_files()),
             compact_before=files(compact.compact_before()), compact_after=files(compact.compact_after()),
             compact_changelog_files=files(compact.changelog_files()),
@@ -129,10 +132,10 @@ class _PreparedMessage(CommitMessage):
         vars(self).update(vars(converted))
         self._native = None
 
-    def _path(self, name):
+    def _message_bucket(self):
         if self._table is None:
-            return self._bucket_path + "/" + name
-        return canonical_data_file_path(self._table, self.partition, self.bucket, name)
+            return self._bucket_path
+        return _native_bucket_path(self._table, self._native)
 
     def __getattribute__(self, name):
         if name in CommitMessage.__dataclass_fields__ and self._native is not None:
@@ -157,7 +160,7 @@ class _PreparedMessage(CommitMessage):
         # Neither the catalog nor its credentials belong in a commit message.
         return dict(_native=self._native.serialize(), _table=None,
                     _partition_fields=self._partition_fields, _key_fields=self._key_fields,
-                    _bucket_path=self._path("").rstrip("/"))
+                    _bucket_path=self._message_bucket())
 
     def __setstate__(self, state):
         if "_native" in state:

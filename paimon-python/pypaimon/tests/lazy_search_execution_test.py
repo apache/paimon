@@ -660,8 +660,7 @@ def _typed_native_sdk():
         pass
 
     class Plan:
-        def __init__(self, splits, snapshot=None, *, scalar_prefilter_ranges=()):
-            self.scalar_prefilter_ranges = lambda: scalar_prefilter_ranges
+        def __init__(self, splits, snapshot=None):
             assert isinstance(splits, (list, tuple))
             assert snapshot is None or isinstance(snapshot, NativeSnapshot)
             assert all(type(split) in self.split_types for split in splits)
@@ -675,6 +674,9 @@ def _typed_native_sdk():
 
     class VectorPlan(Plan):
         split_types = IndexVectorSplit, RawVectorSplit, PrimaryKeyVectorSplit
+
+        def raw_split_prefilters(self):
+            return [[] for split in self.sources if isinstance(split, RawVectorSplit)]
 
     class TextPlan(Plan):
         split_types = IndexTextSplit, RawTextSplit, PrimaryKeyTextSplit

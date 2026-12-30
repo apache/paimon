@@ -29,7 +29,7 @@ from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices, vector_field_indices)
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField
-from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data
+from pypaimon.execution.python.utils.arrow_utils import as_blob_data, is_blob_data
 
 
 def _struct_field(column, name):

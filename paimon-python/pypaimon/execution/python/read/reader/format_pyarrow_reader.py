@@ -65,7 +65,7 @@ from pypaimon.schema.data_types import (
     RowType,
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import zero_column_batch as _zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch as _zero_column_batch
 
 
 _DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_SIZE = 50 * 1024 * 1024

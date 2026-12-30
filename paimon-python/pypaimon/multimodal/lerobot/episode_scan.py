@@ -35,7 +35,7 @@ from pypaimon.read.query_auth_split import column_masking
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.utils.arrow_utils import reader_from_generator
+from pypaimon.multimodal.arrow_utils import reader_from_generator
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 if TYPE_CHECKING:

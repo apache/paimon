@@ -31,7 +31,7 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import reader_from_generator
+from pypaimon.multimodal.arrow_utils import reader_from_generator
 
 
 _ROW_ID = SpecialFields.ROW_ID.name

@@ -211,11 +211,9 @@ class ReadBuilder(source.ReadBuilder):
         """Resolve list selectors to ordered (output name, source path) pairs."""
         fields = self._table_read_fields()
         indexes = self._resolve_projection_paths(projection) if projection else []
-        name_paths = Projection.of(indexes).to_name_paths(fields)
-        output_indexes = (indexes if any(len(path) > 1 for path in indexes)
-                          else [path[0] for path in indexes])
-        flat_fields = Projection.of(output_indexes).project(fields)
-        return [(field.name, path) for field, path in zip(flat_fields, name_paths)]
+        if not any(len(path) > 1 for path in indexes):
+            indexes = [path[0] for path in indexes]
+        return Projection.of(indexes).columns(fields)
 
     def _with_projection_columns(self, columns):
         paths = [path for _, path in columns]

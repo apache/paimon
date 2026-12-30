@@ -281,7 +281,7 @@ def test_python_binary_partition_write_commit_and_reopen(tmp_path, legacy, mode)
             assert table.file_io.exists(file.file_path)
             # Resolve independently from the typed partition bytes, as a
             # reopened reader does; no Python bytes repr or object identity.
-            from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+            from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
             assert file.file_path == canonical_data_file_path(
                 table, message.partition, message.bucket, file.file_name)
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})

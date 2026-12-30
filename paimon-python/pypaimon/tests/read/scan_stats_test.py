@@ -31,7 +31,7 @@ from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 
 guarded_table = query_auth_test.guarded_table
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(

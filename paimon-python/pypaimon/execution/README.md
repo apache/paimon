@@ -81,6 +81,7 @@ pypaimon/
       schema/                   Type casts and field defaults
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
+      utils/                    Typed paths, numeric and calendar conversions, batches and 32-bit bitmaps
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
@@ -210,11 +211,14 @@ Python builds primary-key index definitions and selects index sources in
 `execution/python/index`. Native search builders ask Rust whether a query
 uses primary-key file positions or global row IDs, even when the plan is empty.
 The public adapters wrap the resulting plans and scores in `table/source`.
+Rust assigns scalar prefilters to raw vector splits and recombines them after
+the caller edits or reorders the splits. Rows requested for scoring by any
+split still participate in the search.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
-numeric, calendar and metadata text helpers stay in `utils`; Native read and
-commit adapters use them without importing Python cast executors. Array value
-conversion belongs to Python execution. The schema manager validates local
+metadata text and local time conversions stay in `utils`. Python execution
+owns numeric formatting, calendar arithmetic, array value conversion and
+batch construction for its readers. The schema manager validates local
 type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
@@ -240,7 +244,10 @@ aggregate and MAP field helpers. Python formats tag retention for display.
 Both backends parse durations in nanoseconds.
 Only callers that ask for milliseconds round the result.
 
-Shared path factories resolve existing files using their recorded locations.
+Shared table paths cover metadata directories and recorded locations.
+Each backend resolves typed partition values and canonical bucket paths.
+Native commits pass the serialized partition directly to Rust, including
+when transporting a prepared message from a worker.
 Python writers select external data and index paths in
 `execution/python/common/external_path_provider.py`. Each Python index build
 or bucket index writer owns its directory rotation. Native writes use Rust

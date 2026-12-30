@@ -77,20 +77,22 @@ class Range:
     @staticmethod
     def to_ranges(values: List[int]) -> List['Range']:
         """Group unordered, possibly repeated row IDs into sorted, non-overlapping ranges."""
-        if not values:
+        return Range._from_sorted(sorted(values))
+
+    @staticmethod
+    def _from_sorted(values):
+        """Group sorted IDs in one pass, including bitmap iterators."""
+        iterator = iter(values)
+        start = end = next(iterator, None)
+        if start is None:
             return []
-        sorted_ids = sorted(values)
         result = []
-        range_start = sorted_ids[0]
-        range_end = range_start
-        for current in sorted_ids[1:]:
-            if current == range_end:
-                continue
-            if current != range_end + 1:
-                result.append(Range(range_start, range_end))
-                range_start = current
-            range_end = current
-        result.append(Range(range_start, range_end))
+        for value in iterator:
+            if value > end + 1:
+                result.append(Range(start, end))
+                start = value
+            end = value
+        result.append(Range(start, end))
         return result
 
     @staticmethod
@@ -150,26 +152,7 @@ class Range:
 
     @staticmethod
     def merge_sorted_as_possible(ranges: List['Range']) -> List['Range']:
-        """
-        Merge sorted ranges where possible (adjacent or overlapping).
-
-        Similar to Java's Range.mergeSortedAsPossible().
-        """
-        if not ranges:
-            return []
-
-        sorted_ranges = sorted(ranges, key=lambda r: r.from_)
-        result = [sorted_ranges[0]]
-
-        for r in sorted_ranges[1:]:
-            last = result[-1]
-            if r.from_ <= last.to + 1:
-                # Merge with last range
-                result[-1] = Range(last.from_, max(last.to, r.to))
-            else:
-                result.append(r)
-
-        return result
+        return Range.sort_and_merge_overlap(ranges)
 
     @staticmethod
     def sort_and_merge_overlap(ranges: List['Range'], merge: bool = True, adjacent: bool = True) -> List['Range']:

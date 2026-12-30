@@ -52,7 +52,7 @@ from pypaimon.table.row.generic_row import (GenericRow,
                                             GenericRowDeserializer,
                                             GenericRowSerializer)
 from pypaimon.table.row.binary_row import BinaryRow
-from pypaimon.utils.numeric_utils import java_float_compare
+from pypaimon.execution.python.utils.numeric_utils import java_float_compare
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table

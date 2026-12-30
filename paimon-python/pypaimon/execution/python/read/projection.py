@@ -26,7 +26,7 @@ from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema, reader_adapter
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import DataField
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 def configure(read):

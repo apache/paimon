@@ -106,11 +106,13 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
             assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
-            transported = pickle.loads(pickle.dumps(messages))
-            assert messages[0]._native is not None
-            assert transported[0]._native is not None
-            assert transported[0]._table is None
-            assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
+            with patch('pypaimon.table.row.generic_row.GenericRowDeserializer.from_bytes',
+                       side_effect=AssertionError('decoded partition during transport')):
+                transported = pickle.loads(pickle.dumps(messages))
+                assert messages[0]._native is not None
+                assert transported[0]._native is not None
+                assert transported[0]._table is None
+                assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
             target = _table(tmp_path / 'other')
             with pytest.raises(ValueError, match='different table'):
                 native_commit.to_native_commit_messages(target, transported)

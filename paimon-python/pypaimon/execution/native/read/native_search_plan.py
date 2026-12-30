@@ -141,11 +141,10 @@ def _key_layout(table):
 
 def _public_splits(table, native, full_text):
     splits = [_split_from_native(table, split, full_text) for split in native.splits()]
-    if not full_text:
-        ranges = [_range(pair) for pair in native.scalar_prefilter_ranges()]
-        for split in splits:
-            if ranges and isinstance(split, RawVectorSearchSplit):
-                split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
+    raw = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
+    if raw:
+        for split, ranges in zip(raw, native.raw_split_prefilters()):
+            split._scalar_prefilter_ranges = [_range(pair) for pair in ranges]
     return splits
 
 
@@ -194,27 +193,15 @@ def _plan_to_native(plan, full_text):
         return plan._native_plan
     captured = plan.snapshot()
     snapshot = _native_snapshot(captured)
-    splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
+    sources = plan.splits()
+    splits = [_split_to_native(split, full_text, captured) for split in sources]
     if full_text:
         return sdk.FullTextScanPlan(splits, snapshot)
-    ranges = [(r.from_, r.to) for r in _scalar_prefilter_ranges(plan.splits())]
-    return sdk.VectorScanPlan(splits, snapshot, scalar_prefilter_ranges=ranges)
-
-
-def _scalar_prefilter_ranges(splits):
-    raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
-    if not any(getattr(split, '_scalar_prefilter_ranges', ()) for split in raw_splits):
-        return []
-    prefilter, scoring = [], []
-    for split in raw_splits:
-        ranges = Range.and_(split.row_ranges, getattr(split, '_scalar_prefilter_ranges', ()))
-        prefilter.extend(ranges)
-        for row_range in split.row_ranges:
-            scoring.extend(row_range.exclude(ranges))
-    # An explicitly supplied raw split can request scoring over a range that
-    # another split supplied only for scalar prefiltering.
-    scoring = Range.sort_and_merge_overlap(scoring, True, True)
-    return [uncovered for row_range in prefilter for uncovered in row_range.exclude(scoring)]
+    prefilters = [[(r.from_, r.to) for r in split._scalar_prefilter_ranges]
+                  for split in sources if isinstance(split, RawVectorSearchSplit)]
+    if any(prefilters):
+        return sdk.VectorScanPlan(splits, snapshot, raw_split_prefilters=prefilters)
+    return sdk.VectorScanPlan(splits, snapshot)
 
 
 def _capture_builder(builder):
