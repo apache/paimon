@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, call, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.format_file_writer import write_blob_file
 from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -220,22 +221,20 @@ class BlobTest(unittest.TestCase):
                 BlobFormatWriter(io.BytesIO(), copy_buffer_size=bad)
         BlobFormatWriter(io.BytesIO(), copy_buffer_size=8).close()
 
-        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 256 * 1024)
+        self.assertEqual(py_options.blob_copy_buffer_size(CoreOptions(Options({}))), 256 * 1024)
         self.assertEqual(BlobFormatWriter.BUFFER_SIZE, 256 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '4 kb'})).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': '4 kb'}))),
             4 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '512 mb'})).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': '512 mb'}))),
             512 * 1024 * 1024)
         self.assertEqual(
-            CoreOptions(Options({
-                'blob.copy-buffer-size': f'{(1 << 31) - 1} bytes'
-            })).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': f'{(1 << 31) - 1} bytes'}))),
             (1 << 31) - 1)
         for bad in ['0 bytes', '2 gb', '3 gb']:
             with self.assertRaises(ValueError):
-                CoreOptions(Options({'blob.copy-buffer-size': bad})).blob_copy_buffer_size()
+                py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': bad})))
 
     def test_blob_writer_bounds_short_reads_and_writes_inline_bytes_directly(self):
         from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter

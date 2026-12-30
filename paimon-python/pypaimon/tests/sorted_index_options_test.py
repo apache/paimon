@@ -17,6 +17,7 @@
 
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 
 
@@ -32,7 +33,7 @@ from pypaimon.common.options.core_options import CoreOptions
       "btree-index.records-per-range": "100"}, 300),
 ])
 def test_sorted_index_records_per_file_default_and_fallback(options, expected):
-    assert CoreOptions.from_dict(options).sorted_index_records_per_range() == expected
+    assert py_options.sorted_index_records_per_range(CoreOptions.from_dict(options)) == expected
 
 
 @pytest.mark.parametrize("index_type", ["btree", "bitmap"])

@@ -19,6 +19,7 @@ import unittest
 import warnings
 from unittest.mock import Mock
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.read.scan_config import _validate_scan_mode
 
@@ -115,8 +116,9 @@ class TableScanModeTest(unittest.TestCase):
         for value in ('', '1', '1,', ',', '1,2,3'):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, 'The incremental-between must specific'):
-                    CoreOptions.from_dict({'incremental-between': value}).incremental_between()
-        self.assertEqual(CoreOptions.from_dict({'incremental-between': '1,2,'}).incremental_between(), ('1', '2'))
+                    py_options.incremental_between(CoreOptions.from_dict({'incremental-between': value}))
+        options = CoreOptions.from_dict({'incremental-between': '1,2,'})
+        self.assertEqual(py_options.incremental_between(options), ('1', '2'))
 
     def test_unsupported_scan_modes_raise_value_error(self):
         scan = _scan({

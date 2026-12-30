@@ -19,7 +19,8 @@
 
 import logging
 
-from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.special_fields import SpecialFields
 
@@ -65,7 +66,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
         # Inspect active file metadata before either key stats or an index can
         # hide the files containing changed keys. Both plans use this snapshot.
         builder = table.copy_without_time_travel({
-            CoreOptions.GLOBAL_INDEX_ENABLED.key(): 'false',
+            py_options.GLOBAL_INDEX_ENABLED.key(): 'false',
         }).new_read_builder().with_filter(partition_predicate)
         indexed_groups = {(tuple(index.partition.values), index.bucket) for index, _ in baselines}
         files_by_group = {}

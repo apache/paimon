@@ -20,6 +20,7 @@ from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.schema.data_types import VectorType
@@ -47,7 +48,7 @@ class DataVectorWriter(CompositeDataWriter):
         super().__init__(table, partition, bucket, max_seq_number, options, write_cols=write_cols)
 
         self.vector_column_names = self._get_vector_columns_from_schema()
-        self.vector_file_format = options.vector_file_format()
+        self.vector_file_format = py_options.vector_file_format(options)
 
         all_column_names = self.table.field_names
         vector_set = set(self.vector_column_names)

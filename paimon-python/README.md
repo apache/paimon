@@ -36,13 +36,16 @@ The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
 import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
 `FileIO.get()` still creates a Python filesystem. Custom Python filesystems can
 extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
-and BLOB reads, atomic writes, file copies and format writers.
+and BLOB reads, location parsing, atomic writes, file copies and format writers.
 
 Pass table and catalog options as dictionaries as before. Declare custom
 options with `ConfigOption` or `ConfigOptions.key()` from `pypaimon.common.options`.
-Use a string or `Description(text)` for descriptions. Python filesystem and JDBC
-option classes now live in `pypaimon.execution.python.common.options` along with
-the `field_option` helper for aggregate and MAP settings.
+Use a string or `Description(text)` for descriptions. Python catalog, FUSE,
+filesystem and JDBC option classes live in `pypaimon.execution.python.common.options`.
+For typed access to Python table settings, import `table_options` from
+`pypaimon.execution.python.common` and use, for example,
+`table.options.get(table_options.READ_BATCH_SIZE)`. Native execution passes
+the original settings to Rust without loading those Python modules.
 
 Python writers select new file locations in
 `pypaimon.execution.python.common.external_path_provider`. For direct use,

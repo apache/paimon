@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
@@ -159,7 +160,7 @@ class DataEvolutionGlobalIndexScanner:
                 index_path=table.path_factory().global_index_path_factory().index_path(),
                 index_files=scalar_files,
                 composite_files=composite_files,
-                thread_num=core_options.global_index_thread_num(),
+                thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
                 options=core_options,
                 table=table,
                 snapshot=_resolve_snapshot(table, snapshot),
@@ -201,7 +202,7 @@ class DataEvolutionGlobalIndexScanner:
             index_files=scanned_index_files,
             composite_files=[file for file in scanned_index_files
                              if allow_composite and _is_composite_btree(file)],
-            thread_num=core_options.global_index_thread_num(),
+            thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
             options=core_options,
             table=table,
             snapshot=snapshot,
@@ -390,7 +391,7 @@ class DataEvolutionGlobalIndexScanner:
             return []
         serializer = CompositeKeySerializer(fields)
         selected = []
-        budget = self._options.btree_index_fallback_scan_max_size()
+        budget = self._options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes()
         for row_range, metas in files.items():
             shard = []
             for meta in metas:
@@ -611,7 +612,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.btree_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
             total_row_count=total_row_count,
         )]
 
@@ -625,7 +626,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
         )]
 
     raise ValueError(

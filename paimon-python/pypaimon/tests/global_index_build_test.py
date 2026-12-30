@@ -31,6 +31,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
@@ -1812,9 +1813,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
     def setUp(self):
         self.builder = object.__new__(PythonGlobalIndexBuilder)
         self.builder._table = Mock()
-        self.builder._core_options = Mock()
-        self.builder._core_options.global_index_row_count_per_shard.return_value = 10
-        self.builder._core_options.global_index_build_parallelism.return_value = 1
+        self.builder._core_options = CoreOptions.from_dict({'global-index.row-count-per-shard': '10'})
         self.builder._index_columns = ['embedding']
         self.builder._index_type = 'ivf-flat'
         self.writer = Mock()
@@ -1944,26 +1943,18 @@ class GenericIndexStreamingTest(unittest.TestCase):
                     self.writer.finish.assert_not_called()
 
     def test_build_parallelism_defaults_to_one_and_accepts_override(self):
-        from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.common.options.options import Options
-
-        self.assertEqual(
-            1, CoreOptions(Options({})).global_index_build_parallelism())
-        self.assertEqual(
-            3,
-            CoreOptions(Options({
-                'global-index.build.parallelism': '3',
-            })).global_index_build_parallelism(),
-        )
+        option = CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM
+        self.assertEqual(1, CoreOptions.from_dict({}).get(option))
+        self.assertEqual(3, CoreOptions.from_dict({'global-index.build.parallelism': '3'}).get(option))
 
     def test_build_parallelism_must_be_positive(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 0
+        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 0)
         with self.assertRaisesRegex(
                 ValueError, "global-index.build.parallelism.*greater than 0"):
             self._build([self._batch([[10.0]], [10])])
 
     def test_python_parallel_build_keeps_shard_order_and_rotates_paths(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)
@@ -2009,7 +2000,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.assertEqual(allocated[:2], allocated[2:])
 
     def test_parallel_failure_deletes_completed_uncommitted_indexes(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(0, 9)),
             (_FakeSplit([]), Range(10, 19)),
@@ -2050,7 +2041,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         # ThreadPoolExecutor.submit() enqueues the work item before starting an
         # extra worker, so a submission that raises can still have its shard run
         # on an already running worker. Rollback must cover those outputs.
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)

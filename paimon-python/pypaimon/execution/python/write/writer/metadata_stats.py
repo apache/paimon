@@ -19,6 +19,7 @@ import re
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -182,7 +183,7 @@ class ValueStatsCollector:
                  table_mode=None, file_format=None):
         options = options.options
         raw_options = options.to_map()
-        mode = table_mode if table_mode is not None else options.get(CoreOptions.METADATA_STATS_MODE)
+        mode = table_mode if table_mode is not None else options.get(py_options.METADATA_STATS_MODE)
         if level is not None:
             level_mode = _mode_at_level(raw_options, level)
             if level_mode is not None:

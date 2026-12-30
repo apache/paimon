@@ -18,9 +18,11 @@
 """Python range scheduling and file format conversions."""
 
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import pyarrow
 from packaging.version import parse
@@ -323,6 +325,16 @@ def normalize_naive_datetimes(value):
 
 class PythonFileIO(FileIO):
     """FileIO defaults for Python storage, range scheduling and format writers."""
+
+    @staticmethod
+    def parse_location(location: str):
+        uri = urlparse(location)
+        if not uri.scheme:
+            return "file", uri.netloc, os.path.abspath(location)
+        elif uri.scheme in ("hdfs", "viewfs"):
+            return uri.scheme, uri.netloc, uri.path
+        else:
+            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
     def _read_arrow_ranges(self, ranges, parallelism):
         items = [None if row is None else (row["file"], row["offset"], row["length"])

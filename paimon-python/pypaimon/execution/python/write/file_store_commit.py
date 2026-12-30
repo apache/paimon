@@ -22,6 +22,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -276,7 +277,7 @@ class FileStoreCommit:
         partition_filter = None
 
         # Partition filter is built from dynamic or static partition according to options.
-        if len(self.table.partition_keys) > 0 and self.table.options.dynamic_partition_overwrite():
+        if len(self.table.partition_keys) > 0 and self.table.options.get(py_options.DYNAMIC_PARTITION_OVERWRITE):
             data_messages = [message for message in commit_messages
                              if message.new_files or message.deleted_files]
             if not data_messages:
@@ -354,9 +355,9 @@ class FileStoreCommit:
         commit_result_may_be_uncertain = False
         uncertain_commit_exception = None
         rewritten_commit_entries = None
-        acquire_on_retry = self.table.options.rest_commit_retry_acquire_lock() is True
+        acquire_on_retry = self.table.options.get(py_options.REST_COMMIT_RETRY_ACQUIRE_LOCK) is True
         if acquire_on_retry:
-            if not self.table.options.rest_commit_lock_enabled():
+            if not self.table.options.get(py_options.REST_COMMIT_LOCK_ENABLED):
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
             from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
             from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -544,7 +545,7 @@ class FileStoreCommit:
         # attempt's base + read only the incremental changes (mirrors Java).
         base_data_files = None
         discard_duplicates = (
-            commit_kind == "APPEND" and self.table.options.commit_discard_duplicate_files() is True)
+            commit_kind == "APPEND" and self.table.options.get(py_options.COMMIT_DISCARD_DUPLICATE_FILES) is True)
         if detect_conflicts or discard_duplicates:
             incremental = None
             commit_fail_retry = (
@@ -623,7 +624,7 @@ class FileStoreCommit:
         if row_tracking_enabled:
             commit_entries = self._assign_snapshot_id(new_snapshot_id, commit_entries)
             group_by_partition = (
-                self.table.options.row_tracking_partition_group_on_commit())
+                self.table.options.get(py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT))
             if group_by_partition:
                 commit_entries = self._group_commit_entries_by_partition(
                     commit_entries)

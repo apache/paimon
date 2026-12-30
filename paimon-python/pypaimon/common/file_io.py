@@ -259,47 +259,8 @@ class FileIO(ABC):
         raise NotImplementedError(
             "{} does not support temporary presigned blobs.".format(type(self).__name__))
 
-    def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
-        retry_number = 0
-        exception = None
-        while retry_number < 5:
-            try:
-                return self.read_file_utf8(path)
-            except FileNotFoundError:
-                return None
-            except Exception as e:
-                if not self.exists(path):
-                    return None
-
-                if (str(type(e).__name__).endswith("RemoteFileChangedException") or
-                        (str(e) and "Blocklist for" in str(e) and "has changed" in str(e))):
-                    exception = e
-                    retry_number += 1
-                else:
-                    raise e
-
-        if exception:
-            if isinstance(exception, Exception):
-                raise exception
-            else:
-                raise RuntimeError(exception)
-
-        return None
-
     def to_filesystem_path(self, path: str) -> str:
         return path
-
-    def parse_location(self, location: str):
-        import os
-        from urllib.parse import urlparse
-
-        uri = urlparse(location)
-        if not uri.scheme:
-            return "file", uri.netloc, os.path.abspath(location)
-        elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
-        else:
-            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
     def close(self):
         pass

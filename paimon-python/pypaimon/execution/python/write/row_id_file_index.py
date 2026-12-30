@@ -20,6 +20,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
@@ -64,8 +65,8 @@ class RowIdFileIndex:
         """Index an already resolved snapshot entry set."""
         splits = DataEvolutionSplitGenerator(
             table,
-            table.options.source_split_target_size(),
-            table.options.source_split_open_file_cost(),
+            table.options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes(),
+            table.options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes(),
         ).create_splits(entries)
         return cls.from_splits(snapshot_id, splits)
 

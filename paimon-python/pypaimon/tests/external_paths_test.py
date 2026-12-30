@@ -22,9 +22,11 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog import Identifier
-from pypaimon.common.options.core_options import CoreOptions, ExternalPathStrategy
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ExternalPathStrategy
 from pypaimon.execution.python.common.external_path_provider import (
     EntropyInjectExternalPathProvider, ExternalPathProvider,
     RoundRobinExternalPathProvider, WeightedExternalPathProvider, _murmur3_32, external_data_paths)
@@ -262,50 +264,45 @@ class WeightedExternalPathProviderTest(unittest.TestCase):
 
 
 class WeightsParsingTest(unittest.TestCase):
-    """Test CoreOptions.data_file_external_paths_weights() parsing and validation."""
+    """Test external path weight parsing and validation."""
 
     def test_weights_use_java_integer_range_and_trailing_comma_rules(self):
-        self.assertEqual(CoreOptions.from_dict({
-            'data-file.external-paths.weights': '1,2147483647,,'
-        }).data_file_external_paths_weights(), [1, 2147483647])
+        key = 'data-file.external-paths.weights'
+        options = CoreOptions.from_dict({key: '1,2147483647,,'})
+        self.assertEqual(py_options.data_file_external_paths_weights(options), [1, 2147483647])
         for value in ['2147483648', '1,9999999999', '', '1,,2']:
             with self.subTest(value=value), self.assertRaises(ValueError):
-                CoreOptions.from_dict({'data-file.external-paths.weights': value}).data_file_external_paths_weights()
+                py_options.data_file_external_paths_weights(CoreOptions.from_dict({key: value}))
 
     def test_valid_weights(self):
         """Normal comma-separated positive integers."""
-        from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions.from_dict({"data-file.external-paths.weights": "10,5,15"})
-        self.assertEqual(opts.data_file_external_paths_weights(), [10, 5, 15])
+        self.assertEqual(py_options.data_file_external_paths_weights(opts), [10, 5, 15])
 
     def test_none_when_not_configured(self):
         """Returns None when option is not set."""
-        from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions.from_dict({})
-        self.assertIsNone(opts.data_file_external_paths_weights())
+        self.assertIsNone(py_options.data_file_external_paths_weights(opts))
 
     def test_zero_weight_raises(self):
         """Zero weight should raise ValueError."""
-        from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions.from_dict({"data-file.external-paths.weights": "10,0,5"})
         with self.assertRaises(ValueError) as ctx:
-            opts.data_file_external_paths_weights()
+            py_options.data_file_external_paths_weights(opts)
         self.assertIn("positive", str(ctx.exception))
 
     def test_negative_weight_raises(self):
         """Negative weight should raise ValueError."""
-        from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions.from_dict({"data-file.external-paths.weights": "10,-5"})
         with self.assertRaises(ValueError) as ctx:
-            opts.data_file_external_paths_weights()
+            py_options.data_file_external_paths_weights(opts)
         self.assertIn("positive", str(ctx.exception))
 
     def test_empty_element_raises(self):
         """Empty element like '10,,5' should raise ValueError (align with Java NumberFormatException)."""
-        from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions.from_dict({"data-file.external-paths.weights": "10,,5"})
         with self.assertRaises(ValueError):
-            opts.data_file_external_paths_weights()
+            py_options.data_file_external_paths_weights(opts)
 
 
 class ExternalPathsConfigTest(unittest.TestCase):
@@ -345,8 +342,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
         """Test different external path strategies (round-robin, specific-fs, none)."""
         # Test round-robin strategy
         options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2,oss://bucket3/path3",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2,oss://bucket3/path3",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         table = self._create_table_with_options(options)
         paths = external_data_paths(table.options)
@@ -357,9 +354,9 @@ class ExternalPathsConfigTest(unittest.TestCase):
 
         # Test specific-fs strategy
         options2 = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,s3://bucket2/path2,oss://bucket3/path3",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.SPECIFIC_FS,
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(): "oss",
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,s3://bucket2/path2,oss://bucket3/path3",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.SPECIFIC_FS,
+            py_options.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS.key(): "oss",
         }
         table2 = self._create_table_with_options(options2)
         paths2 = external_data_paths(table2.options)
@@ -370,8 +367,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
 
         # Test none strategy
         options3 = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.NONE,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.NONE,
         }
         table3 = self._create_table_with_options(options3)
         paths3 = external_data_paths(table3.options)
@@ -381,21 +378,21 @@ class ExternalPathsConfigTest(unittest.TestCase):
         """Test edge cases: empty string, no config, invalid scheme."""
         # Test empty string
         options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         table = self._create_table_with_options(options)
         self.assertEqual(len(external_data_paths(table.options)), 0)
 
         # Test no external paths option
-        options2 = {CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN}
+        options2 = {py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN}
         table2 = self._create_table_with_options(options2)
         self.assertEqual(len(external_data_paths(table2.options)), 0)
 
         # Test invalid scheme (no scheme)
         options3 = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "/invalid/path",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "/invalid/path",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         table3 = self._create_table_with_options(options3)
         with self.assertRaises(ValueError) as context:
@@ -411,8 +408,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
         except Exception:
             pass  # Table may not exist, ignore
         options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         pa_schema = pa.schema([
             ("id", pa.int32()),
@@ -435,8 +432,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
         # Test with none strategy (should return None)
         # Use a different table name to avoid conflicts
         options2 = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.NONE,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.NONE,
         }
         pa_schema2 = pa.schema([("id", pa.int32()), ("name", pa.string())])
         schema2 = Schema.from_pyarrow_schema(pa_schema2, options=options2)
@@ -484,8 +481,8 @@ class ExternalPathsConfigTest(unittest.TestCase):
         except Exception:
             pass  # Table may not exist, ignore
         options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ENTROPY_INJECT,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ENTROPY_INJECT,
         }
         pa_schema = pa.schema([("id", pa.int32()), ("name", pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, options=options)
@@ -507,9 +504,9 @@ class ExternalPathsConfigTest(unittest.TestCase):
         except Exception:
             pass  # Table may not exist, ignore
         options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.WEIGHTED,
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_WEIGHTS.key(): "10,5",
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): "oss://bucket1/path1,oss://bucket2/path2",
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.WEIGHTED,
+            py_options.DATA_FILE_EXTERNAL_PATHS_WEIGHTS.key(): "10,5",
         }
         pa_schema = pa.schema([("id", pa.int32()), ("name", pa.string())])
         schema = Schema.from_pyarrow_schema(pa_schema, options=options)
@@ -555,8 +552,8 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
         # Create table with external paths
         external_path = f"file://{self.external_dir}"
         table_options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         schema = Schema.from_pyarrow_schema(pa_schema, options=table_options)
 
@@ -600,8 +597,8 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
         # Create table with external paths
         external_path = f"file://{self.external_dir}"
         table_options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         schema = Schema.from_pyarrow_schema(pa_schema, options=table_options)
 
@@ -676,8 +673,8 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
 
         external_path = f"file://{self.external_dir}"
         table_options = {
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
+            py_options.DATA_FILE_EXTERNAL_PATHS.key(): external_path,
+            py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(): ExternalPathStrategy.ROUND_ROBIN,
         }
         schema = Schema.from_pyarrow_schema(pa_schema, partition_keys=["dt"], options=table_options)
 

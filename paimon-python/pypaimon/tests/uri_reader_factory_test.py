@@ -20,7 +20,7 @@ import tempfile
 import unittest
 import io
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.uri_reader import UriReaderFactory, HttpUriReader, FileUriReader, UriReader
+from pypaimon.common.uri_reader import UriReaderFactory, HttpUriReader, FileUriReader
 
 
 class MockFileIO:
@@ -105,27 +105,27 @@ class UriReaderFactoryTest(unittest.TestCase):
 
     def test_cache_size_tracking(self):
         """Test that cache size is tracked correctly."""
-        initial_size = self.factory.get_cache_size()
+        initial_size = len(self.factory._readers)
 
         # Create readers with different schemes/authorities
         self.factory.create("http://example.com/file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 1)
+        self.assertEqual(len(self.factory._readers), initial_size + 1)
 
         self.factory.create("https://example.com/file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 2)
+        self.assertEqual(len(self.factory._readers), initial_size + 2)
 
         self.factory.create(f"file://{self.temp_file}")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 3)
+        self.assertEqual(len(self.factory._readers), initial_size + 3)
 
         # Same scheme/authority should not increase cache size
         self.factory.create("http://example.com/another_file.txt")
-        self.assertEqual(self.factory.get_cache_size(), initial_size + 3)
+        self.assertEqual(len(self.factory._readers), initial_size + 3)
 
     def test_clear_cache_releases_owned_file_ios(self):
         self.factory.create(f"file://{self.temp_file}")
         self.assertEqual(len(self.factory._owned_file_ios), 1)
         self.factory.clear_cache()
-        self.assertEqual(self.factory.get_cache_size(), 0)
+        self.assertEqual(len(self.factory._readers), 0)
         self.assertEqual(self.factory._owned_file_ios, [])
 
     def test_close_releases_all_owned_file_ios_even_after_a_failure(self):
@@ -141,7 +141,7 @@ class UriReaderFactoryTest(unittest.TestCase):
         self.factory.close()
         first.close.assert_called_once_with()
         second.close.assert_called_once_with()
-        self.assertEqual(self.factory.get_cache_size(), 0)
+        self.assertEqual(len(self.factory._readers), 0)
 
     def test_lru_eviction_keeps_owned_file_ios_until_close(self):
         from cachetools import LRUCache
@@ -160,7 +160,7 @@ class UriReaderFactoryTest(unittest.TestCase):
 
         self.factory.create(f"file://{self.temp_file}")
         restored = pickle.loads(pickle.dumps(self.factory))
-        self.assertEqual(restored.get_cache_size(), 0)
+        self.assertEqual(len(restored._readers), 0)
         self.assertEqual(restored._owned_file_ios, [])
 
     def test_uri_reader_functionality(self):
@@ -254,17 +254,6 @@ class UriReaderFactoryTest(unittest.TestCase):
         # But same scheme should be cached
         reader3 = self.factory.create(f"file://{self.temp_dir}/another_file.txt")
         self.assertIs(reader2, reader3)  # Same file:// scheme
-
-    def test_get_file_path_with_file_uri(self):
-        file_uri = f"file://{self.temp_file}"
-        path = UriReader.get_file_path(file_uri)
-        self.assertEqual(str(path), self.temp_file)
-        oss_file_path = "bucket/tmp/another_file.txt"
-        file_uri = f"oss://{oss_file_path}"
-        path = UriReader.get_file_path(file_uri)
-        self.assertEqual(str(path), oss_file_path)
-        path = UriReader.get_file_path(self.temp_file)
-        self.assertEqual(str(path), self.temp_file)
 
     def test_from_file_io_reuses_provided_file_io_for_non_http(self):
         data = b"token-scoped blob"

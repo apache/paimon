@@ -19,6 +19,7 @@ from typing import List, Optional, Set
 
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -247,7 +248,7 @@ class FileStoreTable(Table):
 
         if time_retained is None:
             # Like Java, a tag created without a retention uses the table default.
-            time_retained = self.options.tag_default_time_retained()
+            time_retained = self.options.get(py_options.TAG_DEFAULT_TIME_RETAINED)
 
         tag_mgr = self.tag_manager()
         tag_mgr.create_tag(snapshot, tag_name, ignore_if_exists, time_retained)
@@ -493,7 +494,7 @@ class FileStoreTable(Table):
         mode = self.options.startup_mode()
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
             from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
-            cutoff = self.options.scan_creation_time_millis()
+            cutoff = self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
                 # The timestamp fell outside the retained snapshots. Freeze the

@@ -21,6 +21,7 @@ from typing import Dict, List, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
@@ -76,7 +77,7 @@ class FileStoreWrite:
         self.blob_uri_reader_factory = None
         self.commit_identifier = 0
         self.options = CoreOptions.copy(table.options)
-        self.changelog_producer = self.options.changelog_producer()
+        self.changelog_producer = self.options.get(CoreOptions.CHANGELOG_PRODUCER)
         self._configure_data_file_prefix(commit_user)
 
     def _configure_data_file_prefix(self, commit_user):
@@ -87,13 +88,13 @@ class FileStoreWrite:
 
     def disable_rolling(self):
         """Disable size- and row-based file rolling."""
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         self.options.set(
-            CoreOptions.TARGET_FILE_SIZE, str(max_value))
+            py_options.TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.VECTOR_TARGET_FILE_SIZE, str(max_value))
+            py_options.VECTOR_TARGET_FILE_SIZE, str(max_value))
         self.options.set(
-            CoreOptions.TARGET_FILE_ROW_NUM, str(max_value))
+            py_options.TARGET_FILE_ROW_NUM, str(max_value))
 
     def write(
         self,
@@ -224,8 +225,8 @@ class FileStoreWrite:
                 part_info, expected, previous))
 
     def _create_data_writer(self, partition: Tuple, bucket: int, options: CoreOptions) -> DataWriter:
-        row_limit = options.target_file_row_num()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        row_limit = options.get(py_options.TARGET_FILE_ROW_NUM)
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         if row_limit < 1:
             raise ValueError(
                 "target-file-row-num should be at least 1")

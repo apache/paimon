@@ -24,6 +24,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate, matches_stats
@@ -252,8 +253,8 @@ class FileScanner:
 
         options = self.table.options
         # Get split target size and open file cost from table options
-        self.target_split_size = options.source_split_target_size()
-        self.open_file_cost = options.source_split_open_file_cost()
+        self.target_split_size = options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes()
+        self.open_file_cost = options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes()
 
         self.idx_of_this_subtask = None
         self.number_of_para_subtasks = None
@@ -432,7 +433,7 @@ class FileScanner:
     def _apply_primary_key_sorted_indexes(self, splits, snapshot=None):
         snapshot = snapshot if snapshot is not None else self._scanned_snapshot
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
-        if (not self.table.options.global_index_enabled()
+        if (not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or predicate is None
                 or snapshot is None
                 or not splits):
@@ -611,7 +612,7 @@ class FileScanner:
             return None
 
         # Check if global index is enabled
-        if not self.table.options.global_index_enabled():
+        if not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED):
             return None
 
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -656,7 +657,7 @@ class FileScanner:
     def read_manifest_entries(self, manifest_files: List[ManifestFileMeta],
                               row_ranges=None,
                               keep_stats=False) -> List[ManifestEntry]:
-        max_workers = self.table.options.scan_manifest_parallelism(os.cpu_count() or 8)
+        max_workers = self.table.options.get(py_options.SCAN_MANIFEST_PARALLELISM, os.cpu_count() or 8)
         if self.scan_stats is not None:
             self.scan_stats.manifest_files_total += len(manifest_files)
             # ``num_added_files + num_deleted_files`` is the entry count

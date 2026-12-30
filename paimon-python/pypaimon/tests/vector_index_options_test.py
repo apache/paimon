@@ -59,17 +59,17 @@ def test_legacy_registration_is_only_a_compatibility_fallback(suffix):
     options = Options(values)
     assert VectorIndexOptions.columns(options) == ['old', 'other_old']
     assert VectorIndexOptions.resolve(options, None, 'old', default_metric=False).index_type == 'ivf-pq'
-    assert CoreOptions(options).vector_index_columns('ivf-pq') == ['old']
-    assert CoreOptions(options).vector_index_columns('diskann') == ['other_old']
-    assert CoreOptions(options).vector_index_columns('ivf-flat') == []
+    assert VectorIndexOptions.columns(options, 'ivf-pq') == ['old']
+    assert VectorIndexOptions.columns(options, 'diskann') == ['other_old']
+    assert VectorIndexOptions.columns(options, 'ivf-flat') == []
     assert VectorIndexOptions.columns_option_key(options) == 'pk-vector.index.columns'
     values.update({'global-index.ivf-pq.' + suffix: ' embedding, other ',
                    'global-index.diskann.' + suffix: 'video'})
     assert VectorIndexOptions.columns(options) == ['video', 'embedding', 'other']
     assert VectorIndexOptions.resolve(options, None, 'embedding', default_metric=False).index_type == 'ivf-pq'
     assert VectorIndexOptions.resolve(options, None, 'video', default_metric=False).index_type == 'diskann'
-    assert CoreOptions(options).vector_index_columns('ivf-pq') == ['embedding', 'other']
-    assert CoreOptions(options).vector_index_columns('diskann') == ['video']
+    assert VectorIndexOptions.columns(options, 'ivf-pq') == ['embedding', 'other']
+    assert VectorIndexOptions.columns(options, 'diskann') == ['video']
     assert VectorIndexOptions.columns_option_key(options) == (
         'global-index.diskann.%s, global-index.ivf-pq.%s' % (suffix, suffix))
 

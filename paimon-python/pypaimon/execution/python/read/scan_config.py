@@ -19,7 +19,9 @@
 
 import re
 
-from pypaimon.common.options.core_options import CoreOptions, IncrementalBetweenScanMode
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 
 
 def _validate_scan_mode(table):
@@ -43,7 +45,7 @@ def _validate_scan_mode(table):
 
     present_keys = []
     if mode == StartupMode.LATEST_DELTA:
-        for key in (CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
+        for key in (py_options.INCREMENTAL_BETWEEN_SCAN_MODE, py_options.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
             if options.contains(key):
                 present_keys.append(key.key())
     present_keys.extend(key for key in CoreOptions.TIME_TRAVEL_KEYS if options.contains_key(key))
@@ -149,11 +151,11 @@ def validate_scan_options(table):
     if options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
         raise NotImplementedError("incremental-to-auto-tag is not supported in pypaimon.")
     if options.contains(CoreOptions.INCREMENTAL_BETWEEN):
-        start, end = table.options.incremental_between()
+        start, end = py_options.incremental_between(table.options)
         if not start.strip() or not end.strip():
             raise ValueError("Tag name shouldn't be blank.")
-    if options.contains(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE):
-        table.options.incremental_between_scan_mode()
+    if options.contains(py_options.INCREMENTAL_BETWEEN_SCAN_MODE):
+        options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE)
     time_travel_keys = [key for key in SCAN_KEYS if options.contains_key(key)]
     if len(time_travel_keys) > 1:
         resolve_time_travel_options(options, table.tag_manager())
@@ -212,12 +214,12 @@ def _resolve_incremental_timestamps(table, window):
 
 
 def _resolve_incremental_ids(table):
-    start, end = table.options.incremental_between()
+    start, end = py_options.incremental_between(table.options)
     tag_manager = table.tag_manager()
     start_tag, end_tag = tag_manager.get(start), tag_manager.get(end)
     if start_tag is not None and end_tag is not None:
         start_id, end_id = start_tag.id, end_tag.id
-        if not table.options.incremental_between_tag_to_snapshot():
+        if not table.options.get(py_options.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT):
             if end_id < start_id:
                 raise ValueError(
                     "Tag end %s with snapshot id %s should be >= tag start %s with snapshot id %s"
@@ -227,7 +229,7 @@ def _resolve_incremental_ids(table):
             raise NotImplementedError(
                 "Incremental diff between tags is not supported in pypaimon. "
                 "Set incremental-between-tag-to-snapshot=true to scan snapshot deltas or changelogs.")
-        if table.options.incremental_between_scan_mode() == IncrementalBetweenScanMode.DIFF:
+        if table.options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE) == IncrementalBetweenScanMode.DIFF:
             raise NotImplementedError("Unsupported incremental scan mode DIFF")
     else:
         try:

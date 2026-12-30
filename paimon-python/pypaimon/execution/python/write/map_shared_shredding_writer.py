@@ -23,6 +23,7 @@ from collections import deque
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.options import field_option, map_storage_layout
 from pypaimon.data.map_shared_shredding import (
     _normalized_offsets,
@@ -98,7 +99,7 @@ class MapSharedShreddingWriter:
         self._validate_format("file.format", file_format)
         self._validate_format("changelog.file.format", changelog_format)
         self._parquet_writer_options = create_parquet_writer_options(options)
-        block_size = options.file_block_size()
+        block_size = options.get(py_options.FILE_BLOCK_SIZE)
         self._row_group_bytes = (block_size.get_bytes() if block_size is not None
                                  else _DEFAULT_ROW_GROUP_BYTES)
         if self._row_group_bytes <= 0:

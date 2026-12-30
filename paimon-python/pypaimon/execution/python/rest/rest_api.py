@@ -19,6 +19,7 @@ import logging
 from typing import Callable, Dict, List, Optional, Union
 
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.rest.api_request import (
     AlterDatabaseRequest, AlterFunctionRequest, AlterTableRequest, CommitLockRequest, CommitTableRequest,
     CreateBranchRequest, CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest,
@@ -44,8 +45,7 @@ from pypaimon.execution.python.rest.semantic_view import UpsertSemanticViewReque
 from pypaimon.execution.python.rest.typedef import T
 from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.catalog.catalog_utils import check_function_name, is_valid_function_name
 from pypaimon.common.identifier import Identifier
 from pypaimon.management.data_policy import DataPolicy
@@ -285,7 +285,7 @@ class RESTApi:
         if not schema:
             raise ValueError("Schema cannot be None")
         for key in schema.options:
-            CoreOptions.validate_schema_option(key)
+            py_options.validate_schema_option(key)
 
         request = CreateTableRequest(identifier, schema)
         return self.client.post(
@@ -347,7 +347,7 @@ class RESTApi:
             if not isinstance(change, SchemaChange):
                 raise TypeError("Each table change must be a SchemaChange")
             if isinstance(change, SetOption):
-                CoreOptions.validate_schema_option(change.key)
+                py_options.validate_schema_option(change.key)
         request = AlterTableRequest(changes)
         return self.client.post(
             self.resource_paths.table(database_name, table_name),

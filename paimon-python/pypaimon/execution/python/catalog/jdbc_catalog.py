@@ -21,6 +21,7 @@ from contextlib import closing, contextmanager
 from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.python.catalog.catalog import PythonCatalog
 from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
@@ -41,8 +42,7 @@ from pypaimon.catalog.database import Database
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
-from pypaimon.common.options.config import CatalogOptions
-from pypaimon.execution.python.common.options import JdbcCatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions, JdbcCatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
@@ -406,8 +406,8 @@ class JdbcCatalog(PythonCatalog):
     def get_table(self, identifier: Union[str, Identifier]) -> Table:
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        if self.catalog_options.contains(py_options.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {py_options.SCAN_FALLBACK_BRANCH}")
         if not self._table_exists(identifier):
             raise TableNotExistException(identifier)
         table_path = self.get_table_path(identifier)

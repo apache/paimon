@@ -21,7 +21,8 @@ import operator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import AsyncGenerator, Callable, Iterator, List, Optional
 
-from pypaimon.common.options.core_options import ChangelogProducer
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -371,7 +372,7 @@ class AsyncStreamingTableScan:
 
     def _create_follow_up_scanner(self) -> FollowUpScanner:
         """Create the appropriate follow-up scanner based on changelog-producer option."""
-        changelog_producer = self.table.options.changelog_producer()
+        changelog_producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
         if changelog_producer == ChangelogProducer.NONE:
             return DeltaFollowUpScanner()
         else:
@@ -388,7 +389,7 @@ class AsyncStreamingTableScan:
         # Java DataTableStreamScan leaves postpone pending data visible only
         # when there is no changelog producer to emit it after assignment.
         return (self.table.options.bucket() == BucketMode.POSTPONE_BUCKET.value
-                and self.table.options.changelog_producer() != ChangelogProducer.NONE)
+                and self.table.options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE)
 
     def __create_initial_plan_raw(self, snapshot, auth_result=None):
         def all_manifests():
@@ -401,7 +402,7 @@ class AsyncStreamingTableScan:
             limit=None
         )
         starting_scanner.only_read_real_buckets = self._only_read_real_buckets()
-        producer = self.table.options.changelog_producer()
+        producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
         if producer == ChangelogProducer.LOOKUP:
             # L0 will produce its changelog after lookup compaction, so the
             # initial state must contain only the already compacted levels.
@@ -445,7 +446,7 @@ class AsyncStreamingTableScan:
             return Plan([], snapshot_id=snapshot_id)
 
         # Use configurable parallelism from table options
-        max_workers = max(8, self.table.options.scan_manifest_parallelism(os.cpu_count() or 8))
+        max_workers = max(8, self.table.options.get(py_options.SCAN_MANIFEST_PARALLELISM, os.cpu_count() or 8))
 
         def require_add(entry):
             if entry.kind != 0:
@@ -468,8 +469,8 @@ class AsyncStreamingTableScan:
 
         # Get split options from table
         options = self.table.options
-        target_split_size = options.source_split_target_size()
-        open_file_cost = options.source_split_open_file_cost()
+        target_split_size = options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes()
+        open_file_cost = options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes()
 
         # Create appropriate split generator based on table type
         if self.table.is_primary_key_table:

@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.schema.arrow_schema import project_arrow_batch
@@ -172,7 +173,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 bucket=self.bucket,
                 max_seq_number=max_seq_number,
                 vector_columns=self.vector_write_columns,
-                vector_file_format=options.vector_file_format(),
+                vector_file_format=py_options.vector_file_format(options),
                 options=options,
                 rolling_managed_by_parent=bool(self.video_frame_columns),
             )

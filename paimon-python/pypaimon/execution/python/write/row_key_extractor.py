@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS, validate_max_buckets
 from pypaimon.execution.python.write.dynamic_bucket import is_my_bucket
@@ -323,7 +324,7 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
         opts = CoreOptions.from_dict(table_schema.options)
         self._table = table
         self.base_snapshot_id = 0
-        target_bucket_row_number = opts.dynamic_bucket_target_row_num()
+        target_bucket_row_number = opts.get(py_options.DYNAMIC_BUCKET_TARGET_ROW_NUM)
         max_buckets_num = opts.dynamic_bucket_max_buckets()
 
         if table is None:

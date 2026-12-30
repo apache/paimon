@@ -33,6 +33,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.filesystem.caching_file_io import (
     LocalDiskCacheManager,
     LocalMemoryCacheManager,
@@ -1075,11 +1076,11 @@ class ConfigOptionsTest(unittest.TestCase):
         from pypaimon.common.options.core_options import CoreOptions
 
         opts = CoreOptions(Options({}))
-        self.assertFalse(opts.local_cache_enabled())
-        self.assertIsNone(opts.local_cache_dir())
-        self.assertIsNone(opts.local_cache_max_size())
-        self.assertEqual(1 * 1024 * 1024, opts.local_cache_block_size().get_bytes())
-        self.assertEqual("meta,global-index", opts.local_cache_whitelist())
+        self.assertFalse(opts.get(py_options.LOCAL_CACHE_ENABLED))
+        self.assertIsNone(opts.get(py_options.LOCAL_CACHE_DIR))
+        self.assertIsNone(opts.get(py_options.LOCAL_CACHE_MAX_SIZE))
+        self.assertEqual(1 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
+        self.assertEqual("meta,global-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
 
     def test_local_cache_options_custom(self):
         from pypaimon.common.options import Options
@@ -1092,11 +1093,11 @@ class ConfigOptionsTest(unittest.TestCase):
             "local-cache.block-size": "4mb",
             "local-cache.whitelist": "meta,global-index,bucket-index",
         }))
-        self.assertTrue(opts.local_cache_enabled())
-        self.assertEqual("/custom/cache", opts.local_cache_dir())
-        self.assertEqual(2 * 1024 * 1024 * 1024, opts.local_cache_max_size().get_bytes())
-        self.assertEqual(4 * 1024 * 1024, opts.local_cache_block_size().get_bytes())
-        self.assertEqual("meta,global-index,bucket-index", opts.local_cache_whitelist())
+        self.assertTrue(opts.get(py_options.LOCAL_CACHE_ENABLED))
+        self.assertEqual("/custom/cache", opts.get(py_options.LOCAL_CACHE_DIR))
+        self.assertEqual(2 * 1024 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_MAX_SIZE).get_bytes())
+        self.assertEqual(4 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
+        self.assertEqual("meta,global-index,bucket-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
 
 
 if __name__ == '__main__':

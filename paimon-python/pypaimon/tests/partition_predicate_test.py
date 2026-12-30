@@ -18,6 +18,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.index.index_file_meta import IndexFileMeta
@@ -55,7 +56,7 @@ def _mock_table():
     table.fields = TABLE_FIELDS
     table.partition_keys = ['dt', 'region']
     table.partition_keys_fields = PARTITION_FIELDS
-    table.options.options.get = Mock(return_value="__DEFAULT_PARTITION__")
+    table.options = CoreOptions.from_dict({})
     return table
 
 
@@ -63,12 +64,7 @@ def _mock_scanner_table():
     table = _mock_table()
     table.trimmed_primary_keys = []
     table.is_primary_key_table = False
-    table.options.source_split_target_size.return_value = 128 * 1024 * 1024
-    table.options.source_split_open_file_cost.return_value = 4 * 1024 * 1024
-    table.options.bucket.return_value = -1
-    table.options.data_evolution_enabled.return_value = False
-    table.options.deletion_vectors_enabled.return_value = False
-    table.options.scan_manifest_parallelism.return_value = 1
+    table.options = CoreOptions.from_dict({'bucket': '-1', 'scan.manifest.parallelism': '1'})
     table.table_schema = Mock(id=0, fields=TABLE_FIELDS)
     table.schema_manager = Mock()
     table.schema_manager.get_schema.return_value = Mock(fields=TABLE_FIELDS)
@@ -336,7 +332,6 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
     def test_dynamic_overwrite_null_partition_value(self, *_):
         """Test dynamic partition overwrite with None partition values."""
         commit = self._create_commit()
-        self.table.options.dynamic_partition_overwrite.return_value = True
         commit.overwrite({}, [self._msg((None, 'us-east-1'))], 1)
 
         pred = self._extract_partition_predicate(commit)
@@ -346,7 +341,6 @@ class TestOverwritePartitionPredicate(unittest.TestCase):
     def test_dynamic_overwrite_mixed_null_and_nonnull(self, *_):
         """Test dynamic partition overwrite with both null and non-null partitions."""
         commit = self._create_commit()
-        self.table.options.dynamic_partition_overwrite.return_value = True
         commit.overwrite({}, [
             self._msg(('2024-01-15', 'us-east-1')),
             self._msg((None, 'us-west-2')),

@@ -28,6 +28,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -301,9 +302,7 @@ class CompositeBTreeFallbackTest(
                 self.assertEqual([4, 5], evaluation.result.results().to_list())
                 self.assertEqual((Range(0, 6),), evaluation.indexed_ranges)
                 self.assertEqual([Range(7, 8)], scanner.unindexed_ranges(
-                    exact, search_mode=table.copy({
-                        'scalar-index.search-mode': 'full'
-                    }).options.scalar_index_search_mode(),
+                    exact, search_mode=GlobalIndexSearchMode.FULL,
                     indexed_ranges=evaluation.indexed_ranges))
             fast = self._rows(table.copy({'scalar-index.search-mode': 'fast'}), exact)
             self.assertEqual(2, len(fast))
@@ -394,9 +393,7 @@ class CompositeBTreeFallbackTest(
             self.assertEqual((Range(0, 3),), evaluation.indexed_ranges)
             self.assertEqual([Range(4, 6)], scanner.unindexed_ranges(
                 predicate, indexed_ranges=evaluation.indexed_ranges,
-                search_mode=table.copy({
-                    'scalar-index.search-mode': 'full'
-                }).options.scalar_index_search_mode()))
+                search_mode=GlobalIndexSearchMode.FULL))
 
         entries = [IndexManifestEntry(0, GenericRow([], []), 0, composite)] + scalar_entries
         with patch.object(IndexFileHandler, 'scan', return_value=entries):

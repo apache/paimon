@@ -17,6 +17,7 @@
 
 from typing import Dict, Tuple
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -243,7 +244,7 @@ class PythonPostponeBucketPlanner:
         manifest_files, _ = scan.manifest_scanner()
         entries = scan.manifest_file_manager.read_entries_parallel(
             manifest_files,
-            max_workers=table.options.scan_manifest_parallelism(),
+            max_workers=table.options.get(py_options.SCAN_MANIFEST_PARALLELISM),
         )
 
         known = {}

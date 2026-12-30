@@ -24,6 +24,7 @@ from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -598,7 +599,7 @@ class PythonTableRead:
 
         table = reader.table
         split = reader.split
-        snapshot_id = table.options.scan_snapshot_id()
+        snapshot_id = table.options.get(CoreOptions.SCAN_SNAPSHOT_ID)
         if (snapshot_id is None or split.snapshot_id != snapshot_id or table.options.query_auth_enabled
                 or table.catalog_environment.rest_table_response is not None
                 or split.is_streaming or any(split.data_deletion_files or ())):

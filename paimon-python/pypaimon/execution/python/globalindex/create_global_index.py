@@ -25,6 +25,7 @@ from typing import List, Optional, Union
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import (
     BTREE_IDENTIFIER,
@@ -232,7 +233,7 @@ class PythonGlobalIndexBuilder:
     ) -> List[CommitMessage]:
         key_serializer = create_serializer(index_field.type)
         configured_records_per_range = (
-            self._core_options.sorted_index_records_per_range())
+            py_options.sorted_index_records_per_range(self._core_options))
         if configured_records_per_range <= 0:
             raise ValueError("sorted-index.records-per-file must be positive.")
         records_per_range = int(
@@ -293,9 +294,9 @@ class PythonGlobalIndexBuilder:
                 self._table.file_io,
                 index_path,
                 key_serializer,
-                block_size=self._core_options.btree_index_block_size(),
+                block_size=self._core_options.get(py_options.BTREE_INDEX_BLOCK_SIZE).get_bytes(),
                 bloom_filter_enabled=(
-                    self._core_options.btree_index_bloom_filter_enabled()),
+                    self._core_options.get(py_options.BTREE_INDEX_BLOOM_FILTER_ENABLED)),
             )
         if self._index_type == BITMAP_IDENTIFIER:
             return BitmapIndexWriter(
@@ -303,21 +304,21 @@ class PythonGlobalIndexBuilder:
                 index_path,
                 key_serializer,
                 dictionary_block_size=(
-                    self._core_options.bitmap_index_dictionary_block_size()),
-                compression=self._core_options.bitmap_index_compression(),
+                    self._core_options.get(py_options.BITMAP_INDEX_DICTIONARY_BLOCK_SIZE).get_bytes()),
+                compression=self._core_options.get(py_options.BITMAP_INDEX_COMPRESSION),
             )
         raise ValueError("Unsupported sorted global index type: %s" % self._index_type)
 
     def _build_generic_index(
         self, splits, unindexed_ranges, index_field, table_read, index_paths
     ) -> List[CommitMessage]:
-        rows_per_shard = self._core_options.global_index_row_count_per_shard()
+        rows_per_shard = self._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD)
         if rows_per_shard <= 0:
             raise ValueError(
                 "Option 'global-index.row-count-per-shard' must be greater than 0."
             )
 
-        parallelism = self._core_options.global_index_build_parallelism()
+        parallelism = self._core_options.get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)
         if parallelism <= 0:
             raise ValueError(
                 "Option 'global-index.build.parallelism' must be greater than 0."

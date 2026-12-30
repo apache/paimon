@@ -19,8 +19,8 @@
 
 from typing import Collection, Dict, List, Optional, Union
 
-from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
-from pypaimon.common.options.options import Options
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.read.push_down_utils import _get_all_fields
@@ -98,7 +98,9 @@ class DataEvolutionGlobalIndexCoverage:
         indexed_ranges=None,
     ) -> List[Range]:
         if search_mode is None:
-            search_mode = _scalar_index_search_mode(self._table)
+            options = getattr(self._table, "options", None)
+            search_mode = (GlobalIndexSearchMode.FULL if options is None
+                           else py_options.scalar_index_search_mode(options))
         if search_mode == GlobalIndexSearchMode.FAST:
             return []
         next_row_id = getattr(self._snapshot, "next_row_id", None)
@@ -137,7 +139,7 @@ class DataEvolutionGlobalIndexCoverage:
         entries = manager.read_entries_parallel(
             manifest_files,
             self._entry_matches_partition,
-            max_workers=self._table.options.scan_manifest_parallelism(),
+            max_workers=self._table.options.get(py_options.SCAN_MANIFEST_PARALLELISM),
         )
         data_ranges = []
         for entry in entries:
@@ -150,15 +152,6 @@ class DataEvolutionGlobalIndexCoverage:
         if self._partition_filter is None:
             return True
         return evaluate(self._partition_filter, entry.partition)
-
-
-def _scalar_index_search_mode(table):
-    options = getattr(table, "options", None)
-    if options is None:
-        return GlobalIndexSearchMode.FULL
-    if hasattr(options, "scalar_index_search_mode"):
-        return options.scalar_index_search_mode()
-    return CoreOptions(Options.from_none()).scalar_index_search_mode()
 
 
 def _is_field_id_collection(fields_or_field_id):

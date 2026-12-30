@@ -22,6 +22,7 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.reader import ManifestFileReader
 
@@ -172,7 +173,7 @@ class ManifestFileManager(ManifestFileReader):
                               row_ranges=None,
                               ) -> List[ManifestEntry]:
 
-        enabled = self.table.options.manifest_sidecar_enabled()
+        enabled = py_options.manifest_sidecar_enabled(self.table.options)
         query = Query(row_ranges) if enabled and row_ranges is not None else None
 
         def _process_single_manifest(manifest_file: ManifestFileMeta):

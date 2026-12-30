@@ -20,6 +20,7 @@ import uuid
 import pyarrow as pa
 from typing import Optional, Tuple, Dict
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file
 )
@@ -59,9 +60,9 @@ class BlobWriter(AppendOnlyDataWriter):
         self.blob_column = blob_column
 
         options = self.table.options
-        self.blob_target_file_size = CoreOptions.blob_target_file_size(options)
+        self.blob_target_file_size = py_options.target_file_size(options, file_option=py_options.BLOB_TARGET_FILE_SIZE)
         # Use the effective options (constructor-provided), consistent with the other accessors.
-        self.blob_copy_buffer_size = self.options.blob_copy_buffer_size()
+        self.blob_copy_buffer_size = py_options.blob_copy_buffer_size(self.options)
 
         self._blob_consumer = blob_consumer
         self._uri_reader_factory = uri_reader_factory

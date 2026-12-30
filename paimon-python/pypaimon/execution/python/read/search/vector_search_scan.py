@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
@@ -152,7 +153,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         effective_options = dict(self._table.options.options.to_map())
         effective_options.update(self._options)
         effective_core = CoreOptions(Options(effective_options))
-        vector_search_mode = effective_core.vector_index_search_mode()
+        vector_search_mode = py_options.vector_index_search_mode(effective_core)
         raw_row_ranges = DataEvolutionGlobalIndexCoverage(
             self._table,
             snapshot,
@@ -177,7 +178,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
             ).unindexed_ranges(
                 self._table.fields,
                 self._filter,
-                search_mode=effective_core.scalar_prefilter_search_mode(),
+                search_mode=py_options.scalar_prefilter_search_mode(effective_core),
             )
             if vector_search_mode == GlobalIndexSearchMode.FAST:
                 scalar_unindexed_ranges = Range.and_(

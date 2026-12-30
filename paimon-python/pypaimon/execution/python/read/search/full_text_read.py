@@ -16,6 +16,7 @@
 # under the License.
 
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.source.search_types import (FullTextRead)
 """Full-text read to read index files."""
 
@@ -130,7 +131,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         snapshot = getattr(self, '_snapshot', None)
         if snapshot is None:
             snapshot = TimeTravelUtil.resolve_snapshot(self._table)
-        mode = self._table.options.scalar_prefilter_search_mode()
+        mode = py_options.scalar_prefilter_search_mode(self._table.options)
         scalar_files = list(files.values())
         coverage = DataEvolutionGlobalIndexCoverage(self._table, snapshot, self._partition_filter, scalar_files)
         raw_ranges = coverage.unindexed_ranges(self._table.fields, self._filter, mode)
@@ -144,7 +145,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 candidates = RoaringBitmap64.and_(scalar_result.results(), decided)
                 if scalar_result.is_exact():
                     matched = candidates
-                elif self._table.options.global_index_filter_refine_from_data():
+                elif self._table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA):
                     matched = self._matching_rows(candidates)
             elif mode != GlobalIndexSearchMode.FAST:
                 unindexed = RoaringBitmap64.or_(unindexed, decided)

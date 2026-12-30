@@ -21,6 +21,7 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file, write_row_file, write_vortex_file
 )
@@ -62,11 +63,11 @@ class DataWriter(ABC):
         self.trimmed_primary_keys = self.table.trimmed_primary_keys
 
         self.options = options
-        self.target_file_size = self.options.target_file_size(self.table.is_primary_key_table)
+        self.target_file_size = py_options.target_file_size(self.options, self.table.is_primary_key_table)
         # Roll a file when it reaches target_file_row_num rows or target_file_size,
         # whichever comes first. Defaults to the max long (disabled), so plain
         # size-based rolling is unchanged unless the option is set.
-        self.target_file_row_num = self.options.target_file_row_num()
+        self.target_file_row_num = self.options.get(py_options.TARGET_FILE_ROW_NUM)
         # POSTPONE_BUCKET uses AVRO format, otherwise default to PARQUET
         default_format = (
             CoreOptions.FILE_FORMAT_AVRO
@@ -75,7 +76,7 @@ class DataWriter(ABC):
         )
         self.file_format = self.options.file_format(default_format)
         self.compression = self.options.file_compression()
-        self.zstd_level = self.options.file_compression_zstd_level()
+        self.zstd_level = self.options.get(py_options.FILE_COMPRESSION_ZSTD_LEVEL)
         self.mosaic_writer_options = (
             create_mosaic_writer_options(self.options)
             if self.file_format == CoreOptions.FILE_FORMAT_MOSAIC
@@ -88,7 +89,7 @@ class DataWriter(ABC):
         self.committed_changelog_files: List[DataFileMeta] = []
         self.changelog_producer = changelog_producer
         self.changelog_file_format = (
-            self.options.changelog_file_format()
+            self.options.get(py_options.CHANGELOG_FILE_FORMAT)
             or self.file_format
         )
         self.parquet_writer_options = (
@@ -108,7 +109,7 @@ class DataWriter(ABC):
         # Variant shredding (static mode) — col_name → (obj_fields, target_arrow_type)
         self._variant_shredding: Dict[str, Tuple] = {}
         if self.file_format == CoreOptions.FILE_FORMAT_PARQUET:
-            shredding_json = self.options.variant_shredding_schema()
+            shredding_json = py_options.variant_shredding_schema(self.options)
             if shredding_json:
                 from pypaimon.data.variant_shredding import (
                     parse_shredding_schema_option, shredding_schema_to_arrow_type)
@@ -338,8 +339,8 @@ class DataWriter(ABC):
             write_blob_file(self.file_io, file_path, data)
         elif file_format == CoreOptions.FILE_FORMAT_VORTEX:
             write_vortex_file(self.file_io, file_path, data,
-                              compact=self.options.vortex_compact_encodings(),
-                              edition=self.options.vortex_write_edition(),
+                              compact=self.options.get(py_options.VORTEX_COMPACT_ENCODINGS),
+                              edition=self.options.get(py_options.VORTEX_WRITE_EDITION),
                               cleanup_on_failure=False)
         elif file_format == CoreOptions.FILE_FORMAT_MOSAIC:
             self.file_io.write_mosaic(file_path, data, options=self.mosaic_writer_options)
@@ -432,7 +433,7 @@ class DataWriter(ABC):
         key_stats = build_stats(key_fields, [
             (col['min_values'], col['max_values'], col['null_counts']) for col in key_columns.values()
         ])
-        if not self.options.primary_key_nullable() and not all(
+        if not self.options.get(CoreOptions.PRIMARY_KEY_NULLABLE) and not all(
                 count == 0 for count in key_stats.null_counts):
             raise RuntimeError("Primary key should not be null")
 
@@ -621,7 +622,7 @@ class DataWriter(ABC):
     def _should_write_row_sidecar(self) -> bool:
         return (
             self.options.data_evolution_enabled(False)
-            and self.options.data_evolution_row_sidecar_enabled(False)
+            and self.options.get(py_options.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, False)
         )
 
     def _row_sidecar_fields(self, data: pa.Table) -> List:

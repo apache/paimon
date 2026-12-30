@@ -25,22 +25,23 @@ from itertools import accumulate
 from typing import List, Tuple
 from urllib.parse import urlparse
 
-from pypaimon.common.options.core_options import ExternalPathStrategy
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.table_options import ExternalPathStrategy
 from pypaimon.utils.path import resolve_path, to_file_io_path
 
 
 def external_data_paths(options) -> List[str]:
     """Select the configured roots eligible for data file writes."""
-    paths = options.data_file_external_paths()
+    paths = py_options.data_file_external_paths(options)
     if not paths:
         return []
-    strategy = options.data_file_external_paths_strategy()
+    strategy = options.get(py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY)
     if strategy == ExternalPathStrategy.NONE:
         return []
 
     specific_fs = None
     if strategy == ExternalPathStrategy.SPECIFIC_FS:
-        specific_fs = options.data_file_external_paths_specific_fs()
+        specific_fs = options.get(py_options.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS)
         if not specific_fs:
             raise ValueError("data-file.external-paths.specific-fs must be set when strategy is specific-fs")
 
@@ -71,7 +72,8 @@ class ExternalPathProvider(ABC):
             return None
         relative = table.path_factory().relative_bucket_path(partition, bucket, canonical_partition=True)
         return ExternalPathProvider.create(
-            options.data_file_external_paths_strategy(), paths, relative, options.data_file_external_paths_weights())
+            options.get(py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY), paths, relative,
+            py_options.data_file_external_paths_weights(options))
 
     @staticmethod
     def create(strategy, external_table_paths, relative_bucket_path="", weights=None):

@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
@@ -120,7 +121,7 @@ class DataEvolutionFullTextScan(FullTextScan):
             all_index_files,
         ).unindexed_ranges(
             list(text_column_ids),
-            search_mode=self._table.options.full_text_index_search_mode(),
+            search_mode=py_options.full_text_index_search_mode(self._table.options),
         )
         if raw_row_ranges:
             splits.append(RawFullTextSearchSplit(raw_row_ranges))

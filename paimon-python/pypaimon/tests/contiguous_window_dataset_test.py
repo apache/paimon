@@ -29,6 +29,7 @@ import pytest
 import torch
 
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.multimodal.window_dataset import ContiguousWindowDataset
@@ -731,7 +732,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         self.assertEqual(dataset.snapshot_id, restored.snapshot_id)
         self.assertEqual(
             dataset.snapshot_id,
-            restored._table.options.scan_snapshot_id(),
+            restored._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID),
         )
         actual = restored[-1]
         self.assertEqual(expected["episode"], actual["episode"])
@@ -849,7 +850,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             raw_table.snapshot_manager().get_snapshot_path(dataset.snapshot_id))
 
         self.assertEqual("v1", dataset._table.options.scan_tag_name())
-        self.assertIsNone(dataset._table.options.scan_snapshot_id())
+        self.assertIsNone(dataset._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
         restored = pickle.loads(pickle.dumps(dataset))
         for pinned in (dataset, restored):
             self.assertEqual([100, 101, 102], pinned[0]["value"])

@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from pypaimon.common.file_io import _is_local_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 
 
 def create_file_io(path, catalog_options):

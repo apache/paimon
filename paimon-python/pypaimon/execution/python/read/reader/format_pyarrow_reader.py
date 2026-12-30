@@ -29,8 +29,9 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 from pyarrow import RecordBatch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.data.map_shared_shredding import (
@@ -642,7 +643,7 @@ class FormatPyArrowReader(RecordBatchReader):
                 columns = self._row_group_read_columns()
                 if (self._selected_parquet_row_groups is not None
                         and options is not None
-                        and options.parquet_column_index_enabled()):
+                        and options.get(py_options.PARQUET_COLUMN_INDEX_ENABLED)):
                     cache_leaves = []
                     if self._row_group_cache is not None:
                         cache_columns = set(columns)

@@ -123,6 +123,7 @@ class PackagingTest(unittest.TestCase):
         execution_files = (
             "pypaimon/execution/python/common/transform_schema.py",
             "pypaimon/execution/python/common/options.py",
+            "pypaimon/execution/python/common/table_options.py",
             "pypaimon/execution/python/common/blob_index_cache.py",
             "pypaimon/filesystem/pvfs.py",
             "pypaimon/common/uri_utils.py",
@@ -271,6 +272,7 @@ class PackagingTest(unittest.TestCase):
         internal_aliases = (
             "pypaimon/branch/catalog_branch_manager.py",
             "pypaimon/branch/filesystem_branch_manager.py",
+            "pypaimon/common/like_optimization.py",
             "pypaimon/common/transform_schema.py",
             "pypaimon/common/arrow_predicate.py",
             "pypaimon/common/native_support.py",

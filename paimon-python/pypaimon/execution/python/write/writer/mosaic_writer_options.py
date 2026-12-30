@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 
 
@@ -26,18 +27,18 @@ def create_mosaic_writer_options(options: CoreOptions):
         raise ValueError(f"Mosaic format only supports zstd compression, but got: {compression}")
 
     kwargs = {
-        "zstd_level": options.file_compression_zstd_level(),
+        "zstd_level": options.get(py_options.FILE_COMPRESSION_ZSTD_LEVEL),
     }
 
-    num_buckets = options.mosaic_num_buckets()
+    num_buckets = options.get(py_options.MOSAIC_NUM_BUCKETS)
     if num_buckets is not None:
         kwargs["num_buckets"] = num_buckets
 
-    block_size = options.file_block_size()
+    block_size = options.get(py_options.FILE_BLOCK_SIZE)
     if block_size is not None:
         kwargs["row_group_max_size"] = block_size.get_bytes()
 
-    stats_columns = options.mosaic_stats_columns()
+    stats_columns = py_options.mosaic_stats_columns(options)
     if stats_columns:
         kwargs["stats_columns"] = stats_columns
 

@@ -62,18 +62,6 @@ class MemorySize:
     def get_bytes(self) -> int:
         return self.bytes
 
-    def get_kibi_bytes(self) -> int:
-        return self.bytes >> 10
-
-    def get_mebi_bytes(self) -> int:
-        return self.bytes >> 20
-
-    def get_gibi_bytes(self) -> int:
-        return self.bytes >> 30
-
-    def get_tebi_bytes(self) -> int:
-        return self.bytes >> 40
-
     def __repr__(self) -> str:
         return f"MemorySize({self.bytes})"
 

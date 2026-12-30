@@ -77,7 +77,8 @@ pypaimon/
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
         external_path_provider.py Placement of new data and index files
-        options.py              Python storage, JDBC and per-field options
+        options.py              Python catalog, storage and per-field options
+        table_options.py        Python scan, writer, cache and index settings
       schema/                   Type casts and field defaults
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
@@ -231,9 +232,13 @@ distributed producers use it to route inputs before either backend writes.
 `input_routing` and `bucket_planning` similarly serve both backends' input
 protocols without retaining a file writer or publishing data.
 
-Shared option definitions use `ConfigOption` directly. The Python backend owns
-its filesystem and JDBC options, aggregate and MAP field settings, and the
-display format for tag retention. Both backends parse durations in nanoseconds.
+Shared option definitions use `ConfigOption` directly. Keep definitions needed
+by the shared table model or Native adapter in `common/options`. Python readers
+and writers use `CoreOptions.get` with the keys in `execution/python/common/table_options.py`.
+That module also handles Python-specific validation and defaults. Catalog and
+filesystem settings live in `execution/python/common/options.py` alongside the
+aggregate and MAP field helpers. Python formats tag retention for display.
+Both backends parse durations in nanoseconds.
 Only callers that ask for milliseconds round the result.
 
 Shared path factories resolve existing files using their recorded locations.

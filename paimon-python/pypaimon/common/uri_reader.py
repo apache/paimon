@@ -38,16 +38,6 @@ class UriReader(ABC):
     def from_file(cls, file_io: Any) -> 'FileUriReader':
         return FileUriReader(file_io)
 
-    @classmethod
-    def get_file_path(cls, uri: str):
-        parsed_uri = urlparse(uri)
-        if parsed_uri.scheme == 'file':
-            return parsed_uri.path
-        elif parsed_uri.scheme and parsed_uri.scheme != '':
-            return f"{parsed_uri.netloc}{parsed_uri.path}"
-        else:
-            return uri
-
     @abstractmethod
     def new_input_stream(self, uri: str):
         pass
@@ -151,10 +141,6 @@ class UriReaderFactory:
 
     def close(self) -> None:
         self.clear_cache()
-
-    def get_cache_size(self) -> int:
-        with self._lock:
-            return len(self._readers)
 
     def __getstate__(self):
         return {'catalog_options': self.catalog_options, '_file_reader': self._file_reader}

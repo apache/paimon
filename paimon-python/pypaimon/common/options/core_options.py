@@ -20,7 +20,7 @@ import sys
 import warnings
 from datetime import timedelta
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 
 from pypaimon.common.memory_size import MemorySize
@@ -31,17 +31,6 @@ from pypaimon.common.options.options_utils import OptionsUtils
 
 # Java String.trim() leaves non-breaking spaces in column names intact.
 JAVA_TRIM_CHARACTERS = "".join(chr(codepoint) for codepoint in range(0x21))
-
-
-class ExternalPathStrategy(str, Enum):
-    """
-    Strategy for selecting external paths.
-    """
-    NONE = "none"
-    ROUND_ROBIN = "round-robin"
-    SPECIFIC_FS = "specific-fs"
-    ENTROPY_INJECT = "entropy-inject"
-    WEIGHTED = "weight-robin"
 
 
 class ChangelogProducer(str, Enum):
@@ -65,15 +54,6 @@ class MergeEngine(str, Enum):
     FIRST_ROW = "first-row"
 
 
-class SortOrder(str, Enum):
-    """
-    Specifies the order of ``sequence.field``. Mirrors Java
-    ``CoreOptions.SortOrder``.
-    """
-    ASCENDING = "ascending"
-    DESCENDING = "descending"
-
-
 class StartupMode(str, Enum):
     """
     Startup mode for scan operations.
@@ -92,13 +72,6 @@ class StartupMode(str, Enum):
     INCREMENTAL = "incremental"
 
 
-class IncrementalBetweenScanMode(str, Enum):
-    AUTO = "auto"
-    DELTA = "delta"
-    CHANGELOG = "changelog"
-    DIFF = "diff"
-
-
 class GlobalIndexColumnUpdateAction(str, Enum):
     THROW_ERROR = "THROW_ERROR"
     DROP_PARTITION_INDEX = "DROP_PARTITION_INDEX"
@@ -113,35 +86,6 @@ class GlobalIndexSearchMode(str, Enum):
 
 class CoreOptions:
     """Core options for Paimon tables."""
-
-    # Options that define the table's structure/identity and cannot be changed
-    # once the table has snapshots. Mirrors the @Immutable annotated options in
-    # the Java org.apache.paimon.CoreOptions (IMMUTABLE_OPTIONS).
-    IMMUTABLE_OPTIONS: frozenset = frozenset([
-        "type",
-        "bucket-key",
-        "bucket-function.type",
-        "bucket-function.provider",
-        "data-file.path-directory",
-        "merge-engine",
-        "sequence.snapshot-ordering",
-        "aggregation.remove-record-on-delete",
-        "partial-update.remove-record-on-sequence-group",
-        "rowkind.field",
-        "primary-key",
-        "primary-key.nullable",
-        "partition",
-        "dynamic-bucket.initial-buckets",
-        "force-lookup",
-        "row-tracking.enabled",
-        "data-evolution.enabled",
-        "index-file-in-data-file-dir",
-        "blob-field",
-        "video-frame-field",
-        "blob-descriptor-field",
-        "blob-view-field",
-        "pk-clustering-override",
-    ])
 
     # File format constants
     FILE_FORMAT_ORC: str = "orc"
@@ -190,12 +134,6 @@ class CoreOptions:
             "Whether primary key fields can contain null values. Null values use null-safe equality when "
             "records are merged."))
 
-    DYNAMIC_BUCKET_TARGET_ROW_NUM: ConfigOption[int] = ConfigOption(
-        "dynamic-bucket.target-row-num", int, default_value=2000000,
-        description=(
-            "In dynamic bucket mode (bucket=-1), target row number per bucket; when exceeded, a new bucket "
-            "is created (aligned with Java SimpleHashBucketAssigner)."))
-
     DYNAMIC_BUCKET_MAX_BUCKETS: ConfigOption[int] = ConfigOption(
         "dynamic-bucket.max-buckets", int, default_value=-1,
         description="In dynamic bucket mode, max buckets per partition. It must be -1 or between 1 and 32768.")
@@ -224,18 +162,6 @@ class CoreOptions:
             "Target uncompressed input size per bucket when batch writing a postpone partition without real "
             "bucket data. This option is ignored when postpone.target-row-num-per-bucket is configured."))
 
-    SCAN_MANIFEST_PARALLELISM: ConfigOption[int] = ConfigOption(
-        "scan.manifest.parallelism", int, default_value=16,
-        description="The parallelism for scanning manifest files.")
-
-    MANIFEST_SIDECAR_ENABLED: ConfigOption[bool] = ConfigOption(
-        "manifest.sidecar.enabled", bool,
-        description="Enable sidecar pruning on reads. Defaults to manifest-sort.enabled when unset.")
-
-    MANIFEST_SORT_ENABLED: ConfigOption[bool] = ConfigOption(
-        "manifest-sort.enabled", bool, default_value=False,
-        description="Manifest sort setting. Also supplies the default for manifest sidecar reads.")
-
     MANIFEST_COMPRESSION: ConfigOption[str] = ConfigOption(
         "manifest.compression", str, default_value="zstd",
         description="Default file compression for manifest.")
@@ -245,13 +171,6 @@ class CoreOptions:
         description="Suggested file size of a manifest file.")
 
     # File format options
-    PARQUET_WRITE_PAGE_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
-        "parquet.write-page-index.enabled", bool,
-        description=(
-            "Whether Python Parquet writers write page indexes. Enabled by default on PyArrow >= 13, "
-            "disabled on older versions. Explicit true requires PyArrow >= 13. Only affects newly written "
-            "files; independent of read-side index filtering."))
-
     FILE_FORMAT: ConfigOption[str] = ConfigOption(
         "file.format", str, default_value=FILE_FORMAT_PARQUET,
         description="Specify the message format of data files.")
@@ -259,58 +178,6 @@ class CoreOptions:
     FILE_COMPRESSION: ConfigOption[str] = ConfigOption(
         "file.compression", str, default_value="zstd",
         description="Default file compression format. For faster read and write, it is recommended to use zstd.")
-
-    FILE_COMPRESSION_ZSTD_LEVEL: ConfigOption[int] = ConfigOption(
-        "file.compression.zstd-level", int, default_value=1,
-        description=(
-            "Default file compression zstd level. For higher compression rates, it can be configured to 9, "
-            "but the read and write speed will significantly decrease."))
-
-    FILE_COMPRESSION_PER_LEVEL: ConfigOption[Dict[str, str]] = ConfigOption(
-        "file.compression.per.level", Dict[str, str], default_value={},
-        description=(
-            "Define different compression policies for different level LSM data files, you can add the "
-            "level and the corresponding compression type."))
-
-    FILE_FORMAT_PER_LEVEL: ConfigOption[Dict[str, str]] = ConfigOption(
-        "file.format.per.level", Dict[str, str], default_value={},
-        description=(
-            "Define different format types for different level LSM data files, you can add the level and "
-            "the corresponding format type."))
-
-    FILE_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "file.block-size", MemorySize,
-        description="Define the data block size.")
-
-    MOSAIC_STATS_COLUMNS: ConfigOption[str] = ConfigOption(
-        "mosaic.stats-columns", str, default_value="",
-        description=(
-            "Comma-separated list of column names to collect statistics for. Empty means no statistics "
-            "collection."))
-
-    VORTEX_COMPACT_ENCODINGS: ConfigOption[bool] = ConfigOption(
-        "vortex.compact-encodings", bool, default_value=False,
-        description=(
-            "Whether Python writers use the compact Vortex encodings, which make files smaller and reads "
-            "somewhat slower. Java writers always use the default encodings."))
-
-    VORTEX_WRITE_EDITION: ConfigOption[str] = ConfigOption(
-        "vortex.write.edition", str, default_value="core2025.10.0",
-        description=(
-            "The Vortex edition that writers use. An edition sets the encodings and layouts that a file can "
-            "contain, and each edition has a minimum Vortex version that can read it. The default, "
-            "core2025.10.0, is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. Set a newer edition, "
-            "for example core2026.08.3, only after all readers of the table use a Vortex version that reads "
-            "it. After a file is written with a newer edition, older readers cannot read it, so a roll back "
-            "of the readers then also needs a rewrite of these files."))
-
-    MOSAIC_NUM_BUCKETS: ConfigOption[int] = ConfigOption(
-        "mosaic.num-buckets", int,
-        description="Number of column buckets for parallel IO.")
-
-    METADATA_STATS_MODE: ConfigOption[str] = ConfigOption(
-        "metadata.stats-mode", str, default_value="truncate(16)",
-        description="Metadata statistics mode: none, counts, full or truncate(N).")
 
     BLOB_AS_DESCRIPTOR: ConfigOption[bool] = ConfigOption(
         "blob-as-descriptor", bool, default_value=False,
@@ -348,32 +215,9 @@ class CoreOptions:
         "vector-field", str,
         description="Comma-separated column names that should be stored as vector type.")
 
-    TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "target-file-size", MemorySize,
-        description="The target file size for data files.")
-
-    TARGET_FILE_ROW_NUM: ConfigOption[int] = ConfigOption(
-        "target-file-row-num", int, default_value=(1 << 63) - 1,
-        description=(
-            "Target number of rows per newly written data file. PyPaimon format-table and data-evolution "
-            "append-table writers split files at this limit; primary-key, blob and vector writers fail fast "
-            "when this option is enabled."))
-
-    BLOB_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "blob.target-file-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
-        description="The target file size for blob files.")
-
-    BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "blob.copy-buffer-size", MemorySize, default_value=MemorySize.of_kibi_bytes(256),
-        description="Buffer size used when copying BLOB payloads into BLOB files.")
-
     VECTOR_FILE_FORMAT: ConfigOption[str] = ConfigOption(
         "vector.file.format", str,
         description="Store VECTOR type columns separately in the specified file format.")
-
-    VECTOR_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "vector.target-file-size", MemorySize,
-        description="Target file size for vector data. Default is the same as target-file-size.")
 
     DATA_FILE_PREFIX: ConfigOption[str] = ConfigOption(
         "data-file.prefix", str, default_value="data-",
@@ -392,18 +236,9 @@ class CoreOptions:
             "snapshot. 'from-timestamp' reads from a specific timestamp. 'from-snapshot' reads from a "
             "specific snapshot. 'incremental' reads incremental changes between two snapshots/tags."))
 
-    SCAN_FALLBACK_BRANCH: ConfigOption[str] = ConfigOption(
-        "scan.fallback-branch", str,
-        description="The fallback branch for scanning.")
-
     INCREMENTAL_BETWEEN: ConfigOption[str] = ConfigOption(
         "incremental-between", str,
         description="Read changes between start snapshot (exclusive) and end snapshot (inclusive).")
-
-    INCREMENTAL_BETWEEN_SCAN_MODE: ConfigOption[IncrementalBetweenScanMode] = ConfigOption(
-        "incremental-between-scan-mode", IncrementalBetweenScanMode,
-        default_value=IncrementalBetweenScanMode.AUTO,
-        description="Scan mode for incremental changes between snapshots.")
 
     INCREMENTAL_BETWEEN_TIMESTAMP: ConfigOption[str] = ConfigOption(
         "incremental-between-timestamp", str,
@@ -418,10 +253,6 @@ class CoreOptions:
         INCREMENTAL_BETWEEN_TIMESTAMP.key(),
         INCREMENTAL_TO_AUTO_TAG.key(),
     ]
-
-    INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT: ConfigOption[bool] = ConfigOption(
-        "incremental-between-tag-to-snapshot", bool, default_value=False,
-        description="Read incremental changes between the snapshots corresponding to the tags.")
 
     SCAN_TAG_NAME: ConfigOption[str] = ConfigOption(
         "scan.tag-name", str,
@@ -463,12 +294,6 @@ class CoreOptions:
         SCAN_TIMESTAMP_MILLIS.key(),
     ]
 
-    @staticmethod
-    def validate_schema_option(key: str) -> None:
-        if key in CoreOptions.TIME_TRAVEL_KEYS or key == 'log.scan.timestamp-millis':
-            raise ValueError(
-                f"Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema.")
-
     SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = ConfigOption(
         "scan.file-creation-time-millis", int,
         description="After configuring this time, only the data files created after this time will be read.")
@@ -477,15 +302,6 @@ class CoreOptions:
         "scan.creation-time-millis", int,
         description="Optional timestamp used in case of 'from-creation-timestamp' scan mode.")
 
-    SOURCE_SPLIT_TARGET_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "source.split.target-size", MemorySize, default_value=MemorySize.of_mebi_bytes(128),
-        description="The target size of a source split when scanning a table.")
-
-    SOURCE_SPLIT_OPEN_FILE_COST: ConfigOption[MemorySize] = ConfigOption(
-        "source.split.open-file-cost", MemorySize, default_value=MemorySize.of_mebi_bytes(4),
-        description=(
-            "The estimated cost to open a file, used when scanning a table. It is used to avoid opening too "
-            "many small files."))
     DELETION_VECTORS_ENABLED: ConfigOption[bool] = ConfigOption(
         "deletion-vectors.enabled", bool, default_value=False,
         description="Whether to enable deletion vectors.")
@@ -501,10 +317,6 @@ class CoreOptions:
     CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = ConfigOption(
         "changelog-producer", ChangelogProducer, default_value=ChangelogProducer.NONE,
         description="The changelog producer for streaming reads. Options: none, input, full-compaction, lookup.")
-
-    CHANGELOG_FILE_FORMAT: ConfigOption[str] = ConfigOption(
-        "changelog-file.format", str,
-        description="Specify the file format of changelog files. Currently parquet, avro and orc are supported.")
 
     MERGE_ENGINE: ConfigOption[MergeEngine] = ConfigOption(
         "merge-engine", MergeEngine, default_value=MergeEngine.DEDUPLICATE,
@@ -522,10 +334,6 @@ class CoreOptions:
             "The field that generates the sequence number for primary key table, the sequence number "
             "determines which data is the most recent."))
 
-    SEQUENCE_FIELD_SORT_ORDER: ConfigOption[SortOrder] = ConfigOption(
-        "sequence.field.sort-order", SortOrder, default_value=SortOrder.ASCENDING,
-        description="Specify the order of sequence.field.")
-
     # Commit options
     COMMIT_USER_PREFIX: ConfigOption[str] = ConfigOption(
         "commit.user-prefix", str,
@@ -536,26 +344,6 @@ class CoreOptions:
         description=(
             "Whether to skip append commits without changes. PyPaimon defaults to true; false allows "
             "tagging an empty table."))
-
-    TAG_DEFAULT_TIME_RETAINED: ConfigOption[str] = ConfigOption(
-        "tag.default-time-retained", str,
-        description="The default maximum time retained for newly created tags.")
-
-    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = ConfigOption(
-        "rest.commit.lock-enabled", bool, default_value=False,
-        description="Whether the REST catalog supports commit leases for this table.")
-
-    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = ConfigOption(
-        "rest.commit.retry-acquire-lock", bool, default_value=False,
-        description=(
-            "Acquire a REST commit lease on publication retries. Requires rest.commit.lock-enabled on the "
-            "table. The first attempt is optimistic."))
-
-    COMMIT_DISCARD_DUPLICATE_FILES: ConfigOption[bool] = ConfigOption(
-        "commit.discard-duplicate-files", bool, default_value=False,
-        description=(
-            "Discard files already present in the current snapshot on append. Requires scanning the "
-            "affected partitions at commit time."))
 
     COMMIT_MAX_RETRIES: ConfigOption[int] = ConfigOption(
         "commit.max-retries", int, default_value=10,
@@ -576,12 +364,6 @@ class CoreOptions:
     ROW_TRACKING_ENABLED: ConfigOption[bool] = ConfigOption(
         "row-tracking.enabled", bool, default_value=False,
         description="Whether to enable row tracking.")
-
-    ROW_TRACKING_PARTITION_GROUP_ON_COMMIT: ConfigOption[bool] = ConfigOption(
-        "row-tracking.partition-group-on-commit", bool, default_value=True,
-        description=(
-            "When row-tracking is enabled, whether to group new file metas by partition before commit, so "
-            "that assigned row IDs are contiguous within each partition."))
 
     DATA_EVOLUTION_ENABLED: ConfigOption[bool] = ConfigOption(
         "data-evolution.enabled", bool, default_value=False,
@@ -606,43 +388,7 @@ class CoreOptions:
             "staged updates against when a concurrent compaction changes file boundaries. Set to 0 B to "
             "disable."))
 
-    DATA_EVOLUTION_ROW_SIDECAR_ENABLED: ConfigOption[bool] = ConfigOption(
-        "data-evolution.row-sidecar.enabled", bool, default_value=False,
-        description="Whether to generate row-store sidecar files for normal data files on data evolution tables.")
-
-    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTED_ROWS: ConfigOption[int] = ConfigOption(
-        "data-evolution.row-sidecar.max-selected-rows", int, default_value=4096,
-        description="Maximum selected row count for reading a row-store sidecar file.")
-
-    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTION_RATIO: ConfigOption[float] = ConfigOption(
-        "data-evolution.row-sidecar.max-selection-ratio", float, default_value=0.05,
-        description="Maximum selected row ratio for reading a row-store sidecar file.")
-    # External paths options
-    DATA_FILE_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
-        "data-file.external-paths", str,
-        description="External paths for data files, separated by comma.")
-
-    DATA_FILE_EXTERNAL_PATHS_STRATEGY: ConfigOption[str] = ConfigOption(
-        "data-file.external-paths.strategy", str, default_value=ExternalPathStrategy.NONE,
-        description=(
-            "Strategy for selecting external paths. Options: none, round-robin, specific-fs, "
-            "entropy-inject, weight-robin."))
-
-    DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS: ConfigOption[str] = ConfigOption(
-        "data-file.external-paths.specific-fs", str,
-        description="Specific filesystem for external paths when using specific-fs strategy.")
-
-    DATA_FILE_EXTERNAL_PATHS_WEIGHTS: ConfigOption[str] = ConfigOption(
-        "data-file.external-paths.weights", str,
-        description=(
-            "Weights for external paths when strategy is weight-robin. Format: comma-separated positive "
-            "integers corresponding to paths in order."))
-
     # Global Index options
-    GLOBAL_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
-        "global-index.enabled", bool, default_value=True,
-        description="Whether to enable global index for scan.")
-
     GLOBAL_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
         "global-index.search-mode", GlobalIndexSearchMode,
         description="Fallback search mode for global index queries.")
@@ -659,33 +405,9 @@ class CoreOptions:
             "Search mode for scalar prefilters in vector and full-text search. If unset, use an explicit "
             "scalar-index.search-mode, then an explicit global-index.search-mode, then fast."))
 
-    VECTOR_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
-        "vector-index.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
-        description="Search mode for vector index queries.")
-
-    FULL_TEXT_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
-        "full-text-index.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
-        description="Search mode for full-text index queries.")
-
     GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
         "global-index.external-paths", str,
         description="Comma-separated global index root directories.")
-
-    GLOBAL_INDEX_FILTER_REFINE_FROM_DATA: ConfigOption[bool] = ConfigOption(
-        "global-index.filter.refine-from-data", bool, default_value=False,
-        description=(
-            "Whether vector search may read filter columns to verify candidate-only scalar index matches. "
-            "When false, inexact index candidates are excluded from the search."))
-
-    GLOBAL_INDEX_THREAD_NUM: ConfigOption[int] = ConfigOption(
-        "global-index.thread-num", int, default_value=32,
-        description=(
-            "The maximum number of concurrent threads for global index I/O. Defaults to 32 for optimal I/O "
-            "parallelism."))
-
-    GLOBAL_INDEX_ROW_COUNT_PER_SHARD: ConfigOption[int] = ConfigOption(
-        "global-index.row-count-per-shard", int, default_value=100000,
-        description="Row count per shard for global index.")
 
     GLOBAL_INDEX_BUILD_PARALLELISM: ConfigOption[int] = ConfigOption(
         "global-index.build.parallelism", int, default_value=1,
@@ -699,70 +421,6 @@ class CoreOptions:
         description=(
             "Defines the action to take when an update modifies columns that are covered by a global index. "
             "IGNORE leaves existing index files unchanged and may make the index stale."))
-
-    BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "btree-index.fallback-scan-max-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
-        description="The maximum total BTree global index file size to allow fallback index scans.")
-
-    BTREE_INDEX_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "btree-index.block-size", MemorySize, default_value=MemorySize.of_kibi_bytes(64),
-        description="The block size to use for BTree global indexes.")
-
-    BTREE_INDEX_BLOOM_FILTER_ENABLED: ConfigOption[bool] = ConfigOption(
-        "btree-index.bloom-filter.enabled", bool, default_value=False,
-        description="Whether to enable the Bloom filter for BTree index point lookups.")
-
-    SORTED_INDEX_RECORDS_PER_FILE: ConfigOption[int] = ConfigOption(
-        "sorted-index.records-per-file", int, default_value=25_000_000,
-        description="The expected number of records per sorted global index file.")
-
-    BTREE_INDEX_RECORDS_PER_RANGE: ConfigOption[int] = ConfigOption(
-        "btree-index.records-per-range", int, default_value=10_000_000,
-        description="The expected number of records per BTree global index file.")
-
-    BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "bitmap-index.fallback-scan-max-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
-        description="The maximum total bitmap global index file size to allow fallback dictionary scans.")
-
-    BITMAP_INDEX_DICTIONARY_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "bitmap-index.dictionary-block-size", MemorySize, default_value=MemorySize.of_kibi_bytes(16),
-        description="The target dictionary block size for bitmap global indexes.")
-
-    BITMAP_INDEX_COMPRESSION: ConfigOption[str] = ConfigOption(
-        "bitmap-index.compression", str, default_value="none",
-        description="Compression algorithm for bitmap global index blocks.")
-
-    BITMAP_INDEX_COMPRESSION_LEVEL: ConfigOption[int] = ConfigOption(
-        "bitmap-index.compression-level", int, default_value=1,
-        description="Compression level for bitmap global index block compression.")
-
-    LOCAL_CACHE_ENABLED: ConfigOption[bool] = ConfigOption(
-        "local-cache.enabled", bool, default_value=False,
-        description=(
-            "Whether to enable local block cache for file reads. If local-cache.dir is configured, disk "
-            "cache is used; otherwise memory cache is used."))
-
-    LOCAL_CACHE_DIR: ConfigOption[str] = ConfigOption(
-        "local-cache.dir", str,
-        description="Directory for local block cache on disk. If not configured, memory cache is used instead.")
-
-    LOCAL_CACHE_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "local-cache.max-size", MemorySize,
-        description="Maximum total size of the local block cache. Unlimited by default.")
-
-    LOCAL_CACHE_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
-        "local-cache.block-size", MemorySize, default_value=MemorySize.of_mebi_bytes(1),
-        description="Block size for local cache.")
-
-    LOCAL_CACHE_WHITELIST: ConfigOption[str] = ConfigOption(
-        "local-cache.whitelist", str, default_value="meta,global-index",
-        description=(
-            "Comma-separated list of file types to cache. Supported values: meta, global-index, "
-            "bucket-index, data, structured-data, file-index, or * for all of them."))
-
-    READ_BATCH_SIZE: ConfigOption[int] = ConfigOption(
-        "read.batch-size", int, default_value=1024,
-        description="Read batch size for any file format if it supports.")
 
     WRITE_LEROBOT_REMUX_EPISODES: ConfigOption[bool] = ConfigOption(
         "write.lerobot.remux-episodes", bool, default_value=False,
@@ -803,14 +461,6 @@ class CoreOptions:
             "Maximum independent decoders for single-payload LeRobot video windows, bounded by "
             "read.video.decode-parallelism and read.video.max-open-decoders."))
 
-    PARQUET_COLUMN_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
-        "parquet.filter.columnindex.enabled", bool, default_value=True,
-        description=(
-            "Enable Parquet page-index pruning. PyPaimon currently uses OffsetIndex metadata for contiguous "
-            "row windows. Requires existing offset indexes; nested fields use common leaf row boundaries. "
-            "Unsupported or expensive selections use the ordinary reader. Does not enable ColumnIndex "
-            "predicate filtering."))
-
     READ_PARALLELISM: ConfigOption[int] = ConfigOption(
         "read.parallelism", int,
         description=(
@@ -818,21 +468,6 @@ class CoreOptions:
             "auto-scale to min(number of splits, CPU count). Set to 1 to force serial reads, or to a "
             "specific value >= 1 to cap the thread pool that reads splits concurrently and assembles the "
             "result in input order. Has no effect when fewer than 2 splits are passed."))
-
-    ADD_COLUMN_BEFORE_PARTITION: ConfigOption[bool] = ConfigOption(
-        "add-column-before-partition", bool, default_value=False,
-        description=(
-            "When adding a new column, if the table has partition keys, insert the new column before the "
-            "first partition column by default."))
-
-    VARIANT_SHREDDING_SCHEMA: ConfigOption[str] = ConfigOption(
-        "variant.shreddingSchema", str,
-        description=(
-            "JSON-encoded ROW type specifying which VARIANT sub-fields to shred when writing Parquet "
-            "(static shredding mode). The top-level fields map VARIANT column names to their sub-field "
-            "schemas. Alias: 'parquet.variant.shreddingSchema'. Example: "
-            "'{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"payload\","
-            "\"type\":{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"age\",\"type\":\"BIGINT\"}]}}]}'"))
 
     QUERY_AUTH_ENABLED: ConfigOption[bool] = ConfigOption(
         "query-auth.enabled", bool, default_value=False,
@@ -846,14 +481,11 @@ class CoreOptions:
         "partition.legacy-name", bool, default_value=True,
         description="Use legacy Java toString partition names; otherwise use casts to string.")
 
-    DYNAMIC_PARTITION_OVERWRITE: ConfigOption[bool] = ConfigOption(
-        "dynamic-partition-overwrite", bool, default_value=True,
-        description=(
-            "Whether only overwrite dynamic partition when overwriting a partitioned table with dynamic "
-            "partition columns. Works only when the table has partition keys."))
-
     def __init__(self, options: Options):
         self.options = options
+
+    def get(self, key: ConfigOption, default=None):
+        return self.options.get(key, default)
 
     def set(self, key: ConfigOption, value):
         self.options.set(key, value)
@@ -873,9 +505,6 @@ class CoreOptions:
     def path(self, default=None):
         return self.options.get(CoreOptions.PATH, default)
 
-    def auto_create(self, default=None):
-        return self.options.get(CoreOptions.AUTO_CREATE, default)
-
     def type(self, default=None):
         return self.options.get(CoreOptions.TYPE, default)
 
@@ -884,15 +513,6 @@ class CoreOptions:
 
     def bucket(self, default=None):
         return self.options.get(CoreOptions.BUCKET, default)
-
-    def bucket_key(self, default=None):
-        return self.options.get(CoreOptions.BUCKET_KEY, default)
-
-    def primary_key_nullable(self, default=None):
-        return self.options.get(CoreOptions.PRIMARY_KEY_NULLABLE, default)
-
-    def dynamic_bucket_target_row_num(self, default=None):
-        return self.options.get(CoreOptions.DYNAMIC_BUCKET_TARGET_ROW_NUM, default)
 
     def dynamic_bucket_max_buckets(self, default=None):
         return self.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS, default)
@@ -930,9 +550,6 @@ class CoreOptions:
             CoreOptions.POSTPONE_TARGET_SIZE_PER_BUCKET, default
         ).get_bytes()
 
-    def scan_manifest_parallelism(self, default=None):
-        return self.options.get(CoreOptions.SCAN_MANIFEST_PARALLELISM, default)
-
     def manifest_compression(self, default=None):
         return self.options.get(CoreOptions.MANIFEST_COMPRESSION, default)
 
@@ -941,62 +558,14 @@ class CoreOptions:
             default = MemorySize.of_bytes(default) if isinstance(default, int) else MemorySize.parse(default)
         return self.options.get(CoreOptions.MANIFEST_TARGET_FILE_SIZE, default).get_bytes()
 
-    def manifest_sidecar_enabled(self):
-        enabled = self.options.get(CoreOptions.MANIFEST_SIDECAR_ENABLED)
-        return self.manifest_sort_enabled() if enabled is None else enabled
-
-    def manifest_sort_enabled(self):
-        return self.options.get(CoreOptions.MANIFEST_SORT_ENABLED)
-
     def file_format(self, default=None):
         return self.options.get(CoreOptions.FILE_FORMAT, default).lower()
-
-    def parquet_write_page_index_enabled(self) -> Optional[bool]:
-        return self.options.get(CoreOptions.PARQUET_WRITE_PAGE_INDEX_ENABLED)
 
     def file_compression(self, default=None):
         return self.options.get(CoreOptions.FILE_COMPRESSION, default)
 
-    def file_compression_zstd_level(self, default=None):
-        return self.options.get(CoreOptions.FILE_COMPRESSION_ZSTD_LEVEL, default)
-
-    def file_compression_per_level(self, default=None):
-        return self.options.get(CoreOptions.FILE_COMPRESSION_PER_LEVEL, default)
-
-    def file_format_per_level(self, default=None):
-        return self.options.get(CoreOptions.FILE_FORMAT_PER_LEVEL, default)
-
-    def file_block_size(self, default=None):
-        return self.options.get(CoreOptions.FILE_BLOCK_SIZE, default)
-
-    def mosaic_stats_columns(self, default=None):
-        value = self.options.get(CoreOptions.MOSAIC_STATS_COLUMNS, default)
-        if value is None:
-            return []
-        if isinstance(value, str):
-            return [column.strip() for column in value.split(",") if column.strip()]
-        if isinstance(value, (list, set, tuple)):
-            return [str(column).strip() for column in value if str(column).strip()]
-        return []
-
-    def vortex_compact_encodings(self, default=None):
-        return self.options.get(CoreOptions.VORTEX_COMPACT_ENCODINGS, default)
-
-    def vortex_write_edition(self, default=None):
-        return self.options.get(CoreOptions.VORTEX_WRITE_EDITION, default)
-
-    def mosaic_num_buckets(self, default=None):
-        return self.options.get(CoreOptions.MOSAIC_NUM_BUCKETS, default)
-
     def blob_as_descriptor(self, default=None):
         return self.options.get(CoreOptions.BLOB_AS_DESCRIPTOR, default)
-
-    def variant_shredding_schema(self) -> Optional[str]:
-        val = self.options.get(CoreOptions.VARIANT_SHREDDING_SCHEMA)
-        if val is None:
-            # Support alias used by Java: parquet.variant.shreddingSchema
-            val = self.options.data.get("parquet.variant.shreddingSchema")
-        return val
 
     def blob_descriptor_fields(self, default=None):
         # Java's fallback key applies only when the canonical key is absent.
@@ -1004,34 +573,21 @@ class CoreOptions:
             value = self.options.get(CoreOptions.BLOB_DESCRIPTOR_FIELD, default)
         else:
             value = self.options.to_map().get('blob.stored-descriptor-fields', default)
-        return CoreOptions._parse_field_set(value)
+        return CoreOptions.parse_field_set(value)
 
     def blob_view_fields(self, default=None):
         value = self.options.get(CoreOptions.BLOB_VIEW_FIELD, default)
-        return CoreOptions._parse_field_set(value)
-
-    def blob_field(self, default=None):
-        value = self.options.get(CoreOptions.BLOB_FIELD, default)
-        return CoreOptions._parse_field_set(value)
-
-    def video_frame_field(self, default=None) -> Optional[str]:
-        fields = self.video_frame_fields(default)
-        if len(fields) > 1:
-            raise ValueError(
-                "'video-frame-field' configures multiple fields "
-                f"{sorted(fields)}; use video_frame_fields()."
-            )
-        return next(iter(fields)) if fields else None
+        return CoreOptions.parse_field_set(value)
 
     def video_frame_fields(self, default=None):
         value = self.options.get(CoreOptions.VIDEO_FRAME_FIELD, default)
-        return CoreOptions._parse_field_set(value)
+        return CoreOptions.parse_field_set(value)
 
     def blob_view_resolve_enabled(self, default=True):
         return self.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED, default)
 
     @staticmethod
-    def _parse_field_set(value):
+    def parse_field_set(value):
         if value is None:
             return set()
         if isinstance(value, str):
@@ -1040,52 +596,8 @@ class CoreOptions:
             return {str(field).strip() for field in value if str(field).strip()}
         return set()
 
-    def target_file_size(self, has_primary_key, default=None):
-        return self.options.get(CoreOptions.TARGET_FILE_SIZE,
-                                MemorySize.of_mebi_bytes(
-                                    128 if has_primary_key else 256) if default is None else MemorySize.parse(
-                                    default)).get_bytes()
-
-    def target_file_row_num(self):
-        return self.options.get(CoreOptions.TARGET_FILE_ROW_NUM)
-
-    def blob_target_file_size(self, default=None):
-        """
-        Args:
-            default: The standby value when the configuration item does not exist. If default is also None,
-            then use the default value of the configuration item itself.
-        """
-        if self.options.contains(CoreOptions.BLOB_TARGET_FILE_SIZE):
-            return self.options.get(CoreOptions.BLOB_TARGET_FILE_SIZE, None).get_bytes()
-        elif default is not None:
-            return MemorySize.parse(default).get_bytes()
-        else:
-            return self.target_file_size(has_primary_key=False)
-
-    def blob_copy_buffer_size(self):
-        size = self.options.get(CoreOptions.BLOB_COPY_BUFFER_SIZE, None).get_bytes()
-        # Java BlobFormatWriter stores the byte-array size in an int.
-        max_size = (1 << 31) - 1
-        if not 1 <= size <= max_size:
-            raise ValueError(
-                f"'{CoreOptions.BLOB_COPY_BUFFER_SIZE.key()}' must be between 1 byte and "
-                f"{max_size} bytes, but was {size} bytes.")
-        return size
-
-    def vector_file_format(self, default=None):
-        value = self.options.get(CoreOptions.VECTOR_FILE_FORMAT, default)
-        return value.lower() if value is not None else None
-
     def with_vector_format(self) -> bool:
         return self.options.contains(CoreOptions.VECTOR_FILE_FORMAT)
-
-    def vector_target_file_size(self, default=None):
-        if self.options.contains(CoreOptions.VECTOR_TARGET_FILE_SIZE):
-            return self.options.get(CoreOptions.VECTOR_TARGET_FILE_SIZE, None).get_bytes()
-        elif default is not None:
-            return MemorySize.parse(default).get_bytes()
-        else:
-            return self.target_file_size(has_primary_key=False)
 
     def data_file_prefix(self, default=None):
         return self.options.get(CoreOptions.DATA_FILE_PREFIX, default)
@@ -1130,65 +642,14 @@ class CoreOptions:
         else:
             return mode
 
-    def scan_fallback_branch(self, default=None):
-        return self.options.get(CoreOptions.SCAN_FALLBACK_BRANCH, default)
-
-    def incremental_between_timestamp(self, default=None):
-        return self.options.get(CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP, default)
-
-    def incremental_between(self):
-        value = self.options.get(CoreOptions.INCREMENTAL_BETWEEN)
-        # Java String.split discards trailing empty strings.
-        parts = value.rstrip(',').split(',')
-        if len(parts) != 2:
-            raise ValueError(
-                "The incremental-between must specific start(exclusive) and end snapshot,"
-                " for example, 'incremental-between'='5,10' means changes between snapshot 5 and snapshot 10. But is: "
-                + value)
-        return parts[0], parts[1]
-
-    def incremental_between_scan_mode(self):
-        return self.options.get(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE)
-
-    def incremental_between_tag_to_snapshot(self):
-        return self.options.get(CoreOptions.INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT)
-
     def scan_tag_name(self, default=None):
         return self.options.get(CoreOptions.SCAN_TAG_NAME, default)
-
-    def scan_snapshot_id(self, default=None):
-        return self.options.get(CoreOptions.SCAN_SNAPSHOT_ID, default)
-
-    def scan_timestamp_millis(self, default=None):
-        return self.options.get(CoreOptions.SCAN_TIMESTAMP_MILLIS, default)
-
-    def scan_timestamp(self, default=None):
-        return self.options.get(CoreOptions.SCAN_TIMESTAMP, default)
-
-    def scan_watermark(self, default=None):
-        return self.options.get(CoreOptions.SCAN_WATERMARK, default)
-
-    def scan_file_creation_time_millis(self, default=None):
-        return self.options.get(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS, default)
-
-    def scan_creation_time_millis(self, default=None):
-        return self.options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS, default)
-
-    def source_split_target_size(self, default=None):
-        return self.options.get(CoreOptions.SOURCE_SPLIT_TARGET_SIZE, default).get_bytes()
-
-    def source_split_open_file_cost(self, default=None):
-        return self.options.get(CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST, default).get_bytes()
 
     def commit_user_prefix(self, default=None):
         return self.options.get(CoreOptions.COMMIT_USER_PREFIX, default)
 
     def row_tracking_enabled(self, default=None):
         return self.options.get(CoreOptions.ROW_TRACKING_ENABLED, default)
-
-    def row_tracking_partition_group_on_commit(self, default=None):
-        return self.options.get(
-            CoreOptions.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT, default)
 
     def data_evolution_enabled(self, default=None):
         return self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED, default)
@@ -1209,25 +670,6 @@ class CoreOptions:
         )
         return value.get_bytes()
 
-    def data_evolution_row_sidecar_enabled(self, default=None):
-        return self.options.get(CoreOptions.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, default)
-
-    def data_evolution_row_sidecar_max_selected_rows(self, default=None):
-        max_selected_rows = self.options.get(
-            CoreOptions.DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTED_ROWS, default)
-        if max_selected_rows <= 0:
-            raise ValueError(
-                "data-evolution.row-sidecar.max-selected-rows must be greater than 0.")
-        return max_selected_rows
-
-    def data_evolution_row_sidecar_max_selection_ratio(self, default=None):
-        max_selection_ratio = self.options.get(
-            CoreOptions.DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTION_RATIO, default)
-        if max_selection_ratio <= 0 or max_selection_ratio > 1:
-            raise ValueError(
-                "data-evolution.row-sidecar.max-selection-ratio must be in (0, 1].")
-        return max_selection_ratio
-
     def global_index_column_update_action(self, default=None):
         return self.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION, default)
 
@@ -1242,12 +684,6 @@ class CoreOptions:
 
     def index_file_in_data_file_dir(self, default=None):
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
-
-    def changelog_producer(self, default=None):
-        return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)
-
-    def changelog_file_format(self, default=None):
-        return self.options.get(CoreOptions.CHANGELOG_FILE_FORMAT, default)
 
     def merge_engine(self, default=None):
         return self.options.get(CoreOptions.MERGE_ENGINE, default)
@@ -1272,13 +708,6 @@ class CoreOptions:
             segments.pop()
         return [name.strip(JAVA_TRIM_CHARACTERS) for name in segments]
 
-    def sequence_field_sort_order_is_ascending(self) -> bool:
-        """Whether ``sequence.field.sort-order`` is ascending (the default).
-        Mirrors Java ``CoreOptions.sequenceFieldSortOrderIsAscending()``.
-        """
-        return (self.options.get(CoreOptions.SEQUENCE_FIELD_SORT_ORDER)
-                == SortOrder.ASCENDING)
-
     def ignore_delete(self) -> bool:
         raw = self.options.to_map()
         fallback_keys = (
@@ -1292,49 +721,8 @@ class CoreOptions:
                 return OptionsUtils.convert_to_boolean(val)
         return False
 
-    def data_file_external_paths(self, default=None):
-        external_paths_str = self.options.get(CoreOptions.DATA_FILE_EXTERNAL_PATHS, default)
-        if not external_paths_str:
-            return None
-        return [path.strip() for path in external_paths_str.split(",") if path.strip()]
-
-    def data_file_external_paths_strategy(self, default=None):
-        return self.options.get(CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY, default)
-
-    def data_file_external_paths_specific_fs(self, default=None):
-        return self.options.get(CoreOptions.DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS, default)
-
-    def data_file_external_paths_weights(self, default=None):
-        value = self.options.get(
-            CoreOptions.DATA_FILE_EXTERNAL_PATHS_WEIGHTS, default
-        )
-        if value is None:
-            return None
-        parts = value.rstrip(",").split(",")
-        weights = []
-        for part in parts:
-            parsed = int(part.strip())
-            if parsed <= 0 or parsed > 2147483647:
-                raise ValueError(
-                    f"Weight must be a positive 32-bit integer, got: {parsed}"
-                )
-            weights.append(parsed)
-        return weights
-
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
-
-    def tag_default_time_retained(self) -> Optional[str]:
-        return self.options.get(CoreOptions.TAG_DEFAULT_TIME_RETAINED)
-
-    def rest_commit_retry_acquire_lock(self) -> bool:
-        return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)
-
-    def rest_commit_lock_enabled(self) -> bool:
-        return self.options.get(CoreOptions.REST_COMMIT_LOCK_ENABLED)
-
-    def commit_discard_duplicate_files(self) -> bool:
-        return self.options.get(CoreOptions.COMMIT_DISCARD_DUPLICATE_FILES)
 
     def commit_max_retries(self) -> int:
         return self.options.get(CoreOptions.COMMIT_MAX_RETRIES)
@@ -1353,33 +741,13 @@ class CoreOptions:
         wait = self.options.get(CoreOptions.COMMIT_MAX_RETRY_WAIT)
         return int(wait.total_seconds() * 1000)
 
-    def global_index_enabled(self, default=None):
-        return self.options.get(CoreOptions.GLOBAL_INDEX_ENABLED, default)
-
     def global_index_search_mode(self):
         return self.options.get(CoreOptions.GLOBAL_INDEX_SEARCH_MODE)
 
-    def scalar_index_search_mode(self):
-        return self._family_index_search_mode(
-            CoreOptions.SCALAR_INDEX_SEARCH_MODE, GlobalIndexSearchMode.FAST)
-
     def scalar_scan_search_mode(self):
-        return self._family_index_search_mode(CoreOptions.SCALAR_INDEX_SEARCH_MODE)
+        return self.family_index_search_mode(CoreOptions.SCALAR_INDEX_SEARCH_MODE)
 
-    def scalar_prefilter_search_mode(self):
-        option = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE
-        if self.options.to_map().get(option.key()) is not None:
-            return self.options.get(option)
-        return self._family_index_search_mode(
-            CoreOptions.SCALAR_INDEX_SEARCH_MODE, option.default_value())
-
-    def vector_index_search_mode(self):
-        return self._family_index_search_mode(CoreOptions.VECTOR_INDEX_SEARCH_MODE)
-
-    def full_text_index_search_mode(self):
-        return self._family_index_search_mode(CoreOptions.FULL_TEXT_INDEX_SEARCH_MODE)
-
-    def _family_index_search_mode(self, option, default=None):
+    def family_index_search_mode(self, option, default=None):
         if self.options.contains(option):
             return self.options.get(option, default)
         global_mode = self.global_index_search_mode()
@@ -1401,18 +769,6 @@ class CoreOptions:
             raise ValueError("scheme should not be null: %s" % value)
         return [value]
 
-    def global_index_thread_num(self) -> Optional[int]:
-        return self.options.get(CoreOptions.GLOBAL_INDEX_THREAD_NUM)
-
-    def global_index_filter_refine_from_data(self) -> bool:
-        return self.options.get(CoreOptions.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA)
-
-    def global_index_row_count_per_shard(self) -> int:
-        return self.options.get(CoreOptions.GLOBAL_INDEX_ROW_COUNT_PER_SHARD)
-
-    def global_index_build_parallelism(self) -> int:
-        return self.options.get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)
-
     def btree_index_columns(self) -> List[str]:
         return self.global_index_columns("btree")
 
@@ -1421,10 +777,6 @@ class CoreOptions:
 
     def full_text_index_columns(self) -> List[str]:
         return self.global_index_columns("full-text")
-
-    def vector_index_columns(self, index_type: str) -> List[str]:
-        from pypaimon.common.options.vector_index_options import VectorIndexOptions
-        return VectorIndexOptions.columns(self.options, index_type)
 
     def global_index_types(self) -> List[str]:
         prefix = "global-index."
@@ -1519,60 +871,6 @@ class CoreOptions:
         resolved.pop("sorted-index.records-per-range", None)
         return Options(resolved)
 
-    def btree_index_fallback_scan_max_size(self) -> int:
-        return self.options.get(
-            CoreOptions.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE
-        ).get_bytes()
-
-    def btree_index_block_size(self) -> int:
-        return self.options.get(CoreOptions.BTREE_INDEX_BLOCK_SIZE).get_bytes()
-
-    def btree_index_bloom_filter_enabled(self) -> bool:
-        return self.options.get(CoreOptions.BTREE_INDEX_BLOOM_FILTER_ENABLED)
-
-    def sorted_index_records_per_range(self) -> int:
-        option = CoreOptions.SORTED_INDEX_RECORDS_PER_FILE
-        for key in (option.key(), "sorted-index.records-per-range",
-                    CoreOptions.BTREE_INDEX_RECORDS_PER_RANGE.key()):
-            value = self.options.to_map().get(key)
-            if value is not None:
-                return OptionsUtils.convert_to_int(value)
-        return option.default_value()
-
-    def bitmap_index_fallback_scan_max_size(self) -> int:
-        return self.options.get(
-            CoreOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE
-        ).get_bytes()
-
-    def bitmap_index_dictionary_block_size(self) -> int:
-        return self.options.get(
-            CoreOptions.BITMAP_INDEX_DICTIONARY_BLOCK_SIZE
-        ).get_bytes()
-
-    def bitmap_index_compression(self) -> str:
-        return self.options.get(CoreOptions.BITMAP_INDEX_COMPRESSION)
-
-    def bitmap_index_compression_level(self) -> int:
-        return self.options.get(CoreOptions.BITMAP_INDEX_COMPRESSION_LEVEL)
-
-    def local_cache_enabled(self) -> bool:
-        return self.options.get(CoreOptions.LOCAL_CACHE_ENABLED)
-
-    def local_cache_dir(self) -> Optional[str]:
-        return self.options.get(CoreOptions.LOCAL_CACHE_DIR)
-
-    def local_cache_max_size(self) -> Optional[MemorySize]:
-        return self.options.get(CoreOptions.LOCAL_CACHE_MAX_SIZE)
-
-    def local_cache_block_size(self) -> MemorySize:
-        return self.options.get(CoreOptions.LOCAL_CACHE_BLOCK_SIZE)
-
-    def local_cache_whitelist(self) -> str:
-        return self.options.get(CoreOptions.LOCAL_CACHE_WHITELIST)
-
-    def read_batch_size(self, default=None) -> int:
-        return self.options.get(CoreOptions.READ_BATCH_SIZE, default or 1024)
-
     def read_video_max_open_decoders(self) -> int:
         return self._positive_video_option(CoreOptions.READ_VIDEO_MAX_OPEN_DECODERS)
 
@@ -1615,17 +913,8 @@ class CoreOptions:
             raise ValueError("%s must be a positive integer." % option.key())
         return value
 
-    def parquet_column_index_enabled(self) -> bool:
-        return self.options.get(CoreOptions.PARQUET_COLUMN_INDEX_ENABLED)
-
     def read_parallelism(self, default=None) -> Optional[int]:
         return self.options.get(CoreOptions.READ_PARALLELISM, default)
-
-    def add_column_before_partition(self) -> bool:
-        return self.options.get(CoreOptions.ADD_COLUMN_BEFORE_PARTITION, False)
-
-    def dynamic_partition_overwrite(self) -> bool:
-        return self.options.get(CoreOptions.DYNAMIC_PARTITION_OVERWRITE)
 
     @property
     def query_auth_enabled(self) -> bool:

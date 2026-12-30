@@ -163,17 +163,9 @@ class GlobalIndexTest(unittest.TestCase):
         self.assertEqual(result.results().cardinality(), 10001)
 
 
-class _CoverageOptions:
-    def __init__(self, mode):
-        self.options = Options({"global-index.search-mode": mode})
-
-    def scalar_index_search_mode(self):
-        return CoreOptions(self.options).scalar_index_search_mode()
-
-
 class _CoverageTable:
     def __init__(self, mode, data_ranges=None):
-        self.options = _CoverageOptions(mode)
+        self.options = CoreOptions.from_dict({"global-index.search-mode": mode})
         self.fields = [
             DataField(0, "id", AtomicType("INT")),
             DataField(1, "name", AtomicType("STRING")),
@@ -415,15 +407,8 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
     def test_eval_global_index_keeps_unindexed_ranges_out_of_bitmap(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner, _GlobalIndexPlanningResult)
 
-        class _Options:
-            def global_index_enabled(self):
-                return True
-
-            def scalar_scan_search_mode(self):
-                return GlobalIndexSearchMode.FULL
-
         class _Table:
-            options = _Options()
+            options = CoreOptions.from_dict({})
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[1])
@@ -508,12 +493,8 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
     def test_eval_global_index_keeps_none_as_full_scan(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 
-        class _Options:
-            def global_index_enabled(self):
-                return True
-
         class _Table:
-            options = _Options()
+            options = CoreOptions.from_dict({})
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         scanner = FileScanner.__new__(FileScanner)

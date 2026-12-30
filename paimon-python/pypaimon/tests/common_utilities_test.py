@@ -38,6 +38,21 @@ def test_direct_and_fluent_options_share_conversion_and_defaults():
     assert CoreOptions.from_dict({"commit.timeout": "1500micro"}).commit_timeout() == 2
 
 
+def test_python_file_size_defaults_and_overrides():
+    from pypaimon.execution.python.common import table_options
+
+    options = CoreOptions.from_dict({})
+    mb = 1024 * 1024
+    assert table_options.target_file_size(options, has_primary_key=True) == 128 * mb
+    assert table_options.target_file_size(options) == 256 * mb
+    options.set(table_options.TARGET_FILE_SIZE, "16 mb")
+    for key in (table_options.BLOB_TARGET_FILE_SIZE, table_options.VECTOR_TARGET_FILE_SIZE):
+        assert table_options.target_file_size(options, file_option=key) == 16 * mb
+        options.set(key, "8 mb")
+        assert table_options.target_file_size(options, file_option=key) == 8 * mb
+        assert table_options.target_file_size(options) == 16 * mb
+
+
 @pytest.mark.parametrize("text,nanos,millis", [
     ("3", 3_000_000, 3), (" 1 DAY ", 86_400_000_000_000, 86_400_000),
     ("1ns", 1, 0), ("500µs", 500_000, 0), ("1500micro", 1_500_000, 2), ("2500micro", 2_500_000, 2),

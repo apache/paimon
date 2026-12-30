@@ -23,6 +23,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -235,13 +236,9 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
         )
 
     def test_partition_group_on_commit_option_defaults_to_true(self):
-        options = CoreOptions(Options({}))
-
-        self.assertTrue(options.row_tracking_partition_group_on_commit())
-        self.assertFalse(
-            CoreOptions(Options({
-                "row-tracking.partition-group-on-commit": "false",
-            })).row_tracking_partition_group_on_commit())
+        option = py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT
+        self.assertTrue(Options({}).get(option))
+        self.assertFalse(Options({'row-tracking.partition-group-on-commit': 'false'}).get(option))
 
     def test_keeps_order_when_partition_grouping_disabled(self):
         file_store_commit = self._create_file_store_commit()

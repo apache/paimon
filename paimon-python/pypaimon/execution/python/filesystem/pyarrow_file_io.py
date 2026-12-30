@@ -152,16 +152,6 @@ class PyArrowFileIO(PythonFileIO):
                 if self._is_oss else self._initialize_s3_fs()
             )
 
-    @staticmethod
-    def parse_location(location: str):
-        uri = urlparse(location)
-        if not uri.scheme:
-            return "file", uri.netloc, os.path.abspath(location)
-        elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
-        else:
-            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
-
     def _create_s3_retry_config(
             self,
             max_attempts: int = 10,

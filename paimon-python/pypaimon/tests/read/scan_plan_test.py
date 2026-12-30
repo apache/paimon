@@ -931,7 +931,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = False
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'false'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         # A file-name shard may own files from any bucket; never filter the
@@ -949,7 +949,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = True
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'true'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         scan.predicate = Mock()

@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pyarrow as pa
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _write_vector_batch
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import VindexVectorIndexWriter
@@ -174,9 +175,7 @@ class VindexBatchWriteTest(unittest.TestCase):
         builder._table = Mock()
         paths = builder._table.path_factory.return_value
         paths.global_index_path_factory.return_value = IndexPathFactory('/unused')
-        builder._core_options = Mock()
-        builder._core_options.global_index_row_count_per_shard.return_value = 10
-        builder._core_options.global_index_build_parallelism.return_value = 1
+        builder._core_options = CoreOptions.from_dict({'global-index.row-count-per-shard': '10'})
         builder._index_type = 'ivf-flat'
         builder._index_columns = ['embedding']
         writer = Mock()

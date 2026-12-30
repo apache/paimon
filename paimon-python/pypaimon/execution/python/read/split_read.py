@@ -23,6 +23,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tupl
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.merge_engine_dispatch import build_merge_function
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
@@ -301,7 +302,7 @@ class SplitRead(ABC):
         file_path = file.physical_path()
         file_format = format_identifier(os.path.basename(file_path))
 
-        batch_size = self.table.options.read_batch_size()
+        batch_size = self.table.options.get(py_options.READ_BATCH_SIZE)
 
         effective_row_ranges = None
         row_range_base = file.first_row_id
@@ -331,8 +332,8 @@ class SplitRead(ABC):
                     file,
                     effective_row_ranges,
                     row_sidecar_file,
-                    self.table.options.data_evolution_row_sidecar_max_selected_rows(),
-                    self.table.options.data_evolution_row_sidecar_max_selection_ratio())):
+                    py_options.data_evolution_row_sidecar_max_selected_rows(self.table.options),
+                    py_options.data_evolution_row_sidecar_max_selection_ratio(self.table.options))):
             file_path = self._aligned_extra_file_path(file, row_sidecar_file)
             file_format = ROW_SIDECAR_FORMAT
             row_sidecar_selected = True
@@ -1188,7 +1189,7 @@ class MergeFileSplitRead(SplitRead):
         self.seq_comparator = builtin_seq_comparator(
             self.value_fields,
             self.table.options.sequence_field(),
-            self.table.options.sequence_field_sort_order_is_ascending(),
+            py_options.sequence_field_sort_order_is_ascending(self.table.options),
         )
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
@@ -1982,7 +1983,7 @@ class DataEvolutionSplitRead(SplitRead):
             for count, sources in segments
         ]
         return DataEvolutionRangeMergeReader(
-            suppliers, columns_by_range, schema, self.table.options.read_batch_size(),
+            suppliers, columns_by_range, schema, self.table.options.get(py_options.READ_BATCH_SIZE),
             system_columns=system_columns, partition_values=partition_values)
 
     @staticmethod
@@ -2124,7 +2125,7 @@ class DataEvolutionSplitRead(SplitRead):
         reader.read_fields = read_fields
         names = self._remove_partition_fields(read_fields)
         files = bunch.files()
-        batch_size = self.table.options.read_batch_size()
+        batch_size = self.table.options.get(py_options.READ_BATCH_SIZE)
         include_sequence = read_fields[-1].id == SpecialFields.SEQUENCE_NUMBER.id
         if isinstance(bunch, BlobBunch) and (
                 include_sequence or len(files) != 1 or not bunch.sequential_read_optimize()):
@@ -2191,7 +2192,7 @@ class DataEvolutionSplitRead(SplitRead):
             # Metadata-only tracking needs the placeholder markers in the
             # BLOB index, never the payload.
             read_fields == [SpecialFields.SEQUENCE_NUMBER.name] or self._read_blob_as_descriptor(read_fields),
-            batch_size=self.table.options.read_batch_size(),
+            batch_size=self.table.options.get(py_options.READ_BATCH_SIZE),
             row_indices=row_indices,
             blob_parallelism=blob_parallelism,
             file_size=file.file_size,

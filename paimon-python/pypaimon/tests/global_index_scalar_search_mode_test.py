@@ -18,6 +18,7 @@
 import unittest
 from types import SimpleNamespace
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import (
@@ -65,23 +66,23 @@ class ScalarGlobalIndexSearchModeTest(unittest.TestCase):
         self.assertEqual(
             GlobalIndexSearchMode.FULL, options.scalar_scan_search_mode())
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.scalar_index_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.scalar_index_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.scalar_prefilter_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.scalar_prefilter_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.vector_index_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.vector_index_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.full_text_index_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.full_text_index_search_mode(options))
 
     def test_legacy_global_mode_is_family_fallback(self):
         options = CoreOptions(Options({"global-index.search-mode": "detail"}))
+        self.assertEqual(GlobalIndexSearchMode.DETAIL, options.scalar_scan_search_mode())
         for getter in (
-                options.scalar_scan_search_mode,
-                options.scalar_index_search_mode,
-                options.scalar_prefilter_search_mode,
-                options.vector_index_search_mode,
-                options.full_text_index_search_mode):
-            self.assertEqual(GlobalIndexSearchMode.DETAIL, getter())
+                py_options.scalar_index_search_mode,
+                py_options.scalar_prefilter_search_mode,
+                py_options.vector_index_search_mode,
+                py_options.full_text_index_search_mode):
+            self.assertEqual(GlobalIndexSearchMode.DETAIL, getter(options))
 
     def test_family_modes_override_global_mode(self):
         options = CoreOptions(Options({
@@ -93,13 +94,13 @@ class ScalarGlobalIndexSearchModeTest(unittest.TestCase):
         self.assertEqual(
             GlobalIndexSearchMode.FAST, options.scalar_scan_search_mode())
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.scalar_index_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.scalar_index_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.scalar_prefilter_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.scalar_prefilter_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FULL, options.vector_index_search_mode())
+            GlobalIndexSearchMode.FULL, py_options.vector_index_search_mode(options))
         self.assertEqual(
-            GlobalIndexSearchMode.FAST, options.full_text_index_search_mode())
+            GlobalIndexSearchMode.FAST, py_options.full_text_index_search_mode(options))
 
     def test_prefilter_mode_overrides_legacy_modes_for_search_only(self):
         options = CoreOptions(Options({
@@ -107,7 +108,7 @@ class ScalarGlobalIndexSearchModeTest(unittest.TestCase):
             "scalar-index.search-mode": "full",
             "scalar-index.prefilter.search-mode": "detail",
         }))
-        self.assertEqual(GlobalIndexSearchMode.DETAIL, options.scalar_prefilter_search_mode())
+        self.assertEqual(GlobalIndexSearchMode.DETAIL, py_options.scalar_prefilter_search_mode(options))
         self.assertEqual(GlobalIndexSearchMode.FULL, options.scalar_scan_search_mode())
 
     def test_coverage_honours_search_mode_override(self):
