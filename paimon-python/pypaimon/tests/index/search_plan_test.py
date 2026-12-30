@@ -332,7 +332,7 @@ def test_plan_is_query_independent_and_pickle_preserves_native_sources(table, fa
     assert callable(plan._splits)
     restored = pickle.loads(captured)
     assert callable(restored._splits)
-    assert isinstance(restored._native_plan, type(plan._native_plan))
+    assert isinstance(restored._splits.plan, type(plan._splits.plan))
     if family == 'full-text':
         builder.with_query('content', text.match_query('lake'))
     elif family == 'batch':

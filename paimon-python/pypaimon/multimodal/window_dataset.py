@@ -265,17 +265,15 @@ class ContiguousWindowDataset(Dataset):
         windows = [self._resolve_window(index) for index in indices]
         if not windows:
             return []
+        groups = [(int(self._group_starts[g]), int(self._group_lengths[g]), start)
+                  for g, start in windows]
         reads = {}
         for (offsets, constant_pad), columns in self._read_groups.items():
-            plans = [self._column_window(anchor, offsets, constant_pad)
-                     for anchor in windows]
-            row_ids = list(dict.fromkeys(
-                row_id for ids, _ in plans for row_id in ids
-                if row_id is not None))
+            row_ids, plans = self._table._read_builder_type.window_indices(
+                self._row_ids, groups, offsets, constant_pad)
             rows = self._read_rows(row_ids, columns) if row_ids else []
-            by_id = dict(zip(row_ids, rows))
             for name in columns:
-                reads[name] = (plans, by_id)
+                reads[name] = (plans, rows)
         return [
             self._sample(anchor, position, reads)
             for position, anchor in enumerate(windows)
@@ -408,19 +406,6 @@ class ContiguousWindowDataset(Dataset):
         start = int(self._anchor_starts[index])
         return group_index, start
 
-    def _column_window(self, anchor, offsets, constant_pad):
-        group_index, start = anchor
-        length = int(self._group_lengths[group_index])
-        group_start = int(self._group_starts[group_index])
-        positions = [start + delta for delta in offsets]
-        padding = [position < 0 or position >= length for position in positions]
-        row_ids = [
-            None if padded and constant_pad else int(self._row_ids[
-                group_start + min(max(position, 0), length - 1)])
-            for position, padded in zip(positions, padding)
-        ]
-        return row_ids, padding
-
     def _sample(self, anchor, position, reads):
         group_index, start = anchor
         sample = {
@@ -432,10 +417,10 @@ class ContiguousWindowDataset(Dataset):
             sample["is_pad"] = torch.arange(self.window_size) >= available
         for name in self.columns:
             plans, rows = reads[name]
-            row_ids, padding = plans[position]
+            indices, padding = plans[position]
             values = [copy.deepcopy(
-                self.pad_values[name] if row_id is None else rows[row_id][name])
-                for row_id in row_ids]
+                self.pad_values[name] if index is None else rows[index][name])
+                for index in indices]
             if self.window_size is None:
                 sample["%s_is_pad" % name] = torch.tensor(padding, dtype=torch.bool)
             transform = self.column_transforms.get(name)

@@ -20,11 +20,12 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.utils.range import Range
 
 
-class VectorSearchSplit:
+class VectorSearchSplit(SearchSplit):
     """Base split of vector search.
 
     The constructor keeps the historical ``VectorSearchSplit(...)`` shape as
@@ -32,8 +33,6 @@ class VectorSearchSplit:
     work while new code can distinguish split implementations with
     ``isinstance``.
     """
-
-    _native_vector_layout = False
 
     def __new__(cls, *args, **kwargs):
         # Let each dataclass accept its own fields, including dataclasses.replace.
@@ -56,5 +55,5 @@ class RawVectorSearchSplit(VectorSearchSplit):
 
     row_ranges: List[Range]
     scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
-    index_type: Optional[str] = None
+    index_type: Optional[str] = field(default_factory=lambda: None)
     _scalar_prefilter_ranges: List[Range] = field(default_factory=list, repr=False)

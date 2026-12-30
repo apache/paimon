@@ -49,7 +49,7 @@ class NativeVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorRea
         results = self._reader.search_scored(
             vectors, limit, filter_bytes=_filter_bytes(include_row_ids),
             options=_options_to_native(query_options or {}))
-        return [NativeScoredResult(hit) if hit is not None else None for hit in results]
+        return [NativeScoredResult(hit.to_global(0)) if hit is not None else None for hit in results]
 
     def vector_metric(self):
         self._ensure_loaded()

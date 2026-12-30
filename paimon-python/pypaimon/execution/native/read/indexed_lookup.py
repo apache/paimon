@@ -20,15 +20,13 @@
 
 def prepare_lookup(table, key):
     from pypaimon.execution.native.read.builder import _native_read_builder
-    from pypaimon.execution.native.metadata import _snapshot
-    lookup = _native_read_builder(table).new_indexed_lookup(key)
-    return table.copy_with_snapshot(_snapshot(lookup.snapshot()))
+    plan = _native_read_builder(table).plan_indexed_lookup(key)
+    return table.copy_with_snapshot(plan.snapshot()), plan
 
 
 class LookupIndex:
-    def __init__(self, table, key):
-        from pypaimon.execution.native.read.builder import _native_read_builder
-        self.lookup = _native_read_builder(table).new_indexed_lookup(key)
+    def __init__(self, table, plan):
+        self.lookup = plan.open(table._native_table())
 
     def plan(self, builder, keys):
         return self.lookup.plan(keys)

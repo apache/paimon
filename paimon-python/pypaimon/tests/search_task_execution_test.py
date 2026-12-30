@@ -77,7 +77,10 @@ def test_search_schedules_opaque_tasks_without_constructing_python_reader(family
     table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
     plan = object()
     executor = InlineExecutor()
-    result = SimpleNamespace(row_ids=lambda: {7: 0.75})
+    from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+    selected = RoaringBitmap64()
+    selected.add(7)
+    result = SimpleNamespace(bitmap=selected.serialize, score={7: 0.75}.get)
 
     def read(native_plan, executor):
         assert native_plan is plan

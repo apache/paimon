@@ -307,3 +307,44 @@ def test_full_text_and_hybrid_scores(docs):
         assert result.num_rows == 3
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
         assert all(score > 0 for score in result["_score"].to_pylist())
+
+
+def test_inspecting_and_combining_hits_keeps_original_snapshot(docs):
+    single = query(docs).select(["id"]).with_score()._for_execution()
+    hits = single._execute_vector(single)
+    if not is_rust_table(single._table):
+        return
+    from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+    snapshot = hits._native_result.snapshot_id()
+    first = hits.top_k(1)
+    row_id = next(iter(first.results()))
+    assert first.score_getter()(row_id) == hits.score_getter()(row_id)
+    assert '_id_to_scores' not in vars(first)
+    assert to_native_scored_result(first).snapshot_id() == snapshot
+    merged = first.or_(hits)
+    assert hits._bitmap is None
+    assert merged._native_result.snapshot_id() == snapshot
+    assert list(merged.results()) == list(hits.results())
+    merged.results().remove_all_inplace(first.results())
+    assert row_id not in to_native_scored_result(merged).row_ids()
+
+
+def test_batch_scan_does_not_capture_queries(docs):
+    if not is_rust_table(docs.raw_table):
+        return
+
+    def scan(count):
+        return (docs.raw_table.new_batch_vector_search_builder()
+                .with_vector_column("embedding").with_limit(2)
+                .with_query_vectors([[float(i), 0.0] for i in range(count)])
+                .new_vector_search_scan())
+
+    small = pickle.dumps(scan(1))
+    large = pickle.dumps(scan(10000))
+    assert len(large) == len(small)
+    from pypaimon.execution.native.read.native_search_plan import _plan_to_native
+    with patch("pypaimon.execution.native.read.native_search_plan._snapshot",
+               side_effect=AssertionError("Deserialized the snapshot before inspection")):
+        plan = pickle.loads(large).scan()
+        native = _plan_to_native(plan, False)
+    assert plan.snapshot().id == native.snapshot().id() == docs.raw_table.latest_snapshot().id

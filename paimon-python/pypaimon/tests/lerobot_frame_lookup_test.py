@@ -34,7 +34,7 @@ pytest.importorskip("torch")
 def _read_in_worker(reader, output):
     try:
         assert is_rust_table(reader._table)
-        assert reader._locator is None
+        assert reader._locator.snapshot_id == reader.snapshot_id
         output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
     finally:
         reader.close()
@@ -62,6 +62,18 @@ def reader(table, **options):
 
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
+def test_indexed_frame_lookup_skips_initial_scan_and_split_expansion(frames):
+    with patch("pypaimon.execution.native.read.plan.native_plan", side_effect=AssertionError("Eager scan")):
+        current = _PaimonTableFrameReader(frames.raw_table, columns=["index", "value"], require_index=True)
+    try:
+        with patch("pypaimon_rust.Plan.splits", side_effect=AssertionError("Expanded native splits")):
+            assert current.read_indices([20], ["index"])["index"].to_pylist() == [20]
+    finally:
+        current.close()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
@@ -76,7 +88,7 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
         return plan
 
     try:
-        assert current._locator is None
+        assert current._locator.snapshot_id == current.snapshot_id
         with patch("pypaimon.execution.native.read.plan.native_plan", side_effect=checked_plan):
             for indices, expected in [([40, 20, 40], [20, 40]),
                                       ([60, 99], []), ([], [])]:
@@ -241,7 +253,7 @@ def test_pickled_native_reader_retains_snapshot_and_projection(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
     current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))
-    assert restored._locator is None
+    assert restored._locator.snapshot_id == restored.snapshot_id
     frames.add(pa.table({"index": [60], "value": [6]}))
     try:
         for unused in range(3):
@@ -290,7 +302,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
         current = reader(table)
     restored = pickle.loads(pickle.dumps(current))
     try:
-        assert restored._locator is None
+        assert restored._locator.snapshot_id == restored.snapshot_id
         with patch.object(TableScan, "__init__", init_with_auth), \
                 patch("pypaimon.execution.native.read.plan.native_plan",
                       side_effect=NotImplementedError("native.enabled=false")):

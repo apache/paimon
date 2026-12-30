@@ -312,6 +312,11 @@ class PythonTableScan:
             buckets.setdefault(split.bucket, []).append(split)
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
+    def group_by_range(self, other, key, other_key, count, maximum):
+        from pypaimon.execution.python.read.range_distribution import group_by_range
+        left, right = self.ranged_splits(key), other.ranged_splits(other_key)
+        return group_by_range(left, right, min(maximum, count or max(len(left), len(right))))
+
     def ranged_splits(self, column):
         from pypaimon.execution.python.read.split_min_max import split_min_max
         return split_min_max(self._scan.table, self.plan(), column)

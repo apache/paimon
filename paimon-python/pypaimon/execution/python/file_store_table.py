@@ -77,9 +77,26 @@ class PythonReadBuilder(ReadBuilder):
         return read_system_table(read, splits)
 
     @staticmethod
-    def frame_locator(table, snapshot, plan):
-        from pypaimon.execution.python.read.lerobot import _FrameLocator
-        return _FrameLocator(table, snapshot, plan.splits())
+    def window_indices(row_ids, groups, offsets, constant_pad):
+        positions, plans = {}, []
+        for start, length, anchor in groups:
+            indices, padding = [], []
+            for delta in offsets:
+                position = anchor + delta
+                clipped = min(max(position, 0), length - 1)
+                padding.append(position != clipped)
+                if constant_pad and position != clipped:
+                    indices.append(None)
+                else:
+                    row_id = int(row_ids[start + clipped])
+                    indices.append(positions.setdefault(row_id, len(positions)))
+            plans.append((indices, padding))
+        return list(positions), plans
+
+    @staticmethod
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.python.read.lerobot import frame_reader
+        return frame_reader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -517,6 +534,10 @@ class FileStoreTable(Table):
             table._read_snapshot = snapshot
             return table
         return self._copy_with_snapshot(snapshot)
+
+    def _pin_latest_snapshot(self):
+        snapshot = self.latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""

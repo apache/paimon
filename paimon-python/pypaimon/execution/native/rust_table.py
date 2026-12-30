@@ -74,9 +74,15 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def frame_locator(table, snapshot, plan):
-        # Core applies frame predicates directly in the snapshot scan.
-        return None
+    def window_indices(row_ids, groups, offsets, constant_pad):
+        import pyarrow as pa
+        from pypaimon_rust.data import window_indices
+        return window_indices(pa.array(row_ids, type=pa.int64()), groups, offsets, constant_pad)
+
+    @staticmethod
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.native.read.plan import FrameReader
+        return FrameReader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -314,9 +320,22 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
+    def pin_read_view(self):
+        if self.is_snapshot_pinned():
+            return self
+        self._require_file_store("snapshots")
+        return self.copy_with_snapshot(self._native_table().resolve_snapshot())
+
+    def _pin_latest_snapshot(self):
+        snapshot = self._native_table().latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
+
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
+            from pypaimon_rust.datafusion import Snapshot
+            if isinstance(self._read_snapshot, Snapshot):
+                self._read_snapshot = _snapshot(self._read_snapshot)
             return self._read_snapshot
         return _snapshot(self._native_table().resolve_snapshot())
 

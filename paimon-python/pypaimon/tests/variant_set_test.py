@@ -20,10 +20,12 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pytest
 
 from pypaimon.data import variant_replace, variant_set
 from pypaimon.data.generic_variant import GenericVariant, _check_variant_sizes
-from pypaimon.data.variant_path import (
+from pypaimon.data import variant_get
+from pypaimon.execution.python.variant_path import (
     _apply_edits,
     _build_object_value_ordered,
     _checked_object_layout,
@@ -35,7 +37,6 @@ from pypaimon.data.variant_path import (
     _root_insert_splice,
     _root_insert_splice_layout,
     _validate_value_field_ids,
-    variant_get,
 )
 from pypaimon.data.variant_shredding import (
     _build_array_value,
@@ -243,6 +244,7 @@ class TestVariantSetInsert(unittest.TestCase):
             list(payload.keys()) + ['aaa'],
             key=lambda name: name.encode('utf-8')))
 
+    @pytest.mark.python_only
     def test_mixed_rows_in_one_chunk(self):
         metadata = GenericVariant.from_python({'a': 0, 'b': 0}).metadata()
         key_ids = _metadata_key_ids(metadata)
@@ -425,7 +427,7 @@ class TestVariantSetLayouts(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._rebuilt_offsets',
+                'pypaimon.execution.python.variant_path._rebuilt_offsets',
                 wraps=_rebuilt_offsets,
         ) as rebuilt_offsets:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -435,12 +437,11 @@ class TestVariantSetLayouts(unittest.TestCase):
             [len(chunk) for chunk in column.chunks],
         )
         # Offsets are rebuilt per chunk, never for the combined column.
-        self.assertTrue(rebuilt_offsets.called)
-        self.assertEqual(
-            max(len(call[0][0])
-                for call in rebuilt_offsets.call_args_list),
-            2,
-        )
+        from pypaimon.common.options.config import CatalogOptions
+        if CatalogOptions.NATIVE_ENABLED.default_value():
+            rebuilt_offsets.assert_not_called()
+        else:
+            self.assertEqual(max(len(call[0][0]) for call in rebuilt_offsets.call_args_list), 2)
         self.assertEqual(_decode(result), [
             {'value': 1.0, 'processed': True},
             {'value': 2.0, 'processed': True},
@@ -478,6 +479,7 @@ class TestVariantSetLayouts(unittest.TestCase):
         )
 
 
+@pytest.mark.python_only
 class TestVariantSetFastPaths(unittest.TestCase):
 
     def test_replace_avoids_full_decode(self):
@@ -519,10 +521,10 @@ class TestVariantSetFastPaths(unittest.TestCase):
             [{'value': float(index)} for index in range(4096)])
 
         with patch(
-                'pypaimon.data.variant_path._path_positions',
+                'pypaimon.execution.python.variant_path._path_positions',
                 wraps=_path_positions,
         ) as slow_path, patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.value', pa.scalar(-1.0))
@@ -539,13 +541,13 @@ class TestVariantSetFastPaths(unittest.TestCase):
             [{'value': float(index)} for index in range(4096)])
 
         with patch(
-                'pypaimon.data.variant_path._path_positions',
+                'pypaimon.execution.python.variant_path._path_positions',
                 wraps=_path_positions,
         ) as slow_path, patch(
-                'pypaimon.data.variant_path._metadata_key_ids',
+                'pypaimon.execution.python.variant_path._metadata_key_ids',
                 wraps=_metadata_key_ids,
         ) as metadata_parse, patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -569,10 +571,10 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._validate_value_field_ids',
+                'pypaimon.execution.python.variant_path._validate_value_field_ids',
                 wraps=_validate_value_field_ids,
         ) as subtree_validation, patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -599,10 +601,10 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._validate_value_field_ids',
+                'pypaimon.execution.python.variant_path._validate_value_field_ids',
                 wraps=_validate_value_field_ids,
         ) as subtree_validation, patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -623,10 +625,10 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._validate_value_field_ids',
+                'pypaimon.execution.python.variant_path._validate_value_field_ids',
                 wraps=_validate_value_field_ids,
         ) as subtree_validation, patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -646,9 +648,9 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._matching_value_structures',
+                'pypaimon.execution.python.variant_path._matching_value_structures',
         ) as structure_match, patch(
-                'pypaimon.data.variant_path._validate_value_field_ids',
+                'pypaimon.execution.python.variant_path._validate_value_field_ids',
                 wraps=_validate_value_field_ids,
         ) as subtree_validation:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -679,7 +681,7 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._apply_edits',
+                'pypaimon.execution.python.variant_path._apply_edits',
                 wraps=_apply_edits,
         ) as rebuild:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -698,11 +700,11 @@ class TestVariantSetFastPaths(unittest.TestCase):
         tags = pa.array(['x' * 10] * len(column))
 
         with patch(
-                'pypaimon.data.variant_path.'
+                'pypaimon.execution.python.variant_path.'
                 '_ROOT_INSERT_SPLICE_PAYLOAD_BUDGET',
                 24,
         ), patch(
-                'pypaimon.data.variant_path._root_insert_splice',
+                'pypaimon.execution.python.variant_path._root_insert_splice',
                 wraps=_root_insert_splice,
         ) as splice:
             result = variant_set(column, '$.tag', tags)
@@ -726,11 +728,11 @@ class TestVariantSetFastPaths(unittest.TestCase):
         tags = pa.array([''] * len(column))
 
         with patch(
-                'pypaimon.data.variant_path.'
+                'pypaimon.execution.python.variant_path.'
                 '_ROOT_INSERT_SPLICE_MAX_BATCH_ROWS',
                 3,
         ), patch(
-                'pypaimon.data.variant_path._root_insert_splice',
+                'pypaimon.execution.python.variant_path._root_insert_splice',
                 wraps=_root_insert_splice,
         ) as splice:
             result = variant_set(column, '$.tag', tags)
@@ -750,11 +752,11 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path.'
+                'pypaimon.execution.python.variant_path.'
                 '_ROOT_INSERT_SPLICE_MAX_BATCH_ROWS',
                 3,
         ), patch(
-                'pypaimon.data.variant_path._root_insert_splice',
+                'pypaimon.execution.python.variant_path._root_insert_splice',
                 wraps=_root_insert_splice,
         ) as splice:
             result = variant_set(column, '$.processed', pa.scalar(True))
@@ -773,7 +775,7 @@ class TestVariantSetFastPaths(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._checked_object_child_bounds',
+                'pypaimon.execution.python.variant_path._checked_object_child_bounds',
                 side_effect=AssertionError(
                     "ineligible layout validated children"),
         ):
@@ -817,7 +819,7 @@ class TestVariantSetFastPaths(unittest.TestCase):
         path = '$.target' + '[0]' * 1020 + '.new'
 
         with patch(
-                'pypaimon.data.variant_path._materialize_value',
+                'pypaimon.execution.python.variant_path._materialize_value',
                 wraps=_materialize_value,
         ) as materialize:
             result = variant_set(column, path, pa.scalar(True))
@@ -860,6 +862,7 @@ class TestVariantSetErrors(unittest.TestCase):
                     ValueError, 'VARIANT_CONSTRUCTOR_SIZE_LIMIT'):
                 _check_variant_sizes(64, 65)
 
+    @pytest.mark.python_only
     def test_rejects_oversized_value_and_metadata(self):
         column = _variants([{'value': 'a'}])
         with patch('pypaimon.data.generic_variant._SIZE_LIMIT', 64):
@@ -878,7 +881,7 @@ class TestVariantSetErrors(unittest.TestCase):
              TypeError, "does not match"),
             ('$.value', pa.array([1.0]), ValueError, "length must match"),
             ('$.value', 1.0, TypeError, "Arrow Scalar or Array"),
-            ('value', pa.scalar(1.0), ValueError, "Invalid VARIANT path"),
+            ('value', pa.scalar(1.0), ValueError, "Invalid (?:VARIANT|Variant) path"),
         ]
         for path, replacement, error_type, message in cases:
             with self.subTest(path=path):
@@ -913,7 +916,7 @@ class TestVariantSetErrors(unittest.TestCase):
             names=['value', 'metadata'],
         )
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.processed', pa.scalar(True))
 
     def test_root_splice_rejects_empty_object_with_orphan_data(self):
@@ -925,7 +928,7 @@ class TestVariantSetErrors(unittest.TestCase):
             GenericVariant(bytes(corrupt), empty.metadata()),
         ])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.processed', pa.scalar(True))
 
     def test_root_splice_validates_nested_values_when_metadata_reused(self):
@@ -950,7 +953,7 @@ class TestVariantSetErrors(unittest.TestCase):
             GenericVariant(root, metadata),
         ])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, {
                 '$.nested.target': pa.scalar(2.0),
                 '$.new': pa.scalar(True),
@@ -964,7 +967,7 @@ class TestVariantSetErrors(unittest.TestCase):
         column = GenericVariant.to_arrow_array(
             [GenericVariant(orphan, metadata)])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.processed', pa.scalar(True))
 
     def test_rejects_field_id_colliding_with_inserted_key(self):
@@ -977,7 +980,7 @@ class TestVariantSetErrors(unittest.TestCase):
         column = GenericVariant.to_arrow_array(
             [GenericVariant(corrupt, metadata)])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.processed', pa.scalar(True))
 
     def test_rejects_nested_insert_exposing_invalid_sibling_field_id(self):
@@ -998,7 +1001,7 @@ class TestVariantSetErrors(unittest.TestCase):
             GenericVariant(corrupt_root, metadata),
         ])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.child.new', pa.scalar(True))
 
     def test_root_splice_rejects_nested_unknown_field_id(self):
@@ -1026,7 +1029,7 @@ class TestVariantSetErrors(unittest.TestCase):
             GenericVariant(corrupt_root, metadata),
         ])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.new', pa.scalar(True))
 
     def test_rejects_duplicate_source_field_id(self):
@@ -1038,7 +1041,7 @@ class TestVariantSetErrors(unittest.TestCase):
         column = GenericVariant.to_arrow_array(
             [GenericVariant(corrupt, metadata)])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.value', pa.scalar(9.0))
 
     def test_rejects_duplicate_source_field_id_in_peer_row(self):
@@ -1055,7 +1058,7 @@ class TestVariantSetErrors(unittest.TestCase):
         for updater in (variant_replace, variant_set):
             with self.subTest(updater=updater.__name__):
                 with self.assertRaisesRegex(
-                        ValueError, "MALFORMED_VARIANT"):
+                        ValueError, "MALFORMED_VARIANT|Malformed Variant"):
                     updater(column, '$.a', pa.scalar(9.0))
 
     def test_root_splice_rejects_duplicate_peer_offsets(self):
@@ -1072,9 +1075,10 @@ class TestVariantSetErrors(unittest.TestCase):
             valid, GenericVariant(bytes(corrupt), valid.metadata()),
         ])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.new', pa.scalar(True))
 
+    @pytest.mark.python_only
     def test_root_splice_enforces_value_size_limit(self):
         variant = GenericVariant.from_python({'padding': 'x' * 100})
         column = GenericVariant.to_arrow_array([variant])
@@ -1097,7 +1101,7 @@ class TestVariantSetErrors(unittest.TestCase):
             [GenericVariant(truncated, valid.metadata())])
         original = column.to_pylist()
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_set(column, '$.c', pa.scalar(True))
         self.assertEqual(column.to_pylist(), original)
 

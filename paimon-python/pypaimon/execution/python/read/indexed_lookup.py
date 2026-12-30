@@ -62,7 +62,7 @@ def prepare_lookup(table, key):
     with scanner:
         if scanner.unindexed_ranges(predicate, search_mode=GlobalIndexSearchMode.DETAIL):
             raise ValueError("Lookup index coverage is incomplete; rebuild it or use an ordinary Ray join")
-    return table
+    return table, key
 
 
 class LookupIndex:

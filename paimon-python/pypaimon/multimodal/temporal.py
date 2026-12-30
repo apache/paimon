@@ -708,25 +708,18 @@ def _metadata_batches(query, on, by, batch_size):
         _metadata_builders(query, on, by))
     if getattr(query, "_temporal_empty", False):
         return
-    reader = read_builder.new_read()._to_managed_arrow_batch_reader(splits)
-    try:
-        pending = []
-        pending_rows = 0
+    read = read_builder.new_read()
+    reader = read._to_managed_arrow_batch_reader(splits)
+
+    def validated():
         for batch in reader:
-            metadata = pa.Table.from_batches([batch]).select(output_columns)
-            _validate_metadata(query, metadata, key_columns)
-            start = 0
-            while start < len(metadata):
-                size = min(batch_size - pending_rows, len(metadata) - start)
-                pending.append(metadata.slice(start, size))
-                pending_rows += size
-                start += size
-                if pending_rows == batch_size:
-                    yield pa.concat_tables(pending)
-                    pending = []
-                    pending_rows = 0
-        if pending:
-            yield pa.concat_tables(pending)
+            metadata = batch.select(output_columns)
+            _validate_metadata(query, pa.Table.from_batches([metadata]), key_columns)
+            yield metadata
+
+    try:
+        for batch in read._execution.rebatch(validated(), batch_size):
+            yield pa.Table.from_batches([batch])
     finally:
         reader.close()
 
