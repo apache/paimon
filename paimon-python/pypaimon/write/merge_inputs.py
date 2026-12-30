@@ -18,7 +18,7 @@
 
 """Shared MERGE input validation and normalization without table execution."""
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping
 
 import pyarrow as pa
 
@@ -26,26 +26,14 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.table import Table
 from pypaimon.write.merge_types import (
     LiteralValue,
-    OnSpec,
-    SetSpec,
     SourceColumnRef,
     TargetColumnRef,
     _NormalizedClause,
 )
 
 
-def _prepare(
-    target_table,
-    source,
-    when_matched,
-    when_not_matched,
-    target_on_cols,
-    source_on_cols,
-    is_self_merge,
-    *,
-    source_names=None,
-    source_loader=None,
-):
+def _prepare(target_table, source, when_matched, when_not_matched, target_on_cols, source_on_cols,
+             is_self_merge, *, source_names=None, source_loader=None):
     matched_specs, not_matched_specs = _prepare_clauses(
         target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
     )
@@ -60,73 +48,35 @@ def _prepare(
 
 def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
     if not when_matched and not when_not_matched:
-        raise ValueError(
-            "At least one of when_matched or when_not_matched must be non-empty."
-        )
-    for label, clauses in [("when_matched", when_matched),
-                           ("when_not_matched", when_not_matched)]:
-        for i, clause in enumerate(clauses[:-1]):
+        raise ValueError("At least one of when_matched or when_not_matched must be non-empty.")
+    for label, clauses in (("when_matched", when_matched), ("when_not_matched", when_not_matched)):
+        for index, clause in enumerate(clauses[:-1]):
             if clause.condition is None:
-                raise ValueError(
-                    "Only the last {} clause may omit its condition. "
-                    "Clause at index {} has no condition, making subsequent "
-                    "clauses unreachable.".format(label, i)
-                )
+                raise ValueError(f"Only the last {label} clause may omit its condition. "
+                                 f"Clause at index {index} has no condition, making subsequent clauses unreachable.")
 
-    settable_field_names = list(target_table.field_names)
-    on_map = dict(zip(target_on_cols, source_on_cols))
+    names = target_table.field_names
+    on = dict(zip(target_on_cols, source_on_cols))
+    partitions = set(target_table.partition_keys or ())
+    matched = []
+    for clause in when_matched:
+        spec = {} if clause.delete else _normalize_set_spec(clause.update, names, on)
+        modified = partitions.intersection(spec)
+        if modified:
+            raise ValueError(f"merge_into does not support updating partition columns {sorted(modified)}; "
+                             "cross-partition row movement is not implemented.")
+        matched.append(_NormalizedClause(spec, clause.condition, clause.delete))
 
-    matched_specs = []
-    for c in when_matched:
-        spec = {}
-        if not c.delete:
-            spec = _normalize_set_spec(
-                c.update,
-                settable_field_names,
-                on_map,
-                allow_callables=True,
-            )
-        matched_specs.append(
-            _NormalizedClause(
-                spec=spec,
-                condition=c.condition,
-                delete=c.delete,
-            )
-        )
-    if matched_specs and target_table.partition_keys:
-        partition_set = set(target_table.partition_keys)
-        for clause in matched_specs:
-            modified_partition_cols = partition_set & set(clause.spec.keys())
-            if modified_partition_cols:
-                raise ValueError(
-                    "merge_into does not support updating partition columns "
-                    "{}; cross-partition row movement is not implemented."
-                    .format(sorted(modified_partition_cols))
-                )
-
-    not_matched_specs = []
-    for c in when_not_matched:
-        spec = _normalize_set_spec(
-            c.insert,
-            settable_field_names,
-            on_map,
-            allow_target_refs=False,
-            allow_callables=True,
-        )
-        for tk, sk in on_map.items():
-            if tk in settable_field_names and tk not in spec:
-                spec[tk] = SourceColumnRef(sk)
-        not_matched_specs.append(
-            _NormalizedClause(spec=spec, condition=c.condition)
-        )
-
-    if is_self_merge and not_matched_specs:
-        raise ValueError(
-            "Self-merge (source == target with ON _ROW_ID) does not "
-            "support WHEN NOT MATCHED clauses."
-        )
-
-    return matched_specs, not_matched_specs
+    inserts = []
+    for clause in when_not_matched:
+        spec = _normalize_set_spec(clause.insert, names, on, allow_target_refs=False)
+        for target, source in on.items():
+            if target in names and target not in spec:
+                spec[target] = SourceColumnRef(source)
+        inserts.append(_NormalizedClause(spec, clause.condition))
+    if is_self_merge and inserts:
+        raise ValueError("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses.")
+    return matched, inserts
 
 
 def _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs):
@@ -134,121 +84,50 @@ def _validate_source_columns(target_table, source_names, source_on_cols, matched
         names = set(target_table.field_names) | set(source_on_cols)
     else:
         names = set(source_names)
-        _validate_source_on_cols(names, source_on_cols)
-    _validate_source_has_target_cols(names, matched_specs + not_matched_specs)
+        missing = [name for name in source_on_cols if name not in names]
+        if missing:
+            raise ValueError(f"'on' columns {missing} missing from source schema {list(source_names)}.")
+    required = {value.column for clause in matched_specs + not_matched_specs
+                for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
+    if not required.issubset(names):
+        raise ValueError(f"source is missing columns {sorted(required - names)} referenced by SET spec")
 
 
-def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
-    if isinstance(on, Mapping):
-        target_cols = list(on.keys())
-        source_cols = list(on.values())
-    else:
-        target_cols = list(on)
-        source_cols = list(on)
-    if not target_cols:
+def _normalize_on(on):
+    targets = list(on)
+    if not targets:
         raise ValueError("'on' must be non-empty.")
-    return target_cols, source_cols
+    return targets, list(on.values()) if isinstance(on, Mapping) else targets.copy()
 
 
-def _normalize_set_spec(
-    spec: SetSpec,
-    target_field_names: Sequence[str],
-    on_map: Optional[Mapping[str, str]] = None,
-    allow_target_refs: bool = True,
-    allow_callables: bool = False,
-) -> Dict[str, Any]:
-    on_map = on_map or {}
+def _normalize_set_spec(spec, target_field_names, on_map=None, allow_target_refs=True):
     if spec == "*":
-        return {
-            col: SourceColumnRef(on_map.get(col, col))
-            for col in target_field_names
-        }
+        on = on_map or {}
+        return {name: SourceColumnRef(on.get(name, name)) for name in target_field_names}
     if not isinstance(spec, Mapping):
-        raise TypeError(
-            f"SET spec must be '*' or a mapping, got {type(spec).__name__}"
-        )
+        raise TypeError(f"SET spec must be '*' or a mapping, got {type(spec).__name__}")
     if not spec:
         raise ValueError("SET spec must not be empty")
-    target_set = set(target_field_names)
-    for key in spec:
-        if key not in target_set:
-            raise ValueError(
-                f"SET spec references unknown target column '{key}'"
-            )
-    result: Dict[str, Any] = {}
-    for key, val in spec.items():
-        if callable(val) and not isinstance(val, type):
-            if allow_callables:
-                result[key] = val
-                continue
-            raise TypeError(
-                "SET values must be source_col(), target_col(), "
-                "lit(), or literals; callables are only supported "
-                "for self-merge"
-            )
-        if isinstance(val, SourceColumnRef):
-            result[key] = val
-        elif isinstance(val, TargetColumnRef):
+
+    target_names = set(target_field_names)
+    result = {}
+    for key, value in spec.items():
+        if key not in target_names:
+            raise ValueError(f"SET spec references unknown target column '{key}'")
+        if isinstance(value, str) and value.startswith(("s.", "t.")):
+            value = SourceColumnRef(value[2:]) if value.startswith("s.") else TargetColumnRef(value[2:])
+        if isinstance(value, TargetColumnRef):
             if not allow_target_refs:
-                raise ValueError(
-                    "INSERT spec must not reference target columns "
-                    f"(t.*), but found: 't.{val.column}'"
-                )
-            if val.column not in target_set:
-                raise ValueError(
-                    f"SET spec references unknown target column "
-                    f"'{val.column}'"
-                )
-            if val.column == key:
+                raise ValueError(f"INSERT spec must not reference target columns (t.*), but found: 't.{value.column}'")
+            if value.column not in target_names:
+                raise ValueError(f"SET spec references unknown target column '{value.column}'")
+            if value.column == key:
                 continue
-            result[key] = val
-        elif isinstance(val, LiteralValue):
-            result[key] = val
-        elif isinstance(val, str) and val.startswith("s."):
-            result[key] = SourceColumnRef(val[2:])
-        elif isinstance(val, str) and val.startswith("t."):
-            if not allow_target_refs:
-                raise ValueError(
-                    "INSERT spec must not reference target columns "
-                    f"(t.*), but found: '{val}'"
-                )
-            ref = val[2:]
-            if ref not in target_set:
-                raise ValueError(
-                    f"SET spec references unknown target column '{ref}'"
-                )
-            if ref == key:
-                continue
-            result[key] = TargetColumnRef(ref)
-        else:
-            result[key] = LiteralValue(val)
+        elif not isinstance(value, (SourceColumnRef, LiteralValue)) and (
+                not callable(value) or isinstance(value, type)):
+            value = LiteralValue(value)
+        result[key] = value
     return result
-
-
-def _validate_source_has_target_cols(
-    source_col_names: set,
-    specs: List[_NormalizedClause],
-) -> None:
-    needed = set()
-    for clause in specs:
-        for val in clause.spec.values():
-            if isinstance(val, SourceColumnRef):
-                needed.add(val.column)
-    missing = sorted(needed - source_col_names)
-    if missing:
-        raise ValueError(
-            f"source is missing columns {missing} referenced by SET spec"
-        )
-
-
-def _validate_source_on_cols(names, on: Sequence[str]) -> None:
-    missing = [c for c in on if c not in names]
-    if missing:
-        raise ValueError(
-            "'on' columns {} missing from source schema {}.".format(
-                missing, list(names)
-            )
-        )
 
 
 def _is_self_merge(target_table, source, target_on, source_on) -> bool:

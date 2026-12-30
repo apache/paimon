@@ -33,7 +33,11 @@ pytestmark = pytest.mark.python_only
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    return _create_table(tmp_path)
+
+
+def _create_table(tmp_path, **options):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), **options})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('v', pa.int32())]), options={
@@ -49,6 +53,27 @@ def _append(table, ids):
                                 schema=pa.schema([('id', pa.int32()), ('v', pa.int32())])))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('native', [False, True])
+def test_integer_chunks_route_and_select_against_one_snapshot(tmp_path, native):
+    table = _create_table(tmp_path, **{'native.enabled': native})
+    assert isinstance(table, RustTable) == native
+    _append(table, [1, 2])
+    _append(table, [3])
+    plan = capture_row_id_plan(table)
+    ids = pa.chunked_array([[99, 2, 0], [], [1, 0]], type=pa.uint32()).slice(1)
+    assert plan.route(ids).to_pylist() == [2, 0, 0, 0]
+    assert plan.route_by_bucket(ids).to_pylist() == [0, 0, 0, 0]
+    assert [split.row_count for split in plan.select(ids).splits()] == [2, 1]
+    for execute in (plan.route, plan.route_by_bucket, plan.select):
+        with pytest.raises(TypeError):
+            execute(pa.chunked_array([], type=pa.float64()))
+        with pytest.raises(ValueError):
+            execute(pa.chunked_array([[1], [None]], type=pa.int16()))
+        with pytest.raises(pa.ArrowInvalid):
+            execute(pa.chunked_array([[1], [2 ** 63]], type=pa.uint64()))
 
 
 def test_single_group_uses_the_captured_index(table):

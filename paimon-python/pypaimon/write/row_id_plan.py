@@ -24,8 +24,6 @@ Workers reuse complete logical groups and the original snapshot.
 
 from dataclasses import dataclass, field
 
-import pyarrow as pa
-
 
 @dataclass(frozen=True)
 class CapturedRowIdPlan:
@@ -58,15 +56,15 @@ class CapturedRowIdPlan:
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
-        return self._execution.route(_row_id_array(row_ids))
+        return self._execution.route(row_ids)
 
     def route_by_bucket(self, row_ids):
         """Keep each captured partition/bucket under one deletion writer."""
-        return self._execution.route_by_bucket(_row_id_array(row_ids))
+        return self._execution.route_by_bucket(row_ids)
 
     def select(self, row_ids):
         """Select absolute row IDs while retaining complete captured groups."""
-        return self._execution.select(_row_id_array(row_ids))
+        return self._execution.select(row_ids)
 
     def iter_groups(self):
         """Yield self-contained worker plans without exposing the driver's mutable splits."""
@@ -88,15 +86,6 @@ class CapturedRowIdPlan:
         if len(groups) != 1:
             raise ValueError('Split is not a complete captured row-ID group')
         return self.for_group(groups[0])
-
-
-def _row_id_array(row_ids):
-    """Accept integer Arrow inputs without silently truncating floating IDs."""
-    if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)) or not pa.types.is_integer(row_ids.type):
-        raise TypeError('_ROW_ID input must be an integer Arrow array')
-    from pypaimon.write.row_input import normalize_row_ids
-    row_ids = normalize_row_ids(row_ids)
-    return row_ids.combine_chunks() if isinstance(row_ids, pa.ChunkedArray) else row_ids
 
 
 def capture_row_id_plan(table, plan=None):

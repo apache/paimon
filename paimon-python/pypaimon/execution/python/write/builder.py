@@ -25,17 +25,14 @@ def new_writer(table, commit_user, static_partition=None, stream=False,
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
     if fixed_bucket:
         from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        writer_type = PostponeFixedBucketBatchTableWrite
-    else:
-        writer_type = StreamTableWrite if stream else BatchTableWrite
-    writer = object.__new__(writer_type)
-    initialize_write(writer, table, commit_user, static_partition, stream,
-                     restore_snapshot_id, fixed_bucket, bucket_plan)
-    return writer
+        return PostponeFixedBucketBatchTableWrite(table, commit_user, static_partition, bucket_plan)
+    if stream:
+        return StreamTableWrite(table, commit_user, restore_snapshot_id=restore_snapshot_id)
+    return BatchTableWrite(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
 
-def initialize_write(owner, table, commit_user, static_partition, stream,
-                     restore_snapshot_id, fixed_bucket, bucket_plan):
+def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
+                           restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     if fixed_bucket:
         from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
         execution = PythonPostponeFixedBucketWrite()
@@ -43,15 +40,8 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
     else:
         from pypaimon.execution.python.write.table_write import PythonTableWrite
         execution = PythonTableWrite()
-        execution.initialize(table, commit_user, static_partition,
-                             restore_snapshot_id=restore_snapshot_id)
-    owner.table = table
-    owner.commit_user = commit_user
-    owner.static_partition = static_partition
-    owner._execution = execution
-    from pypaimon.write.table_write import BatchTableWrite
-    if isinstance(owner, BatchTableWrite):
-        owner._batch_committed = False
+        execution.initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
+    return execution
 
 
 def prepare_commit(owner, messages):

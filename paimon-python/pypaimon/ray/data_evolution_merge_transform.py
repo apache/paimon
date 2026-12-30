@@ -16,96 +16,23 @@
 # limitations under the License.
 ################################################################################
 
-from typing import Any, Dict, Optional, Sequence, Tuple
+"""Public MERGE helpers shared by local callers and Ray."""
 
-import pyarrow as pa
-
-from pypaimon.write.merge_types import (
-    LiteralValue as LiteralValue,
-    OnSpec as OnSpec,
-    SetSpec as SetSpec,
-    SourceColumnRef as SourceColumnRef,
-    TargetColumnRef as TargetColumnRef,
-    WhenMatched as WhenMatched,
-    WhenNotMatched as WhenNotMatched,
-    _NormalizedClause as _NormalizedClause,
-    lit as lit,
-    source_col as source_col,
-    target_col as target_col,
+from pypaimon.write.merge_transform import (
+    LiteralValue, OnSpec, SetSpec, SourceColumnRef, TargetColumnRef, WhenMatched,
+    WhenNotMatched, _NormalizedClause, _merge_callable_input, build_delete_schema,
+    build_update_schema, cast_to_schema, lit, source_col, target_col,
+    vectorized_delete_transform, vectorized_insert_transform, vectorized_matched_transform,
 )
-
 
 __all__ = [
     'LiteralValue', 'OnSpec', 'SetSpec', 'SourceColumnRef', 'TargetColumnRef',
     'WhenMatched', 'WhenNotMatched', '_NormalizedClause', 'lit', 'source_col', 'target_col',
     'vectorized_matched_transform', 'vectorized_delete_transform', 'vectorized_insert_transform',
+    'build_delete_schema', 'build_update_schema', 'cast_to_schema', '_merge_callable_input',
 ]
 
 
-def vectorized_matched_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    on_pairs: Sequence[Tuple[str, str]],
-    update_cols: Sequence[str],
-    row_id_name: str,
-    update_schema: pa.Schema,
-    callable_input: Optional[pa.Table] = None,
-) -> pa.Table:
-    from pypaimon.write.merge_transform import vectorized_matched_transform as execute
-    return execute(batch, spec, on_pairs, update_cols, row_id_name, update_schema, callable_input)
-
-
-def vectorized_delete_transform(
-    batch: pa.Table,
-    row_id_name: str,
-    delete_schema: pa.Schema,
-) -> pa.Table:
-    from pypaimon.write.merge_transform import vectorized_delete_transform as execute
-    return execute(batch, row_id_name, delete_schema)
-
-
-def vectorized_insert_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    target_field_names: Sequence[str],
-    target_pa_schema: pa.Schema,
-) -> pa.Table:
-    from pypaimon.write.merge_transform import vectorized_insert_transform as execute
-    return execute(batch, spec, target_field_names, target_pa_schema)
-
-
-def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
-    from pypaimon.write.merge_transform import cast_to_schema as execute
-    return execute(batch, schema)
-
-
-def build_update_schema(
-    target_pa_schema: pa.Schema,
-    update_cols: Sequence[str],
-    row_id_name: str,
-) -> pa.Schema:
-    from pypaimon.write.merge_transform import build_update_schema as execute
-    return execute(target_pa_schema, update_cols, row_id_name)
-
-
-def build_delete_schema(row_id_name: str) -> pa.Schema:
-    from pypaimon.write.merge_transform import build_delete_schema as execute
-    return execute(row_id_name)
-
-
-def _merge_callable_input(batch: pa.Table, on_pairs):
-    # Arrow joins coalesce ON keys; callbacks still expose both SQL aliases.
-    from pypaimon.write.merge_transform import _merge_callable_input as execute
-    return execute(batch, on_pairs)
-
-
-def _resolve_spec_array(
-    val: Any,
-    batch: pa.Table,
-    available: set,
-    on_pairs: Sequence[Tuple[str, str]],
-    out_type: pa.DataType,
-    callable_input: Optional[pa.Table] = None,
-):
-    from pypaimon.write.merge_transform import _resolve_spec_array as execute
-    return execute(val, batch, available, on_pairs, out_type, callable_input)
+def _resolve_spec_array(*args, **kwargs):
+    from pypaimon.execution.python.write.merge_assignment import _resolve_spec_array as resolve
+    return resolve(*args, **kwargs)

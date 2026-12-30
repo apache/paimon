@@ -108,21 +108,3 @@ class StreamWriteBuilder(WriteBuilder):
 
     def new_commit(self) -> StreamTableCommit:
         return StreamTableCommit(self.table, self.commit_user)
-
-
-def _new_update_by_row_id(
-        table, commit_user: str, commit_identifier: int,
-        _precomputed_files_info=None):
-    """Build an internal updater with an operation's existing commit identity."""
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-
-    if commit_identifier == BATCH_COMMIT_IDENTIFIER:
-        return (table.new_batch_write_builder()
-                .with_commit_user(commit_user)
-                .new_update()
-                .new_update_by_row_id(_precomputed_files_info))
-    return (table.new_stream_write_builder()
-            .with_commit_user(commit_user)
-            .new_update()
-            .new_update_by_row_id(
-                commit_identifier, _precomputed_files_info))

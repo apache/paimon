@@ -168,12 +168,9 @@ class PythonTableUpdate:
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
     def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
-        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+        from pypaimon.execution.python.write.builder import create_row_id_update
         context = self._context
-        _authorize_update(context.table)
-        return PythonTableUpdateByRowId(
-            context.table, context.commit_user, commit_identifier,
-            _precomputed_files_info=_precomputed_files_info)
+        return create_row_id_update(context.table, context.commit_user, commit_identifier, _precomputed_files_info)
 
     def _matched_delete_row_ids(
             self, predicate: Optional[Predicate]) -> List[int]:

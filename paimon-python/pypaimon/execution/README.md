@@ -56,8 +56,8 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     input_adapter.py            Pandas transport and distributed input conversion
-    merge_transform.py          Shared Arrow assignments and callable inputs
-    ray_datasink.py              Ray worker writes and coordinator commits
+    merge_transform.py          Output schemas, join aliases and standalone Arrow helpers
+    ray_datasink.py             Public Ray sink, worker callbacks and commit hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata and input routing
@@ -65,6 +65,8 @@ pypaimon/
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
+    write.py                    Write planning, group tasks and partition statistics
+    write_schema.py             Conversion from Ray blocks to the target Arrow schema
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
@@ -99,6 +101,8 @@ pypaimon/
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
+        merge_transform.py      Projection planning and first-match clause evaluation
+        merge_assignment.py     Arrow assignment and callable evaluation
       globalindex/              Index file codecs, readers, writers and build algorithms
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
@@ -372,7 +376,10 @@ checks across Arrow and row inputs. The public API keeps one set of named
 values per source row. Python execution expands and sorts the target IDs
 and separates live BLOB values. Native passes the rows and their ID groups
 to Rust, which encodes selected columns and orders matches within each file.
-Arrow delete inputs reach Rust with their original integer types and chunks.
+Arrow inputs for deletes, routing and file group selection reach Rust with
+their original integer types and chunks. The Rust plan visits chunks in order
+and groups selections across chunk boundaries. Python execution prepares its
+own integer arrays for lookup.
 
 Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a

@@ -44,14 +44,9 @@ def new_writer(table, commit_user, static_partition=None, stream=False, *,
                           restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
 
 
-def initialize_write(owner, table, commit_user, static_partition, stream,
-                     restore_snapshot_id, fixed_bucket, bucket_plan):
-    owner.table = table
-    owner.commit_user = commit_user
-    owner.static_partition = static_partition
-    owner._execution = new_writer(table, commit_user, static_partition, stream,
-                                  restore_snapshot_id=restore_snapshot_id,
-                                  fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
+# Builder calls can return the Rust adapter directly. Direct Python
+# constructors bind the same adapter behind their overridable methods.
+create_write_execution = new_writer
 
 
 def prepare_commit(owner, messages):

@@ -19,23 +19,21 @@
 """Select the first matching MERGE action for each Python input row."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.execution.python.write.merge_condition import (
-    _load_datafusion, extract_columns, has_subquery, rewrite_condition,
-)
-from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
-from pypaimon.write.merge_transform import (
-    build_delete_schema,
-    build_update_schema,
+from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
-    restore_join_keys,
     vectorized_delete_transform,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
+from pypaimon.execution.python.write.merge_condition import (
+    _load_datafusion, extract_columns, filter_batch, has_subquery, rewrite_condition,
+)
+from pypaimon.write.merge_transform import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
 
 
 def _condition_columns(clauses, source_names, target_names=None):
@@ -152,171 +150,59 @@ def scan_predicate(plan, fields):
     return PredicateBuilder.or_predicates(predicates) if predicates else None
 
 
-def for_updates(
-    clauses: List[_NormalizedClause],
-    on_pairs: List[Tuple[str, str]],
-    output_schema: pa.Schema,
-    callable_input_columns: Optional[Sequence[str]] = None,
-):
-    row_id_name, *update_cols = output_schema.names
-    prepared_clauses = []
-    for clause in clauses:
-        rewritten = None
-        if clause.condition is not None:
-            rewritten = rewrite_condition(clause.condition)
-        prepared_clauses.append((clause.spec, rewritten, clause.delete))
-
-    _filter_batch = None
-    if any(r is not None for _, r, _ in prepared_clauses):
+def _transform(clauses, on_pairs, output_schema, project, *, delete=False):
+    """Consume each matching row once, even if this pass emits a different action."""
+    prepared = [(clause, rewrite_condition(clause.condition) if clause.condition is not None else None)
+                for clause in clauses]
+    if any(condition is not None for _, condition in prepared):
         _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
-    def _transform(batch: pa.Table) -> pa.Table:
+    def execute(batch):
         remaining = restore_join_keys(batch, on_pairs)
         parts = []
-        for spec, rewritten, is_delete in prepared_clauses:
-            if remaining.num_rows == 0:
+        for clause, condition in prepared:
+            if not remaining.num_rows:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
-            if matched.num_rows == 0:
+            matched = (remaining if condition is None else
+                       filter_batch(remaining, condition, _pre_rewritten=True))
+            if not matched.num_rows:
                 continue
-            if not is_delete:
-                callable_input = None
-                if (callable_input_columns is not None
-                        and any(callable(value) and not isinstance(value, type)
-                                for value in spec.values())):
-                    callable_input = pa.Table.from_arrays(
-                        [matched.column(f"t.{col}")
-                         for col in callable_input_columns],
-                        names=list(callable_input_columns),
-                    )
-                parts.append(vectorized_matched_transform(
-                    matched, spec, on_pairs,
-                    update_cols, row_id_name,
-                    output_schema,
-                    callable_input=callable_input,
-                ))
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return output_schema.empty_table()
-        return pa.concat_tables(parts)
-
-    return _transform
-
-
-def for_deletes(
-    clauses: List[_NormalizedClause],
-    on_pairs: List[Tuple[str, str]],
-    output_schema: pa.Schema,
-):
-    row_id_name = output_schema.names[0]
-    prepared_clauses = []
-    for clause in clauses:
-        rewritten = None
-        if clause.condition is not None:
-            rewritten = rewrite_condition(clause.condition)
-        prepared_clauses.append((rewritten, clause.delete))
-
-    _filter_batch = None
-    if any(r is not None for r, _ in prepared_clauses):
-        _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
-
-    def _transform(batch: pa.Table) -> pa.Table:
-        remaining = restore_join_keys(batch, on_pairs)
-        parts = []
-        for rewritten, is_delete in prepared_clauses:
-            if remaining.num_rows == 0:
+            if clause.delete == delete:
+                parts.append(project(matched, clause.spec))
+            if matched.num_rows == remaining.num_rows:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
-            if matched.num_rows > 0 and is_delete:
-                parts.append(
-                    vectorized_delete_transform(
-                        matched, row_id_name, output_schema,
-                    )
-                )
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return output_schema.empty_table()
-        return pa.concat_tables(parts)
+            # A SQL NULL condition leaves the row for the next clause.
+            remaining = filter_batch(remaining, f"COALESCE(NOT ({condition}), TRUE)", _pre_rewritten=True)
+        return pa.concat_tables(parts) if parts else output_schema.empty_table()
 
-    return _transform
+    return execute
 
 
-def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
-    target_field_names = output_schema.names
-    prepared_clauses = []
-    for clause in clauses:
-        rewritten = None
-        if clause.condition is not None:
-            rewritten = rewrite_condition(clause.condition)
-        prepared_clauses.append((clause.spec, rewritten))
+def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
+    row_id, *columns = output_schema.names
 
-    _filter_batch = None
-    if any(r is not None for _, r in prepared_clauses):
-        _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
+    def project(batch, spec):
+        view = None
+        if callable_input_columns is not None and any(
+                callable(value) and not isinstance(value, type) for value in spec.values()):
+            view = pa.Table.from_arrays([batch.column(f"t.{name}") for name in callable_input_columns],
+                                        names=list(callable_input_columns))
+        return vectorized_matched_transform(batch, spec, on_pairs, columns, row_id, output_schema,
+                                            callable_input=view)
 
-    def _transform(batch: pa.Table) -> pa.Table:
-        remaining = batch
-        parts = []
-        for spec, rewritten in prepared_clauses:
-            if remaining.num_rows == 0:
-                break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True
-                )
-                if matched.num_rows > 0:
-                    parts.append(
-                        vectorized_insert_transform(
-                            matched,
-                            spec,
-                            target_field_names,
-                            output_schema,
-                        )
-                    )
-                if matched.num_rows < remaining.num_rows:
-                    not_cond = "COALESCE(NOT ({}), TRUE)".format(rewritten)
-                    remaining = _filter_batch(
-                        remaining, not_cond, _pre_rewritten=True
-                    )
-                else:
-                    remaining = remaining.slice(0, 0)
-            else:
-                parts.append(
-                    vectorized_insert_transform(
-                        remaining,
-                        spec,
-                        target_field_names,
-                        output_schema,
-                    )
-                )
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return output_schema.empty_table()
-        return cast_to_schema(pa.concat_tables(parts), output_schema)
+    return _transform(clauses, on_pairs, output_schema, project)
 
-    return _transform
+
+def for_deletes(clauses, on_pairs, output_schema):
+    def project(batch, spec):
+        return vectorized_delete_transform(batch, output_schema.names[0], output_schema)
+
+    return _transform(clauses, on_pairs, output_schema, project, delete=True)
+
+
+def for_inserts(clauses, output_schema):
+    def project(batch, spec):
+        return vectorized_insert_transform(batch, spec, output_schema.names, output_schema)
+
+    execute = _transform(clauses, (), output_schema, project)
+    return lambda batch: cast_to_schema(execute(batch), output_schema)

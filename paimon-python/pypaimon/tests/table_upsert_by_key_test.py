@@ -703,7 +703,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 snapshot_id = table.snapshot_manager().get_latest_snapshot().id
                 prepared_paths = []
                 calls = []
-                original_update = TableUpdateByRowId.update_columns
+                original_update = PythonTableUpdateByRowId.update_columns
 
                 def fail_second_group(updater, data, columns):
                     calls.append(columns)
@@ -717,7 +717,9 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
                 commit = wb.new_commit()
                 try:
-                    with mock.patch.object(TableUpdateByRowId, 'update_columns', fail_second_group):
+                    with mock.patch.object(TableUpdateByRowId, '__init__',
+                                           side_effect=AssertionError('re-entered public update')), \
+                            mock.patch.object(PythonTableUpdateByRowId, 'update_columns', fail_second_group):
                         with self.assertRaisesRegex(RuntimeError, 'second rewrite group failed'):
                             self._apply_commit(commit, messages, cid)
                     # Preserve messages for retry; do not explicitly discard them after a failed commit.
