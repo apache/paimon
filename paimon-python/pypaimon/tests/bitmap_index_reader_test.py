@@ -17,6 +17,7 @@
 
 """Bounded range reads for bitmap dictionary scans."""
 
+import datetime
 import os
 import tempfile
 import unittest
@@ -45,6 +46,17 @@ _JAVA_BITMAP = bytes.fromhex(
     '940220000e570d6e00000000000001390000001e00000000000001570000001b00000000000001720000001100000008'
     '0000000142474958')
 
+# Java BitmapGlobalIndexWriter, TIMESTAMP(9), 32-byte blocks, no compression.
+# Nanoseconds after the epoch: [1000, 1001] in block 0, [1024, 2000] in block 1.
+_JAVA_TIMESTAMP_BITMAP = bytes.fromhex(
+    '0100000000000000000000003a30000001000000000000001000000000000100000000000000000000003a3000000100'
+    '0000000000001000000001000100000000000000000000003a3000000100000000000000100000000200020a00000000'
+    '00000000e807001e0a0000000000000000e9071e1e005ee02ee30100000000000000000000003a300000010000000000'
+    '0000100000000300020a000000000000000080083c1e0a0000000000000000d00f7a1e0018b257a50000000000000000'
+    '0100000000000000000000003b3000000100000300010000000300020a0000000000000000e8075a1b0a000000000000'
+    '0000800898011b002b4c858700000000000000b80000000800000000000000c00000001b00000000000000db0000001c'
+    '000000040000000142474958')
+
 
 class BitmapPointLookupTest(unittest.TestCase):
 
@@ -53,6 +65,24 @@ class BitmapPointLookupTest(unittest.TestCase):
             with open(os.path.join(directory, 'java.index'), 'wb') as stream:
                 stream.write(_JAVA_BITMAP)
             self._check_lookups(directory, 'java.index', create_serializer(AtomicType('INT')))
+
+    def test_java_timestamp_block_heads_in_the_same_microsecond(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, 'time.index'), 'wb') as stream:
+                stream.write(_JAVA_TIMESTAMP_BITMAP)
+            reader = BitmapIndexReader(
+                create_serializer(AtomicType('TIMESTAMP(9)')), LocalFileIO(), directory,
+                GlobalIndexIOMeta('time.index', len(_JAVA_TIMESTAMP_BITMAP), b''))
+            try:
+                a = datetime.datetime(1970, 1, 1, microsecond=1)
+                b = datetime.datetime(1970, 1, 1, microsecond=2)
+                self.assertEqual(2, len(reader._get_dictionary_blocks()))
+                self.assertEqual([0], reader.visit_equal(a).results().to_list())
+                self.assertEqual([0, 3], reader.visit_in([a, b]).results().to_list())
+                self.assertEqual([1, 2, 3], reader.visit_not_equal(a).results().to_list())
+                self.assertEqual([1, 2], reader.visit_not_in([a, b]).results().to_list())
+            finally:
+                reader.close()
 
     def test_python_byte_order(self):
         for kind in ('INT', 'BIGINT'):

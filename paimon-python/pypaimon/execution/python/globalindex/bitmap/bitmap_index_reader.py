@@ -29,7 +29,7 @@ from pypaimon.execution.python.globalindex.block_compression import (
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
+from pypaimon.execution.python.globalindex.key_serializer import KeySerializer, TimestampSerializer
 from pypaimon.execution.python.globalindex.memory_slice_input import MemorySliceInput
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
@@ -195,14 +195,23 @@ class BitmapIndexReader:
 
     def _find_dictionary_block_index(self, key: bytes, by_value: bool) -> int:
         blocks = self._get_dictionary_blocks()
-        value = self._key_serializer.deserialize(key) if by_value else None
+        serializer = self._key_serializer
+        # Java orders timestamps at nanosecond precision. Converting block heads
+        # to datetime can collapse distinct keys and skip the matching block.
+        timestamp_order = by_value and isinstance(serializer, TimestampSerializer)
+        if timestamp_order:
+            value = serializer.deserialize_parts(key)
+        elif by_value:
+            value = serializer.deserialize(key)
         low = 0
         high = len(blocks) - 1
         while low <= high:
             mid = (low + high) >> 1
             first = blocks[mid].first_key
-            if by_value:
-                before = self._comparator(self._key_serializer.deserialize(first), value) <= 0
+            if timestamp_order:
+                before = serializer.deserialize_parts(first) <= value
+            elif by_value:
+                before = self._comparator(serializer.deserialize(first), value) <= 0
             else:
                 before = first <= key
             if before:

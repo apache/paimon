@@ -256,11 +256,16 @@ class TimestampSerializer(KeySerializer):
             return struct.pack('<q', millis)
         return struct.pack('<q', millis) + _write_var_len_int(nano_of_millisecond)
 
-    def deserialize(self, data: bytes) -> object:
+    def deserialize_parts(self, data: bytes) -> Tuple[int, int]:
+        """Decode milliseconds and nanoseconds within the millisecond without losing precision."""
         millis = struct.unpack('<q', data[:8])[0]
         nano_of_millisecond = 0
         if self._precision > 3 and len(data) > 8:
             nano_of_millisecond, _ = _read_var_len_int(data, 8)
+        return millis, nano_of_millisecond
+
+    def deserialize(self, data: bytes) -> object:
+        millis, nano_of_millisecond = self.deserialize_parts(data)
         total_micros = millis * 1000 + nano_of_millisecond // 1000
         return (
             datetime.datetime(1970, 1, 1)
