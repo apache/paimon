@@ -820,6 +820,101 @@ class GlobalIndexBuildTest(
                 options={'bitmap-index.compression': 'lz4'},
             )
 
+    def _sorted_shard_table(self):
+        schema = pa.schema([('id', pa.int32())])
+        table = self._create_table(pa_schema=schema, options={
+            **self.table_options, 'source.split.target-size': '1b'})
+        for values in ([5, 1, None], [3, 4, 2]):
+            self._write_arrow(table, pa.table({'id': values}, schema=schema))
+        return table
+
+    def test_parallel_sorted_build_preserves_file_order_and_bytes(self):
+        from pypaimon.read.table_read import TableRead
+
+        def contents(messages):
+            factory = table.path_factory().global_index_path_factory()
+            files = [entry.index_file for message in messages for entry in message.index_adds]
+            result = []
+            for file in files:
+                meta = file.global_index_meta
+                with table.file_io.new_input_stream(factory.to_path(file.file_name)) as stream:
+                    result.append((meta.row_range_start, meta.row_range_end, meta.source_meta,
+                                   meta.index_meta, file.row_count, stream.read()))
+            return result
+
+        original = TableRead.to_arrow
+        table = self._sorted_shard_table()
+        before = table.snapshot_manager().get_latest_snapshot().id
+        for kind in ('btree', 'bitmap'):
+            with self.subTest(kind=kind):
+                options = {'sorted-index.records-per-file': '2'}
+                with patch('pypaimon.execution.python.globalindex.create_global_index.ThreadPoolExecutor',
+                           side_effect=AssertionError('sorted builds default to serial')):
+                    control = GlobalIndexBuilder(table, 'id', kind, options=options).build()
+                self.assertEqual(2, len(control))
+                joined = threading.Barrier(2)
+
+                def read(reader, splits):
+                    joined.wait(timeout=5)
+                    return original(reader, splits)
+
+                with patch.object(TableRead, 'to_arrow', read):
+                    parallel = GlobalIndexBuilder(table, 'id', kind, options={
+                        **options, 'global-index.build.parallelism': '2'}).build()
+                self.assertEqual(contents(control), contents(parallel))
+                self.assertEqual(before, table.snapshot_manager().get_latest_snapshot().id)
+
+    def test_sorted_build_with_query_auth_stays_on_caller_thread(self):
+        table = self._sorted_shard_table().copy({'query-auth.enabled': 'true'})
+        with patch.object(table.catalog_environment, 'table_query_auth', return_value=lambda select: None), \
+                patch('pypaimon.execution.python.globalindex.create_global_index.ThreadPoolExecutor',
+                      side_effect=AssertionError('query auth requires the caller thread')):
+            messages = GlobalIndexBuilder(
+                table, 'id', 'btree', options={'global-index.build.parallelism': '2'}).build()
+        self.assertEqual(2, len(messages))
+
+    def test_parallel_sorted_build_cleans_partial_and_completed_files(self):
+        from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
+
+        table = self._sorted_shard_table()
+        before = table.snapshot_manager().get_latest_snapshot().id
+        original = BTreeIndexWriter.write
+        outputs = {}
+
+        def write(writer, key, row_id):
+            outputs[writer._file_path()] = writer._output._output_stream
+            if key == 5:
+                raise ValueError('partial sorted shard')
+            original(writer, key, row_id)
+
+        with patch.object(BTreeIndexWriter, 'write', write), self.assertRaisesRegex(ValueError, 'partial sorted shard'):
+            table.create_global_index('id', index_type='btree', options={
+                'global-index.build.parallelism': '2', 'sorted-index.records-per-file': '2'})
+        self.assertGreaterEqual(len(outputs), 2)
+        for path, stream in outputs.items():
+            self.assertTrue(stream.closed)
+            self.assertFalse(table.file_io.exists(path))
+        self.assertEqual(before, table.snapshot_manager().get_latest_snapshot().id)
+        with self.assertRaisesRegex(ValueError, 'global-index.build.parallelism'):
+            table.create_global_index('id', index_type='btree', options={'global-index.build.parallelism': '0'})
+
+    def test_parallel_bitmap_failure_closes_open_streams_before_cleanup(self):
+        from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
+
+        table = self._sorted_shard_table()
+        outputs = []
+
+        def fail(writer, output):
+            outputs.append((writer._file_path(), output._output_stream))
+            raise ValueError('bitmap flush failed')
+
+        with patch.object(BitmapIndexWriter, '_write', fail), self.assertRaisesRegex(ValueError, 'bitmap flush failed'):
+            table.create_global_index('id', index_type='bitmap', options={'global-index.build.parallelism': '2'})
+        self.assertTrue(outputs)
+        for path, stream in outputs:
+            self.assertTrue(stream.closed)
+            self.assertFalse(table.file_io.exists(path))
+
     def test_sorted_index_records_per_file_matches_java_floating_factor(self):
         table = self._create_table()
         rows = list(range(12))
@@ -871,13 +966,17 @@ class GlobalIndexBuildTest(
         options = {
             **self.table_options,
             'global-index.external-paths': ','.join(roots),
+            'global-index.build.parallelism': '2', 'source.split.target-size': '1b',
         }
         table = self._create_table(options=options)
-        self._write_arrow(table, pa.table(
-            {'id': [1, 2, 3, 4], 'name': ['a'] * 4, 'age': [10] * 4, 'city': ['x'] * 4},
-            schema=self.pa_schema,
-        ))
-        self.assertEqual(4, table.create_global_index('id', options={'sorted-index.records-per-file': '1'}))
+        for ids in ([1, 2], [3, 4]):
+            self._write_arrow(table, pa.table(
+                {'id': ids, 'name': ['a'] * 2, 'age': [10] * 2, 'city': ['x'] * 2},
+                schema=self.pa_schema,
+            ))
+        with patch('pypaimon.execution.python.globalindex.create_global_index.ThreadPoolExecutor',
+                   side_effect=AssertionError('external roots require ordered path allocation')):
+            self.assertEqual(4, table.create_global_index('id', options={'sorted-index.records-per-file': '1'}))
         snapshot = table.snapshot_manager().get_latest_snapshot()
         paths = [entry.index_file.external_path for entry in IndexFileHandler(table).scan(snapshot)]
         self.assertTrue(all(table.file_io.exists(path) for path in paths))

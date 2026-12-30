@@ -19,8 +19,9 @@
 
 import threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
-from functools import cmp_to_key
-from typing import List, Optional, Union
+from contextlib import ExitStack
+from functools import cmp_to_key, partial
+from typing import Callable, Iterable, List, Optional, Union
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -242,52 +243,56 @@ class PythonGlobalIndexBuilder:
             * _SORTED_INDEX_RECORDS_PER_FILE_FLOATING
         )
 
-        messages = []
-        for split, row_range in _split_by_contiguous_unindexed_row_range(
-            splits, unindexed_ranges
-        ):
-            table = table_read.to_arrow([split])
-            if table is None or table.num_rows == 0:
-                continue
-            rows = _extract_sorted_rows(
-                table,
-                self._index_columns[0],
-                SpecialFields.ROW_ID.name,
-                key_serializer,
-                row_range,
-            )
-            if not rows:
-                continue
+        shards = _split_by_contiguous_unindexed_row_range(splits, unindexed_ranges)
+        parallelism = self._build_parallelism()
+        # A range can produce multiple files. External roots must be allocated
+        # in file order, which is known only after reading and sorting each range.
+        # Keep authorization callbacks on the original caller thread.
+        if index_paths.is_external or self._table.options.query_auth_enabled:
+            parallelism = 1
+        tasks = (
+            partial(self._build_sorted_shard, split, row_range, index_field, table_read,
+                    index_paths, source_meta, key_serializer, records_per_range)
+            for split, row_range in shards
+        )
+        return self._build_shards(tasks, min(parallelism, len(shards)))
+
+    def _build_sorted_shard(
+        self, split, row_range, index_field, table_read, index_paths,
+        source_meta, key_serializer, records_per_range,
+    ) -> Optional[CommitMessage]:
+        table = table_read.to_arrow([split])
+        if table is None or table.num_rows == 0:
+            return None
+        rows = _extract_sorted_rows(
+            table, self._index_columns[0], SpecialFields.ROW_ID.name, key_serializer, row_range)
+        del table
+        if not rows:
+            return None
+        # A failed range has no CommitMessage for the outer cleanup to inspect.
+        # Retain only output paths so each writer can release its buffers.
+        with ExitStack() as rollback:
             index_adds = []
             for chunk in _chunks(rows, records_per_range):
                 index_path = index_paths.new_root_path()
-                writer = self._create_sorted_index_writer(
-                    index_path, key_serializer)
-                for key, row_id in chunk:
-                    writer.write(key, row_id - row_range.from_)
-                result_entries = writer.finish()
-                index_adds.extend(
-                    _to_index_manifest_entries(
-                        self._table,
-                        split.partition,
-                        row_range,
-                        index_field.id,
-                        self._index_type,
-                        result_entries,
-                        index_path,
-                        source_meta=source_meta,
-                    )
-                )
-            if index_adds:
-                messages.append(
-                    CommitMessage(
-                        partition=tuple(split.partition.values),
-                        bucket=0,
-                        new_files=[],
-                        index_adds=index_adds,
-                    )
-                )
-        return messages
+                writer = self._create_sorted_index_writer(index_path, key_serializer)
+                rollback.callback(self._table.file_io.delete_quietly, f"{index_path}/{writer.file_name}")
+                try:
+                    for key, row_id in chunk:
+                        writer.write(key, row_id - row_range.from_)
+                    result_entries = writer.finish()
+                finally:
+                    if isinstance(writer, BTreeIndexWriter):
+                        writer.close()
+                index_adds.extend(_to_index_manifest_entries(
+                    self._table, split.partition, row_range, index_field.id,
+                    self._index_type, result_entries, index_path, source_meta=source_meta))
+            if not index_adds:
+                return None
+            message = CommitMessage(
+                partition=tuple(split.partition.values), bucket=0, new_files=[], index_adds=index_adds)
+            rollback.pop_all()
+            return message
 
     def _create_sorted_index_writer(self, index_path: str, key_serializer):
         if self._index_type == BTREE_IDENTIFIER:
@@ -319,24 +324,30 @@ class PythonGlobalIndexBuilder:
                 "Option 'global-index.row-count-per-shard' must be greater than 0."
             )
 
+        parallelism = self._build_parallelism()
+        shards = _split_by_global_index_shard(splits, rows_per_shard, unindexed_ranges)
+        tasks = (
+            partial(self._build_generic_shard, split, row_range, index_field, table_read,
+                    index_paths.new_root_path())
+            for split, row_range in shards
+        )
+        return self._build_shards(tasks, min(parallelism, len(shards)))
+
+    def _build_parallelism(self) -> int:
         parallelism = self._core_options.get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)
         if parallelism <= 0:
-            raise ValueError(
-                "Option 'global-index.build.parallelism' must be greater than 0."
-            )
+            raise ValueError("Option 'global-index.build.parallelism' must be greater than 0.")
+        return parallelism
 
-        shards = _split_by_global_index_shard(
-            splits, rows_per_shard, unindexed_ranges)
-        if not shards:
-            return []
-
-        if parallelism == 1 or len(shards) == 1:
+    def _build_shards(
+        self, tasks: Iterable[Callable[[], Optional[CommitMessage]]], workers: int
+    ) -> List[CommitMessage]:
+        """Build in parallel, retaining only commit messages in shard order."""
+        if workers <= 1:
             messages = []
             try:
-                for index_split, index_range in shards:
-                    message = self._build_generic_shard(
-                        index_split, index_range, index_field, table_read,
-                        index_paths.new_root_path())
+                for task in tasks:
+                    message = task()
                     if message is not None:
                         messages.append(message)
                 return messages
@@ -352,9 +363,8 @@ class PythonGlobalIndexBuilder:
         completed = []
         completed_lock = threading.Lock()
 
-        def build_shard(index_split, index_range, index_path):
-            message = self._build_generic_shard(
-                index_split, index_range, index_field, table_read, index_path)
+        def build_shard(task):
+            message = task()
             if message is not None:
                 with completed_lock:
                     completed.append(message)
@@ -363,14 +373,12 @@ class PythonGlobalIndexBuilder:
         futures = []
         try:
             with ThreadPoolExecutor(
-                max_workers=min(parallelism, len(shards)),
+                max_workers=workers,
                 thread_name_prefix="paimon-global-index-build",
             ) as executor:
                 try:
-                    for index_split, index_range in shards:
-                        futures.append(
-                            executor.submit(build_shard, index_split, index_range,
-                                            index_paths.new_root_path()))
+                    for task in tasks:
+                        futures.append(executor.submit(build_shard, task))
                 except BaseException:
                     # Keep queued shards that have not started from building an
                     # index file this build is about to delete.
