@@ -80,13 +80,14 @@ def predicate_update(request, predicate, assignments, commit_identifier, read_co
     has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
     _validate_predicate_update(request, assignments, read_columns, has_callable, has_array)
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier, predicate,
-                             has_callable=has_callable, has_array=has_array)
+    update = PythonTableUpdate(request, commit_identifier, predicate,
+                               has_callable=has_callable, has_array=has_array)
+    return update.update(assignments, read_columns)
 
 
 def predicate_delete(request, predicate, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier, predicate)
+    return PythonTableUpdate(request, commit_identifier, predicate).delete()
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
@@ -165,7 +166,7 @@ def upsert(request, data, upsert_keys, update_cols, *, configured=None):
             _validate_row_inputs(request, values, upsert_keys, update_cols)
     else:
         _validate_inputs(request, data, upsert_keys, update_cols)
-    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows)
+    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows).upsert()
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
@@ -228,7 +229,7 @@ def merge_into(table, source, on, when_matched, when_not_matched, commit_user, c
     from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
     return PythonTableMergeInto(
         table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-        commit_user=commit_user, commit_identifier=commit_identifier)
+        commit_user=commit_user, commit_identifier=commit_identifier).prepare_commit()
 
 
 def merge_transforms():

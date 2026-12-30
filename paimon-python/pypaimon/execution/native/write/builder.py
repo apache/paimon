@@ -18,12 +18,6 @@
 """Construct writers and mutation operations for RustTable."""
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
-from pypaimon.write.write_builder import BatchWriteBuilder
-
-
-class NativeBatchWriteBuilder(BatchWriteBuilder):
-    def validate_input_columns(self, names):
-        self.table.validate_write_columns(names)
 
 
 def prepare_native(factory, *args, **kwargs):
@@ -71,14 +65,25 @@ def row_update(update):
                           stream=update._stream, configured=update._configured)
 
 
-def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
+def _predicate_writer(request, predicate):
     from pypaimon.execution.native.write.native_update import create_native_predicate_update
-    return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate)
+    return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate,
+                          stream=request._stream)
+
+
+def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
+    writer, predicate = _predicate_writer(request, predicate)
+    columns = list(read_columns or ())
+    if request._stream:
+        return writer.update_by_predicate(predicate, dict(assignments), commit_identifier, columns)
+    return writer.update_by_predicate(predicate, dict(assignments), columns)
 
 
 def predicate_delete(request, predicate, commit_identifier):
-    from pypaimon.execution.native.write.native_update import create_native_predicate_update
-    return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate)
+    writer, predicate = _predicate_writer(request, predicate)
+    if request._stream:
+        return writer.delete_by_predicate(predicate, commit_identifier)
+    return writer.delete_by_predicate(predicate)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
@@ -113,9 +118,10 @@ def create_row_id_delete(table, precomputed):
 
 
 def upsert(request, data, upsert_keys, update_cols, *, configured=None):
-    from pypaimon.execution.native.write.native_update import create_native_upsert
-    return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys,
-                          update_cols, configured=configured)
+    from pypaimon.execution.native.write.native_update import upsert_by_key
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+    return prepare_native(upsert_by_key, request.table, request.commit_user, data, upsert_keys, update_cols,
+                          stream=request.commit_identifier != BATCH_COMMIT_IDENTIFIER, configured=configured)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
@@ -124,26 +130,24 @@ def create_postpone_bucket_planner(table, known_num_buckets=None):
 
 
 def create_input_router(table, bucket_plan=None):
-    from pypaimon.execution.native.write.input_routing import NativeInputRouter
-    router = NativeInputRouter(table, bucket_plan)
-    router._prepare()
-    return router
+    from pypaimon_rust.datafusion import BucketRouter
+    from pypaimon.execution.native.table import _native_table
+    router = BucketRouter(_native_table(table).schema())
+    return router if bucket_plan is None else router.with_bucket_plan(bucket_plan.to_arrow(table))
 
 
 def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
-    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssignerRouter
-    router = NativeDynamicBucketAssignerRouter(table, num_channels, num_assigners)
-    router._prepare()
-    return router
+    from pypaimon_rust.datafusion import DynamicBucketAssignerRouter
+    from pypaimon.execution.native.table import _native_table
+    return DynamicBucketAssignerRouter(_native_table(table).schema(), num_channels, num_assigners)
 
 
 def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
                                    ignore_existing=False, base_snapshot_id=None):
-    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner
-    assigner = NativeDynamicBucketAssigner(
-        table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-    assigner._prepare()
-    return assigner
+    from pypaimon_rust.datafusion import DynamicBucketAssigner
+    from pypaimon.execution.native.table import _native_table
+    return DynamicBucketAssigner(_native_table(table), num_channels, num_assigners, assign_id,
+                                 restore_snapshot_id=base_snapshot_id, overwrite=ignore_existing)
 
 
 def create_row_id_plan(table, plan):
@@ -204,8 +208,8 @@ def build_global_index_drop(request, partition_filter):
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
-    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
-    return create_native_merge_into(
+    from pypaimon.execution.native.write.native_merge_into import merge_into_native
+    return merge_into_native(
         table, source, on, when_matched, when_not_matched, commit_user, commit_identifier)
 
 

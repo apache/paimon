@@ -4332,13 +4332,13 @@ class MultimodalTableTest(unittest.TestCase):
         snapshot = users.raw_table.snapshot_manager().get_latest_snapshot().id
         backend = Mock()
         error = OSError("native execution failed")
-        backend.update.side_effect = error
-        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
+        backend.update_by_predicate.side_effect = error
+        with patch.object(native_update, "create_native_predicate_update", return_value=(backend, None)), patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
                 users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "bad"})
-        backend.update.assert_called_once()
+        backend.update_by_predicate.assert_called_once()
         self.assertIs(failure.exception, error)
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]

@@ -96,10 +96,27 @@ class NativeBlobRows:
     def column(self, table, name, value):
         return _BlobColumn(self, table, name, value)
 
-    def row_encoder(self, table, fields):
+    @classmethod
+    def update_encoder(cls, table):
+        """Keep live BLOBs scoped to one incremental row update."""
+        fields = [field for field in table.fields if is_blob_file_field(field)]
+        if not fields:
+            return None
+        file_io, options = table.file_io, table.options
+
+        def encode_rows(rows):
+            blobs = cls(file_io)
+            encode = blobs.row_encoder(options, fields)
+            for row in rows:
+                encode(row)
+            return blobs if blobs.readers else None
+
+        return encode_rows
+
+    def row_encoder(self, options, fields):
         """Register live streams without consuming them. Rust builds columns in batches."""
-        descriptors = table.options.blob_descriptor_fields()
-        views = table.options.blob_view_fields()
+        descriptors = options.blob_descriptor_fields()
+        views = options.blob_view_fields()
 
         def encode(row):
             for field in fields:

@@ -182,12 +182,15 @@ class PythonTableRead:
         return fetch(ranges, limit)
 
     @staticmethod
+    def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+        return index.read(read, row_ids, blob_parallelism=blob_parallelism)
+
+    @staticmethod
     def read_torch_rows(dataset, row_ids):
-        from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(row_ids, pyarrow.Array):
             row_ids = row_ids.to_pylist()
         splits = dataset._row_id_index.select(row_ids, exact=True)
-        if isinstance(dataset._row_ids, _RowIdRangeIndex):
+        if dataset._row_ids is dataset._row_id_index:
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)
             if rows is not None:

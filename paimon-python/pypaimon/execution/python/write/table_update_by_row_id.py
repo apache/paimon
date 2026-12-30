@@ -45,8 +45,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.common.row_input import row_update_values
-from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
+from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values, value_for_arrow
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.writer.blob_writer import BlobWriter
@@ -57,6 +56,21 @@ from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
 _ARROW_MAJOR = int(pa.__version__.split('.')[0])
 # Keep aligned with org.apache.parquet.hadoop.ParquetWriter.DEFAULT_BLOCK_SIZE.
 _DEFAULT_PARQUET_BLOCK_SIZE = 128 * 1024 * 1024
+
+
+def _row_update_values(table, rows, row_ids_by_row, column_names):
+    """Keep one named value map per source row, independent of its target count."""
+    if not column_names:
+        raise ValueError("column_names cannot be empty")
+    if len(rows) != len(row_ids_by_row):
+        raise ValueError(
+            f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
+    selected = set(column_names)
+    values = [row if isinstance(row, dict) else row_to_named_values(row, table.fields, selected)
+              for row in rows]
+    for row in values:
+        require_columns(row, column_names, "update_rows_columns")
+    return values
 
 
 def _supports_parquet_row_id_update(table):
@@ -250,7 +264,7 @@ class PythonTableUpdateByRowId(TableUpdateByRowId):
         return self._stage_columns(data, column_names)
 
     def update_rows_columns(self, rows, row_ids_by_row, column_names):
-        values = row_update_values(self.table, rows, row_ids_by_row, column_names)
+        values = _row_update_values(self.table, rows, row_ids_by_row, column_names)
         return self.update_named_rows(values, row_ids_by_row, column_names)
 
     def update_named_rows(self, values, row_ids_by_row, column_names):

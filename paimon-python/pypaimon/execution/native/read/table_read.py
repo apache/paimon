@@ -63,13 +63,13 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
     return project_reader(batches, read)
 
 
-def project_reader(reader, read):
+def output_projection(read):
     if read.output_projection is None:
-        return reader
+        return None
     columns = read.output_projection.columns
     if all(path == [name] for name, path in columns):
         names = [name for name, _ in columns]
-        return reader.project(['rowkind', *names] if read.include_row_kind else names)
+        return ['rowkind', *names] if read.include_row_kind else names
 
     aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
     if read.include_row_kind:
@@ -78,7 +78,12 @@ def project_reader(reader, read):
         while kind in aliases:
             kind = '_' + kind
         aliases = {kind: 'rowkind', **aliases}
-    return reader.project(aliases)
+    return aliases
+
+
+def project_reader(reader, read):
+    projection = output_projection(read)
+    return reader if projection is None else reader.project(projection)
 
 
 def arrow_reader(reader, read):
@@ -126,7 +131,7 @@ class NativeTableRead:
                 (s.row_ranges() is not None or s.auth_result() is not None)
                 if is_native_split(s) else not isinstance(s, DataSplit) for s in dataset.splits):
             raise ValueError("cache_blob_descriptors requires unrestricted splits")
-        data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
+        data = _table_reader(read).preload_blob_descriptors(dataset._row_id_index, max_bytes)
         name = next(field.name for field in read.read_type if is_blob_type(field.type))
         return data.combine_chunks(), name, data.nbytes
 
@@ -136,9 +141,15 @@ class NativeTableRead:
         return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
 
     @staticmethod
+    def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+        reader = _table_reader(read, blob_parallelism).read_row_ids(index, pa.array(row_ids, type=pa.int64()))
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            return batches.read_all()
+
+    @staticmethod
     def read_torch_rows(dataset, row_ids):
-        batch = dataset._row_id_index.read(
-            dataset._row_id_read, row_ids, blob_parallelism=dataset._blob_parallelism)
+        batch = NativeTableRead.read_row_ids(
+            dataset._row_id_read, dataset._row_id_index, row_ids, blob_parallelism=dataset._blob_parallelism)
         return batch.remove_column(batch.num_columns - 1).to_pylist()
 
     def __init__(self, read):

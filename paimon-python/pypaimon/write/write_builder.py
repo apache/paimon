@@ -73,6 +73,7 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 
     def validate_input_columns(self, names):
         """Validate an input projection before starting distributed writers."""
+        self.table.validate_write_columns(names)
 
     def overwrite(self, static_partition: Optional[dict] = None):
         self.static_partition = static_partition if static_partition is not None else {}

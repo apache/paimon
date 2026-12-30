@@ -33,7 +33,7 @@ from pypaimon.execution.native.write.native_update import create_native_update
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -64,10 +64,7 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
     with patch.object(PythonTableUpdateByRowId, '_load_existing_files_info',
                       side_effect=AssertionError('Python loaded the file index')):
         updater = update.new_update_by_row_id(commit_id) if stream else update.new_update_by_row_id()
-        assert isinstance(updater, TableUpdateByRowId)
-        assert isinstance(updater, NativeTableUpdateByRowId)
-        assert updater.commit_user == builder.commit_user
-        assert updater.commit_identifier == commit_id
+        assert isinstance(updater, RustTableUpdateByRowId)
         assert updater.commit_messages == []
         first = updater.update_columns(pa.table({'_ROW_ID': [0], 'age': [11]}), ['age'])
         messages = updater.update_row_columns(
@@ -134,8 +131,7 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     current = read.new_read().to_arrow(read.new_scan().plan().splits())
     selected = current.filter(pa.compute.equal(current['p'], 'a'))
     updater = update.new_update_by_row_id(3) if stream else update.new_update_by_row_id()
-    assert isinstance(updater, TableUpdateByRowId)
-    assert isinstance(updater, NativeTableUpdateByRowId)
+    assert isinstance(updater, RustTableUpdateByRowId)
     messages = updater.update_columns(selected.select(['p', '_ROW_ID']), ['p'])
     commit = builder.new_commit()
     commit.commit(messages, 3) if stream else commit.commit(messages)
@@ -492,7 +488,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
+    with patch('pypaimon.execution.native.write.native_update.upsert_by_key', side_effect=NotImplementedError), \
             patch('pypaimon.execution.native.write.native_update.create_native_update',
                   side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -509,10 +505,10 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
         'age': [201, 201, 26, 30, 40, 50, 60],
     }
 
-    from pypaimon.execution.native.write.native_update import NativeTableUpsert
+    from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
     before = set(tmp_path.rglob('*.parquet'))
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
-    with patch.object(NativeTableUpsert, 'upsert', side_effect=RuntimeError('core upsert failed')), \
+    with patch.object(RustBatchTableUpdate, 'upsert_by_key', side_effect=RuntimeError('core upsert failed')), \
             patch.object(PythonTableUpsert, '_upsert_partition',
                          side_effect=AssertionError('retried as Python Arrow upsert')), \
             patch.object(PythonTableUpsert, '_upsert_row_partition',
@@ -736,7 +732,7 @@ def test_row_upsert_uses_public_operation_with_composite_null_keys(tmp_path, str
 @pytest.mark.parametrize('case', ['partial', 'float-key', 'empty-columns'])
 def test_row_upsert_input_capabilities(tmp_path, case):
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.execution.native.write.native_update import NativeTableUpsert
+    from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([
@@ -763,7 +759,7 @@ def test_row_upsert_input_capabilities(tmp_path, case):
         ]]
     if case == 'empty-columns':
         before = set(tmp_path.rglob('*.parquet'))
-        with patch.object(NativeTableUpsert, 'upsert',
+        with patch.object(RustBatchTableUpdate, 'upsert_by_key',
                           side_effect=AssertionError('Empty row update became all columns')), \
                 pytest.raises(ValueError, match='column_names cannot be empty'):
             builder.new_update().with_update_type([]).upsert_by_key(rows, ['id'])

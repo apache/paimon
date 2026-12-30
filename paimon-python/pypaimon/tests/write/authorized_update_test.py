@@ -35,7 +35,8 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator, create_native_update
+from pypaimon.execution.native.write.native_update import create_native_update
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
@@ -130,7 +131,7 @@ def _operate(update, operation, stream=False, assignment=None):
                     updater.update_by_arrow_batch(pa.record_batch([pc.multiply(batch['id'], 100)], names=['value']))
             return updater.prepare_commit()
         finally:
-            if isinstance(updater, NativeShardTableUpdator):
+            if isinstance(updater, RustShardTableUpdator):
                 updater.close()
     if operation == 'merge':
         source = pa.Table.from_pylist([dict(id=1, value=11, name='A'), dict(id=4, value=40, name='d')],

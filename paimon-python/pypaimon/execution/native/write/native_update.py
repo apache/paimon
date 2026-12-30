@@ -27,8 +27,7 @@ from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import AtomicType, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.common.row_input import row_to_named_values, row_update_values, upsert_input
+from pypaimon.execution.common.row_input import row_to_named_values, upsert_input
 
 
 def _new_writer(native, commit_user, stream):
@@ -73,8 +72,11 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     """Create a core updater sharing one snapshot across incremental calls."""
     stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
     update = create_native_update(table, commit_user, stream=stream, plan=plan)
-    writer = update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
-    return NativeTableUpdateByRowId(table, commit_user, commit_identifier, writer)
+    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
+    encoder = NativeBlobRows.update_encoder(table)
+    if stream:
+        return update.new_update_by_row_id(commit_identifier, blob_row_encoder=encoder)
+    return update.new_update_by_row_id(blob_row_encoder=encoder)
 
 
 def _simple_projection(table, names):
@@ -93,135 +95,44 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
     update = create_native_update(table, commit_user, columns, stream=stream, plan=plan, configured=configured)
     names = table.field_names if projection is None else projection
     if _simple_projection(table, names):
-        writer = update.new_shard_updator(shard, shard_count, projection=names)
-        return NativeShardTableUpdator(None, writer)
+        return update.new_shard_updator(shard, shard_count, projection=names).with_pyarrow_reader()
 
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
-    read = read_builder.new_read()
+    from pypaimon.execution.native.read.table_read import output_projection
+    output = output_projection(read_builder.new_read())
     read_type = runtime_read_type(RowType(True, read_builder.read_type()))
-    writer = update.new_shard_updator(
-        shard, shard_count, read_type=json.dumps(read_type.to_dict()))
-    return NativeShardTableUpdator(read, writer)
+    return update.new_shard_updator(
+        shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
 
 
-class NativeShardTableUpdator:
-    """Transport Arrow batches and commit messages for a core shard updater."""
+def upsert_by_key(table, commit_user, data, keys, columns, *, stream=False, configured=None):
+    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
 
-    def __init__(self, read, writer):
-        self._writer = writer
-        self._read = read
-
-    def arrow_reader(self):
-        reader = self._writer.arrow_reader()
-        if self._read is not None:
-            from pypaimon.execution.native.read.table_read import project_reader
-            reader = project_reader(reader, self._read)
-        return pa.RecordBatchReader.from_stream(reader)
-
-    def update_by_arrow_batch(self, data):
-        self._writer.update_by_arrow_batch(data)
-
-    def prepare_commit(self):
-        return self._writer.prepare_commit()
-
-    def close(self):
-        self._writer.close()
-
-
-def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None):
     first, data = upsert_input(data, columns)
-    writer = create_native_update(table, commit_user, columns, configured=configured)
-    return NativeTableUpsert(table, writer, keys, data, first)
+    writer = create_native_update(table, commit_user, columns, stream=stream, configured=configured)
+    if isinstance(first, (pa.Table, pa.RecordBatch)):
+        return writer.upsert_by_key(data, keys)
+
+    fields = [f for f in table.fields if is_blob_file_field(f) and f.name not in keys]
+    if not isinstance(first, dict):
+        data = (row_to_named_values(row, table.fields) for row in data)
+    elif fields:
+        data = (row.copy() for row in data)
+    if not fields:
+        return writer.upsert_by_key(data, keys)
+
+    blobs = NativeBlobRows(table.file_io)
+    writer.with_blob_uri_reader_factory(blobs)
+    try:
+        return writer.upsert_by_key(map(blobs.row_encoder(table.options, fields), data), keys)
+    finally:
+        writer.with_blob_uri_reader_factory(None)
+        blobs.clear()
 
 
-def create_native_predicate_update(table, commit_user, predicate):
+def create_native_predicate_update(table, commit_user, predicate, *, stream=False):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    return NativePredicateTableUpdate(create_native_update(table, commit_user), native_predicate)
-
-
-class NativeTableUpdateByRowId(TableUpdateByRowId):
-    """Adapt Python row inputs around the core incremental Arrow updater."""
-
-    def __init__(self, table, commit_user, commit_identifier, writer):
-        self.table = table
-        self.commit_user = commit_user
-        self.commit_identifier = commit_identifier
-        self.writer = writer
-
-    @property
-    def commit_messages(self):
-        return self.writer.commit_messages
-
-    def update_columns(self, data, column_names):
-        return self.writer.update_columns(data, column_names)
-
-    def update_rows_columns(self, rows, row_ids_by_row, column_names):
-        values = row_update_values(self.table, rows, row_ids_by_row, column_names)
-        fields = [field for field in self.table.fields
-                  if field.name in column_names and is_blob_file_field(field)]
-        if not fields:
-            messages = self.writer.update_rows_columns(values, row_ids_by_row, column_names)
-        else:
-            from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-            blobs = NativeBlobRows(self.table.file_io)
-            encode = blobs.row_encoder(self.table, fields)
-            for row, ids in zip(values, row_ids_by_row):
-                if ids:
-                    encode(row)
-            self.writer.with_blob_uri_reader_factory(blobs)
-            try:
-                messages = self.writer.update_rows_columns(values, row_ids_by_row, column_names)
-            finally:
-                self.writer.with_blob_uri_reader_factory(None)
-        return messages
-
-
-class NativeTableUpsert:
-    """Submit Arrow tables or row-shape batches to the core Rust upsert writer."""
-
-    def __init__(self, table, writer, keys, data, first):
-        self.first = first
-        self.table = table
-        self.writer = writer
-        self.keys = keys
-        self.data = data
-
-    def upsert(self):
-        from pypaimon.execution.native.write.builder import prepare_native
-        from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        data = self.data
-        blobs = None
-        if not isinstance(self.first, (pa.Table, pa.RecordBatch)):
-            fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
-            if not isinstance(self.first, dict):
-                data = (row_to_named_values(row, self.table.fields) for row in data)
-            elif fields:
-                data = (row.copy() for row in data)
-            if fields:
-                blobs = NativeBlobRows(self.table.file_io)
-                data = map(blobs.row_encoder(self.table, fields), data)
-                self.writer.with_blob_uri_reader_factory(blobs)
-        try:
-            return prepare_native(self.writer.upsert_by_key, data, self.keys)
-        finally:
-            if blobs is not None:
-                self.writer.with_blob_uri_reader_factory(None)
-                blobs.clear()
-
-
-class NativePredicateTableUpdate:
-    """Convert predicate update inputs for the core updater."""
-
-    def __init__(self, writer, predicate):
-        self.writer = writer
-        self.predicate = predicate
-
-    def update(self, assignments, read_columns):
-        return self.writer.update_by_predicate(
-            self.predicate, dict(assignments), list(read_columns or ()))
-
-    def delete(self):
-        return self.writer.delete_by_predicate(self.predicate)
+    return create_native_update(table, commit_user, stream=stream), native_predicate

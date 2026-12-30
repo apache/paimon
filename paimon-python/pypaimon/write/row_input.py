@@ -33,8 +33,3 @@ def prepare_delete_row_ids(row_ids: RowIdInput):
 def normalize_row_ids(row_ids: RowIdInput):
     from pypaimon.execution.common.row_input import normalize_row_ids as normalize
     return normalize(row_ids)
-
-
-def row_update_values(table, rows, row_ids_by_row, column_names):
-    from pypaimon.execution.common.row_input import row_update_values as values
-    return values(table, rows, row_ids_by_row, column_names)

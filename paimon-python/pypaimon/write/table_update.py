@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, Iterable, List, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, List, Mapping, Optional, Sequence, Union
 
 import pyarrow
 import pyarrow as pa
@@ -30,8 +30,12 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table import Table
 from pypaimon.write.row_input import RowIdInput, prepare_delete_row_ids
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.table_update_by_row_id import TableUpdateByRowId, create_row_id_update_execution
+from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
+
+if TYPE_CHECKING:
+    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
 
@@ -66,8 +70,7 @@ class TableUpdate:
 
     def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[BatchCommitMessage]:
         request = TableUpsertByKey(self.table, self.commit_user, commit_identifier)
-        operation = self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
-        return operation.upsert()
+        return self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[BatchCommitMessage]:
@@ -84,13 +87,11 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        operation = self.table._write.predicate_update(
+        return self.table._write.predicate_update(
             self, predicate, assignments, commit_identifier, read_columns)
-        return operation.update(assignments, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[BatchCommitMessage]:
-        operation = self.table._write.predicate_delete(self, predicate, commit_identifier)
-        return operation.delete()
+        return self.table._write.predicate_delete(self, predicate, commit_identifier)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -98,7 +99,7 @@ class BatchTableUpdate(TableUpdate):
     :data:`BATCH_COMMIT_IDENTIFIER`."""
 
     def new_update_by_row_id(
-            self, _precomputed_files_info=None) -> TableUpdateByRowId:
+            self, _precomputed_files_info=None) -> "Union[TableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater using this batch update's commit user."""
         return create_row_id_update_execution(
             self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info)
@@ -175,7 +176,7 @@ class StreamTableUpdate(TableUpdate):
 
     def new_update_by_row_id(
             self, commit_identifier: int,
-            _precomputed_files_info=None) -> TableUpdateByRowId:
+            _precomputed_files_info=None) -> "Union[TableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
         return create_row_id_update_execution(

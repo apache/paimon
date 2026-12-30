@@ -81,11 +81,7 @@ def _track_operations():
     from pypaimon.execution.native.read.plan import NativeTableScan
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
     from pypaimon.execution.native.read.table_read import NativeTableRead
-    from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
-    from pypaimon.execution.native.write.native_update import (
-        NativePredicateTableUpdate, NativeTableUpdateByRowId,
-        NativeTableUpsert, NativeShardTableUpdator,
-    )
+    import pypaimon_rust as sdk
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     from pypaimon.execution.native.write import builder
     from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
@@ -113,11 +109,12 @@ def _track_operations():
     for cls in (BatchTableUpdate, StreamTableUpdate):
         _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', native_row_update)
     _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
-    _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
-    _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
-    _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)
-    _track(NativeTableMergeInto, 'prepare_commit', 'update.merge', updated)
-    _track(NativeShardTableUpdator, 'prepare_commit', 'update.shard', updated)
+    for cls in (sdk.BatchTableUpdate, sdk.StreamTableUpdate):
+        _track(cls, 'update_by_predicate', 'update.predicate', updated)
+        _track(cls, 'upsert_by_key', 'update.upsert', updated)
+        _track(cls, 'merge_into', 'update.merge', updated)
+    _track(sdk.TableUpdateByRowId, 'update_columns', 'update.incremental', updated)
+    _track(sdk.ShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 
 
 @pytest.hookimpl(hookwrapper=True)

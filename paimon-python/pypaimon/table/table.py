@@ -285,6 +285,9 @@ class Table(ABC):
         from pypaimon.read.stream_read_builder import StreamReadBuilder
         return StreamReadBuilder(self)
 
+    def validate_write_columns(self, names):
+        """Check input columns for tables with additional write constraints."""
+
     def new_batch_write_builder(self) -> BatchWriteBuilder:
         raise self._unsupported("batch write")
 

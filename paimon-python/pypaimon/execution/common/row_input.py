@@ -129,20 +129,6 @@ def normalize_row_ids(row_ids: RowIdInput):
     return values
 
 
-def row_update_values(table, rows, row_ids_by_row, column_names):
-    """Keep one named value map per source row, independent of its target count."""
-    if not column_names:
-        raise ValueError("column_names cannot be empty")
-    if len(rows) != len(row_ids_by_row):
-        raise ValueError(
-            f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
-    selected = set(column_names)
-    values = [row_to_named_values(row, table.fields, selected) for row in rows]
-    for row in values:
-        require_columns(row, column_names, "update_rows_columns")
-    return values
-
-
 def upsert_input(data, update_cols):
     """Inspect one item for dispatch and keep one-shot inputs iterable."""
     if isinstance(data, pa.Table):

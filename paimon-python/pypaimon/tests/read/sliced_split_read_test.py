@@ -170,7 +170,7 @@ def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tra
     if tracked:
         index = table._row_id_index([selected])
         assert 9 in index and 8 not in index
-        assert pa.array(index.positions().take([0])).to_pylist() == [9]
+        assert pa.array(index.row_ids_at([0])).to_pylist() == [9]
 
 
 def test_nested_selection_does_not_apply_split_positions_to_each_primary_key_run(rest_catalog):
@@ -387,10 +387,10 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
                side_effect=AssertionError('constructed a table reader to build the index')):
         table = _test_table(True)
         index = table._row_id_index([sliced])
-        assert index.take([0, 1]).to_pylist() == [201, 202]
+        assert index.row_ids_at([0, 1]).to_pylist() == [201, 202]
     with patch.object(table, '_native_table', side_effect=AssertionError('resolved an already selected split')):
         assert read_split(table, tracked) is tracked
-        assert table._row_id_index([tracked]).take([1, 0]).to_pylist() == [202, 201]
+        assert table._row_id_index([tracked]).row_ids_at([1, 0]).to_pylist() == [202, 201]
     assert native.row_ranges() is None
 
 

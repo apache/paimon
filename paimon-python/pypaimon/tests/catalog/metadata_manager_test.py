@@ -425,11 +425,14 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(splits)))["id"].to_pylist() == [20]
     index = table._row_id_index(splits)
-    assert index.take([0]).equals(pa.array([1]))
+    from pypaimon_rust import RowIdReadIndex
+    assert isinstance(index, RowIdReadIndex)
+    assert index.row_ids_at([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
         indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
-        assert index.read(indexed_read, index.take([0])).to_pylist() == [{"id": 20, "_ROW_ID": 1}]
+        data = indexed_read._reader_type.read_row_ids(indexed_read, index, index.row_ids_at([0]))
+        assert data.to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):

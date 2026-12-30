@@ -67,7 +67,7 @@ def _operation(tmp_path, operation):
                 upsert = TableUpsertByKey(table, 'test', 7)
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
-                factory = 'create_native_upsert'
+                factory = 'upsert_by_key'
                 invoke = lambda: upsert.upsert(data, ['id'])
             elif operation in ('row-id-updater', 'direct-row-id-updater'):
                 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -164,21 +164,22 @@ def test_preparation_failures_never_retry_in_python(tmp_path, operation, missing
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
 def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
-    from pypaimon.table.data_evolution_merge_into import merge_into
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, merge_into
 
     table = _writer_table(tmp_path, mode='data-evolution')
     failure = _ForkSafetyError('Jindo SDK cannot be reused after process fork')
     native = Mock()
-    native.prepare_commit.side_effect = failure
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into',
+    native.merge_into.side_effect = failure
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), patch(
             'pypaimon.execution.python.write.merge_into.PythonTableMergeInto',
             side_effect=_PythonFallbackEntered) as pure:
         with pytest.raises(_ForkSafetyError) as raised:
-            merge_into(table, pa.table({'id': [1]}), on='id', commit_user='job')
+            merge_into(table, pa.table({'id': [1]}), on='id', commit_user='job',
+                       when_matched=[WhenMatched.delete()])
         assert raised.value is failure
         pure.assert_not_called()
         if phase == 'prepare':
-            native.prepare_commit.assert_not_called()
+            native.merge_into.assert_not_called()
         else:
-            native.prepare_commit.assert_called_once_with()
+            native.merge_into.assert_called_once()

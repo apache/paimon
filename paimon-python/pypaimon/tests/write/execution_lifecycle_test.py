@@ -308,7 +308,6 @@ def test_writer_does_not_construct_python_writer_or_file_index(
 @pytest.mark.execution_defaults
 def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path):
     import pyarrow as pa
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
@@ -320,7 +319,7 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
                   side_effect=AssertionError('Python file index was built')):
         updater = table.new_batch_write_builder().new_update().new_update_by_row_id()
-        assert isinstance(updater, TableUpdateByRowId)
+        assert updater is builder.new_update.return_value.new_update_by_row_id.return_value
         updates = pa.table({'_ROW_ID': [0], 'value': [11]})
         assert updater.update_columns(updates, ['value']) is expected
     builder.new_update.return_value.new_update_by_row_id.return_value.update_columns.assert_called_once_with(
@@ -337,7 +336,7 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     expected = [object()]
     builder.new_update.return_value.merge_into.return_value = expected
     encoded_clause = object()
-    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
+    with patch('pypaimon.execution.native.write.native_update._native_table',
                return_value=native_table), \
             patch('pypaimon.execution.native.write.native_merge_into.encode_merge_clause',
                   return_value=encoded_clause), \

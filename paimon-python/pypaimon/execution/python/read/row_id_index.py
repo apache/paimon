@@ -18,6 +18,8 @@
 """Subset captured Python splits by absolute row ID."""
 
 import bisect
+from functools import cached_property
+from itertools import accumulate
 from typing import List
 
 import pyarrow as pa
@@ -114,11 +116,30 @@ class PythonRowIdReadIndex:
         pos = bisect.bisect_right(self.index.starts, row_id) - 1
         return pos >= 0 and row_id <= self.index.max_ends[pos]
 
-    def positions(self):
+    @cached_property
+    def _positions(self):
         ranges = [item for group in self.ranges for item in group]
         merged = Range.sort_and_merge_overlap(ranges, True)
         if sum(r.count() for r in ranges) == sum(r.count() for r in merged):
-            return _RowIdRangeIndex(ranges)
+            return ranges, list(accumulate(r.count() for r in ranges))
+        return None
+
+    def position_count(self):
+        if self._positions is None:
+            return None
+        _, ends = self._positions
+        return ends[-1] if ends else 0
+
+    def row_ids_at(self, indices):
+        if self._positions is None:
+            raise IndexError("No unique row IDs for overlapping ranges")
+        ranges, ends = self._positions
+        row_ids = []
+        for index in indices:
+            range_index = bisect.bisect_right(ends, index)
+            previous_end = ends[range_index - 1] if range_index else 0
+            row_ids.append(ranges[range_index].from_ + index - previous_end)
+        return row_ids
 
     def read(self, read, row_ids, *, blob_parallelism=None):
         requested = pa.array(row_ids, type=pa.int64())
@@ -151,23 +172,3 @@ class PythonRowIdReadIndex:
                     raise KeyError("Row ID outside Dataset: %s" % row_id)
         ranges = Range.to_ranges(ids)
         return select_indexed_splits(self.splits, self.ranges, self.index, ranges)
-
-
-class _RowIdRangeIndex:
-
-    def __init__(self, ranges):
-        from itertools import accumulate
-        self.ranges = ranges
-        self.ends = list(accumulate(r.count() for r in ranges))
-
-    def __len__(self):
-        return self.ends[-1] if self.ends else 0
-
-    def take(self, indices):
-        row_ids = []
-        for index in indices:
-            range_index = bisect.bisect_right(self.ends, index)
-            previous_end = self.ends[range_index - 1] if range_index else 0
-            row_ids.append(
-                self.ranges[range_index].from_ + index - previous_end)
-        return row_ids
