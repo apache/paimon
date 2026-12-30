@@ -21,11 +21,20 @@ import re
 from datetime import datetime
 from typing import Dict, List, Optional
 
+from pypaimon.branch.branch_manager import BranchManager
+from pypaimon.common.file_io import FileIO
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.consumer.consumer_manager import ConsumerManager, _branch_path
+from pypaimon.consumer.consumer_manager import ConsumerManager
 
 
 class PythonConsumerManager(ConsumerManager):
+    CONSUMER_PREFIX = "consumer-"
+
+    def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None):
+        self._file_io = file_io
+        self._table_path = table_path
+        self._branch = BranchManager.normalize_branch(branch)
+
     @staticmethod
     def _validate_consumer_id(consumer_id: str) -> None:
         """Validate consumer_id to prevent path traversal."""
@@ -42,7 +51,7 @@ class PythonConsumerManager(ConsumerManager):
 
     def _consumer_directory(self) -> str:
         """Return the path to consumer directory."""
-        branch_table_path = _branch_path(self._table_path, self._branch)
+        branch_table_path = BranchManager.branch_path(self._table_path, self._branch)
         return f"{branch_table_path}/consumer"
 
     def _consumer_path(self, consumer_id: str) -> str:
@@ -51,7 +60,7 @@ class PythonConsumerManager(ConsumerManager):
         consumer_dir = self._consumer_directory()
         return f"{consumer_dir}/{self.CONSUMER_PREFIX}{consumer_id}"
 
-    def _list_consumer_ids(self) -> List[str]:
+    def list_all_ids(self) -> List[str]:
         """List all consumer IDs."""
         consumer_dir = self._consumer_directory()
         if not self._file_io.exists(consumer_dir):
@@ -82,7 +91,7 @@ class PythonConsumerManager(ConsumerManager):
 
     def min_next_snapshot(self) -> Optional[int]:
         """Get minimum next snapshot among all consumers."""
-        consumer_ids = self._list_consumer_ids()
+        consumer_ids = self.list_all_ids()
         if not consumer_ids:
             return None
 
@@ -111,13 +120,9 @@ class PythonConsumerManager(ConsumerManager):
                 except Exception:
                     pass
 
-    def list_all_ids(self) -> List[str]:
-        """List all consumer IDs."""
-        return self._list_consumer_ids()
-
     def consumers(self) -> Dict[str, int]:
         """Get all consumers as a dict mapping consumer_id to next_snapshot."""
-        consumer_ids = self._list_consumer_ids()
+        consumer_ids = self.list_all_ids()
         consumers = {}
         for consumer_id in consumer_ids:
             consumer = self.consumer(consumer_id)
@@ -138,7 +143,7 @@ class PythonConsumerManager(ConsumerManager):
         excluding_re = (
             re.compile(excluding_pattern) if excluding_pattern else None
         )
-        consumer_ids = self._list_consumer_ids()
+        consumer_ids = self.list_all_ids()
 
         for consumer_id in consumer_ids:
             should_delete = bool(including_re.fullmatch(consumer_id))
@@ -150,14 +155,5 @@ class PythonConsumerManager(ConsumerManager):
             if should_delete:
                 self.delete_consumer(consumer_id)
 
-    def with_branch(self, branch: Optional[str]) -> ConsumerManager:
-        """
-        Create a new ConsumerManager instance with the specified branch.
-
-        Args:
-            branch: Branch name, or None for main branch
-
-        Returns:
-            A new ConsumerManager instance with the specified branch
-        """
+    def with_branch(self, branch: Optional[str]) -> 'PythonConsumerManager':
         return PythonConsumerManager(self._file_io, self._table_path, branch)

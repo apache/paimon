@@ -22,7 +22,7 @@ import unittest
 from datetime import datetime
 
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.consumer.consumer_manager import ConsumerManager
+from pypaimon.execution.python.consumer_manager import PythonConsumerManager
 from pypaimon.filesystem.local_file_io import LocalFileIO
 
 
@@ -33,8 +33,8 @@ class ConsumerManagerTest(unittest.TestCase):
         """Set up test environment."""
         self.temp_dir = tempfile.mkdtemp()
         self.file_io = LocalFileIO(self.temp_dir)
-        self.manager = ConsumerManager(self.file_io, self.temp_dir)
-        self.consumer_manager_branch = ConsumerManager(self.file_io, self.temp_dir, "branch1")
+        self.manager = PythonConsumerManager(self.file_io, self.temp_dir)
+        self.consumer_manager_branch = PythonConsumerManager(self.file_io, self.temp_dir, "branch1")
 
     def tearDown(self):
         """Clean up test environment."""
