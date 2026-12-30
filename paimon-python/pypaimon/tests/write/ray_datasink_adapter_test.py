@@ -259,11 +259,17 @@ def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
     sink = PaimonDatasink(table)
     messages = sink.write([pa.table({'id': [1]})], None)
     message, = messages
-    # Rust commit messages are immutable. Observe dispatch on both message types.
-    is_empty = Mock(wraps=type(message).is_empty)
-    monkeypatch.setattr(type(message), 'is_empty', lambda item: is_empty(item))
-    sink.on_write_complete([messages])
-    is_empty.assert_called_once_with(message)
+    if hasattr(type(message), 'non_empty'):
+        bulk = Mock(wraps=type(message).non_empty)
+        monkeypatch.setattr(type(message), 'non_empty', staticmethod(bulk))
+        monkeypatch.setattr(type(message), 'is_empty', Mock(side_effect=AssertionError('per-message filter')))
+        sink.on_write_complete([messages])
+        bulk.assert_called_once_with([message])
+    else:
+        is_empty = Mock(wraps=type(message).is_empty)
+        monkeypatch.setattr(type(message), 'is_empty', lambda item: is_empty(item))
+        sink.on_write_complete([messages])
+        is_empty.assert_called_once_with(message)
     assert sink.commit_result.row_count == 1
 
 

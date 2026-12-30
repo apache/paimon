@@ -171,7 +171,7 @@ def test_coalesced_key_preserves_subquery_scope(backend, condition, expected):
 
 @pytest.mark.parametrize('backend', ['native', 'python'])
 def test_identity_update_consumes_rows_without_planning_column_files(backend):
-    from pypaimon.write.merge_inputs import _normalize_set_spec
+    from pypaimon.execution.python.write.merge_inputs import _normalize_set_spec
 
     if backend == 'python':
         pytest.importorskip('datafusion')

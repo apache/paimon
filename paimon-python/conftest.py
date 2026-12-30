@@ -84,7 +84,7 @@ def _track_operations():
     from pypaimon.execution.native.write import native_merge_into
     from pypaimon.execution.native.write.native_update import (
         NativePredicateTableUpdate, NativeTableUpdateByRowId,
-        NativeTableUpsert, NativeShardTableUpdator,
+        NativeShardTableUpdator,
     )
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     from pypaimon.execution.native.write import builder
@@ -114,7 +114,7 @@ def _track_operations():
         _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', native_row_update)
     _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
     _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
-    _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
+    _track(builder, 'upsert', 'update.upsert', updated)
     _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)
     _track(native_merge_into, 'create_native_merge_into', 'update.merge', updated)
     _track(NativeShardTableUpdator, 'prepare_commit', 'update.shard', updated)

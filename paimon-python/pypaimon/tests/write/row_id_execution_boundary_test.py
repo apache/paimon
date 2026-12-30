@@ -189,9 +189,9 @@ class Execution:
         assert row_ids == [3]
         return self.commit_messages
 
-def create_update(table, user, identifier, plan, *, stream, configured):
+def create_update(table, user, identifier, plan, *, stream, owner):
     assert user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
-    assert plan is None and stream is None and configured is None
+    assert plan is None and stream is None and owner is None
     return Execution()
 
 native_update.create_native_update_by_row_id = create_update

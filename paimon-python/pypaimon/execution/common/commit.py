@@ -18,7 +18,6 @@
 """Commit identity, coordinator notifications and shared message contracts."""
 
 import sys
-from itertools import compress
 
 from pypaimon.write.commit_callback import CommitCallback
 
@@ -54,6 +53,10 @@ class _NonEmptyIncrements(list):
     """File-store increments already filtered by a coordinator such as Ray."""
 
 
+class NativeIncrements(_NonEmptyIncrements):
+    """SDK messages already filtered and type-checked together by Rust."""
+
+
 def messages_for_commit(table, messages):
     # Format committers validate every message before an overwrite can clear a partition.
     from pypaimon.table.table import Table
@@ -63,10 +66,12 @@ def messages_for_commit(table, messages):
         return messages
     if not isinstance(messages, (list, tuple)):
         messages = list(messages)
-    if len(messages) > 1:
-        bulk = getattr(type(messages[0]), '_non_empty_mask', None)
-        if bulk is not None and all(type(m) is type(messages[0]) for m in messages):
-            return _NonEmptyIncrements(compress(messages, bulk(messages)))
+    if messages:
+        bulk = getattr(type(messages[0]), 'non_empty', None)
+        if bulk is not None:
+            retained = bulk(messages)
+            if retained is not None:
+                return NativeIncrements(retained)
     return _NonEmptyIncrements(message for message in messages if not message.is_empty())
 
 

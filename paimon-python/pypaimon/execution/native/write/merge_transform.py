@@ -70,6 +70,17 @@ def _adapt_spec(spec, on_pairs=(), callable_input_columns=None, hidden_columns=(
     return values
 
 
+def normalize_on(on):
+    from pypaimon_rust.datafusion import MergePlan
+    return MergePlan.normalize_on(on)
+
+
+def validate_source_columns(table, names, keys, required):
+    from pypaimon_rust.datafusion import MergePlan
+    MergePlan.validate_source_columns(table.field_names if names is None else names, keys, required,
+                                      table_source=names is None)
+
+
 def compile_actions(names, on, matched, inserts, *, partition_keys=(), self_merge=False, **bindings):
     from pypaimon_rust.datafusion import MergePlan
     return MergePlan.prepare_clauses(
@@ -171,9 +182,6 @@ class _NativeMergeTransform:
     def __call__(self, batch):
         if batch.num_rows == 0 and self.mode != 'matched':
             return self.output_schema.empty_table()
-        from pypaimon.execution.common.merge_arrow import restore_join_keys
-
-        batch = restore_join_keys(batch, self.on_pairs)
         output_schema = self.output_schema
         hidden_columns = ()
         if self.mode != 'insert' and self.row_id_name != '_ROW_ID':
@@ -184,17 +192,19 @@ class _NativeMergeTransform:
         if self._execution is None:
             from pypaimon_rust.datafusion import MergeBatchExecution
 
+            available = set(batch.schema.names)
+            available.update('s.' + source for source, target in self.on_pairs if 't.' + target in available)
             clauses = _actions(
-                self.clauses, insert=self.mode == 'insert', available=set(batch.schema.names),
+                self.clauses, insert=self.mode == 'insert', available=available,
                 callable_input_columns=self.callable_input_columns, hidden_columns=hidden_columns)
-            if self.mode == 'matched':
-                self._execution = MergeBatchExecution.for_matched(batch.schema, output_schema, clauses)
-            elif self.mode == 'update':
-                self._execution = MergeBatchExecution.for_updates(batch.schema, output_schema, clauses)
-            elif self.mode == 'delete':
-                self._execution = MergeBatchExecution.for_deletes(batch.schema, clauses)
-            else:
+            if self.mode == 'insert':
                 self._execution = MergeBatchExecution.for_inserts(batch.schema, output_schema, clauses)
+            elif self.mode == 'delete':
+                self._execution = MergeBatchExecution.for_deletes(batch.schema, clauses, on_pairs=self.on_pairs)
+            else:
+                factory = (MergeBatchExecution.for_matched if self.mode == 'matched'
+                           else MergeBatchExecution.for_updates)
+                self._execution = factory(batch.schema, output_schema, clauses, on_pairs=self.on_pairs)
         result = self._execution.execute(batch)
         if self.mode == 'matched':
             updates, deletes = result

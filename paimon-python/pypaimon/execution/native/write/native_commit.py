@@ -69,6 +69,10 @@ def to_native_commit_messages(table, messages, *, conflict_check=False):
         from pypaimon.execution.native.file_table import staged_files
         return staged_files(messages)
 
+    from pypaimon.execution.common.commit import NativeIncrements
+    if isinstance(messages, NativeIncrements):
+        return messages
+
     def convert(message):
         if isinstance(message, NativeCommitMessage):
             return message

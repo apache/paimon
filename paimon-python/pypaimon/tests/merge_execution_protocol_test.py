@@ -41,27 +41,29 @@ def native_protocol(monkeypatch, request):
 
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
-            return cls((input_schema, output_schema, when_matched, 'update'))
+            return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
         @classmethod
-        def for_deletes(cls, input_schema, when_matched):
+        def for_deletes(cls, input_schema, when_matched, *, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
             schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-            return cls((input_schema, schema, when_matched, 'delete'))
+            return cls((input_schema, schema, when_matched, 'delete'), on_pairs)
 
         @classmethod
         def for_inserts(cls, input_schema, output_schema, when_not_matched):
             assert all(isinstance(clause, WhenNotMatched) for clause in when_not_matched)
             return cls((input_schema, output_schema, when_not_matched, 'insert'))
 
-        def __init__(self, compiled):
+        def __init__(self, compiled, on_pairs=()):
+            self.on_pairs = on_pairs
             self.compiled = compiled
             calls.append(compiled)
 
         def execute(self, batch):
-            return execute(batch, self.compiled)
+            from pypaimon.execution.common.merge_arrow import restore_join_keys
+            return execute(restore_join_keys(batch, self.on_pairs), self.compiled)
 
     datafusion = merge_sdk_module()
     if request.node.get_closest_marker('execution_defaults'):
@@ -119,7 +121,7 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
 
     def execute(rows, compiled):
         input_schema, output_schema, clauses, mode = compiled
-        assert input_schema == batch.append_column('s.source_id', batch['t.id']).schema
+        assert input_schema == batch.schema
         assert output_schema == _update_schema()
         assert mode == 'update'
         assert clauses[0].condition == '"t.id" > 0'
@@ -511,7 +513,7 @@ sys.meta_path.insert(0, RejectOtherBackend())
 if native:
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema

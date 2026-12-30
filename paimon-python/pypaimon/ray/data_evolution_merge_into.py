@@ -40,7 +40,6 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.execution.common.merge_inputs import _normalize_on, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
@@ -159,13 +158,13 @@ def _prepare(
     target, source, catalog_options, when_matched, when_not_matched, on,
     read_columns=None,
 ):
-    target_on_cols, source_on_cols = _normalize_on(on)
-
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
     check_update_access(table)
+    transforms = table._write.merge_transforms()
+    target_on_cols, source_on_cols = transforms.normalize_on(on)
     if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
@@ -184,7 +183,6 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    transforms = table._write.merge_transforms()
     matched_specs, not_matched_specs, required = transforms.prepare_clauses(
         table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
     )
@@ -213,7 +211,7 @@ def _prepare(
         else:
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
-    _validate_source_columns(table, source_names, source_on_cols, required)
+    transforms.validate_source_columns(table, source_names, source_on_cols, required)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)

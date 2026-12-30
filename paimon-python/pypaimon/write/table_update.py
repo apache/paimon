@@ -44,7 +44,6 @@ class TableUpdate:
         self.table = table
         self.commit_user = commit_user
         self.update_cols = None
-        self._configured = None
         self.projection = None
 
     def with_update_type(self, update_cols: List[str]):
@@ -53,7 +52,7 @@ class TableUpdate:
         An explicit empty projection is invalid for upserts. MERGE clauses
         specify their own assignments independently of this selection.
         """
-        self.update_cols, self._configured = self.table._write.configure_update(self, update_cols)
+        self.update_cols = self.table._write.configure_update(self, update_cols)
         return self
 
     def with_read_projection(self, projection: List[str]):
@@ -66,7 +65,7 @@ class TableUpdate:
         """Create a shard updater for scan and rewrite style updates."""
         return create_shard_update_execution(
             self.table, self.projection, self.update_cols, self.commit_user,
-            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), configured=self._configured)
+            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), owner=self)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -77,7 +76,7 @@ class BatchTableUpdate(TableUpdate):
             self, _precomputed_files_info=None) -> TableUpdateByRowId:
         """Create a row-id updater using this batch update's commit user."""
         return create_row_id_update_execution(
-            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info, configured=self._configured)
+            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info, owner=self)
 
     def update_by_arrow_with_row_id(self, table: pa.Table) -> List[BatchCommitMessage]:
         """Apply column updates keyed by ``_ROW_ID`` to existing rows."""
@@ -96,7 +95,7 @@ class BatchTableUpdate(TableUpdate):
     def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[BatchCommitMessage]:
         """Upsert an Arrow table or rows into an append-only table by key."""
         return self.table._write.upsert(
-            self, rows, upsert_keys, self.update_cols, configured=self._configured,
+            self, rows, upsert_keys, self.update_cols,
             commit_identifier=BATCH_COMMIT_IDENTIFIER)
 
     def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[BatchCommitMessage]:
@@ -135,7 +134,7 @@ class BatchTableUpdate(TableUpdate):
         """Prepare batch MERGE INTO commit messages."""
         return prepare_merge(
             self.table, source, on, when_matched, when_not_matched, self.commit_user,
-            BATCH_COMMIT_IDENTIFIER, stream=False, configured=self._configured)
+            BATCH_COMMIT_IDENTIFIER, stream=False, owner=self)
 
 
 class StreamTableUpdate(TableUpdate):
@@ -149,7 +148,7 @@ class StreamTableUpdate(TableUpdate):
         commit_identifier = validate_commit_identifier(commit_identifier)
         return create_row_id_update_execution(
             self.table, self.commit_user, commit_identifier, _precomputed_files_info,
-            stream=True, configured=self._configured)
+            stream=True, owner=self)
 
     def update_by_arrow_with_row_id(
             self, table: pa.Table, commit_identifier: int
@@ -165,7 +164,7 @@ class StreamTableUpdate(TableUpdate):
         """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
         return self.table._write.upsert(
-            self, rows, upsert_keys, self.update_cols, configured=self._configured, commit_identifier=commit_identifier)
+            self, rows, upsert_keys, self.update_cols, commit_identifier=commit_identifier)
 
     def upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
@@ -219,7 +218,7 @@ class StreamTableUpdate(TableUpdate):
         commit_identifier = validate_commit_identifier(commit_identifier)
         return prepare_merge(
             self.table, source, on, when_matched, when_not_matched, self.commit_user,
-            commit_identifier, stream=True, configured=self._configured)
+            commit_identifier, stream=True, owner=self)
 
 
 class ShardTableUpdator:

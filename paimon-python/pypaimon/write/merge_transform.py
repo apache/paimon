@@ -18,26 +18,8 @@
 
 """Arrow inputs shared by MERGE callbacks and distributed updates."""
 
-from typing import Sequence
+from pypaimon.execution.common.merge_arrow import (
+    _merge_callable_input, build_delete_schema, build_update_schema, restore_join_keys,
+)
 
-import pyarrow as pa
-
-
-def build_update_schema(target_pa_schema: pa.Schema, update_cols: Sequence[str], row_id_name: str) -> pa.Schema:
-    from pypaimon.execution.common.merge_arrow import build_update_schema as build
-    return build(target_pa_schema, update_cols, row_id_name)
-
-
-def build_delete_schema(row_id_name: str) -> pa.Schema:
-    from pypaimon.execution.common.merge_arrow import build_delete_schema as build
-    return build(row_id_name)
-
-
-def restore_join_keys(batch: pa.Table, on_pairs):
-    from pypaimon.execution.common.merge_arrow import restore_join_keys as restore
-    return restore(batch, on_pairs)
-
-
-def _merge_callable_input(batch: pa.Table, on_pairs):
-    from pypaimon.execution.common.merge_arrow import _merge_callable_input as prepare
-    return prepare(batch, on_pairs)
+__all__ = ['build_delete_schema', 'build_update_schema', 'restore_join_keys', '_merge_callable_input']

@@ -214,6 +214,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/common/commit_rows.py",
             "pypaimon/execution/common/merge_arrow.py",
             "pypaimon/execution/common/merge_inputs.py",
+            "pypaimon/execution/python/write/merge_inputs.py",
             "pypaimon/execution/common/row_input.py",
             "pypaimon/execution/python/write/pandas_input.py",
             "pypaimon/execution/python/catalog_branch_manager.py",

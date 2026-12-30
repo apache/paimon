@@ -70,6 +70,14 @@ class WhenNotMatched:
 
 class MergePlan:
     @staticmethod
+    def normalize_on(on):
+        return list(on), list(on.values()) if isinstance(on, dict) else list(on)
+
+    @staticmethod
+    def validate_source_columns(names, keys, required, *, table_source=False):
+        assert required.issubset(set(names).union(keys if table_source else ()))
+
+    @staticmethod
     def prepare_clauses(names, on, matched, inserts, *, partition_keys, self_merge):
         return (
             [WhenMatched.delete(condition) if spec is None else WhenMatched.update(spec, condition)

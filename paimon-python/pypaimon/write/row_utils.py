@@ -18,7 +18,12 @@
 """Compatibility imports for row writers."""
 
 from pypaimon.execution.common.row_input import (
-    inline_blob_value, require_columns, row_to_named_values, validate_write_columns, value_for_arrow,
+    inline_blob_value, require_columns, row_to_named_values, value_for_arrow,
 )
 
 __all__ = ['inline_blob_value', 'require_columns', 'row_to_named_values', 'validate_write_columns', 'value_for_arrow']
+
+
+def validate_write_columns(write_cols):
+    from pypaimon.execution.python.write.row_utils import validate_write_columns as validate
+    return validate(write_cols)

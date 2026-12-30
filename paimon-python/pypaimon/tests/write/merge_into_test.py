@@ -75,6 +75,27 @@ def _rows(table):
                   key=lambda row: row['id'] if row['id'] is not None else -1)
 
 
+@pytest.mark.python_only
+@pytest.mark.parametrize("insert", [False, True])
+def test_mixed_actions_share_one_target_read(tmp_path, insert):
+    from pypaimon.execution.python.write import merge_into as execution
+
+    table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
+    added = dict(id=3, value=3, name='new')
+    source = pa.Table.from_pylist([dict(id=1, value=1), dict(id=2, value=2), added], schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    with patch.object(execution, '_read_table', wraps=execution._read_table) as read, \
+            patch.object(execution, '_join_with_row_indices', wraps=execution._join_with_row_indices) as join:
+        messages = builder.new_update().merge_into(
+            source, on=['id'], when_matched=[
+                WhenMatched.delete('s.value = 1'), WhenMatched.update({'value': 's.value'})],
+            when_not_matched=[WhenNotMatched('*')] if insert else [])
+    read.assert_called_once()
+    assert join.call_count == (2 if insert else 1)
+    builder.new_commit().commit(messages)
+    assert _rows(table) == [dict(id=2, value=2, name='keep')] + ([added] if insert else [])
+
+
 def test_merge_updates_and_inserts_without_python_join(tmp_path):
     table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
     source = pa.Table.from_pylist([dict(id=1, value=11, name='new'), dict(id=3, value=30, name='insert')],

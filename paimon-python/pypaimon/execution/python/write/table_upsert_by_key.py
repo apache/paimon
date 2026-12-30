@@ -15,8 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import logging
 import struct
+from functools import cached_property
+from itertools import chain, groupby
 from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
@@ -32,14 +33,12 @@ from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.builder import create_row_id_update, create_write_execution
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
-
-logger = logging.getLogger(__name__)
 
 
 def _key_predicate(builder, field, values):
@@ -74,146 +73,175 @@ class PythonTableUpsert:
     """Python partition matching, deduplication and file rewriting."""
 
     def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, commit_identifier=None):
-        self._context = context
+        self.table = context.table
+        self._user = context.commit_user
         self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
         self._data = data
-        self._upsert_keys = upsert_keys
-        self._update_cols = update_cols
+        self._keys = upsert_keys
+        self._columns = self.table.field_names if update_cols is None else list(update_cols)
 
     def upsert(self):
-        from pypaimon.execution.common.row_input import upsert_input
-        from pypaimon.execution.python.write.update_validation import _validate_inputs
+        from pypaimon.execution.python.read.auth_support import _authorize_update
+        from pypaimon.execution.python.write.update_validation import validate_upsert
 
-        first, data = upsert_input(self._data, self._update_cols)
-        if isinstance(first, pa.RecordBatch):
-            data = pa.Table.from_batches(data)
-        if isinstance(data, pa.Table):
-            _validate_inputs(self._context, data, self._upsert_keys, self._update_cols)
-            groups = self._group_by_partition(data)
-            apply = self._upsert_partition
-        else:
-            groups = self._group_rows_by_partition([self._named_row(row) for row in data])
-            apply = self._upsert_row_partition
-        partition_keys = set(self._context.table.partition_keys)
-        keys = [key for key in self._upsert_keys if key not in partition_keys]
-        columns = self._context.table.field_names if self._update_cols is None else self._update_cols
+        validate_upsert(self.table, self._keys, self._columns)
+        _authorize_update(self.table)
+        # One view for all partitions, index freshness checks and row-ID writes.
+        # Keep the caller's builder reusable for later operations.
+        self.table = self.table._copy_with_snapshot(self.table.resolve_snapshot())
+        data = self._data
+        if isinstance(data, (InternalRow, dict, pa.RecordBatch, pa.Table)):
+            data = (data,)
+        items = iter(data)
+        try:
+            first = next(items)
+        except StopIteration:
+            raise ValueError('rows must not be empty.') from None
+        arrow = isinstance(first, (pa.Table, pa.RecordBatch))
+        partition_keys = self.table.partition_keys
+        keys = [key for key in self._keys if key not in partition_keys]
+        rows = chain((first,), items)
+        entries = self._arrow_entries(rows, keys) if arrow else self._row_entries(rows, keys)
+
+        # Store positions, not a concatenation padded with nulls. Only the last
+        # occurrence of each key participates in field selection and writing.
+        groups = {}
+        for partition, key, item in entries:
+            winners = groups.setdefault(partition, {})
+            winners.pop(key, None)
+            winners[key] = item
+        if not groups:
+            raise ValueError('Input data is empty.')
+
+        # Validate every winning shape before staging any file, including
+        # appends in partitions following an otherwise valid update.
+        plans = []
+        for partition, winners in groups.items():
+            spec = dict(zip(partition_keys, partition))
+            ids = self._build_key_to_row_ids_map(keys, spec, set(winners))
+            matched, new = [], []
+            append_fields = None
+            for key, item in winners.items():
+                names = item[0].column_names if arrow else item[1].keys()
+                if key in ids:
+                    missing = [name for name in self._columns if name not in names]
+                    if missing:
+                        raise ValueError(f"upsert_by_key requires row field(s) {missing}")
+                    matched.append((item, ids[key]))
+                else:
+                    if append_fields is None:
+                        append_fields = set(names)
+                    elif append_fields != set(names):
+                        raise ValueError("upsert_by_key requires appended rows in the same partition "
+                                         "to have the same field set.")
+                    new.append(item)
+            append_cols = [name for name in self.table.field_names if append_fields and name in append_fields]
+            if arrow:
+                matched = self._matched_table(matched)
+                new = self._take(new, append_cols) if new else None
+            plans.append((matched, new, append_cols))
+
+        stage = self._upsert_partition if arrow else self._upsert_row_partition
         messages = []
-        for spec, items in groups:
-            messages.extend(apply(items, keys, spec, columns))
+        for plan in plans:
+            messages.extend(stage(*plan))
         return messages
 
-    def _named_row(self, row):
-        from pypaimon.execution.common.row_input import row_to_named_values
-        from pypaimon.execution.python.write.update_validation import _validate_row_inputs
-        from pypaimon.table.row.generic_row import GenericRow
-
-        table = self._context.table
-        if isinstance(row, dict):
-            unknown = row.keys() - table.field_dict.keys()
+    def _arrow_entries(self, batches, keys):
+        for batch in batches:
+            if isinstance(batch, pa.RecordBatch):
+                batch = pa.Table.from_batches([batch])
+            names = batch.column_names
+            if len(set(names)) != len(names):
+                raise ValueError('Duplicate upsert input columns')
+            unknown = set(names) - self.table.field_dict.keys()
             if unknown:
                 raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
-            values = row
-            row = GenericRow(list(row.values()), [table.field_dict[name] for name in row])
-        else:
-            values = row_to_named_values(row, table.fields)
-        _validate_row_inputs(self._context, values, self._upsert_keys, self._update_cols)
-        return row, values
+            missing = [k for k in self.table.partition_keys if k not in names]
+            if missing:
+                raise ValueError(f'Input data is missing partition key columns: {missing}')
+            for key in keys:
+                if key not in names:
+                    raise ValueError(f"upsert_key '{key}' is not in input data columns: {names}")
+            partitions = [batch[name].to_pylist() for name in self.table.partition_keys]
+            columns = [batch[name].to_pylist() for name in keys]
+            for i in range(batch.num_rows):
+                yield tuple(c[i] for c in partitions), tuple(c[i] for c in columns), (batch, i)
 
-    def _new_row_id_updater(self):
-        context = self._context
-        return create_row_id_update(context.table, context.commit_user, self._identifier, None)
+    def _row_entries(self, rows, keys):
+        from pypaimon.execution.common.row_input import row_to_named_values
+        from pypaimon.table.row.generic_row import GenericRow
 
-    def _group_rows_by_partition(
-            self,
-            row_items: List[Tuple[Any, Dict[str, Any]]],
-    ) -> List[Tuple[Dict[str, Any], List[Tuple[Any, Dict[str, Any]]]]]:
-        context = self._context
-        if not context.table.partition_keys:
-            return [({}, row_items)]
+        for row in rows:
+            values = row if isinstance(row, dict) else row_to_named_values(row, self.table.fields)
+            unknown = values.keys() - self.table.field_dict.keys()
+            if unknown:
+                raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
+            require_columns(values, self._keys, 'upsert_by_key')
+            require_columns(values, self.table.partition_keys, 'upsert_by_key')
+            key = tuple(values[name] for name in keys)
+            if any(isinstance(value, Blob) for value in key):
+                raise ValueError("Blob values are not supported as upsert keys.")
+            if isinstance(row, dict):
+                row = GenericRow(list(values.values()), [self.table.field_dict[name] for name in values])
+            yield tuple(values[name] for name in self.table.partition_keys), key, (row, values)
 
-        partition_to_items: Dict[Tuple[Any, ...], List[Tuple[Any, Dict[str, Any]]]] = {}
-        for item in row_items:
-            _, values_by_name = item
-            part_tuple = tuple(
-                values_by_name[key] for key in context.table.partition_keys
-            )
-            partition_to_items.setdefault(part_tuple, []).append(item)
+    @staticmethod
+    def _take(items, columns):
+        # Project each batch before concatenating. Unselected payloads may
+        # differ in shape or type and must never be read.
+        parts = []
+        for _, group in groupby(items, key=lambda item: id(item[0])):
+            group = list(group)
+            batch = group[0][0]
+            parts.append(batch.select(columns).take(pa.array([i for _, i in group], type=pa.int64())))
+        return parts[0] if len(parts) == 1 else pa.concat_tables(parts)
 
-        return [
-            (dict(zip(context.table.partition_keys, part_tuple)), items)
-            for part_tuple, items in partition_to_items.items()
-        ]
+    def _matched_table(self, matched):
+        if not matched:
+            return None
+        rows = [item for item, ids in matched for _ in ids]
+        row_ids = [row_id for _, ids in matched for row_id in ids]
+        return self._take(rows, self._columns).append_column(
+            SpecialFields.ROW_ID.name, pa.array(row_ids, type=pa.int64()))
 
-    def _match_partition(self, keys, spec, tuples):
-        """Keep the last source position for each key, in input order, for both input formats."""
-        last = {key: i for i, key in enumerate(tuples)}
-        positions = range(len(tuples))
-        if len(last) != len(tuples):
-            logger.warning("Deduplicated input from %d to %d rows in partition %s "
-                           "(kept last occurrence).", len(tuples), len(last), spec)
-            positions = sorted(last.values())
-        ids = self._build_key_to_row_ids_map(keys, spec, set(last))
-        matched, new = [], []
-        for pos in positions:
-            (matched if tuples[pos] in ids else new).append(pos)
-        return matched, new, ids
-
-    def _upsert_row_partition(self, items, keys, spec, columns):
-        tuples = [tuple(values[key] for key in keys) for _, values in items]
-        if any(isinstance(value, Blob) for key in tuples for value in key):
-            raise ValueError("Blob values are not supported as upsert keys.")
-        matched, new, ids = self._match_partition(keys, spec, tuples)
+    def _upsert_partition(self, matched, new, columns):
         messages = []
-        if matched:
-            values = [items[i][1] for i in matched]
-            for row in values:
-                require_columns(row, columns, "upsert_by_key")
-            messages.extend(self._new_row_id_updater().update_named_rows(
-                values, [ids[tuples[i]] for i in matched], list(columns)))
-        if new:
-            messages.extend(self._append_rows([items[i] for i in new]))
+        if matched is not None:
+            messages.extend(self._updater().update_columns(matched, self._columns))
+        if new is not None:
+            messages.extend(self._append(new, columns))
         return messages
 
-    def _group_by_partition(
-            self, data: pa.Table
-    ) -> List[Tuple[Dict[str, Any], pa.Table]]:
-        """
-        Split *data* into ``(partition_spec, partition_rows)`` pairs.
-
-        For non-partitioned tables a single pair ``({}, data)`` is returned.
-        Iteration order matches first-appearance order of each partition value
-        in the input — dict preserves insertion order on Python 3.7+.
-        """
-        context = self._context
-        partition_keys = context.table.partition_keys
-        if not partition_keys:
-            return [({}, data)]
-
-        part_columns = [data[k].to_pylist() for k in partition_keys]
-
-        partition_to_indices: Dict[Tuple[Any, ...], List[int]] = {}
-        for i in range(data.num_rows):
-            part_tuple = tuple(col[i] for col in part_columns)
-            partition_to_indices.setdefault(part_tuple, []).append(i)
-
-        return [
-            (
-                dict(zip(partition_keys, part_tuple)),
-                data.take(pa.array(indices, type=pa.int64())),
-            )
-            for part_tuple, indices in partition_to_indices.items()
-        ]
-
-    def _upsert_partition(self, data, keys, spec, columns):
-        key_columns = [data[key].to_pylist() for key in keys]
-        tuples = [tuple(col[i] for col in key_columns) for i in range(data.num_rows)]
-        matched, new, ids = self._match_partition(keys, spec, tuples)
+    def _upsert_row_partition(self, matched, new, columns):
         messages = []
         if matched:
-            messages.extend(self._do_updates(data, matched, tuples, ids, columns))
+            messages.extend(self._updater().update_named_rows(
+                [item[1] for item, _ in matched], [ids for _, ids in matched], self._columns))
         if new:
-            messages.extend(self._do_appends(data, new))
+            messages.extend(self._append(new, columns))
         return messages
+
+    def _updater(self):
+        return create_row_id_update(self.table, self._user, self._identifier, self._file_index)
+
+    @cached_property
+    def _file_index(self):
+        from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
+        return RowIdFileIndex.from_table(self.table)
+
+    def _append(self, data, columns):
+        writer = create_write_execution(self.table, self._user)
+        try:
+            writer.with_write_type(columns)
+            if isinstance(data, pa.Table):
+                writer.write_arrow(data)
+            else:
+                for row, values in data:
+                    writer.write_named_row(row, values)
+            return writer.prepare_commit(self._identifier)
+        finally:
+            writer.close()
 
     def _build_key_to_row_ids_map(
             self,
@@ -237,11 +265,10 @@ class PythonTableUpsert:
                              Pass an empty dict (or None) for non-partitioned tables.
             input_key_set:   Set of composite key tuples from the input data.
         """
-        context = self._context
         scan_options = {
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,
         }
-        scan_table = context.table.copy_without_time_travel(scan_options)
+        scan_table = self.table.copy_without_time_travel(scan_options)
         read_builder = scan_table.new_read_builder()
         predicate_builder = read_builder.new_predicate_builder()
         sub_predicates = []
@@ -253,12 +280,8 @@ class PythonTableUpsert:
                 for k, v in partition_spec.items()
             ])
         if scan_table.options.get(py_options.GLOBAL_INDEX_ENABLED):
-            from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
-
-            snapshot = TimeTravelUtil.resolve_snapshot(scan_table)
-            scan_table = scan_table._copy_with_snapshot(snapshot)
             if not key_indexes_are_fresh(
-                    scan_table, snapshot, match_keys,
+                    scan_table, self.table.resolve_snapshot(), match_keys,
                     predicate_builder.and_predicates(sub_predicates)):
                 scan_table = scan_table.copy_without_time_travel({
                     py_options.GLOBAL_INDEX_ENABLED.key(): 'false',
@@ -266,7 +289,7 @@ class PythonTableUpsert:
             read_builder = scan_table.new_read_builder()
         for i, key in enumerate(match_keys):
             predicate = _key_predicate(
-                predicate_builder, context.table.field_dict[key],
+                predicate_builder, self.table.field_dict[key],
                 {key_tuple[i] for key_tuple in input_key_set})
             if predicate is not None:
                 sub_predicates.append(predicate)
@@ -278,7 +301,7 @@ class PythonTableUpsert:
             return {}
 
         # Read only the key columns + _ROW_ID
-        key_fields = [context.table.field_dict[k] for k in match_keys]
+        key_fields = [self.table.field_dict[k] for k in match_keys]
         read_type = key_fields + [SpecialFields.ROW_ID]
 
         table_read = TableRead(
@@ -297,98 +320,3 @@ class PythonTableUpsert:
                     key_to_row_ids.setdefault(key_tuple, []).append(row_id)
 
         return key_to_row_ids
-
-    def _do_updates(
-            self,
-            data: pa.Table,
-            matched_indices: List[int],
-            input_key_tuples: List[_KeyTuple],
-            key_to_row_ids: Dict[_KeyTuple, List[int]],
-            update_cols: Optional[List[str]]
-    ) -> List[CommitMessage]:
-        """Update matched rows in-place via :class:`TableUpdateByRowId`."""
-        expanded_input_indices: List[int] = []
-        row_ids: List[int] = []
-        for i in matched_indices:
-            for row_id in key_to_row_ids[input_key_tuples[i]]:
-                expanded_input_indices.append(i)
-                row_ids.append(row_id)
-
-        update_data = data.take(expanded_input_indices).append_column(
-            SpecialFields.ROW_ID.name, pa.array(row_ids, type=pa.int64()),
-        )
-
-        return self._new_row_id_updater().update_columns(update_data, list(update_cols))
-
-    def _do_appends(
-            self,
-            data: pa.Table,
-            new_indices: List[int],
-    ) -> List[CommitMessage]:
-        """
-        Append rows that have no matching upsert key.
-
-        New rows write all supplied columns; omitted columns stay absent from
-        the file. ``update_cols`` only restricts matched-row updates.
-
-        Prepare files using the same commit identifier as the matched rows.
-        """
-        context = self._context
-        new_data = data.take(new_indices)
-
-        # Reorder columns to match table schema order
-        all_ordered_cols = [c for c in context.table.field_names if c in new_data.column_names]
-        new_data = new_data.select(all_ordered_cols)
-
-        table_write = create_write_execution(context.table, context.commit_user)
-        try:
-            table_write.with_write_type(all_ordered_cols)
-            table_write.write_arrow(new_data)
-            return table_write.prepare_commit(self._identifier)
-        finally:
-            table_write.close()
-
-    def _append_rows(
-            self,
-            row_items: List[Tuple[Any, Dict[str, Any]]],
-    ) -> List[CommitMessage]:
-        context = self._context
-        all_ordered_cols = self._append_row_column_names(row_items)
-
-        table_write = create_write_execution(context.table, context.commit_user)
-        try:
-            table_write.with_write_type(all_ordered_cols)
-            for row, values in row_items:
-                table_write.write_named_row(row, values)
-            return table_write.prepare_commit(self._identifier)
-        finally:
-            table_write.close()
-
-    def _append_row_column_names(
-            self,
-            row_items: List[Tuple[Any, Dict[str, Any]]],
-    ) -> List[str]:
-        context = self._context
-        first_field_names = set(row_items[0][1])
-        for _, values_by_name in row_items[1:]:
-            field_names = set(values_by_name)
-            if field_names == first_field_names:
-                continue
-
-            missing_fields = [
-                name for name in context.table.field_names
-                if name in first_field_names and name not in field_names
-            ]
-            extra_fields = [
-                name for name in context.table.field_names
-                if name in field_names and name not in first_field_names
-            ]
-            raise ValueError(
-                "upsert_by_key requires appended rows in the same batch to "
-                "have the same field set. Compared with the first appended "
-                f"row, missing fields: {missing_fields}; "
-                f"extra fields: {extra_fields}."
-            )
-        return [
-            name for name in context.table.field_names if name in first_field_names
-        ]

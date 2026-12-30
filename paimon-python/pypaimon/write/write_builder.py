@@ -60,9 +60,6 @@ class WriteBuilder(ABC):
         self.commit_user = commit_user
         return self
 
-    def _new_writer(self, *args, **kwargs):
-        return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
-
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 
@@ -78,7 +75,8 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         return self
 
     def new_write(self) -> sink.BatchTableWrite:
-        return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> BatchTableUpdate:
         """Create a batch updater. Updates cannot use an overwrite builder."""
@@ -93,7 +91,8 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 class StreamWriteBuilder(WriteBuilder):
 
     def new_write(self) -> StreamTableWrite:
-        return self._new_writer(stream=True, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, stream=True, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> StreamTableUpdate:
         return StreamTableUpdate(self.table, self.commit_user)

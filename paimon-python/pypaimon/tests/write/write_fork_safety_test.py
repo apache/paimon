@@ -67,7 +67,7 @@ def _operation(tmp_path, operation):
                 upsert = TableUpsertByKey(table, 'test', 7)
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
-                factory = 'create_native_upsert'
+                factory = 'upsert_by_key'
                 invoke = lambda: upsert.upsert(data, ['id'])
             elif operation in ('row-id-updater', 'direct-row-id-updater'):
                 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId

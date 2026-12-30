@@ -90,9 +90,10 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
             consumed.append(batch)
             yield batch
 
-    def receive(data, keys):
+    def receive(data, keys, *, row_adapter):
         if as_iterator:
-            assert consumed == batches[:1]
+            assert consumed == []
+            assert callable(row_adapter)
         else:
             assert data is batches
         assert list(data) == batches
@@ -119,7 +120,7 @@ def test_update_selection_is_validated_before_modifying_configuration(tmp_path, 
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_update_reuses_projection_until_public_columns_change(tmp_path, stream):
+def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, stream):
     import pickle
     from pypaimon.execution.native.write import builder as native_builder
 
@@ -131,7 +132,7 @@ def test_native_update_reuses_projection_until_public_columns_change(tmp_path, s
         second = table._write.row_update(update, 2).writer
         assert first is not second
         assert first.update_columns == second.update_columns == ['value']
-        assert update._configured.context is builder._context
+        assert update._write_context is builder._context
         create.assert_not_called()
         update.update_cols.append('id')
         assert table._write.row_update(update, 3).writer.update_columns is None

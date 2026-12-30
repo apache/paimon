@@ -30,8 +30,8 @@ from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.execution.common.row_input import (
     require_columns,
     row_to_named_values,
-    validate_write_columns,
 )
+from pypaimon.execution.python.write.row_utils import validate_write_columns
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite

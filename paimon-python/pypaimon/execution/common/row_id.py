@@ -29,21 +29,21 @@ def capture_row_id_plan(table, plan=None):
 
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, configured=None):
+                                  stream=False, plan=None, owner=None):
     """Validate builder, direct and worker requests before capturing files."""
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
     if columns == []:
         raise ValueError('Shard update columns must not be empty')
     return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan, configured=configured)
+                                     stream=stream, plan=plan, owner=owner)
 
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
-                                   stream=None, configured=None):
+                                   stream=None, owner=None):
     """Select one incremental updater before capturing target files."""
     return table._write.create_row_id_update(
-        table, commit_user, commit_identifier, precomputed, stream=stream, configured=configured)
+        table, commit_user, commit_identifier, precomputed, stream=stream, owner=owner)
 
 
 def create_row_id_delete_execution(table, precomputed=None):

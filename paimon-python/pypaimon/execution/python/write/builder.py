@@ -68,7 +68,7 @@ def configure_update(owner, columns):
     for name in names:
         if name not in table.field_dict:
             raise ValueError(f"Column {name} is not in table schema.")
-    return (None if len(names) == len(table.field_names) else names), None
+    return None if len(names) == len(table.field_names) else names
 
 
 def validate_restore_snapshot(owner, snapshot_id):
@@ -104,7 +104,7 @@ def row_id_delete(request, row_ids, commit_identifier):
     return PythonTableUpdate(request, commit_identifier).delete_by_row_id(row_ids)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, owner=None):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     _authorize_update(table)
     if plan is not None:
@@ -137,7 +137,7 @@ def _check_row_id_plan(table, plan):
     plan.check_table(table)
 
 
-def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, configured=None):
+def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, owner=None):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
     from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
@@ -155,7 +155,7 @@ def create_row_id_delete(table, precomputed):
     return PythonTableDeleteByRowId(table, precomputed).delete
 
 
-def upsert(request, data, upsert_keys, update_cols, *, commit_identifier, configured=None):
+def upsert(request, data, upsert_keys, update_cols, *, commit_identifier):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     return PythonTableUpsert(request, data, upsert_keys, update_cols, commit_identifier=commit_identifier).upsert()
 
@@ -217,7 +217,7 @@ def build_global_index_drop(request, partition_filter):
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *,
-               stream, configured=None):
+               stream, owner=None):
     from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
     return PythonTableMergeInto(
         table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
