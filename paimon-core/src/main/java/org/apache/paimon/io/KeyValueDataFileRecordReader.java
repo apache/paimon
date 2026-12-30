@@ -38,6 +38,7 @@ public class KeyValueDataFileRecordReader implements FileRecordReader<KeyValue> 
     private final int level;
     private final boolean overrideSequenceWithSnapshotId;
     private final long snapshotId;
+    private final boolean charKeyBytesPreserved;
 
     public KeyValueDataFileRecordReader(
             FileRecordReader<InternalRow> reader,
@@ -45,12 +46,14 @@ public class KeyValueDataFileRecordReader implements FileRecordReader<KeyValue> 
             RowType valueType,
             int level,
             boolean overrideSequenceWithSnapshotId,
-            long snapshotId) {
+            long snapshotId,
+            boolean charKeyBytesPreserved) {
         this.reader = reader;
         this.serializer = new KeyValueSerializer(keyType, valueType);
         this.level = level;
         this.overrideSequenceWithSnapshotId = overrideSequenceWithSnapshotId;
         this.snapshotId = snapshotId;
+        this.charKeyBytesPreserved = charKeyBytesPreserved;
     }
 
     @Nullable
@@ -66,7 +69,11 @@ public class KeyValueDataFileRecordReader implements FileRecordReader<KeyValue> 
                     if (internalRow == null) {
                         return null;
                     }
-                    KeyValue kv = serializer.fromRow(internalRow).setLevel(level);
+                    KeyValue kv =
+                            serializer
+                                    .fromRow(internalRow)
+                                    .setLevel(level)
+                                    .setCharKeyBytesPreserved(charKeyBytesPreserved);
                     // In snapshot-ordering mode, an APPEND file's on-disk per-record sequence
                     // numbers are stale; we override them with the commit snapshot id so later
                     // snapshots win during merge. Any read path bypassing this override would

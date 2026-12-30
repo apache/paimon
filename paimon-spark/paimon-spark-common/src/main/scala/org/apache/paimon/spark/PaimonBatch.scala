@@ -19,6 +19,7 @@
 package org.apache.paimon.spark
 
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
+import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.ReadBuilder
 import org.apache.paimon.utils.UriReaderFactory
 
@@ -30,7 +31,8 @@ case class PaimonBatch(
     readBuilder: ReadBuilder,
     blobAsDescriptor: Boolean,
     metadataColumns: Seq[PaimonMetadataColumn] = Seq.empty,
-    dataProjection: Array[Int] = null)(
+    dataProjection: Array[Int] = null,
+    charKeyVerifyTable: Option[FileStoreTable] = None)(
     uriReaderFactory: UriReaderFactory = null,
     blobDescriptorFieldIndices: Array[Int] = Array.empty[Int])
   extends Batch {
@@ -45,6 +47,7 @@ case class PaimonBatch(
       blobAsDescriptor = blobAsDescriptor,
       uriReaderFactory = uriReaderFactory,
       blobDescriptorFieldIndices = blobDescriptorFieldIndices,
-      dataProjection = dataProjection
+      dataProjection = dataProjection,
+      charKeyVerifyTable = charKeyVerifyTable
     )
 }

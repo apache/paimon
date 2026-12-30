@@ -24,6 +24,7 @@ import org.apache.paimon.spark.SparkUtils.createIOManager
 import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.spark.util.SplitUtils
+import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.source.{ReadBuilder, Split}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.{BlobDescriptorResolvingRow, IOUtils, ProjectedRow, UriReaderFactory}
@@ -46,7 +47,8 @@ case class PaimonPartitionReader(
     blobAsDescriptor: Boolean,
     uriReaderFactory: UriReaderFactory,
     blobDescriptorFieldIndices: Array[Int],
-    dataProjection: Array[Int] = null
+    dataProjection: Array[Int] = null,
+    charKeyVerifyTable: Option[FileStoreTable] = None
 ) extends PartitionReader[InternalRow] {
 
   private val splits: Iterator[Split] = partition.splits.toIterator
@@ -155,7 +157,8 @@ case class PaimonPartitionReader(
         read.createReader(split),
         metadataColumns,
         split,
-        readBuilder.readType())
+        readBuilder.readType(),
+        charKeyVerifyTable)
     } else {
       null
     }

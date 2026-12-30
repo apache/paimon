@@ -29,6 +29,7 @@ import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.system.SystemTableLoader;
@@ -334,6 +335,20 @@ public class CachingCatalog extends DelegateCatalog {
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
         super.alterTable(identifier, changes, ignoreIfNotExists);
         invalidateTable(identifier);
+    }
+
+    @Override
+    public boolean alterTable(
+            Identifier identifier,
+            TableSchema expectedBaseSchema,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        try {
+            return super.alterTable(identifier, expectedBaseSchema, changes, ignoreIfNotExists);
+        } finally {
+            invalidateTable(identifier);
+        }
     }
 
     @Override

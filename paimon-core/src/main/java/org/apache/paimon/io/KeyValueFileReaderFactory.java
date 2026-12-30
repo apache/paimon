@@ -152,7 +152,8 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                 valueType,
                 file.level(),
                 overrideSequenceWithSnapshotId,
-                file.minSequenceNumber());
+                file.minSequenceNumber(),
+                DataFilePathFactory.preservesCharKeyBytes(file.fileName()));
     }
 
     private FileRecordReader<KeyValue> createRecordReader(

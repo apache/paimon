@@ -24,6 +24,9 @@ import org.apache.paimon.consumer.ConsumerInfo;
 import org.apache.paimon.function.Function;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -298,6 +301,32 @@ class DelegateCatalogTest {
 
         verify(wrapped).invalidateTable(IDENTIFIER);
         verifyNoMoreInteractions(wrapped);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testConditionalAlterTableForwardingAndDefaultUnsupported(boolean caching)
+            throws Exception {
+        TableSchema baseSchema = mock(TableSchema.class);
+        List<SchemaChange> changes =
+                Collections.singletonList(SchemaChange.updateColumnType("v", DataTypes.BIGINT()));
+
+        Catalog wrapped = mock(Catalog.class);
+        Catalog delegating = delegatingCatalog(wrapped, caching);
+        when(wrapped.alterTable(IDENTIFIER, baseSchema, changes, false)).thenReturn(true);
+
+        assertThat(delegating.alterTable(IDENTIFIER, baseSchema, changes, false)).isTrue();
+        verify(wrapped).alterTable(IDENTIFIER, baseSchema, changes, false);
+        verify(wrapped, never()).alterTable(IDENTIFIER, changes, false);
+
+        Catalog unsupported = mock(Catalog.class, CALLS_REAL_METHODS);
+        Catalog unsupportedDelegating = delegatingCatalog(unsupported, caching);
+        assertThatThrownBy(
+                        () ->
+                                unsupportedDelegating.alterTable(
+                                        IDENTIFIER, baseSchema, changes, false))
+                .isInstanceOf(UnsupportedOperationException.class);
+        verify(unsupported, never()).alterTable(IDENTIFIER, changes, false);
     }
 
     private static Catalog delegatingCatalog(Catalog wrapped, boolean caching) {

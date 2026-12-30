@@ -21,12 +21,17 @@ package org.apache.paimon.utils;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.apache.paimon.data.JoinedRow.join;
 
-/** Serializer for {@link KeyValue} with Level. */
+/** Serializer for {@link KeyValue} with level and key provenance in temporary storage. */
 public class KeyValueWithLevelNoReusingSerializer extends ObjectSerializer<KeyValue> {
 
     private static final long serialVersionUID = 1L;
@@ -35,16 +40,29 @@ public class KeyValueWithLevelNoReusingSerializer extends ObjectSerializer<KeyVa
     private final int valueArity;
 
     public KeyValueWithLevelNoReusingSerializer(RowType keyType, RowType valueType) {
-        super(KeyValue.schemaWithLevel(keyType, valueType));
+        super(spillRowType(keyType, valueType));
 
         this.keyArity = keyType.getFieldCount();
         this.valueArity = valueType.getFieldCount();
     }
 
+    private static RowType spillRowType(RowType keyType, RowType valueType) {
+        RowType type = KeyValue.schemaWithLevel(keyType, valueType);
+        List<DataField> fields = new ArrayList<>(type.getFields());
+        String name = "_CHAR_KEY_BYTES_PRESERVED";
+        while (type.containsField(name)) {
+            name += "_";
+        }
+        fields.add(new DataField(Integer.MAX_VALUE, name, DataTypes.BOOLEAN().notNull()));
+        return type.copy(fields);
+    }
+
     @Override
     public InternalRow toRow(KeyValue kv) {
         GenericRow meta = GenericRow.of(kv.sequenceNumber(), kv.valueKind().toByteValue());
-        return join(join(join(kv.key(), meta), kv.value()), GenericRow.of(kv.level()));
+        return join(
+                join(join(kv.key(), meta), kv.value()),
+                GenericRow.of(kv.level(), kv.charKeyBytesPreserved()));
     }
 
     @Override
@@ -55,6 +73,7 @@ public class KeyValueWithLevelNoReusingSerializer extends ObjectSerializer<KeyVa
                         row.getLong(keyArity),
                         RowKind.fromByteValue(row.getByte(keyArity + 1)),
                         new OffsetRow(valueArity, keyArity + 2).replace(row))
-                .setLevel(row.getInt(keyArity + 2 + valueArity));
+                .setLevel(row.getInt(keyArity + 2 + valueArity))
+                .setCharKeyBytesPreserved(row.getBoolean(keyArity + 3 + valueArity));
     }
 }

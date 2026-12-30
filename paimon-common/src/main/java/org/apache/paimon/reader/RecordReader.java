@@ -65,6 +65,14 @@ public interface RecordReader<T> extends Closeable {
         T next() throws IOException;
 
         /**
+         * Whether the sources of the record returned by the last successful {@link #next()} all
+         * kept the original CHAR key bytes. Missing provenance returns false.
+         */
+        default boolean lastRecordPreservedCharKeyBytes() {
+            return false;
+        }
+
+        /**
          * Releases the batch that this iterator iterated over. This is not supposed to close the
          * reader and its resources, but is simply a signal that this iterator is not used anymore.
          * This method can be used as a hook to recycle/reuse heavyweight object structures.
@@ -104,6 +112,11 @@ public interface RecordReader<T> extends Closeable {
                 }
 
                 @Override
+                public boolean lastRecordPreservedCharKeyBytes() {
+                    return thisIterator.lastRecordPreservedCharKeyBytes();
+                }
+
+                @Override
                 public void releaseBatch() {
                     thisIterator.releaseBatch();
                 }
@@ -126,6 +139,11 @@ public interface RecordReader<T> extends Closeable {
                             return next;
                         }
                     }
+                }
+
+                @Override
+                public boolean lastRecordPreservedCharKeyBytes() {
+                    return thisIterator.lastRecordPreservedCharKeyBytes();
                 }
 
                 @Override

@@ -71,6 +71,11 @@ trait SparkShim {
   // Spark 4 can invalidate metadata values when a row is updated. Spark 3 preserves them.
   def resolveUpdateMetadata(assignments: Seq[Assignment]): Seq[Assignment] = assignments
 
+  // Spark 4 keeps BETWEEN as a RuntimeReplaceable until optimization; Spark 3 expands it earlier.
+  def expandBetweenForPruning(
+      expr: Expression,
+      canPrune: (Expression, Expression, Expression) => Boolean): Expression = expr
+
   def createSparkInternalRow(rowType: RowType): SparkInternalRow
 
   def createSparkInternalRowWithBlob(

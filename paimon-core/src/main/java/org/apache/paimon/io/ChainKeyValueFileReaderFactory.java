@@ -125,7 +125,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                         valueType,
                         file.level(),
                         overrideSequenceWithSnapshotId,
-                        file.minSequenceNumber());
+                        file.minSequenceNumber(),
+                        DataFilePathFactory.preservesCharKeyBytes(file.fileName()));
 
         if (deletionVector != null && !deletionVector.isEmpty()) {
             return new ExposeDeletionKeyValueReader(reader, deletionVector);

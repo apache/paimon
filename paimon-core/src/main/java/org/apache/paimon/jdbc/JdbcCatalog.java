@@ -716,22 +716,9 @@ public class JdbcCatalog extends AbstractCatalog {
         assertMainBranch(identifier);
         SchemaManager schemaManager = getSchemaManager(identifier);
         try {
-            runWithLock(identifier, () -> schemaManager.commitChanges(changes));
-            if (syncTableProperties()) {
-                TableSchema updatedSchema = schemaManager.latest().get();
-                execute(
-                        connections,
-                        JdbcUtils.DELETE_ALL_TABLE_PROPERTIES_SQL,
-                        catalogKey,
-                        identifier.getDatabaseName(),
-                        identifier.getTableName());
-                JdbcUtils.insertTableProperties(
-                        connections,
-                        catalogKey,
-                        identifier.getDatabaseName(),
-                        identifier.getTableName(),
-                        collectTableProperties(updatedSchema));
-            }
+            TableSchema updatedSchema =
+                    runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+            syncTablePropertiesIfEnabled(identifier, updatedSchema);
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException
@@ -739,6 +726,49 @@ public class JdbcCatalog extends AbstractCatalog {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
+    protected boolean alterTableImpl(
+            Identifier identifier, TableSchema expectedBaseSchema, List<SchemaChange> changes)
+            throws ColumnAlreadyExistException, TableNotExistException, ColumnNotExistException {
+        assertMainBranch(identifier);
+        SchemaManager schemaManager = getSchemaManager(identifier);
+        try {
+            Optional<TableSchema> updatedSchema =
+                    runWithLock(
+                            identifier,
+                            () -> schemaManager.commitChanges(expectedBaseSchema, changes, true));
+            if (!updatedSchema.isPresent()) {
+                return false;
+            }
+            syncTablePropertiesIfEnabled(identifier, updatedSchema.get());
+            return true;
+        } catch (TableNotExistException
+                | ColumnAlreadyExistException
+                | ColumnNotExistException
+                | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
+        }
+    }
+
+    private void syncTablePropertiesIfEnabled(Identifier identifier, TableSchema updatedSchema) {
+        if (syncTableProperties()) {
+            execute(
+                    connections,
+                    JdbcUtils.DELETE_ALL_TABLE_PROPERTIES_SQL,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName());
+            JdbcUtils.insertTableProperties(
+                    connections,
+                    catalogKey,
+                    identifier.getDatabaseName(),
+                    identifier.getTableName(),
+                    collectTableProperties(updatedSchema));
         }
     }
 

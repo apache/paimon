@@ -29,6 +29,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.io.ChainKeyValueFileReaderFactory;
 import org.apache.paimon.io.ChainReadContext;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.KeyValueFileReaderFactory;
 import org.apache.paimon.mergetree.DropDeleteReader;
 import org.apache.paimon.mergetree.MergeSorter;
@@ -66,6 +67,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -357,6 +359,17 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                         mergeFunction.create(valueType),
                         pendingReader,
                         () -> ConcatRecordReader.create(clusteredFiles));
+        if (filterClusteredValues
+                && !Objects.equals(filtersForAll, filtersForKeys)
+                && files.stream()
+                        .anyMatch(
+                                f ->
+                                        f.level() > 0
+                                                && !DataFilePathFactory.preservesCharKeyBytes(
+                                                        f.fileName()))) {
+            // Value pushdown can hide an older version while the file's key provenance is unknown.
+            reader = reader.transform(kv -> kv.setCharKeyBytesPreserved(false));
+        }
         return finishMergeReader(reader, forceKeepDelete);
     }
 

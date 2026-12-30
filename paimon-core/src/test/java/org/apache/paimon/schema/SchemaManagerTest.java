@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileIOFinder;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -2395,5 +2396,113 @@ public class SchemaManagerTest {
         assertThatThrownBy(() -> SchemaManager.checkAlterTableOption(options, key, "true", "false"))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessage("Cannot change %s from true to false.", key);
+    }
+
+    @Test
+    public void testConditionalCommitChanges() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.CHAR(3))
+                        .column("v", DataTypes.INT())
+                        .column("other", DataTypes.INT())
+                        .primaryKey("k")
+                        .build();
+        TableSchema baseSchema = retryArtificialException(() -> manager.createTable(schema));
+
+        // Concurrent rename v -> old_v, other -> v publishes schema 1.
+        retryArtificialException(
+                () ->
+                        manager.commitChanges(
+                                Arrays.asList(
+                                        SchemaChange.renameColumn("v", "old_v"),
+                                        SchemaChange.renameColumn("other", "v"))));
+
+        // Conditional widening against stale base schema 0 must not publish schema 2.
+        Optional<TableSchema> staleResult =
+                retryArtificialException(
+                        () ->
+                                manager.commitChanges(
+                                        baseSchema,
+                                        Collections.singletonList(
+                                                SchemaChange.updateColumnType(
+                                                        "v", DataTypes.BIGINT())),
+                                        true));
+        assertThat(staleResult).isEmpty();
+        assertThat(retryArtificialException(() -> manager.listAllIds())).containsExactly(0L, 1L);
+        TableSchema latest = retryArtificialException(() -> manager.latest()).get();
+        assertThat(latest.id()).isEqualTo(1L);
+        assertThat(latest.fields())
+                .containsExactly(
+                        new DataField(0, "k", DataTypes.CHAR(3).notNull()),
+                        new DataField(1, "old_v", DataTypes.INT()),
+                        new DataField(2, "v", DataTypes.INT()));
+
+        // Matching base schema succeeds atomically.
+        Optional<TableSchema> matchedResult =
+                retryArtificialException(
+                        () ->
+                                manager.commitChanges(
+                                        latest,
+                                        Collections.singletonList(
+                                                SchemaChange.updateColumnType(
+                                                        "v", DataTypes.BIGINT())),
+                                        true));
+        assertThat(matchedResult).isPresent();
+        assertThat(matchedResult.get().id()).isEqualTo(2L);
+        assertThat(matchedResult.get().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
+    }
+
+    @Test
+    public void testConditionalCommitChangesFailsAtomicallyOnWriteRace() throws Exception {
+        Path raceRoot = new Path(tempDir.toUri().toString(), "race-table");
+        FileSystemSchemaManager writerManager =
+                new FileSystemSchemaManager(LocalFileIO.create(), raceRoot);
+        TableSchema baseSchema =
+                writerManager.createTable(
+                        Schema.newBuilder()
+                                .column("k", DataTypes.CHAR(3))
+                                .column("v", DataTypes.INT())
+                                .column("other", DataTypes.INT())
+                                .primaryKey("k")
+                                .build());
+
+        // Inject the concurrent rename after latest() is read, immediately before atomic write.
+        FileIO racingFileIO =
+                new LocalFileIO() {
+                    private boolean injected = false;
+
+                    @Override
+                    public boolean tryToWriteAtomic(Path path, String content) throws IOException {
+                        if (!injected && path.getName().equals("schema-1")) {
+                            injected = true;
+                            try {
+                                writerManager.commitChanges(
+                                        Arrays.asList(
+                                                SchemaChange.renameColumn("v", "old_v"),
+                                                SchemaChange.renameColumn("other", "v")));
+                            } catch (Exception e) {
+                                throw new IOException(e);
+                            }
+                        }
+                        return super.tryToWriteAtomic(path, content);
+                    }
+                };
+        FileSystemSchemaManager racingManager = new FileSystemSchemaManager(racingFileIO, raceRoot);
+
+        Optional<TableSchema> result =
+                racingManager.commitChanges(
+                        baseSchema,
+                        Collections.singletonList(
+                                SchemaChange.updateColumnType("v", DataTypes.BIGINT())),
+                        true);
+        assertThat(result).isEmpty();
+        assertThat(writerManager.listAllIds()).containsExactly(0L, 1L);
+        TableSchema latest = writerManager.latest().get();
+        assertThat(latest.id()).isEqualTo(1L);
+        assertThat(latest.fields())
+                .containsExactly(
+                        new DataField(0, "k", DataTypes.CHAR(3).notNull()),
+                        new DataField(1, "old_v", DataTypes.INT()),
+                        new DataField(2, "v", DataTypes.INT()));
     }
 }
