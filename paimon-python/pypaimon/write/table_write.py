@@ -30,6 +30,12 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
 
+def _batch_callback(writer, default):
+    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
+    callback = writer.write_arrow_batch
+    return None if getattr(callback, '__func__', None) is default else callback
+
+
 class TableWrite:
     """Public writer API backed by the selected execution implementation."""
 
@@ -39,9 +45,7 @@ class TableWrite:
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        callback = self.write_arrow_batch
-        if getattr(callback, '__func__', None) is TableWrite.write_arrow_batch:
-            return self._execution.write_arrow(data, bucket)
+        callback = _batch_callback(self, TableWrite.write_arrow_batch)
         return self._execution.write_arrow(data, bucket, write_batch=callback)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):

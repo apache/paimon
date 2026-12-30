@@ -400,14 +400,9 @@ class PythonGlobalIndexBuilder:
     def _build_generic_shard(
         self, index_split, index_range, index_field, table_read, index_path: str, file_name=None
     ) -> Optional[CommitMessage]:
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-
         writer = None
         try:
-            reader, batches = table_read._new_arrow_batch_reader([index_split])
-            # Close the Python iterator explicitly on failure as well as
-            # the Arrow reader, which may retain a suspended generator.
-            with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+            with table_read._to_managed_arrow_batch_reader([index_split]) as batch_reader:
                 for batch in batch_reader:
                     if batch.num_rows == 0:
                         continue

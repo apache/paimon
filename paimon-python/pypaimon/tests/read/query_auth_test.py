@@ -134,6 +134,20 @@ def _filter(field, function, literals, type_='INT'):
                        'function': function, 'literals': literals})
 
 
+def test_distributed_limit_with_authorized_row_filter(guarded_table):
+    pytest.importorskip('torch')
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'GREATER_THAN', [1])])
+    builder = table.new_read_builder().with_projection(['id']).with_limit(100)
+    plan = builder.new_scan().plan()
+    rows = []
+    for rank in range(2):
+        dataset = builder.new_read().to_torch(plan, streaming=True, sharding_rank=rank, sharding_world_size=2)
+        rows.extend(row['id'] for row in dataset)
+    assert sorted(rows) == [2, 3, 4]
+
+
 def test_auth_filter_precedes_masks_and_user_filter_precedes_limit(guarded_table):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(

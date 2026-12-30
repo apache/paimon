@@ -279,12 +279,8 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
             custom.table_query_auth = lambda options, identifier: lambda select: policy
         selected.catalog_environment = custom
 
-    selected = table
-    install_policy(selected)
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        selected.new_stream_read_builder().with_projection(['id']).new_streaming_scan()
-
-    context = table.catalog_environment.catalog_loader.context()
+    assert not hasattr(table, 'catalog_environment')
+    context = table.catalog_context()
     python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
     selected = python.get_table(table.identifier)
     install_policy(selected)

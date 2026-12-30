@@ -99,41 +99,24 @@ class TableRead(source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+        return self._reader_type(self).to_arrow_batch_reader(
+            self._arrow_input(splits), parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
             splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
-        """Return a closeable batch reader supporting context management.
-
-        PyArrow readers do not close the Python iterator passed to
-        ``from_batches``. Retain it explicitly so native reads release their
-        resources when a caller ends the read early, including serial reads.
-        """
-        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism, managed=True)
+        """Close the input on early exit, including retained Python generators."""
+        return self._reader_type(self).managed_arrow_batch_reader(
+            self._arrow_input(splits), parallelism, blob_parallelism)
 
     def _arrow_input(self, splits):
         if isinstance(splits, Plan):
-            splits = self._reader_type.plan_input(splits)
+            splits = splits._read_input()
         return splits
 
-    def _new_arrow_batch_reader(
-            self,
-            splits: Union[Plan, List[Split]],
-            blob_parallelism: Optional[int] = None,
-            parallelism: Optional[int] = None):
-        schema, batches = self._reader_type(self).arrow_batches(
-            self._arrow_input(splits), parallelism=parallelism, blob_parallelism=blob_parallelism)
-        iterator = iter(batches)
-        return pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator
-
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
-
-    @staticmethod
-    def _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast=False):
-        return read_support._try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
 
     def to_arrow(
         self,
@@ -239,7 +222,7 @@ class TableRead(source.TableRead):
         """
         import ray
 
-        if not splits:
+        if not self._arrow_input(splits):
             schema = self._output_arrow_schema()
             if self.include_row_kind:
                 schema = self._add_row_kind_to_schema(schema)
@@ -282,7 +265,7 @@ class TableRead(source.TableRead):
 
     def to_torch(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,
@@ -334,6 +317,8 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
+        if isinstance(splits, Plan):
+            splits = splits._read_input() if streaming else splits._row_id_input(self.table)
         if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
             raise ValueError("BLOB descriptor caching requires streaming=False")
         if streaming and blob_parallelism is not None:

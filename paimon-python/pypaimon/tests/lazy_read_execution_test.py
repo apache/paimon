@@ -86,8 +86,6 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
     with ExitStack() as stack:
         stack.enter_context(patch.object(
             table, 'snapshot_manager', side_effect=AssertionError('Python resolved Native snapshots')))
-        stack.enter_context(patch.object(
-            table.catalog_environment, 'table_query_auth', return_value=object()))
         stack.enter_context(patch(
             'pypaimon.execution.python.read.table_scan.authorize',
             side_effect=AssertionError('Python authorization ran')))
@@ -121,7 +119,7 @@ def test_read_never_initializes_or_replays_python_read(table, end):
     def batches():
         try:
             yield batch
-            raise RuntimeError('native stream failed')
+            raise OSError('native stream failed')
         finally:
             events.append('closed')
 
@@ -133,16 +131,18 @@ def test_read_never_initializes_or_replays_python_read(table, end):
                 'pypaimon.execution.python.read.table_read.MergeFileSplitRead',
                 'pypaimon.execution.python.read.table_read.DataEvolutionSplitRead'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-        iterator = batches()
-        source = _ClosableArrowBatchReader(pa.RecordBatchReader.from_batches(batch.schema, iterator), iterator)
-        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=source))
+
+        class Stream:
+            def __arrow_c_stream__(self, requested_schema=None):
+                return pa.RecordBatchReader.from_batches(batch.schema, batches()).__arrow_c_stream__()
+
+        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=Stream()))
         reader = table.new_read_builder().new_read().to_arrow_batch_reader([split], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
         if end == 'close':
             reader.close()
         else:
-            with pytest.raises(RuntimeError, match='native stream failed'):
+            with pytest.raises(OSError, match='native stream failed'):
                 reader.read_next_batch()
     assert events == ['closed']
 

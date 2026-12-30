@@ -135,7 +135,7 @@ def test_retry_refreshes_snapshot_under_lease(rest_client, monkeypatch):
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2
     assert latest.total_record_count == 2
-    body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
+    body = {'tableId': table.uuid(), 'commitUser': latest.commit_user}
     assert events == [('first', 1), ('POST', 'commit-lock', body), ('refresh',),
                       ('publish', 2), ('POST', 'commit-lock/release', body)]
 

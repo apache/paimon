@@ -19,7 +19,7 @@
 from dataclasses import replace
 
 from pypaimon.common.options.core_options import StartupMode
-from pypaimon.read.scan_request import scan_partition_predicate
+from pypaimon.read.scan_request import capture_row_ranges, scan_partition_predicate
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.utils.range import Range
 
@@ -93,13 +93,12 @@ class FileScanner:
             self._update(explicit_partition_filter=True, partition_key_predicate=value)
 
     def _set_row_ranges(self, ranges):
-        self._row_ranges = None if ranges is None else [Range(start, end) for start, end in ranges]
+        self._row_ranges = [Range(start, end) for start, end in ranges] if isinstance(ranges, tuple) else ranges
 
     def _request(self):
         request = self._scan._scan_configuration
         # The list and its Range objects remain mutable until planning.
-        ranges = self._row_ranges
-        return replace(request, row_ranges=None if ranges is None else tuple((r.from_, r.to) for r in ranges))
+        return replace(request, row_ranges=capture_row_ranges(self._row_ranges))
 
     @property
     def skip_level0(self):

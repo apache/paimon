@@ -312,6 +312,8 @@ class PaimonDatasetReader(ABC):
             raise ValueError(
                 "A video-backed PaimonDatasetReader must expose file_io.")
         table_options = getattr(self._read_table, "options", None)
+        self._descriptor_fields = (
+            table_options.blob_descriptor_fields() if isinstance(table_options, CoreOptions) else ())
         cache_size = (
             table_options.read_video_max_open_decoders()
             if isinstance(table_options, CoreOptions)
@@ -515,6 +517,7 @@ class PaimonDatasetReader(ABC):
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,
+                        self._descriptor_fields,
                     )
                     _decode_image_rows(
                         row_groups,
@@ -2403,7 +2406,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        source, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism, descriptor_cols=()):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2418,7 +2421,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        source, values, used, parallelism)
+        source, values, used, parallelism, descriptor_cols=descriptor_cols)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body

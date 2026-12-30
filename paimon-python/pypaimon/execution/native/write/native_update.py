@@ -25,9 +25,8 @@ from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_commit import (
-    create_native_write_table, from_native_commit_messages,
-)
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_utils import row_to_named_values
@@ -35,7 +34,7 @@ from pypaimon.write.row_utils import row_to_named_values
 
 def create_native_update(table, commit_user, columns):
     """Use the public core updater for direct and grouped row-ID updates."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())
@@ -57,7 +56,7 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     """Create a core updater sharing one snapshot across incremental calls."""
     # Columns are selected per call; one core updater pins the snapshot and
     # tracks overlaps across Parquet and dedicated Blob updates.
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if commit_identifier == BATCH_COMMIT_IDENTIFIER:
         update = native_table.new_batch_write_builder().with_commit_user(commit_user).new_update()
     else:
@@ -72,7 +71,7 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
                                 stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     builder = (native_table.new_stream_write_builder().with_commit_user(commit_user) if stream else
                native_table.new_batch_write_builder().with_commit_user(commit_user))
     update = builder.new_update()
@@ -103,9 +102,8 @@ class NativeShardTableUpdator:
 
     def arrow_reader(self):
         from pypaimon.execution.native.read.table_read import project_reader
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
         reader = project_reader(self._writer.arrow_reader(), self._read)
-        return _ClosableArrowBatchReader(pa.ipc.RecordBatchReader.from_batches(reader.schema, reader), reader)
+        return pa.RecordBatchReader.from_stream(reader)
 
     def update_by_arrow_batch(self, data):
         self._writer.update_by_arrow_batch(data)
@@ -118,7 +116,7 @@ class NativeShardTableUpdator:
 
 
 def create_native_upsert(table, commit_user, data, keys, columns):
-    writer = (create_native_write_table(table).new_batch_write_builder()
+    writer = (_native_table(table).new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
     if columns is not None:
         writer.with_update_type(columns)
@@ -128,14 +126,14 @@ def create_native_upsert(table, commit_user, data, keys, columns):
 def create_native_predicate_update(table, commit_user, predicate):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    writer = (create_native_write_table(table).new_batch_write_builder()
+    writer = (_native_table(table).new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
     return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_delete(table, commit_user, plan=None):
     """Select Rust's deletion-vector writer for supported batch deletes."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())
@@ -158,16 +156,6 @@ class NativeTableDeleteByRowId:
         return self._operation.delete_by_row_id(row_ids)
 
 
-def _raise_native_row_id_error(error):
-    detail = str(error)
-    if 'duplicate UPDATE operations' in detail:
-        raise ValueError('duplicate _ROW_ID: ' + detail) from error
-    if 'No file found for _ROW_ID' in detail:
-        raise ValueError(
-            detail + ' does not belong to any valid range') from error
-    raise error
-
-
 class NativeBatchTableUpdate:
     """Wrap public core operations and decode their commit messages."""
 
@@ -176,25 +164,16 @@ class NativeBatchTableUpdate:
         self.writer = writer
 
     def update_by_arrow_with_row_id(self, data: pa.Table):
-        try:
-            messages = self.writer.update_by_arrow_with_row_id(data)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_by_arrow_with_row_id(data)
         return from_native_commit_messages(self.table, messages)
 
     def update_by_arrow_batches_with_row_id(self, tables):
-        try:
-            messages = self.writer.update_by_arrow_batches_with_row_id(tables)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_by_arrow_batches_with_row_id(tables)
         return from_native_commit_messages(self.table, messages)
 
     def delete_by_row_id(self, row_ids):
         ids = normalize_row_ids(row_ids)
-        try:
-            messages = self.writer.delete_by_row_id(ids)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.delete_by_row_id(ids)
         return from_native_commit_messages(self.table, messages)
 
 
@@ -212,10 +191,7 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
         return from_native_commit_messages(self.table, self.writer.commit_messages)
 
     def update_columns(self, data, column_names):
-        try:
-            messages = self.writer.update_columns(data, column_names)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_columns(data, column_names)
         return from_native_commit_messages(self.table, messages)
 
     def _write_row_columns(self, data, column_names, blob_object_columns):
@@ -253,7 +229,7 @@ class NativeTableUpsert:
         self.data = data
 
     def upsert(self):
-        from pypaimon.common.native_support import unsupported_native
+        from pypaimon.execution.native.write.builder import prepare_native
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
@@ -265,22 +241,7 @@ class NativeTableUpsert:
                 blobs.encode_rows(self.table, data, fields)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
-            messages = self.writer.upsert_by_key(data, self.keys)
-        except NotImplementedError as error:
-            if not self.table.options.data_evolution_enabled():
-                raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.") from error
-            unsupported_native(str(error))
-        except ValueError as error:
-            # Restore PyPaimon's column diagnostics only when Rust rejects an Arrow input.
-            if isinstance(data, pa.Table) and self.keys:
-                columns = data.column_names
-                for key in self.keys:
-                    if key not in columns and key in self.table.field_names:
-                        raise ValueError(f"upsert_key '{key}' is not in input data columns: {columns}") from error
-                missing = [key for key in self.table.partition_keys if key not in columns]
-                if missing:
-                    raise ValueError(f"Input data is missing partition key columns: {missing}") from error
-            raise
+            messages = prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
             if blobs:
                 blobs.clear()

@@ -75,22 +75,25 @@ def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concur
         import pyarrow as pa
 
         pos_field, size_field = _file_range_fields()
-        # Vectorized field extraction: per-File attr access (to_pylist +
-        # f.path/.position/.size) is GIL-bound and serializes the pool. daft
-        # File is an arrow ExtensionArray; .storage holds url/offset/size.
+        file_io = _get_table(_cache_key(catalog_options), table).file_io
         try:
             struct = files.to_arrow()
             struct = getattr(struct, "storage", struct)
-            ranges = list(zip(struct.field("url").to_pylist(),
-                              struct.field(pos_field).to_pylist(),
-                              struct.field(size_field).to_pylist()))
+            paths, offsets, lengths = (struct.field(name) for name in ("url", pos_field, size_field))
         except (AttributeError, KeyError, TypeError, ValueError):
-            # Unexpected column layout: fall back to per-File resolution (cheap).
+            # Older Daft layouts expose file ranges only through Python objects.
             ranges = [None if f is None else _resolve_file_range(f, pos_field, size_field)
                       for f in files.to_pylist()]
+            return pa.array(file_io.read_ranges_coalesced_views(ranges, max_concurrency), type=pa.binary())
 
-        source = _get_table(_cache_key(catalog_options), table)
-        values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
-        return pa.array(values, type=pa.binary())
+        import pyarrow.compute as pc
+        mask = struct.is_null()
+        for array in (paths, offsets, lengths):
+            if array.null_count:
+                mask = pc.or_(mask, array.is_null())
+        ranges = pa.StructArray.from_arrays(
+            [paths.cast(pa.string()).dictionary_encode(), offsets.cast(pa.int64()), lengths.cast(pa.int64())],
+            names=["file", "offset", "length"], mask=mask)
+        return file_io._read_arrow_ranges(ranges, max_concurrency)
 
     return _read_blobs(column)

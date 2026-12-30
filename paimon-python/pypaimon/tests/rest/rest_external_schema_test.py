@@ -107,8 +107,19 @@ def test_registers_latest_schema_without_changing_files(catalog, existing_table,
     assert _schema_files(path) == before
     loaded = rest.get_table('default.registered')
     assert loaded.schema().id == latest.id
-    assert loaded.catalog_environment.catalog_loader is None
+    if isinstance(loaded, FileStoreTable):
+        assert loaded.catalog_loader is None
+    else:
+        assert loaded._native_table().is_external()
     assert loaded.table_path == path.as_uri()
+
+
+def test_external_branches_are_visible_on_the_filesystem(catalog, existing_table):
+    rest, _ = catalog
+    path, _ = existing_table
+    rest.create_table('default.registered', Schema(options={'path': path.as_uri()}), False)
+    rest.get_table('default.registered').branch_manager().create_branch('dev')
+    assert 'dev' in FileStoreTable.from_path(path.as_uri()).branch_manager().branches()
 
 
 def test_registered_table_reads_existing_data(catalog, existing_table):

@@ -213,8 +213,13 @@ class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon_rust import RowIdReadIndex
-        self._index = RowIdReadIndex([read_split(split, True) for split in splits])
+        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
+
+        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        if not isinstance(plan, NativePlan):
+            plan = [read_split(split, True) for split in plan]
+        self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 
     def __contains__(self, row_id):
@@ -232,9 +237,12 @@ class NativeRowIdReadIndex:
     def preload_blob_descriptors(self, read, max_bytes):
         return read.preload_blob_descriptors(self._index, max_bytes)
 
-    def take_indices(self, found, requested):
-        ids = found.chunk(0) if found.num_chunks == 1 else found.combine_chunks()
-        return self._index.take_indices(ids, requested)
+    def read(self, read, row_ids, *, blob_parallelism=None):
+        import pyarrow as pa
+        from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
 
-    def select(self, row_ids):
-        return self._index.select(row_ids)
+        reader = _table_reader(read, blob_parallelism).read_row_ids(
+            self._index, pa.array(row_ids, type=pa.int64()),
+            parallelism=read._resolve_parallelism(None))
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            return batches.read_all()

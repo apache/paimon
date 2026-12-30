@@ -45,14 +45,67 @@ def images(tmp_path):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_scan_fetches_blobs_through_native_table(images, stream):
-    with patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
-                      side_effect=AssertionError("Python range read")), patch.object(
-            BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python descriptor decoding")):
+    with patch.object(type(images.raw_table.file_io), "_read_blob_batch",
+                      side_effect=AssertionError("Resolved the payload twice")), \
+            patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
+                         side_effect=AssertionError("Python range read")), \
+            patch.object(BlobDescriptorSerde, "deserialize",
+                         side_effect=AssertionError("Python descriptor decoding")):
         query = images.scan()
         batches = query.stream_blobs(parallelism=2) if stream else [query.read_blobs(parallelism=2)]
         rows = {key: body for data, bodies in batches
                 for key, body in zip(data["key"].to_pylist(), bodies["payload"])}
     assert rows == {"one": b"first", "two": b"second"}
+
+
+def test_scans_preserve_captured_plan(images):
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        assert images.scan().to_arrow().num_rows == 2
+        assert images.scan().read_blobs()[1]["payload"] == [b"first", b"second"]
+
+
+def test_torch_index_uses_captured_plan(images):
+    pytest.importorskip("torch")
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        dataset = images.scan().to_torch(streaming=False)
+        assert len(dataset) == 2
+        assert dataset[1]["key"] == "two"
+
+
+@pytest.mark.parametrize("batch_format", ["row", "pyarrow"])
+def test_streaming_torch_keeps_plan_across_workers(images, batch_format):
+    pytest.importorskip("torch")
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        builder = images.raw_table.new_read_builder().with_projection(["key"])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan(), streaming=True,
+                                              batch_format=batch_format, sharding_rank=0, sharding_world_size=2)
+        samples = list(dataset)
+        if batch_format == "row":
+            assert [row["key"] for row in samples] == ["one", "two"]
+        else:
+            assert pa.Table.from_batches(samples)["key"].to_pylist() == ["one", "two"]
+
+
+def test_iterator_blob_refs_share_one_batch(images):
+    table = images.raw_table.copy({"blob-as-descriptor": "true"})
+    builder = table.new_read_builder().with_projection(["payload"])
+    rows = builder.new_read().to_iterator(builder.new_scan().plan().splits())
+    refs = [row.get_blob(0) for row in rows]
+    source = table.file_io
+    with patch.object(source, "_read_blob_batch", wraps=source._read_blob_batch) as batch, \
+            patch.object(source, "_open_blob", side_effect=AssertionError("single BLOB open")):
+        assert source.read_blobs_concurrent(refs, 2) == [b"first", b"second"]
+    batch.assert_called_once()
+
+
+def test_explicit_plan_changes_are_visible(images):
+    builder = images.raw_table.new_read_builder()
+    plan = builder.new_scan().plan()
+    plan.splits().clear()
+    assert builder.new_read().to_arrow(plan).num_rows == 0
 
 
 def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):

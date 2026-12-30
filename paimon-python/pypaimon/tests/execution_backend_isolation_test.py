@@ -113,9 +113,13 @@ assert is_rust_table(table) == native
 if native:
     from pypaimon.table.rust_table import RustTable as expected
     assert expected.__module__ == 'pypaimon.execution.native.rust_table'
+    assert 'pypaimon.catalog.catalog_environment' not in sys.modules
+    assert not hasattr(table, 'catalog_environment')
 else:
     from pypaimon.table.file_store_table import FileStoreTable as expected
     assert expected.__module__ == 'pypaimon.execution.python.file_store_table'
+    from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+    assert type(table.catalog_environment) is CatalogEnvironment
 for view in (table, Table.from_path(table.location(), {'native.enabled': sys.argv[2]}),
              table.copy({}), pickle.loads(pickle.dumps(table))):
     assert type(view) is expected
@@ -147,6 +151,12 @@ registered = rest.get_table('default.registered')
 assert type(registered) is expected
 assert is_rust_table(registered) == native
 assert registered.field_names == table.field_names
+if native:
+    for view in (registered, registered.copy({}), pickle.loads(pickle.dumps(registered))):
+        assert view._native_table() is view._native
+        assert view.uuid() == registered.uuid()
+        assert not hasattr(view, 'catalog_environment')
+    assert 'pypaimon.catalog.catalog_environment' not in sys.modules
 assert not any(name.startswith(blocked) for name in sys.modules)
 """
     _, server = rest_catalog

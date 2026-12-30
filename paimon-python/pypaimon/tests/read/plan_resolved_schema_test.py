@@ -95,7 +95,7 @@ def _read(table, native, predicate=None, projection=None):
                                              side_effect=AssertionError('schema reload')))
             stack.enter_context(patch('pypaimon_rust.datafusion.PaimonCatalog',
                                       side_effect=AssertionError('catalog reload')))
-            if type(table.catalog_environment.catalog_loader) is JdbcCatalogLoader:
+            if type(table.catalog_loader) is JdbcCatalogLoader:
                 stack.enter_context(patch.object(JdbcCatalogLoader, 'load',
                                                  side_effect=AssertionError('JDBC connection during planning')))
             plan = scan.plan()

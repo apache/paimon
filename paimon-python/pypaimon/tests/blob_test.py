@@ -3375,7 +3375,7 @@ class BlobEndToEndTest(unittest.TestCase):
                 CatalogContext.create_from_options(
                     Options({"cache.blob-index.max-size": value}))
 
-        options = {"warehouse": self.temp_dir, "cache.blob-index.max-size": "64 kb"}
+        options = {"warehouse": self.temp_dir, "cache.blob-index.max-size": "64 kb", "native.enabled": False}
         catalog = CatalogFactory.create(options)
         catalog.create_database("db", True)
         for name in ("a", "b"):
@@ -3830,7 +3830,8 @@ class BlobEndToEndTest(unittest.TestCase):
             }),
             False,
         )
-        table = self.catalog.get_table("test_db.blob_file_size_forwarding")
+        from pypaimon.tests.table_utils import python_table
+        table = python_table(self.catalog.get_table("test_db.blob_file_size_forwarding"))
         field = fields[1]
         file = DataFileMeta(
             file_name="data.blob",

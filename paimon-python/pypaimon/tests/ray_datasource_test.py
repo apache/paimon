@@ -75,6 +75,88 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
     assert rows == expected
 
 
+@pytest.mark.execution_defaults
+def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
+    provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
+    source = RayDatasource(provider)
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        assert source.estimate_inmemory_data_size() > 0
+        task, = source.get_read_tasks(1)
+        restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+        assert [x for block in restored.read_fn() for x in block["id"].to_pylist()] == list(range(5))
+
+    provider.splits().clear()
+    assert source.estimate_inmemory_data_size() == 0
+    assert source.get_read_tasks(1) == []
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_tasks_honor_overridden_splits(catalog_options, resolved, empty):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.utils.range import Range
+
+    class Selected(PreResolvedSplitProvider if resolved else CatalogSplitProvider):
+        def splits(self):
+            split, = super().splits()
+            return [] if empty else [IndexedSplit(split, [Range(1, 2)])]
+
+    if resolved:
+        table = CatalogFactory.create(catalog_options).get_table("default.data")
+        builder = table.new_read_builder()
+        provider = Selected(table, builder.new_scan().plan(), builder.read_type())
+    else:
+        provider = Selected("default.data", catalog_options)
+    source = RayDatasource(provider)
+    tasks = source.get_read_tasks(1)
+    if empty:
+        assert tasks == []
+        assert source.estimate_inmemory_data_size() == 0
+    else:
+        task, = tasks
+        assert [i for batch in task.read_fn() for i in batch["id"].to_pylist()] == [1, 2]
+        assert source.estimate_inmemory_data_size() == task.metadata.size_bytes
+
+
+def test_custom_grouping_receives_public_splits(catalog_options):
+    class CustomGroups(RayDatasource):
+        def _distribute_splits_into_equal_chunks(self, splits, n_chunks):
+            return [sorted(splits, key=lambda split: split.file_size)]
+
+    provider = CatalogSplitProvider("default.data", catalog_options)
+    task, = CustomGroups(provider).get_read_tasks(1)
+    split, = provider.splits()
+    assert task.metadata.size_bytes == split.file_size
+    assert list(task.metadata.input_files) == split.file_paths
+
+
+def test_task_metadata_preserves_escaped_partition_paths(rest_catalog):
+    import pyarrow.fs as fs
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+
+    catalog, _ = rest_catalog
+    data = pa.table({"id": [1], "p": ["a/b"]})
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(data.schema, partition_keys=["p"]), False)
+    table = catalog.get_table("default.data")
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    task, = RayDatasource(PreResolvedSplitProvider(table, plan, builder.read_type())).get_read_tasks(1)
+    path, = task.metadata.input_files
+    file_system, local_path = fs.FileSystem.from_uri(path)
+    assert file_system.get_file_info(local_path).type == fs.FileType.File
+    assert path == plan.splits()[0].file_paths[0]
+
+
 def test_catalog_task_uses_the_system_tables_reader(catalog_options):
     provider = CatalogSplitProvider("default.data$snapshots", catalog_options, projection=["snapshot_id"])
     task, = RayDatasource(provider).get_read_tasks(1)

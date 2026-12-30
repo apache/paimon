@@ -20,23 +20,20 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.execution.native.write.native_commit import (
-    create_native_write_table, from_native_commit_messages,
-)
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.row_utils import row_to_named_values, validate_write_columns
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if fixed_bucket:
         builder = native_table.new_postpone_fixed_bucket_write_builder().with_commit_user(commit_user)
         if bucket_plan is not None:
@@ -89,14 +86,14 @@ class NativeTableWrite:
                 # schema. It does not configure a PK column-subset writer.
                 return self
             raise ValueError('Column-subset primary-key writes require the sparse-update merge engine')
-        self._configure_native('with_write_type', names)
+        self._native_writer.with_write_type(names)
         self._schema = pa.schema([self._table_schema.field(name) for name in names])
         self._write_cols = names
         return self
 
     def with_blob_consumer(self, blob_consumer):
         if blob_consumer is None:
-            self._configure_native('with_blob_consumer', None)
+            self._native_writer.with_blob_consumer(None)
             return self
         if not callable(blob_consumer):
             raise TypeError('blob_consumer must be callable')
@@ -106,7 +103,7 @@ class NativeTableWrite:
             descriptor = None if encoded is None else BlobDescriptor.deserialize(encoded)
             return blob_consumer(field_name, descriptor)
 
-        self._configure_native('with_blob_consumer', consume)
+        self._native_writer.with_blob_consumer(consume)
         return self
 
     def with_blob_uri_reader_factory(self, uri_reader_factory):
@@ -116,62 +113,25 @@ class NativeTableWrite:
             # Only core knows whether RowKind filtering accepted any rows or a
             # postpone writer buffered data. Validate before changing the live
             # bridge's fallback, including when clearing the application factory.
-            self._configure_native('with_blob_uri_reader_factory', self._blob_rows)
+            self._native_writer.with_blob_uri_reader_factory(self._blob_rows)
             self._blob_rows.fallback = uri_reader_factory
         else:
-            self._configure_native('with_blob_uri_reader_factory', uri_reader_factory)
+            self._native_writer.with_blob_uri_reader_factory(uri_reader_factory)
         return self
 
-    def _configure_native(self, method, value):
-        try:
-            getattr(self._native_writer, method)(value)
-        except ValueError as error:
-            # Core owns written state: an ignored RowKind can leave it writable
-            # even after this facade accepted a batch. Preserve the existing
-            # Python state-error type without changing unrelated input errors.
-            message = method + ' must be called before any write operation'
-            if message in str(error):
-                raise RuntimeError(message) from error
-            raise
-
     def write_arrow(self, data, bucket=None, *, write_batch=None):
-        write_batch = write_batch or self.write_arrow_batch
-        # Preserve per-batch callbacks only for user overrides.
-        if (isinstance(data, pa.RecordBatch)
-                or getattr(write_batch, '__func__', None) is NativeTableWrite.write_arrow_batch):
+        if write_batch is None:
+            from pypaimon.write.table_write import _batch_callback
+            write_batch = _batch_callback(self, NativeTableWrite.write_arrow_batch)
+        if write_batch is None:
+            return self._native_writer.write_arrow(data, bucket)
+        if isinstance(data, pa.RecordBatch):
             return write_batch(data, bucket)
-        # Cast a complete format table before writing its first batch.
-        from pypaimon_rust import TableType
-        if self.table.table_type is TableType.FORMAT_TABLE or not data.num_rows:
-            data = self._prepare_native_arrow_data(data)
         for batch in data.to_batches():
             write_batch(batch, bucket)
 
     def write_arrow_batch(self, data, bucket=None):
-        self._native_writer.write_arrow(self._prepare_native_arrow_data(data), bucket)
-
-    def _prepare_native_arrow_data(self, data):
-        # Core resolves row kinds and filters ignored events before inspecting
-        # payload values. This facade checks only the logical Arrow schema.
-        compatible = dict(check_top_level_nullability=False, allow_binary_compatibility=True,
-                          check_nested_nullability=False)
-        names = data.schema.names
-        from pypaimon_rust import TableType
-        if self.table.table_type is TableType.FORMAT_TABLE:
-            if data.schema.equals(self._table_schema, check_metadata=True):
-                return data
-            self.table.validate_write_columns(names)
-            return cast_arrow(data.select(self._table_schema.names), self._table_schema)
-        if len(set(names)) == len(names) and all(name in self._table_schema.names for name in names):
-            expected = pa.schema([self._table_schema.field(name) for name in names])
-            if arrow_schemas_compatible(data.schema, expected, **compatible):
-                # Core validates the selected write type and routing columns.
-                # Python checks only the declared types of transported fields.
-                return data
-        raise ValueError(
-            "Input schema isn't consistent with table schema and write cols. "
-            f"Input schema is: {data.schema} Table schema is: {self._schema} "
-            f"Write cols is: {self._write_cols}")
+        self._native_writer.write_arrow(data, bucket)
 
     def write_pandas(self, dataframe, *, write_batch=None):
         from pypaimon.write.input_adapter import _pandas_write_batch

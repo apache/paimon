@@ -17,6 +17,8 @@
 
 """Python file scanner construction for the public TableScan."""
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import ChangelogProducer, IncrementalBetweenScanMode, StartupMode
 from contextlib import contextmanager
 from threading import local
@@ -250,7 +252,9 @@ class PythonTableScan:
             scanner.with_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
         if request.global_index_result is not None:
             scanner.with_global_index_result(request.global_index_result)
-        if request.row_ranges is not None:
+        if isinstance(request.row_ranges, pa.Int64Array):
+            scanner.with_row_ranges(Range.to_ranges(request.row_ranges.to_pylist()))
+        elif request.row_ranges is not None:
             scanner.with_row_ranges([Range(start, end) for start, end in request.row_ranges])
         if request.chunk_shuffle is not None:
             scanner.with_chunk_shuffle(*request.chunk_shuffle)
@@ -354,6 +358,14 @@ class PythonTableScan:
 
     def plan(self):
         return self._run_file_scan('scan', self._authorize())
+
+    def file_group_ranges(self):
+        from pypaimon.utils.range_helper import RangeHelper
+        files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]
+        groups = RangeHelper(lambda file: file.non_null_row_id_range()).merge_overlapping_ranges(files)
+        return sorted((Range(min(file.non_null_row_id_range().from_ for file in group),
+                             max(file.non_null_row_id_range().to for file in group))
+                       for group in groups), key=lambda item: item.from_)
 
     def plan_all(self):
         if self._authorize(all_columns=True) is not None:

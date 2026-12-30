@@ -71,7 +71,7 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
 
 def _python_table(table):
     from pypaimon import CatalogFactory
-    context = table.catalog_environment.catalog_loader.context()
+    context = table.catalog_loader.context()
     python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
     return python.get_table(table.identifier)
 

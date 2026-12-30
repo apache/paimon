@@ -25,7 +25,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -230,11 +229,21 @@ def test_batch_roundtrip_preserves_identity(tmp_path, rest_client, mode):
 
 
 @requires_native
-def test_replaced_rest_table_rejects_stale_commit(tmp_path, rest_client):
-    table = _table(tmp_path, catalog=rest_client)
-    table.catalog_environment.uuid = 'stale-table-id'
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        create_native_commit(table, 'job')
+def test_native_commit_sends_captured_uuid(tmp_path, rest_catalog):
+    import json
+
+    catalog, server = rest_catalog
+    table = _table(tmp_path, catalog=catalog)
+    expected = table.uuid()
+    builder = table.new_batch_write_builder()
+    messages = _prepare(builder, [{'id': 1, 'pt': 'a'}])
+    commit = builder.new_commit()
+    try:
+        with patch.object(server, '_table_commit_handle', wraps=server._table_commit_handle) as publish:
+            commit.commit(messages)
+        assert json.loads(publish.call_args.args[1])['tableId'] == expected
+    finally:
+        commit.close()
 
 
 @requires_native
@@ -647,26 +656,13 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('kind', ['custom-env', 'custom-io'])
-def test_incompatible_publication_environment_is_not_reconstructed(
-        tmp_path, rest_client, kind):
-    table = _table(tmp_path, catalog=rest_client)
-    if kind == 'custom-env':
-        class CustomEnvironment(CatalogEnvironment):
-            pass
-        table.catalog_environment = CustomEnvironment()
-    else:
-        table.file_io = Mock()
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        create_native_commit(table, 'job')
-
-
 @pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
 def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    table = _table(tmp_path, catalog=rest_client)
+    context = rest_client.catalog_loader().context()
     unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
-    setattr(table.catalog_environment.catalog_loader.context(), option, unused)
+    setattr(context, option, unused)
+    table = _table(tmp_path, catalog=CatalogFactory.create_from_context(context))
+    assert getattr(table.catalog_loader.context(), option) is unused
     commit = table.new_batch_write_builder().new_commit()
     commit.commit([])
     commit.close()

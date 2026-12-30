@@ -73,6 +73,28 @@ def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, snaps
     assert actual.to_pylist() == expected.to_pylist()
 
 
+@pytest.mark.parametrize("primary_key", [False, True])
+def test_native_scan_validates_supplied_row_ranges(tmp_path, primary_key):
+    import pyarrow as pa
+    from pypaimon import CatalogFactory
+    from pypaimon.globalindex.global_index_result import GlobalIndexResult
+    from pypaimon.utils.range import Range
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.create_database("default", True)
+    arrow = pa.schema([("id", pa.int32()), ("v", pa.string())])
+    schema = Schema.from_pyarrow_schema(arrow)
+    if primary_key:
+        schema = Schema(schema.fields, [], ["id"], {"bucket": "1"})
+    catalog.create_table("default.t", schema, False)
+    table = catalog.get_table("default.t")
+    if primary_key:
+        table = table.copy({"data-evolution.enabled": "true"})
+    scan = table.new_read_builder().new_scan().with_global_index_result(GlobalIndexResult.from_range(Range(1, 1)))
+    with pytest.raises(NotImplementedError, match="split-based" if primary_key else "Data Evolution"):
+        scan.plan()
+
+
 @pytest.mark.parametrize('hint', ['filter', 'limit', 'shard'])
 def test_supplied_pk_splits_precede_ordinary_planning_hints(source, hint):
     table, _ = source
@@ -258,7 +280,19 @@ def test_authorized_scans_ignore_external_raw_index_selections(guarded_table):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[auth._filter('id', 'GREATER_THAN', [1])])
-    result = _SplitResult(Plan([], 1)) if table.is_primary_key_table else DictBasedScoredIndexResult({0: 0.9})
+
+    class DeferredResult(_SplitResult):
+        @property
+        def splits(self):
+            raise AssertionError('Authorized scans must ignore raw index splits')
+
+    class DeferredScores(DictBasedScoredIndexResult):
+        def results(self):
+            raise AssertionError('Authorized scans must ignore raw index scores')
+
+    split_result = DeferredResult(Plan([], 1))
+    scores = DeferredScores({0: 0.9})
+    result = split_result if table.is_primary_key_table else scores
     builder = table.new_read_builder().with_projection(['id'])
     scan = builder.new_scan().with_global_index_result(result)
     if isinstance(table, RustTable):
@@ -267,6 +301,10 @@ def test_authorized_scans_ignore_external_raw_index_selections(guarded_table):
     else:
         plan = scan.plan()
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == [2, 3, 4]
+    if isinstance(table, RustTable):
+        wrong_kind = scores if table.is_primary_key_table else split_result
+        with pytest.raises(NotImplementedError, match="split-based|primary-key"):
+            builder.new_scan().with_global_index_result(wrong_kind).plan()
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch-vector', 'full-text', 'hybrid'])

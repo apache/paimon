@@ -2466,17 +2466,6 @@ class MultimodalTableTest(unittest.TestCase):
 
         with patch(
                 "pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator",
-                new=batches), patch(
-                    "pypaimon.read.read_support."
-                    "_RECORD_BATCH_READER_FROM_STREAM", None):
-            reader = users.scan().select("id").to_arrow_batch_reader()
-            reader.read_next_batch()
-            reader.close()
-        self.assertEqual([True], closed)
-
-        closed.clear()
-        with patch(
-                "pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator",
                 new=batches):
             reader = users.scan().select("id").to_arrow_batch_reader()
             reader.read_next_batch()
@@ -2485,10 +2474,7 @@ class MultimodalTableTest(unittest.TestCase):
 
         read_builder = users.raw_table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
-        with patch(
-                "pypaimon.read.read_support."
-                "_RECORD_BATCH_READER_FROM_STREAM", None):
-            reader = read_builder.new_read().to_arrow_batch_reader(splits)
+        reader = read_builder.new_read().to_arrow_batch_reader(splits)
         self.assertIsInstance(reader, pa.RecordBatchReader)
         reader.close()
 
@@ -2709,11 +2695,41 @@ class MultimodalTableTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "tags_k"):
             docs.take_batch([0], columns=["tags['k']", "tags_k"])
 
+    @pytest.mark.execution_defaults
+    def test_take_batch_on_append_binds_row_id_before_flattening(self):
+        docs = self.conn.create_table(
+            "docs", schema=_schema({"_ROW": pa.struct([("ID", pa.int32())])}),
+            data=[{"_ROW": {"ID": 47}}, {"_ROW": {"ID": 48}}], options=_PARQUET_OPTIONS)
+        table = docs.copy({"data-evolution.enabled": "false"})
+        batch = table.take_batch([1, 0, 1], columns=["_ROW.ID", "_ROW_ID"])
+        assert batch.to_pydict() == {"_ROW.ID": [48, 47, 48], "_ROW_ID": [1, 0, 1]}
+
+    def test_take_batch_on_row_tracked_append_table(self):
+        from pypaimon import CatalogFactory
+
+        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog.create_database("default", True)
+        schema = PaimonSchema.from_pyarrow_schema(
+            _schema({"id": pa.int32()}), options={"row-tracking.enabled": "true"})
+        catalog.create_table("default.tracked", schema, False)
+        table = pmm.MultimodalTable(catalog, "default.tracked", catalog.get_table("default.tracked"))
+        table.add([{"id": 10}, {"id": 20}])
+        ids = pa.chunked_array([[1], [0, 1]], type=pa.int64())
+        assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
+        assert table.take_batch([], columns="id").num_rows == 0
+        with self.assertRaisesRegex(KeyError, "Row IDs not found"):
+            table.take_batch([0, 9])
+
     def test_take_batch_empty_and_missing_rows(self):
         docs = self.conn.create_table(
             "docs", data=[{"id": i} for i in range(3)],
             schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS,
         )
+        from unittest.mock import patch
+        ids = pa.chunked_array([[2], [0, 2]], type=pa.int64())
+        with patch("pypaimon.multimodal.table._coerce_row_ids", side_effect=AssertionError("scalar conversion")):
+            assert docs.take_batch(ids, columns="id")["id"].to_pylist() == [2, 0, 2]
+
         empty = docs.take_batch([], columns=["id", "_ROW_ID"])
         self.assertEqual(
             pa.schema([pa.field("id", pa.int32()), pa.field("_ROW_ID", pa.int64())]),
@@ -2923,6 +2939,37 @@ class MultimodalTableTest(unittest.TestCase):
             ],
             rows,
         )
+
+    def test_descriptor_fields_resolve_all_versions(self):
+        from pathlib import Path
+        from pypaimon.ray.ray_paimon import _map_blob_batch, _append_blob_affinity_keys
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = Path(self.temp_dir) / "external.bin"
+        path.write_bytes(b"0123456789")
+        current = BlobDescriptor(str(path), 2, 5).serialize()
+        refs = [bytes([version]) + current[9:] for version in (0, 1)] + [current]
+        table = self.conn.create_table(
+            "legacy", schema=_schema({"episode_index": pa.int32(), "frame_index": pa.int32(),
+                                      "payload": pa.large_binary()}),
+            data=[{"episode_index": 0, "frame_index": i, "payload": ref} for i, ref in enumerate(refs)],
+            options={"file.format": "parquet", "blob-descriptor-field": "payload",
+                     "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+        expected = [b"23456"] * 3
+        self.assertEqual(expected, table.scan().read_blobs()[1]["payload"])
+        self.assertEqual(expected, [item for _, bodies in table.scan().stream_blobs()
+                                    for item in bodies["payload"]])
+        windows = table.scan().to_contiguous_window_dataset(columns=["payload"], window_size=3)
+        self.assertEqual(expected, list(windows[0]["payload"]))
+
+        batch = table.copy({"blob-as-descriptor": "true"}).scan().to_arrow()
+        source = table.raw_table.file_io
+        bodies = _map_blob_batch(batch, source, ["payload"], ["payload"], 2,
+                                 lambda scalar, blobs: blobs["payload"], {}, descriptor_cols=["payload"])
+        self.assertEqual(expected, list(bodies))
+        keys = _append_blob_affinity_keys(batch, ["payload"], "key", "offset",
+                                          getattr(source, "_blob_codec", None), descriptor_cols=["payload"])
+        self.assertEqual([2] * 3, keys["offset"].to_pylist())
 
     def test_scan_read_blobs(self):
         obs = self.conn.create_table(
@@ -3431,20 +3478,17 @@ class MultimodalTableTest(unittest.TestCase):
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("fetch_blob_bodies", "_select_arrow_columns"):
-                with self.subTest(method=method):
-                    closed.clear()
-                    query = table.scan()
-                    with patch(f"pypaimon.multimodal.query.{method}", side_effect=ValueError("batch failed")):
-                        stream = query.stream_blobs("image")
-                        try:
-                            next(stream)
-                        except ValueError as error:
-                            self.assertEqual("batch failed", str(error))
-                            # Assert while the traceback still retains the reader's frame.
-                            self.assertEqual([True], closed)
-                        else:
-                            self.fail("Expected batch failure")
+            closed.clear()
+            with patch("pypaimon.multimodal.blob_read.fetch_blob_bodies", side_effect=ValueError("batch failed")):
+                stream = table.scan().stream_blobs("image")
+                try:
+                    next(stream)
+                except ValueError as error:
+                    self.assertEqual("batch failed", str(error))
+                    # The traceback still retains the reader's frame.
+                    self.assertEqual([True], closed)
+                else:
+                    self.fail("Expected batch failure")
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_scan_to_ray_map_with_blobs(self):

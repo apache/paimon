@@ -19,7 +19,6 @@ import json
 import multiprocessing
 import os
 import pickle
-import random
 import shutil
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from torch.utils.data import DataLoader
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
@@ -46,7 +46,6 @@ from pypaimon.read.datasource.torch_dataset import (
     TorchShuffledIterDataset,
     _resolve_distributed_context,
 )
-from pypaimon.read.datasource.torch_dataset import _shuffle_record_batches
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
@@ -63,6 +62,7 @@ class _LabeledDataset(TorchDataset):
 
 
 class _EmptyTableRead:
+    _reader_type = PythonTableRead
     read_type = []
 
     def __init__(self, limit=None):
@@ -457,8 +457,8 @@ class TorchBatchShuffleTest(unittest.TestCase):
         table = pa.Table.from_pylist(rows)
         source = table.to_batches(max_chunksize=4)
         source.insert(1, source[0].slice(0, 0))
-        actual = pa.Table.from_batches(list(_shuffle_record_batches(
-            iter(source), buffer_size, random.Random(17))))
+        actual = pa.Table.from_batches(list(PythonTableRead.shuffle_batches(
+            iter(source), buffer_size, 17)))
 
         legacy = TorchShuffledIterDataset(
             _EmptyTableRead(), [], seed=17, buffer_size=buffer_size)
@@ -474,16 +474,16 @@ class TorchBatchShuffleTest(unittest.TestCase):
                 consumed.extend(range(start, start + 3))
                 yield pa.record_batch([pa.array(range(start, start + 3))], names=["id"])
 
-        batches = _shuffle_record_batches(source(), 5, random.Random(0))
+        batches = PythonTableRead.shuffle_batches(source(), 5, 0)
         self.assertEqual(next(batches).num_rows, 5)
         self.assertLessEqual(len(consumed), 12)
         batches.close()
 
     def test_shuffle_drains_before_arrow_offset_overflow(self):
         table = pa.table({"text": [str(i).zfill(4) for i in range(12)]})
-        with patch("pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET", 12):
-            batches = list(_shuffle_record_batches(
-                iter(table.to_batches(max_chunksize=3)), 3, random.Random(3)))
+        with patch("pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET", 12):
+            batches = list(PythonTableRead.shuffle_batches(
+                iter(table.to_batches(max_chunksize=3)), 3, 3))
         self.assertEqual(sorted(row["text"] for b in batches for row in b.to_pylist()),
                          table["text"].to_pylist())
         self.assertTrue(all(sum(len(v) for v in b["text"].to_pylist()) <= 12 for b in batches))
@@ -532,7 +532,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
         self.assertEqual(maximum[0], 2)
 
     def test_empty_input(self):
-        self.assertEqual(list(_shuffle_record_batches(iter([]), 5, random.Random(0))), [])
+        self.assertEqual(list(PythonTableRead.shuffle_batches(iter([]), 5, 0)), [])
 
 
 class TorchReadTest(unittest.TestCase):
@@ -1043,13 +1043,15 @@ class TorchReadTest(unittest.TestCase):
         by_id = {row['id']: row for row in expected}
         self.assertEqual([by_id[i] for i in [7, 1, 7]], reversed_view.get_by_row_ids([7, 1, 7]))
         self.assertEqual([by_id[7], by_id[1]], reversed_view.get_by_row_ids(pa.array([7, 1])))
+        chunked = pa.chunked_array([[7], [1, 7]], type=pa.int32())
+        self.assertEqual([by_id[7], by_id[1], by_id[7]], reversed_view.get_by_row_ids(chunked))
         self.assertEqual([], reversed_view.get_by_row_ids([]))
         # The BLOB reader creates separate row dictionaries, but VARIANT values are mutable too.
         with_info = table.new_read_builder().with_projection(['image', 'info']).new_read()
         repeated = with_info.to_torch(splits).get_by_row_ids([7, 1, 7])
         repeated[0]['info'].clear()
         self.assertEqual(info, repeated[2]['info'])
-        with patch.object(reversed_view._row_id_index, 'select', side_effect=AssertionError('unexpected read')):
+        with patch.object(reversed_view._row_id_read, 'to_arrow', side_effect=AssertionError('unexpected read')):
             for ids in ([0, 10], [-1]):
                 with self.assertRaises(KeyError):
                     reversed_view.get_by_row_ids(ids)
@@ -1174,8 +1176,14 @@ class TorchReadTest(unittest.TestCase):
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],
                                  [{'id': row['id'], 'image': row['image']} for row in result])
-                self.assertEqual(1, arrow.call_count)
-                self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
+                if is_rust_table(table):
+                    arrow.assert_not_called()
+                    self.assertEqual(workers, dataset._blob_parallelism)
+                    if not lazy:
+                        self.assertIn(read._row_kind_column, result[0])
+                else:
+                    arrow.assert_called_once()
+                    self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
         for invalid in (0, -1, True, 2.5):
             with self.assertRaisesRegex(ValueError, 'blob_parallelism'):
                 read.to_torch(splits, blob_parallelism=invalid)
@@ -1521,6 +1529,26 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(batch_sizes(stream, 0, drop_last=True), [8])
         self.assertEqual(batch_sizes(map_style, 2, drop_last=True), [8])
 
+    def test_streaming_empty_projection_keeps_rows_across_batches(self):
+        schema = Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())]))
+        self.catalog.create_table("default.torch_empty_projection", schema, False)
+        table = self.catalog.get_table("default.torch_empty_projection")
+        for start in (0, 3):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({"id": pa.array(range(start, start + 3), type=pa.int32())}))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        read = table.new_read_builder().with_projection([])
+        for shuffle in (False, True):
+            dataset = read.new_read().to_torch(
+                read.new_scan().plan(), streaming=True, batch_format="pyarrow",
+                batch_size=4, shuffle=shuffle, buffer_size=3)
+            self.assertEqual([(0, 4), (0, 2)], [(b.num_columns, b.num_rows) for b in dataset])
+
     def test_torch_streaming_pyarrow_batches(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema, partition_keys=['user_id']
@@ -1723,15 +1751,14 @@ class TorchReadTest(unittest.TestCase):
         )
 
     def test_torch_batch_sizing_respects_arrow_offset_limit(self):
-        from pypaimon.read.datasource.torch_dataset import (
-            _sized_record_batches)
+        from pypaimon.execution.python.read.batches import _sized_record_batches
 
         batches = iter([
             pa.record_batch([pa.array(['aaaa'])], names=['value']),
             pa.record_batch([pa.array(['bbbb'])], names=['value']),
         ])
         with patch(
-            'pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET', 4
+            'pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET', 4
         ):
             actual = list(_sized_record_batches(batches, batch_size=2))
 
@@ -2518,10 +2545,20 @@ class TorchReadTest(unittest.TestCase):
         splits = builder.new_scan().plan().splits()
         read = builder.new_read()
         expected = read.to_arrow(splits)['user_id'].to_pylist()
-        dataset = read.to_torch(splits, streaming=True, shuffle=True, batch_format='pyarrow',
-                                batch_size=4, buffer_size=3, max_buffer_input_splits=3)
-        actual = [row['user_id'] for batch in dataset for row in batch.to_pylist()]
+
+        def collect(size):
+            dataset = read.to_torch(splits, streaming=True, shuffle=True, batch_format='pyarrow',
+                                    batch_size=size, buffer_size=3, max_buffer_input_splits=3)
+            batches = list(dataset)
+            if size is not None:
+                self.assertEqual([b.num_rows for b in batches],
+                                 [min(size, 9 - start) for start in range(0, 9, size)])
+            return [row['user_id'] for batch in batches for row in batch.to_pylist()]
+
+        actual = collect(None)
         self.assertCountEqual(actual, expected)
+        for size in [1, 2, 3, 4, 16]:
+            self.assertEqual(collect(size), actual)
         for limit in [0, 9]:
             read.limit = limit
             empty = read.to_torch([], streaming=True, shuffle=True, batch_format='pyarrow', buffer_size=3)
@@ -2697,6 +2734,28 @@ class TorchReadTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "streaming=True"):
             table_read.to_torch(splits, streaming=False, shuffle=True)
+
+    def test_distributed_limit_uses_known_upper_bound_for_pk_plan(self):
+        schema = Schema.from_pyarrow_schema(
+            self.pk_pa_schema, primary_keys=['user_id'], options={'bucket': '1', 'write-only': 'true'})
+        name = 'default.test_torch_limit_pk'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+        self._write_test_table(table)
+
+        def rows(limit, rank, expand):
+            builder = table.new_read_builder().with_projection(['user_id']).with_limit(limit)
+            plan = builder.new_scan().plan()
+            dataset = builder.new_read().to_torch(
+                plan.splits() if expand else plan, streaming=True,
+                sharding_rank=rank, sharding_world_size=2)
+            return self._collect_torch_user_ids(dataset, num_workers=0)
+
+        for expand in (False, True):
+            self.assertEqual(sorted(rows(100, 0, expand) + rows(100, 1, expand)), list(range(1, 9)))
+            with self.assertRaisesRegex(ValueError, 'limit is not supported'):
+                rows(1, 0, expand)
 
     def test_torch_streaming_shuffle_accepts_pk_table_splits(self):
         pa_schema = pa.schema([

@@ -190,7 +190,13 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
     read.include_row_kind = False
     read.predicate = None
     read._deferred_blob_fields = set()
-    native = SimpleNamespace(arrow_batches=Mock(return_value=(schema, batches())))
+
+    class Stream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__()
+
+    native = NativeTableRead(read)
+    native.read_batches = Mock(return_value=Stream())
     with patch.object(read, '_reader_type', return_value=native, create=True), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         reader = read.to_arrow_batch_reader([], parallelism=1)
@@ -215,14 +221,14 @@ def test_python_vector_executor_never_selects_the_native_vindex_facade():
 
 @pytest.mark.parametrize('outcome', ['success', 'schema-error', 'stream-error'])
 @pytest.mark.parametrize('close_error', [False, True])
-def test_materialization_always_closes_a_retained_batch_source(outcome, close_error):
+def test_python_materialization_closes_a_retained_batch_source(outcome, close_error):
     import pyarrow as pa
     from pypaimon.read.table_read import TableRead
 
     schema = pa.schema([('id', pa.int32())])
     events = []
-    primary = OSError('native stream failed')
-    cleanup = RuntimeError('native close failed')
+    primary = OSError('stream failed')
+    cleanup = RuntimeError('close failed')
 
     def batches():
         try:
@@ -255,11 +261,14 @@ def test_materialization_always_closes_a_retained_batch_source(outcome, close_er
     read._read_parallelism = 1
     read.include_row_kind = False
     read.output_projection = None
-    native = NativeTableRead(read)
-    source.schema = schema
-    native.read_batches = Mock(return_value=source)
-    with patch.object(read, '_reader_type', return_value=native, create=True), \
-            patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
+    read._python_merge_validated = True
+    read.limit = None
+    from pypaimon.execution.python.read.table_read import PythonTableRead
+
+    execution = PythonTableRead(read)
+    execution._arrow_schema = lambda: schema
+    execution._arrow_batch_generator = Mock(return_value=source)
+    with patch.object(read, '_reader_type', return_value=execution, create=True):
         if outcome == 'schema-error':
             with pytest.raises(pa.ArrowInvalid, match="Schema at index"):
                 read.to_arrow([], parallelism=1)
@@ -272,7 +281,7 @@ def test_materialization_always_closes_a_retained_batch_source(outcome, close_er
                 read.to_arrow([], parallelism=1)
             assert caught.value is cleanup
         else:
-            from pypaimon.read import read_support
+            from pypaimon.execution.python.read import batches as read_support
             with patch.object(read_support, '_try_to_pad_batch_by_schema',
                               wraps=read_support._try_to_pad_batch_by_schema) as align:
                 assert read.to_arrow([], parallelism=1).to_pydict() == {'id': [1]}
@@ -307,7 +316,6 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
 def _python_read_source(primary=None, cleanup=None):
     import pyarrow as pa
     from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-    from pypaimon.read.read_support import _try_to_pad_batch_by_schema
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.table.row.offset_row import OffsetRow
 
@@ -346,7 +354,6 @@ def _python_read_source(primary=None, cleanup=None):
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _predicate_extra_fields=[],
-        _try_to_pad_batch_by_schema=_try_to_pad_batch_by_schema,
         output_projection=None,
         _adapter_read_type=[DataField(0, 'id', AtomicType('INT'))],
         include_row_kind=False,

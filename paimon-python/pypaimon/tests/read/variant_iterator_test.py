@@ -77,7 +77,7 @@ def variant_table(tmp_path, request):
             writer.close()
             commit.close()
     with patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python fallback')), \
-            patch.object(PythonTableRead, 'arrow_batches', side_effect=AssertionError('Python fallback')):
+            patch.object(PythonTableRead, 'to_arrow_batch_reader', side_effect=AssertionError('Python fallback')):
         yield table
 
 
@@ -144,7 +144,7 @@ def variant_read_failure(failure):
         return patch('pypaimon.execution.native.read.builder._native_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch('pypaimon.execution.native.read.table_read.native_read',
+        return patch('pypaimon.execution.native.read.split_adapter.read_split',
                      side_effect=RuntimeError('Unsupported native split'))
     raise ValueError(failure)
 
