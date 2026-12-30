@@ -325,7 +325,7 @@ def test_read_bridges_python_planned_split():
     converted = object()
 
     with patch(
-            'pypaimon.execution.native.read.split_adapter.native_split_from_python',
+            'pypaimon.execution.native.read.split_adapter.read_split',
             return_value=converted) as bridge, patch(
                 'pypaimon.execution.native.read.table_read._table_reader',
                 return_value=Mock()) as native:
@@ -333,7 +333,7 @@ def test_read_bridges_python_planned_split():
         result = list(NativeTableRead(read).read_batches([split]))
 
     assert result[0].column('id').to_pylist() == [1]
-    bridge.assert_called_once_with(split)
+    bridge.assert_called_once_with(read.table, split)
     native.assert_called_once_with(read, 1)
     native.return_value.read_arrow.assert_called_once_with([converted], parallelism=1, ordered=False)
 
@@ -342,7 +342,7 @@ def test_split_bridge_failure_propagates_before_starting_reader():
     read = _table_read()
     split = _Split()
     with patch(
-            'pypaimon.execution.native.read.split_adapter.native_split_from_python',
+            'pypaimon.execution.native.read.split_adapter.read_split',
             side_effect=ValueError('not serializable')), patch(
                 'pypaimon.execution.native.read.table_read._table_reader') as native:
         with pytest.raises(ValueError, match='not serializable'):
@@ -354,14 +354,14 @@ def test_query_auth_transports_rules_for_core_authorization():
     read = _table_read()
     wrapped = QueryAuthSplit(_Split(), object())
     converted = object()
-    with patch('pypaimon.execution.native.read.split_adapter.native_split_from_python',
+    with patch('pypaimon.execution.native.read.split_adapter.read_split',
                return_value=converted) as convert, \
             patch('pypaimon.execution.native.read.table_read._table_reader',
                   return_value=Mock()) as native:
         native.return_value.read_arrow.return_value = _stream(_id_batch([2]))
         batches = list(NativeTableRead(read).read_batches([wrapped]))
     assert batches[0].column('id').to_pylist() == [2]
-    convert.assert_called_once_with(wrapped)
+    convert.assert_called_once_with(read.table, wrapped)
     assert native.return_value.read_arrow.call_args.args[0] == [converted]
 
 

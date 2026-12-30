@@ -34,7 +34,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.split_adapter import (native_split_from_python)
+from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
 from pypaimon.table.table import Table
@@ -256,8 +256,8 @@ class PlanIntegrationTest(unittest.TestCase):
             for split in plan.splits()))
 
         with patch(
-                'pypaimon.execution.native.read.split_adapter.native_split_from_python',
-                wraps=native_split_from_python) as bridge, patch(
+                'pypaimon.execution.native.read.split_adapter.plan_split',
+                wraps=plan_split) as bridge, patch(
                     'pypaimon.execution.native.read.table_read.native_read',
                     wraps=native_read) as rust_read, patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',

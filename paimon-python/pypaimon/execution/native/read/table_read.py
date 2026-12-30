@@ -56,13 +56,10 @@ def _table_reader(read, blob_parallelism=None):
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
     """Apply the public read configuration once and stream from Rust."""
-    from pypaimon_rust import Plan
-    from pypaimon.execution.native.read.split_adapter import read_split
+    from pypaimon.execution.native.read.split_adapter import read_splits
 
     reader = _table_reader(read, blob_parallelism)
-    if not isinstance(splits, Plan):
-        splits = [read_split(split) for split in splits]
-    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    batches = reader.read_arrow(read_splits(read.table, splits), parallelism=parallelism, ordered=ordered)
     return project_reader(batches, read)
 
 

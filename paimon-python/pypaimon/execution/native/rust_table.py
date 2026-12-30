@@ -22,7 +22,7 @@ from copy import copy
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split
+from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -36,7 +36,7 @@ class NativeReadBuilder(ReadBuilder):
 
     @staticmethod
     def selected_row_count(table, split):
-        return read_split(split).resolve(table._native_table()).merged_row_count()
+        return read_split(table, split).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -228,6 +228,9 @@ class RustTable(Table):
         return BucketMode.from_table(self)
 
     _read_builder_type = NativeReadBuilder
+
+    def _row_id_index(self, splits):
+        return self._read_builder_type.row_id_index(read_splits(self, splits))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType

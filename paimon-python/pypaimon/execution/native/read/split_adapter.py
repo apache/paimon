@@ -141,48 +141,60 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def native_split_from_python(split):
-    """Send the physical split and its authorization once. Rust narrows the selection."""
+def read_split(table, split):
+    """Return a native Split with all selectors applied in the table's coordinates."""
+    from pypaimon_rust import Split
     from pypaimon.read.sliced_split import SlicedSplit
     from pypaimon.table.format.format_data_split import FormatDataSplit
     from pypaimon.table.object.object_split import ObjectSplit
 
-    base, selectors = split_selections(split)
-    if isinstance(base, (FormatDataSplit, ObjectSplit)):
-        raise ValueError("Native reads require splits planned by the native table")
-    # Reuse untouched native files. Scores stay on the original Python selection.
-    native = plan_split(base)
+    # Stop at the first intact native split. Rebuilding it from the physical
+    # files would discard scores, authorization or the before-image of a diff.
+    selectors = []
+    while True:
+        native = split if isinstance(split, Split) else _captured_split(split)
+        if native is not None:
+            break
+        if isinstance(split, (IndexedSplit, SlicedSplit)):
+            selectors.append(split)
+            split = split.data_split()
+            continue
+        # Python authorization wrappers must travel with the physical files.
+        base, inner = split_selections(split)
+        if isinstance(base, (FormatDataSplit, ObjectSplit)):
+            raise ValueError("Native reads require splits planned by the native table")
+        selectors.extend(inner)
+        native = plan_split(base)
+        break
+
+    if not selectors:
+        return native
+    select = table._native_table().select_split
     for selector in selectors:
         if isinstance(selector, SlicedSplit):
-            native = native.with_selection(file_slices=selector.shard_file_idx_map())
+            native = select(native, file_slices=selector.shard_file_idx_map())
         else:
-            native = native.with_selection(row_ranges=[(r.from_, r.to) for r in selector.row_ranges()])
+            native = select(native, row_ranges=[(r.from_, r.to) for r in selector.row_ranges()])
     return native
 
 
-def read_split(split):
-    # Inspecting files does not change a read selection. Re-encoding a native
-    # diff as a Java DataSplit would discard the before-image of the bucket.
-    native = _captured_split(split)
-    if native is not None:
-        return native
-    from pypaimon_rust import Split, SplitSelection
-    if isinstance(split, (Split, SplitSelection)):
-        return split
-    return native_split_from_python(split)
+def read_splits(table, splits):
+    """Pass captured plans through and adapt explicit split lists once per read."""
+    from pypaimon_rust import Plan
+    from pypaimon.read.plan import resolve_read_input
+
+    splits = resolve_read_input(splits)
+    if isinstance(splits, Plan):
+        return splits
+    return [read_split(table, split) for split in splits]
 
 
 class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon.read.plan import resolve_read_input
-        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
-
-        plan = resolve_read_input(splits)
-        if not isinstance(plan, NativePlan):
-            plan = [read_split(split) for split in plan]
-        self._index = RowIdReadIndex(plan)
+        from pypaimon_rust import RowIdReadIndex
+        self._index = RowIdReadIndex(splits)
         self._count = self._index.position_count()
 
     @staticmethod

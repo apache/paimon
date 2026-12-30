@@ -408,6 +408,9 @@ class FileStoreTable(Table):
 
     _read_builder_type = PythonReadBuilder
 
+    def _row_id_index(self, splits):
+        return self._read_builder_type.row_id_index(splits)
+
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)
 

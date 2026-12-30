@@ -345,14 +345,13 @@ the snapshot, scores and physical positions with their own table scan. Accessing
 mutable splits or row IDs transfers the selection to the caller, whose edits
 must be reflected by the next scan.
 For unscored selections the Native adapter passes a serialized 64-bit Roaring
-bitmap to Rust. Rust reads contiguous runs directly. `Split.with_selection`
-records inclusive row ranges and half-open file slices. `TableRead` interprets
-them as physical positions or tracked row IDs using its table options.
-`RowIdReadIndex` uses stable row IDs directly, without creating a reader.
-Call `SplitSelection.resolve(table)` to obtain a physical split for metadata
-or serialization. Each selection intersects the previous selection and the
-actual file extents. File order, deletion vectors and authorization stay
-with the physical split. Multi-file primary-key
+bitmap to Rust. Rust reads contiguous runs directly. `Table.select_split`
+intersects inclusive row ranges and half-open file slices with the captured
+files and any existing selection. The table determines whether the ranges
+use physical positions or tracked row IDs. The result is a new `Split` that
+can be read, counted, serialized or passed to `Plan` and `RowIdReadIndex`
+directly. The original split stays unchanged. File order, scores for retained
+rows, deletion vectors and authorization are preserved. Multi-file primary-key
 merges reject nonempty split-wide ranges because each run uses file-local positions.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
