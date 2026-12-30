@@ -41,7 +41,8 @@ from pypaimon.catalog.database import Database
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
-from pypaimon.common.options.config import CatalogOptions, JdbcCatalogOptions
+from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import JdbcCatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange

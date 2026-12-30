@@ -27,7 +27,8 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
+from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
 from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
@@ -862,7 +863,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_small_batch_spans(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         mib = 1 << 20
@@ -924,7 +925,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_gap_uses_positive_payload_lengths(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
@@ -1005,7 +1006,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_hot_file_shares_batch_lanes(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'}))

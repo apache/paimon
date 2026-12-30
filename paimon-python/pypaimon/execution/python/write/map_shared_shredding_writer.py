@@ -23,6 +23,7 @@ from collections import deque
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common.options import field_option, map_storage_layout
 from pypaimon.data.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
@@ -67,7 +68,7 @@ class MapSharedShreddingWriter:
                 raise ValueError(
                     "Column '{}' is configured with map.storage-layout but "
                     "its type is not MAP.".format(name))
-            layout = options.map_storage_layout(name)
+            layout = map_storage_layout(options, name)
             if layout not in ("default", "shared-shredding"):
                 raise ValueError(
                     "Unsupported MAP storage layout for '{}': {}".format(
@@ -76,10 +77,14 @@ class MapSharedShreddingWriter:
                 continue
             self._validate_field(field)
             self._fields[name] = field
-            self._max_columns[name] = \
-                options.map_shared_shredding_max_columns(name)
-            self._policies[name] = \
-                options.map_shared_shredding_column_placement_policy(name)
+            maximum = field_option(options, name, 'map.shared-shredding.max-columns', int, 256)
+            if maximum <= 0:
+                raise ValueError('map.shared-shredding.max-columns must be greater than 0')
+            policy = field_option(options, name, 'map.shared-shredding.column-placement-policy', str, 'lru').lower()
+            if policy not in ('plain', 'sequential', 'lru'):
+                raise ValueError(f"Unsupported shared-shredding column placement policy: {policy}")
+            self._max_columns[name] = maximum
+            self._policies[name] = policy
             self._recent_widths[name] = deque(maxlen=20)
 
         if configured.difference(field_by_name):

@@ -38,6 +38,12 @@ import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
 extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
 and BLOB reads, atomic writes, file copies and format writers.
 
+Pass table and catalog options as dictionaries as before. Declare custom
+options with `ConfigOption` or `ConfigOptions.key()` from `pypaimon.common.options`.
+Use a string or `Description(text)` for descriptions. Python filesystem and JDBC
+option classes now live in `pypaimon.execution.python.common.options` along with
+the `field_option` helper for aggregate and MAP settings.
+
 Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
 For direct Python evaluation, import `evaluate`, `matches_stats` and
 `predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.

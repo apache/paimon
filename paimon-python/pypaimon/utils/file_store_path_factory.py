@@ -362,12 +362,9 @@ class IndexPathFactory:
         index_path: str,
         external_paths: Optional[List[str]] = None,
     ):
-        from pypaimon.common.external_path_provider import RoundRobinExternalPathProvider
-
         self._index_path = index_path
         self._external_paths = [path.rstrip('/') for path in external_paths or []]
-        self._provider = (RoundRobinExternalPathProvider(self._external_paths)
-                          if len(self._external_paths) > 1 else None)
+        self._provider = None
         self._file_count = 0
 
     def index_path(self) -> str:
@@ -380,7 +377,12 @@ class IndexPathFactory:
 
     def new_root_path(self) -> str:
         """Allocate the directory for one new index file."""
-        return self._provider.next_root() if self._provider else self.global_index_root_path()
+        if len(self._external_paths) < 2:
+            return self.global_index_root_path()
+        if self._provider is None:
+            from pypaimon.common.external_path_provider import RoundRobinExternalPathProvider
+            self._provider = RoundRobinExternalPathProvider(self._external_paths)
+        return self._provider.next_root()
 
     def new_path_from_name(self, file_name: str) -> str:
         return f"{self.new_root_path()}/{file_name}"

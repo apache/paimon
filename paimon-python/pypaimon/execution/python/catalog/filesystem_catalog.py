@@ -39,8 +39,8 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange

@@ -37,7 +37,7 @@ from pyarrow._fs import FileSystem
 
 from pypaimon.common.file_io import LegacyOssDirectoryListingError, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions, S3Options, SecurityOptions
+from pypaimon.execution.python.common.options import GcsOptions, OssOptions, S3Options, SecurityOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.execution.python.file_io import PythonFileIO
@@ -403,9 +403,9 @@ class PyArrowFileIO(PythonFileIO):
                 "Please upgrade PyArrow or install a version with GCS enabled."
             )
 
-        access_token = self._get_property("gcs.access-token")
-        token_expiry = self._get_property("gcs.access-token.expiration")
-        project_id = self._get_property("gcs.project-id")
+        access_token = self._get_property(GcsOptions.GCS_ACCESS_TOKEN.key())
+        token_expiry = self._get_property(GcsOptions.GCS_ACCESS_TOKEN_EXPIRATION.key())
+        project_id = self._get_property(GcsOptions.GCS_PROJECT_ID.key())
 
         kwargs = {}
         if access_token:

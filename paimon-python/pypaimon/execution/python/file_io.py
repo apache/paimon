@@ -28,7 +28,7 @@ from packaging.version import parse
 from pypaimon.common.file_io import (
     FileIO, _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION, _coalesce_ranges, create_temp_path, pread, supports_pread)
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import FileIOOptions
+from pypaimon.execution.python.common.options import FileIOOptions
 
 _LOG = logging.getLogger(__name__)
 _RANGE_REQUEST_WEIGHT = 1 << 20

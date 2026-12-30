@@ -122,6 +122,7 @@ class PackagingTest(unittest.TestCase):
         self.assertIn("pypaimon/_version.py", names)
         execution_files = (
             "pypaimon/execution/python/common/transform_schema.py",
+            "pypaimon/execution/python/common/options.py",
             "pypaimon/execution/python/common/blob_index_cache.py",
             "pypaimon/filesystem/pvfs.py",
             "pypaimon/common/uri_utils.py",

@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.split import DataSplit
@@ -75,7 +76,7 @@ class _RowIdUpdateFileWriter:
     @staticmethod
     def supports_table(table):
         return (_supports_parquet_row_id_update(table)
-                and not any(table.options.map_storage_layout(f.name) == 'shared-shredding'
+                and not any(map_storage_layout(table.options, f.name) == 'shared-shredding'
                             for f in table.fields))
 
     def __init__(self, table, partition, column_names):

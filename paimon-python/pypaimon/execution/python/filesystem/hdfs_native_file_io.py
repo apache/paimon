@@ -30,7 +30,7 @@ import pyarrow
 import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import HdfsOptions, SecurityOptions
+from pypaimon.execution.python.common.options import HdfsOptions, SecurityOptions
 from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem import _kerberos

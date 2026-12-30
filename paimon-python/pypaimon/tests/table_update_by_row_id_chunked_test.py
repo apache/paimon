@@ -81,7 +81,8 @@ class TableUpdateByRowIdChunkedTest(unittest.TestCase):
         options.data_evolution_row_sidecar_enabled.return_value = False
         options.with_vector_format.return_value = False
         options.changelog_producer.return_value = ChangelogProducer.NONE
-        options.map_storage_layout.return_value = 'shared-shredding'
+        from pypaimon.common.options import Options
+        options.options = Options({'fields.metrics.map.storage-layout': 'shared-shredding'})
 
         with self.assertRaisesRegex(ValueError, 'requires plain Parquet'):
             _RowIdUpdateFileWriter(table, (), ['metrics'])

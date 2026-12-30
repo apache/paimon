@@ -26,7 +26,6 @@ from urllib.parse import urlparse
 from pypaimon.common.memory_size import MemorySize
 from pypaimon.common.options.options import Options
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.config_options import ConfigOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
@@ -112,13 +111,6 @@ class GlobalIndexSearchMode(str, Enum):
     DETAIL = "detail"
 
 
-class NestedKeyNullStrategy(str, Enum):
-    """Strategy for handling rows whose nested-key contains null values."""
-    MERGE = "merge"
-    IGNORE = "ignore"
-    ERROR = "error"
-
-
 class CoreOptions:
     """Core options for Paimon tables."""
 
@@ -161,472 +153,265 @@ class CoreOptions:
     FILE_FORMAT_ROW: str = "row"
     FILE_FORMAT_MOSAIC: str = "mosaic"
 
-    # Field agg constants
     FIELDS_PREFIX = "fields"
-    DISTINCT = "distinct"
-    LIST_AGG_DELIMITER = "list-agg-delimiter"
-    SUM_FAIL_ON_OVERFLOW = "sum.fail-on-overflow"
-    IGNORE_RETRACT = "ignore-retract"
-    PRODUCT_FAIL_ON_OVERFLOW = "product.fail-on-overflow"
-    NESTED_KEY = "nested-key"
-    NESTED_KEY_NULL_STRATEGY = "nested-key-null-strategy"
-    NESTED_SEQUENCE_FIELD = "nested-sequence-field"
-    COUNT_LIMIT = "count-limit"
-    MERGE_MAP_TS_FIELD = "ts-field"
-    MERGE_MAP_OVERWRITE_ON_EQUAL_TS = "overwrite-on-equal-ts"
-    MAP_STORAGE_LAYOUT = "map.storage-layout"
-    MAP_SHARED_SHREDDING_MAX_COLUMNS = "map.shared-shredding.max-columns"
-    MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY = \
-        "map.shared-shredding.column-placement-policy"
 
     # Basic options
-    AUTO_CREATE: ConfigOption[bool] = (
-        ConfigOptions.key("auto-create")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to auto create table.")
-    )
+    AUTO_CREATE: ConfigOption[bool] = ConfigOption(
+        "auto-create", bool, default_value=False,
+        description="Whether to auto create table.")
 
-    PATH: ConfigOption[str] = (
-        ConfigOptions.key("path")
-        .string_type()
-        .no_default_value()
-        .with_description("The file path of this table in the filesystem.")
-    )
+    PATH: ConfigOption[str] = ConfigOption("path", str, description="The file path of this table in the filesystem.")
 
-    TYPE: ConfigOption[str] = (
-        ConfigOptions.key("type")
-        .string_type()
-        .default_value("table")
-        .with_description("Specify what type of table this is.")
-    )
+    TYPE: ConfigOption[str] = ConfigOption(
+        "type", str, default_value="table",
+        description="Specify what type of table this is.")
 
-    BRANCH: ConfigOption[str] = (
-        ConfigOptions.key("branch")
-        .string_type()
-        .default_value("main")
-        .with_description("The branch name of this table.")
-    )
+    BRANCH: ConfigOption[str] = ConfigOption(
+        "branch", str, default_value="main",
+        description="The branch name of this table.")
 
-    BUCKET: ConfigOption[int] = (
-        ConfigOptions.key("bucket")
-        .int_type()
-        .default_value(-1)
-        .with_description(
-            "Bucket number for file store. If bucket is -1, the parallelism of "
-            "sink determines the bucket number: write a record to the file corresponding to the "
-            "hash value of one or more fields. When creating table, bucket number must be specified."
-        )
-    )
+    BUCKET: ConfigOption[int] = ConfigOption(
+        "bucket", int, default_value=-1,
+        description=(
+            "Bucket number for file store. If bucket is -1, the parallelism of sink determines the bucket "
+            "number: write a record to the file corresponding to the hash value of one or more fields. When "
+            "creating table, bucket number must be specified."))
 
-    BUCKET_KEY: ConfigOption[str] = (
-        ConfigOptions.key("bucket-key")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "Specify the hash key by bucket-key. "
-            "By default, if there is a primary key, the primary key will be used; "
-            "if there is no primary key, the full row will be used. "
-            "In this case, the sink parallelism must be set to the bucket number."
-        )
-    )
+    BUCKET_KEY: ConfigOption[str] = ConfigOption(
+        "bucket-key", str,
+        description=(
+            "Specify the hash key by bucket-key. By default, if there is a primary key, the primary key "
+            "will be used; if there is no primary key, the full row will be used. In this case, the sink "
+            "parallelism must be set to the bucket number."))
 
-    PRIMARY_KEY_NULLABLE: ConfigOption[bool] = (
-        ConfigOptions.key("primary-key.nullable")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether primary key fields can contain null values. Null values "
-            "use null-safe equality when records are merged."
-        )
-    )
+    PRIMARY_KEY_NULLABLE: ConfigOption[bool] = ConfigOption(
+        "primary-key.nullable", bool, default_value=False,
+        description=(
+            "Whether primary key fields can contain null values. Null values use null-safe equality when "
+            "records are merged."))
 
-    DYNAMIC_BUCKET_TARGET_ROW_NUM: ConfigOption[int] = (
-        ConfigOptions.key("dynamic-bucket.target-row-num")
-        .int_type()
-        .default_value(2000000)
-        .with_description(
-            "In dynamic bucket mode (bucket=-1), target row number per bucket; "
-            "when exceeded, a new bucket is created (aligned with Java SimpleHashBucketAssigner)."
-        )
-    )
+    DYNAMIC_BUCKET_TARGET_ROW_NUM: ConfigOption[int] = ConfigOption(
+        "dynamic-bucket.target-row-num", int, default_value=2000000,
+        description=(
+            "In dynamic bucket mode (bucket=-1), target row number per bucket; when exceeded, a new bucket "
+            "is created (aligned with Java SimpleHashBucketAssigner)."))
 
-    DYNAMIC_BUCKET_MAX_BUCKETS: ConfigOption[int] = (
-        ConfigOptions.key("dynamic-bucket.max-buckets")
-        .int_type()
-        .default_value(-1)
-        .with_description(
-            "In dynamic bucket mode, max buckets per partition. It must be -1 "
-            "or between 1 and 32768."
-        )
-    )
+    DYNAMIC_BUCKET_MAX_BUCKETS: ConfigOption[int] = ConfigOption(
+        "dynamic-bucket.max-buckets", int, default_value=-1,
+        description="In dynamic bucket mode, max buckets per partition. It must be -1 or between 1 and 32768.")
 
-    POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = (
-        ConfigOptions.key("postpone.batch-write-fixed-bucket")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "Whether to write data into fixed buckets for batch writes to a "
-            "postpone bucket table."
-        )
-    )
+    POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
+        "postpone.batch-write-fixed-bucket", bool, default_value=True,
+        description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
-    POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM: ConfigOption[int] = (
-        ConfigOptions.key("postpone.batch-write-fixed-bucket.max-parallelism")
-        .int_type()
-        .default_value(2048)
-        .with_description(
-            "Maximum bucket number inferred for a postpone batch write."
-        )
-    )
+    POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM: ConfigOption[int] = ConfigOption(
+        "postpone.batch-write-fixed-bucket.max-parallelism", int, default_value=2048,
+        description="Maximum bucket number inferred for a postpone batch write.")
 
-    POSTPONE_DEFAULT_BUCKET_NUM: ConfigOption[int] = (
-        ConfigOptions.key("postpone.default-bucket-num")
-        .int_type()
-        .no_default_value()
-        .with_description(
-            "Exact bucket count for new postpone partitions and overwrite writes. "
-            "Takes precedence over automatic bucket estimation."
-        )
-    )
+    POSTPONE_DEFAULT_BUCKET_NUM: ConfigOption[int] = ConfigOption(
+        "postpone.default-bucket-num", int,
+        description=(
+            "Exact bucket count for new postpone partitions and overwrite writes. Takes precedence over "
+            "automatic bucket estimation."))
 
-    POSTPONE_TARGET_ROW_NUM_PER_BUCKET: ConfigOption[int] = (
-        ConfigOptions.key("postpone.target-row-num-per-bucket")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "Target row number per bucket when batch writing a postpone "
-            "partition without real bucket data."
-        )
-    )
+    POSTPONE_TARGET_ROW_NUM_PER_BUCKET: ConfigOption[int] = ConfigOption(
+        "postpone.target-row-num-per-bucket", int,
+        description="Target row number per bucket when batch writing a postpone partition without real bucket data.")
 
-    POSTPONE_TARGET_SIZE_PER_BUCKET: ConfigOption[MemorySize] = (
-        ConfigOptions.key("postpone.target-size-per-bucket")
-        .memory_type()
-        .default_value(MemorySize.parse("1 gb"))
-        .with_description(
-            "Target uncompressed input size per bucket when batch writing a "
-            "postpone partition without real bucket data. This option is "
-            "ignored when postpone.target-row-num-per-bucket is configured."
-        )
-    )
+    POSTPONE_TARGET_SIZE_PER_BUCKET: ConfigOption[MemorySize] = ConfigOption(
+        "postpone.target-size-per-bucket", MemorySize, default_value=MemorySize.parse("1 gb"),
+        description=(
+            "Target uncompressed input size per bucket when batch writing a postpone partition without real "
+            "bucket data. This option is ignored when postpone.target-row-num-per-bucket is configured."))
 
-    SCAN_MANIFEST_PARALLELISM: ConfigOption[int] = (
-        ConfigOptions.key("scan.manifest.parallelism")
-        .int_type()
-        .default_value(16)
-        .with_description("The parallelism for scanning manifest files.")
-    )
+    SCAN_MANIFEST_PARALLELISM: ConfigOption[int] = ConfigOption(
+        "scan.manifest.parallelism", int, default_value=16,
+        description="The parallelism for scanning manifest files.")
 
-    MANIFEST_SIDECAR_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("manifest.sidecar.enabled")
-        .boolean_type()
-        .no_default_value()
-        .with_description("Enable sidecar pruning on reads. Defaults to manifest-sort.enabled when unset.")
-    )
+    MANIFEST_SIDECAR_ENABLED: ConfigOption[bool] = ConfigOption(
+        "manifest.sidecar.enabled", bool,
+        description="Enable sidecar pruning on reads. Defaults to manifest-sort.enabled when unset.")
 
-    MANIFEST_SORT_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("manifest-sort.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Manifest sort setting. Also supplies the default for manifest sidecar reads.")
-    )
+    MANIFEST_SORT_ENABLED: ConfigOption[bool] = ConfigOption(
+        "manifest-sort.enabled", bool, default_value=False,
+        description="Manifest sort setting. Also supplies the default for manifest sidecar reads.")
 
-    MANIFEST_COMPRESSION: ConfigOption[str] = (
-        ConfigOptions.key("manifest.compression")
-        .string_type()
-        .default_value("zstd")
-        .with_description("Default file compression for manifest.")
-    )
+    MANIFEST_COMPRESSION: ConfigOption[str] = ConfigOption(
+        "manifest.compression", str, default_value="zstd",
+        description="Default file compression for manifest.")
 
-    MANIFEST_TARGET_FILE_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("manifest.target-file-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(8))
-        .with_description("Suggested file size of a manifest file.")
-    )
+    MANIFEST_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "manifest.target-file-size", MemorySize, default_value=MemorySize.of_mebi_bytes(8),
+        description="Suggested file size of a manifest file.")
 
     # File format options
-    PARQUET_WRITE_PAGE_INDEX_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("parquet.write-page-index.enabled")
-        .boolean_type()
-        .no_default_value()
-        .with_description(
+    PARQUET_WRITE_PAGE_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
+        "parquet.write-page-index.enabled", bool,
+        description=(
             "Whether Python Parquet writers write page indexes. Enabled by default on PyArrow >= 13, "
-            "disabled on older versions. Explicit true requires PyArrow >= 13. "
-            "Only affects newly written files; independent of read-side index filtering."
-        )
-    )
+            "disabled on older versions. Explicit true requires PyArrow >= 13. Only affects newly written "
+            "files; independent of read-side index filtering."))
 
-    FILE_FORMAT: ConfigOption[str] = (
-        ConfigOptions.key("file.format")
-        .string_type()
-        .default_value(FILE_FORMAT_PARQUET)
-        .with_description("Specify the message format of data files.")
-    )
+    FILE_FORMAT: ConfigOption[str] = ConfigOption(
+        "file.format", str, default_value=FILE_FORMAT_PARQUET,
+        description="Specify the message format of data files.")
 
-    FILE_COMPRESSION: ConfigOption[str] = (
-        ConfigOptions.key("file.compression")
-        .string_type()
-        .default_value("zstd")
-        .with_description("Default file compression format. For faster read and write, it is recommended to use zstd.")
-    )
+    FILE_COMPRESSION: ConfigOption[str] = ConfigOption(
+        "file.compression", str, default_value="zstd",
+        description="Default file compression format. For faster read and write, it is recommended to use zstd.")
 
-    FILE_COMPRESSION_ZSTD_LEVEL: ConfigOption[int] = (
-        ConfigOptions.key("file.compression.zstd-level")
-        .int_type()
-        .default_value(1)
-        .with_description(
+    FILE_COMPRESSION_ZSTD_LEVEL: ConfigOption[int] = ConfigOption(
+        "file.compression.zstd-level", int, default_value=1,
+        description=(
             "Default file compression zstd level. For higher compression rates, it can be configured to 9, "
-            "but the read and write speed will significantly decrease."
-        )
-    )
+            "but the read and write speed will significantly decrease."))
 
-    FILE_COMPRESSION_PER_LEVEL: ConfigOption[Dict[str, str]] = (
-        ConfigOptions.key("file.compression.per.level")
-        .map_type()
-        .default_value({})
-        .with_description(
-            "Define different compression policies for different level LSM data files, "
-            "you can add the level and the corresponding compression type."
-        )
-    )
+    FILE_COMPRESSION_PER_LEVEL: ConfigOption[Dict[str, str]] = ConfigOption(
+        "file.compression.per.level", Dict[str, str], default_value={},
+        description=(
+            "Define different compression policies for different level LSM data files, you can add the "
+            "level and the corresponding compression type."))
 
-    FILE_FORMAT_PER_LEVEL: ConfigOption[Dict[str, str]] = (
-        ConfigOptions.key("file.format.per.level")
-        .map_type()
-        .default_value({})
-        .with_description(
-            "Define different format types for different level LSM data files, "
-            "you can add the level and the corresponding format type."
-        )
-    )
+    FILE_FORMAT_PER_LEVEL: ConfigOption[Dict[str, str]] = ConfigOption(
+        "file.format.per.level", Dict[str, str], default_value={},
+        description=(
+            "Define different format types for different level LSM data files, you can add the level and "
+            "the corresponding format type."))
 
-    FILE_BLOCK_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("file.block-size")
-        .memory_type()
-        .no_default_value()
-        .with_description("Define the data block size.")
-    )
+    FILE_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "file.block-size", MemorySize,
+        description="Define the data block size.")
 
-    MOSAIC_STATS_COLUMNS: ConfigOption[str] = (
-        ConfigOptions.key("mosaic.stats-columns")
-        .string_type()
-        .default_value("")
-        .with_description(
-            "Comma-separated list of column names to collect statistics for. "
-            "Empty means no statistics collection."
-        )
-    )
+    MOSAIC_STATS_COLUMNS: ConfigOption[str] = ConfigOption(
+        "mosaic.stats-columns", str, default_value="",
+        description=(
+            "Comma-separated list of column names to collect statistics for. Empty means no statistics "
+            "collection."))
 
-    VORTEX_COMPACT_ENCODINGS: ConfigOption[bool] = (
-        ConfigOptions.key("vortex.compact-encodings")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether Python writers use the compact Vortex encodings, which make files smaller "
-            "and reads somewhat slower. Java writers always use the default encodings.")
-    )
+    VORTEX_COMPACT_ENCODINGS: ConfigOption[bool] = ConfigOption(
+        "vortex.compact-encodings", bool, default_value=False,
+        description=(
+            "Whether Python writers use the compact Vortex encodings, which make files smaller and reads "
+            "somewhat slower. Java writers always use the default encodings."))
 
-    VORTEX_WRITE_EDITION: ConfigOption[str] = (
-        ConfigOptions.key("vortex.write.edition")
-        .string_type()
-        .default_value("core2025.10.0")
-        .with_description(
-            "The Vortex edition that writers use. An edition sets the encodings and layouts that "
-            "a file can contain, and each edition has a minimum Vortex version that can read it. "
-            "The default, core2025.10.0, is readable by Paimon 2.0 and 2.1 in Java and in "
-            "PyPaimon. Set a newer edition, for example core2026.08.3, only after all readers of the table use a "
-            "Vortex version that reads it. After a file is written with a newer edition, older "
-            "readers cannot read it, so a roll back of the readers then also needs a rewrite of "
-            "these files.")
-    )
+    VORTEX_WRITE_EDITION: ConfigOption[str] = ConfigOption(
+        "vortex.write.edition", str, default_value="core2025.10.0",
+        description=(
+            "The Vortex edition that writers use. An edition sets the encodings and layouts that a file can "
+            "contain, and each edition has a minimum Vortex version that can read it. The default, "
+            "core2025.10.0, is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. Set a newer edition, "
+            "for example core2026.08.3, only after all readers of the table use a Vortex version that reads "
+            "it. After a file is written with a newer edition, older readers cannot read it, so a roll back "
+            "of the readers then also needs a rewrite of these files."))
 
-    MOSAIC_NUM_BUCKETS: ConfigOption[int] = (
-        ConfigOptions.key("mosaic.num-buckets")
-        .int_type()
-        .no_default_value()
-        .with_description("Number of column buckets for parallel IO.")
-    )
+    MOSAIC_NUM_BUCKETS: ConfigOption[int] = ConfigOption(
+        "mosaic.num-buckets", int,
+        description="Number of column buckets for parallel IO.")
 
-    METADATA_STATS_MODE: ConfigOption[str] = (
-        ConfigOptions.key("metadata.stats-mode")
-        .string_type()
-        .default_value("truncate(16)")
-        .with_description("Metadata statistics mode: none, counts, full or truncate(N).")
-    )
+    METADATA_STATS_MODE: ConfigOption[str] = ConfigOption(
+        "metadata.stats-mode", str, default_value="truncate(16)",
+        description="Metadata statistics mode: none, counts, full or truncate(N).")
 
-    BLOB_AS_DESCRIPTOR: ConfigOption[bool] = (
-        ConfigOptions.key("blob-as-descriptor")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to return blob values as serialized BlobDescriptor bytes when reading.")
-    )
+    BLOB_AS_DESCRIPTOR: ConfigOption[bool] = ConfigOption(
+        "blob-as-descriptor", bool, default_value=False,
+        description="Whether to return blob values as serialized BlobDescriptor bytes when reading.")
 
-    BLOB_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("blob-field")
-        .string_type()
-        .no_default_value()
-        .with_description("Comma-separated column names that should be stored as blob type.")
-    )
+    BLOB_FIELD: ConfigOption[str] = ConfigOption(
+        "blob-field", str,
+        description="Comma-separated column names that should be stored as blob type.")
 
-    VIDEO_FRAME_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("video-frame-field")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "Comma-separated scalar BLOB fields whose logical values are "
-            "frames in encoded videos packed into '.video' files. Payload "
-            "boundaries may be nested across fields, but every change must "
-            "occur at a logical episode boundary."
-        )
-    )
+    VIDEO_FRAME_FIELD: ConfigOption[str] = ConfigOption(
+        "video-frame-field", str,
+        description=(
+            "Comma-separated scalar BLOB fields whose logical values are frames in encoded videos packed "
+            "into '.video' files. Payload boundaries may be nested across fields, but every change must "
+            "occur at a logical episode boundary."))
 
-    BLOB_DESCRIPTOR_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("blob-descriptor-field")
-        .string_type()
-        .no_default_value()
-        .with_description(
+    BLOB_DESCRIPTOR_FIELD: ConfigOption[str] = ConfigOption(
+        "blob-descriptor-field", str,
+        description=(
             "Comma-separated BLOB field names that should be stored as serialized BlobDescriptor bytes "
-            "inline in normal data files."
-        )
-    )
+            "inline in normal data files."))
 
-    BLOB_VIEW_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("blob-view-field")
-        .string_type()
-        .no_default_value()
-        .with_description("Comma-separated field names to treat as BLOB view fields.")
-    )
+    BLOB_VIEW_FIELD: ConfigOption[str] = ConfigOption(
+        "blob-view-field", str,
+        description="Comma-separated field names to treat as BLOB view fields.")
 
-    BLOB_VIEW_RESOLVE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("blob-view.resolve.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "Whether to resolve blob-view-field values from upstream tables at "
-            "read time. Set to false to preserve BlobViewStruct references when "
-            "forwarding blob view values to another blob-view table."
-        )
-    )
+    BLOB_VIEW_RESOLVE_ENABLED: ConfigOption[bool] = ConfigOption(
+        "blob-view.resolve.enabled", bool, default_value=True,
+        description=(
+            "Whether to resolve blob-view-field values from upstream tables at read time. Set to false to "
+            "preserve BlobViewStruct references when forwarding blob view values to another blob-view "
+            "table."))
 
-    VECTOR_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("vector-field")
-        .string_type()
-        .no_default_value()
-        .with_description("Comma-separated column names that should be stored as vector type.")
-    )
+    VECTOR_FIELD: ConfigOption[str] = ConfigOption(
+        "vector-field", str,
+        description="Comma-separated column names that should be stored as vector type.")
 
-    TARGET_FILE_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("target-file-size")
-        .memory_type()
-        .no_default_value()
-        .with_description("The target file size for data files.")
-    )
+    TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "target-file-size", MemorySize,
+        description="The target file size for data files.")
 
-    TARGET_FILE_ROW_NUM: ConfigOption[int] = (
-        ConfigOptions.key("target-file-row-num")
-        .long_type()
-        .default_value((1 << 63) - 1)
-        .with_description(
-            "Target number of rows per newly written data file. PyPaimon format-table "
-            "and data-evolution append-table writers split files at this limit; "
-            "primary-key, blob and vector writers fail fast when this option is enabled."
-        )
-    )
+    TARGET_FILE_ROW_NUM: ConfigOption[int] = ConfigOption(
+        "target-file-row-num", int, default_value=(1 << 63) - 1,
+        description=(
+            "Target number of rows per newly written data file. PyPaimon format-table and data-evolution "
+            "append-table writers split files at this limit; primary-key, blob and vector writers fail fast "
+            "when this option is enabled."))
 
-    BLOB_TARGET_FILE_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("blob.target-file-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(256))
-        .with_description("The target file size for blob files.")
-    )
+    BLOB_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "blob.target-file-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
+        description="The target file size for blob files.")
 
-    BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("blob.copy-buffer-size")
-        .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(256))
-        .with_description("Buffer size used when copying BLOB payloads into BLOB files.")
-    )
+    BLOB_COPY_BUFFER_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "blob.copy-buffer-size", MemorySize, default_value=MemorySize.of_kibi_bytes(256),
+        description="Buffer size used when copying BLOB payloads into BLOB files.")
 
-    VECTOR_FILE_FORMAT: ConfigOption[str] = (
-        ConfigOptions.key("vector.file.format")
-        .string_type()
-        .no_default_value()
-        .with_description("Store VECTOR type columns separately in the specified file format.")
-    )
+    VECTOR_FILE_FORMAT: ConfigOption[str] = ConfigOption(
+        "vector.file.format", str,
+        description="Store VECTOR type columns separately in the specified file format.")
 
-    VECTOR_TARGET_FILE_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("vector.target-file-size")
-        .memory_type()
-        .no_default_value()
-        .with_description("Target file size for vector data. Default is the same as target-file-size.")
-    )
+    VECTOR_TARGET_FILE_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "vector.target-file-size", MemorySize,
+        description="Target file size for vector data. Default is the same as target-file-size.")
 
-    DATA_FILE_PREFIX: ConfigOption[str] = (
-        ConfigOptions.key("data-file.prefix")
-        .string_type()
-        .default_value("data-")
-        .with_description("Specify the file name prefix of data files.")
-    )
+    DATA_FILE_PREFIX: ConfigOption[str] = ConfigOption(
+        "data-file.prefix", str, default_value="data-",
+        description="Specify the file name prefix of data files.")
 
-    DATA_FILE_PATH_DIRECTORY: ConfigOption[str] = (
-        ConfigOptions.key("data-file.path-directory")
-        .string_type()
-        .no_default_value()
-        .with_description("Specify the path directory of data files.")
-    )
+    DATA_FILE_PATH_DIRECTORY: ConfigOption[str] = ConfigOption(
+        "data-file.path-directory", str,
+        description="Specify the path directory of data files.")
     # Scan options
-    SCAN_MODE: ConfigOption[StartupMode] = (
-        ConfigOptions.key("scan.mode")
-        .enum_type(StartupMode)
-        .default_value(StartupMode.DEFAULT)
-        .with_description(
-            "Scan startup mode for the table. "
-            "'default' resolves the actual mode from other scan options. "
-            "'latest-full' reads the latest snapshot then streams changes. "
-            "'latest' only streams changes without an initial snapshot. "
-            "'latest-delta' reads newly changed files from the latest snapshot. "
-            "'from-timestamp' reads from a specific timestamp. "
-            "'from-snapshot' reads from a specific snapshot. "
-            "'incremental' reads incremental changes between two snapshots/tags."
-        )
-    )
+    SCAN_MODE: ConfigOption[StartupMode] = ConfigOption(
+        "scan.mode", StartupMode, default_value=StartupMode.DEFAULT,
+        description=(
+            "Scan startup mode for the table. 'default' resolves the actual mode from other scan options. "
+            "'latest-full' reads the latest snapshot then streams changes. 'latest' only streams changes "
+            "without an initial snapshot. 'latest-delta' reads newly changed files from the latest "
+            "snapshot. 'from-timestamp' reads from a specific timestamp. 'from-snapshot' reads from a "
+            "specific snapshot. 'incremental' reads incremental changes between two snapshots/tags."))
 
-    SCAN_FALLBACK_BRANCH: ConfigOption[str] = (
-        ConfigOptions.key("scan.fallback-branch")
-        .string_type()
-        .no_default_value()
-        .with_description("The fallback branch for scanning.")
-    )
+    SCAN_FALLBACK_BRANCH: ConfigOption[str] = ConfigOption(
+        "scan.fallback-branch", str,
+        description="The fallback branch for scanning.")
 
-    INCREMENTAL_BETWEEN: ConfigOption[str] = (
-        ConfigOptions.key("incremental-between")
-        .string_type()
-        .no_default_value()
-        .with_description("Read changes between start snapshot (exclusive) and end snapshot (inclusive).")
-    )
+    INCREMENTAL_BETWEEN: ConfigOption[str] = ConfigOption(
+        "incremental-between", str,
+        description="Read changes between start snapshot (exclusive) and end snapshot (inclusive).")
 
-    INCREMENTAL_BETWEEN_SCAN_MODE: ConfigOption[IncrementalBetweenScanMode] = (
-        ConfigOptions.key("incremental-between-scan-mode")
-        .enum_type(IncrementalBetweenScanMode)
-        .default_value(IncrementalBetweenScanMode.AUTO)
-        .with_description("Scan mode for incremental changes between snapshots.")
-    )
+    INCREMENTAL_BETWEEN_SCAN_MODE: ConfigOption[IncrementalBetweenScanMode] = ConfigOption(
+        "incremental-between-scan-mode", IncrementalBetweenScanMode,
+        default_value=IncrementalBetweenScanMode.AUTO,
+        description="Scan mode for incremental changes between snapshots.")
 
-    INCREMENTAL_BETWEEN_TIMESTAMP: ConfigOption[str] = (
-        ConfigOptions.key("incremental-between-timestamp")
-        .string_type()
-        .no_default_value()
-        .with_description("The timestamp range for incremental reading.")
-    )
+    INCREMENTAL_BETWEEN_TIMESTAMP: ConfigOption[str] = ConfigOption(
+        "incremental-between-timestamp", str,
+        description="The timestamp range for incremental reading.")
 
-    INCREMENTAL_TO_AUTO_TAG: ConfigOption[str] = (
-        ConfigOptions.key("incremental-to-auto-tag")
-        .string_type()
-        .no_default_value()
-        .with_description("Read changes between an earlier auto-created tag and the specified end tag (inclusive).")
-    )
+    INCREMENTAL_TO_AUTO_TAG: ConfigOption[str] = ConfigOption(
+        "incremental-to-auto-tag", str,
+        description="Read changes between an earlier auto-created tag and the specified end tag (inclusive).")
 
     INCREMENTAL_SCAN_KEYS = [
         INCREMENTAL_BETWEEN.key(),
@@ -634,66 +419,39 @@ class CoreOptions:
         INCREMENTAL_TO_AUTO_TAG.key(),
     ]
 
-    INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT: ConfigOption[bool] = (
-        ConfigOptions.key("incremental-between-tag-to-snapshot")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Read incremental changes between the snapshots corresponding to the tags.")
-    )
+    INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT: ConfigOption[bool] = ConfigOption(
+        "incremental-between-tag-to-snapshot", bool, default_value=False,
+        description="Read incremental changes between the snapshots corresponding to the tags.")
 
-    SCAN_TAG_NAME: ConfigOption[str] = (
-        ConfigOptions.key("scan.tag-name")
-        .string_type()
-        .no_default_value()
-        .with_description("Optional tag name used in case of 'from-snapshot' scan mode.")
-    )
+    SCAN_TAG_NAME: ConfigOption[str] = ConfigOption(
+        "scan.tag-name", str,
+        description="Optional tag name used in case of 'from-snapshot' scan mode.")
 
-    SCAN_VERSION: ConfigOption[str] = (
-        ConfigOptions.key("scan.version")
-        .string_type()
-        .no_default_value()
-        .with_description("Time-travel version: tag name, watermark-<value>, or snapshot id; tags take precedence.")
-    )
+    SCAN_VERSION: ConfigOption[str] = ConfigOption(
+        "scan.version", str,
+        description="Time-travel version: tag name, watermark-<value>, or snapshot id; tags take precedence.")
 
-    SCAN_SNAPSHOT_ID: ConfigOption[int] = (
-        ConfigOptions.key("scan.snapshot-id")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "Optional snapshot id used in case of 'from-snapshot' or "
-            "'from-snapshot-full' scan mode."
-        )
-    )
+    SCAN_SNAPSHOT_ID: ConfigOption[int] = ConfigOption(
+        "scan.snapshot-id", int,
+        description="Optional snapshot id used in case of 'from-snapshot' or 'from-snapshot-full' scan mode.")
 
-    SCAN_TIMESTAMP_MILLIS: ConfigOption[int] = (
-        ConfigOptions.key("scan.timestamp-millis")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "Optional timestamp in milliseconds used for time travel to the "
-            "latest snapshot equal to or earlier than the given timestamp."
-        )
-    )
+    SCAN_TIMESTAMP_MILLIS: ConfigOption[int] = ConfigOption(
+        "scan.timestamp-millis", int,
+        description=(
+            "Optional timestamp in milliseconds used for time travel to the latest snapshot equal to or "
+            "earlier than the given timestamp."))
 
-    SCAN_TIMESTAMP: ConfigOption[str] = (
-        ConfigOptions.key("scan.timestamp")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "Optional timestamp string (e.g. '2023-12-01 12:00:00') used for "
-            "time travel. Will be converted to milliseconds internally."
-        )
-    )
+    SCAN_TIMESTAMP: ConfigOption[str] = ConfigOption(
+        "scan.timestamp", str,
+        description=(
+            "Optional timestamp string (e.g. '2023-12-01 12:00:00') used for time travel. Will be converted "
+            "to milliseconds internally."))
 
-    SCAN_WATERMARK: ConfigOption[int] = (
-        ConfigOptions.key("scan.watermark")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "Optional watermark used for time travel to the first snapshot "
-            "with watermark greater than or equal to the given value."
-        )
-    )
+    SCAN_WATERMARK: ConfigOption[int] = ConfigOption(
+        "scan.watermark", int,
+        description=(
+            "Optional watermark used for time travel to the first snapshot with watermark greater than or "
+            "equal to the given value."))
 
     # Point-in-time selectors are dynamic only, matching Java CoreOptions.
     TIME_TRAVEL_KEYS = [
@@ -711,677 +469,388 @@ class CoreOptions:
             raise ValueError(
                 f"Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema.")
 
-    SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = (
-        ConfigOptions.key("scan.file-creation-time-millis")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "After configuring this time, only the data files created after this time will be read."
-        )
-    )
+    SCAN_FILE_CREATION_TIME_MILLIS: ConfigOption[int] = ConfigOption(
+        "scan.file-creation-time-millis", int,
+        description="After configuring this time, only the data files created after this time will be read.")
 
-    SCAN_CREATION_TIME_MILLIS: ConfigOption[int] = (
-        ConfigOptions.key("scan.creation-time-millis")
-        .long_type()
-        .no_default_value()
-        .with_description(
-            "Optional timestamp used in case of 'from-creation-timestamp' scan mode."
-        )
-    )
+    SCAN_CREATION_TIME_MILLIS: ConfigOption[int] = ConfigOption(
+        "scan.creation-time-millis", int,
+        description="Optional timestamp used in case of 'from-creation-timestamp' scan mode.")
 
-    SOURCE_SPLIT_TARGET_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("source.split.target-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(128))
-        .with_description("The target size of a source split when scanning a table.")
-    )
+    SOURCE_SPLIT_TARGET_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "source.split.target-size", MemorySize, default_value=MemorySize.of_mebi_bytes(128),
+        description="The target size of a source split when scanning a table.")
 
-    SOURCE_SPLIT_OPEN_FILE_COST: ConfigOption[MemorySize] = (
-        ConfigOptions.key("source.split.open-file-cost")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(4))
-        .with_description(
-            "The estimated cost to open a file, used when scanning a table. "
-            "It is used to avoid opening too many small files."
-        )
-    )
-    DELETION_VECTORS_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("deletion-vectors.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to enable deletion vectors.")
-    )
+    SOURCE_SPLIT_OPEN_FILE_COST: ConfigOption[MemorySize] = ConfigOption(
+        "source.split.open-file-cost", MemorySize, default_value=MemorySize.of_mebi_bytes(4),
+        description=(
+            "The estimated cost to open a file, used when scanning a table. It is used to avoid opening too "
+            "many small files."))
+    DELETION_VECTORS_ENABLED: ConfigOption[bool] = ConfigOption(
+        "deletion-vectors.enabled", bool, default_value=False,
+        description="Whether to enable deletion vectors.")
 
-    DELETION_VECTORS_MERGE_ON_READ: ConfigOption[bool] = (
-        ConfigOptions.key("deletion-vectors.merge-on-read")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether batch reads merge level-0 files when deletion vectors are enabled.")
-    )
+    DELETION_VECTORS_MERGE_ON_READ: ConfigOption[bool] = ConfigOption(
+        "deletion-vectors.merge-on-read", bool, default_value=False,
+        description="Whether batch reads merge level-0 files when deletion vectors are enabled.")
 
-    INDEX_FILE_IN_DATA_FILE_DIR: ConfigOption[bool] = (
-        ConfigOptions.key("index-file-in-data-file-dir")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to store bucket index files in the data file directory.")
-    )
+    INDEX_FILE_IN_DATA_FILE_DIR: ConfigOption[bool] = ConfigOption(
+        "index-file-in-data-file-dir", bool, default_value=False,
+        description="Whether to store bucket index files in the data file directory.")
 
-    CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = (
-        ConfigOptions.key("changelog-producer")
-        .enum_type(ChangelogProducer)
-        .default_value(ChangelogProducer.NONE)
-        .with_description("The changelog producer for streaming reads. "
-                          "Options: none, input, full-compaction, lookup.")
-    )
+    CHANGELOG_PRODUCER: ConfigOption[ChangelogProducer] = ConfigOption(
+        "changelog-producer", ChangelogProducer, default_value=ChangelogProducer.NONE,
+        description="The changelog producer for streaming reads. Options: none, input, full-compaction, lookup.")
 
-    CHANGELOG_FILE_FORMAT: ConfigOption[str] = (
-        ConfigOptions.key("changelog-file.format")
-        .string_type()
-        .no_default_value()
-        .with_description("Specify the file format of changelog files. "
-                          "Currently parquet, avro and orc are supported.")
-    )
+    CHANGELOG_FILE_FORMAT: ConfigOption[str] = ConfigOption(
+        "changelog-file.format", str,
+        description="Specify the file format of changelog files. Currently parquet, avro and orc are supported.")
 
-    MERGE_ENGINE: ConfigOption[MergeEngine] = (
-        ConfigOptions.key("merge-engine")
-        .enum_type(MergeEngine)
-        .default_value(MergeEngine.DEDUPLICATE)
-        .with_description("Specify the merge engine for table with primary key. "
-                          "Options: deduplicate, partial-update, sparse-update, aggregation, first-row.")
-    )
+    MERGE_ENGINE: ConfigOption[MergeEngine] = ConfigOption(
+        "merge-engine", MergeEngine, default_value=MergeEngine.DEDUPLICATE,
+        description=(
+            "Specify the merge engine for table with primary key. Options: deduplicate, partial-update, "
+            "sparse-update, aggregation, first-row."))
 
-    IGNORE_DELETE: ConfigOption[bool] = (
-        ConfigOptions.key("ignore-delete")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to ignore delete records.")
-    )
+    IGNORE_DELETE: ConfigOption[bool] = ConfigOption(
+        "ignore-delete", bool, default_value=False,
+        description="Whether to ignore delete records.")
 
-    SEQUENCE_FIELD: ConfigOption[str] = (
-        ConfigOptions.key("sequence.field")
-        .string_type()
-        .no_default_value()
-        .with_description("The field that generates the sequence number for "
-                          "primary key table, the sequence number determines "
-                          "which data is the most recent.")
-    )
+    SEQUENCE_FIELD: ConfigOption[str] = ConfigOption(
+        "sequence.field", str,
+        description=(
+            "The field that generates the sequence number for primary key table, the sequence number "
+            "determines which data is the most recent."))
 
-    SEQUENCE_FIELD_SORT_ORDER: ConfigOption[SortOrder] = (
-        ConfigOptions.key("sequence.field.sort-order")
-        .enum_type(SortOrder)
-        .default_value(SortOrder.ASCENDING)
-        .with_description("Specify the order of sequence.field.")
-    )
+    SEQUENCE_FIELD_SORT_ORDER: ConfigOption[SortOrder] = ConfigOption(
+        "sequence.field.sort-order", SortOrder, default_value=SortOrder.ASCENDING,
+        description="Specify the order of sequence.field.")
 
     # Commit options
-    COMMIT_USER_PREFIX: ConfigOption[str] = (
-        ConfigOptions.key("commit.user-prefix")
-        .string_type()
-        .no_default_value()
-        .with_description("The prefix for commit user.")
-    )
+    COMMIT_USER_PREFIX: ConfigOption[str] = ConfigOption(
+        "commit.user-prefix", str,
+        description="The prefix for commit user.")
 
-    SNAPSHOT_IGNORE_EMPTY_COMMIT: ConfigOption[bool] = (
-        ConfigOptions.key("snapshot.ignore-empty-commit")
-        .boolean_type()
-        .no_default_value()
-        .with_description(
-            "Whether to skip append commits without changes. "
-            "PyPaimon defaults to true; false allows tagging an empty table."
-        )
-    )
+    SNAPSHOT_IGNORE_EMPTY_COMMIT: ConfigOption[bool] = ConfigOption(
+        "snapshot.ignore-empty-commit", bool,
+        description=(
+            "Whether to skip append commits without changes. PyPaimon defaults to true; false allows "
+            "tagging an empty table."))
 
-    TAG_DEFAULT_TIME_RETAINED: ConfigOption[str] = (
-        ConfigOptions.key("tag.default-time-retained")
-        .string_type()
-        .no_default_value()
-        .with_description("The default maximum time retained for newly created tags.")
-    )
+    TAG_DEFAULT_TIME_RETAINED: ConfigOption[str] = ConfigOption(
+        "tag.default-time-retained", str,
+        description="The default maximum time retained for newly created tags.")
 
-    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("rest.commit.lock-enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether the REST catalog supports commit leases for this table.")
-    )
+    REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = ConfigOption(
+        "rest.commit.lock-enabled", bool, default_value=False,
+        description="Whether the REST catalog supports commit leases for this table.")
 
-    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = (
-        ConfigOptions.key("rest.commit.retry-acquire-lock")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Acquire a REST commit lease on publication retries. Requires "
-                          "rest.commit.lock-enabled on the table. The first attempt is optimistic.")
-    )
+    REST_COMMIT_RETRY_ACQUIRE_LOCK: ConfigOption[bool] = ConfigOption(
+        "rest.commit.retry-acquire-lock", bool, default_value=False,
+        description=(
+            "Acquire a REST commit lease on publication retries. Requires rest.commit.lock-enabled on the "
+            "table. The first attempt is optimistic."))
 
-    COMMIT_DISCARD_DUPLICATE_FILES: ConfigOption[bool] = (
-        ConfigOptions.key("commit.discard-duplicate-files")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Discard files already present in the current snapshot on append. "
-                          "Requires scanning the affected partitions at commit time.")
-    )
+    COMMIT_DISCARD_DUPLICATE_FILES: ConfigOption[bool] = ConfigOption(
+        "commit.discard-duplicate-files", bool, default_value=False,
+        description=(
+            "Discard files already present in the current snapshot on append. Requires scanning the "
+            "affected partitions at commit time."))
 
-    COMMIT_MAX_RETRIES: ConfigOption[int] = (
-        ConfigOptions.key("commit.max-retries")
-        .int_type()
-        .default_value(10)
-        .with_description("Maximum number of retries for commit operations.")
-    )
+    COMMIT_MAX_RETRIES: ConfigOption[int] = ConfigOption(
+        "commit.max-retries", int, default_value=10,
+        description="Maximum number of retries for commit operations.")
 
-    COMMIT_TIMEOUT: ConfigOption[timedelta] = (
-        ConfigOptions.key("commit.timeout")
-        .duration_type()
-        .no_default_value()
-        .with_description("Timeout for commit operations (e.g., '10s', '5m'). If not set, effectively unlimited.")
-    )
+    COMMIT_TIMEOUT: ConfigOption[timedelta] = ConfigOption(
+        "commit.timeout", timedelta,
+        description="Timeout for commit operations (e.g., '10s', '5m'). If not set, effectively unlimited.")
 
-    COMMIT_MIN_RETRY_WAIT: ConfigOption[timedelta] = (
-        ConfigOptions.key("commit.min-retry-wait")
-        .duration_type()
-        .default_value(timedelta(milliseconds=10))
-        .with_description("Minimum wait time between commit retries (e.g., '10ms', '100ms').")
-    )
+    COMMIT_MIN_RETRY_WAIT: ConfigOption[timedelta] = ConfigOption(
+        "commit.min-retry-wait", timedelta, default_value=timedelta(milliseconds=10),
+        description="Minimum wait time between commit retries (e.g., '10ms', '100ms').")
 
-    COMMIT_MAX_RETRY_WAIT: ConfigOption[timedelta] = (
-        ConfigOptions.key("commit.max-retry-wait")
-        .duration_type()
-        .default_value(timedelta(seconds=10))
-        .with_description("Maximum wait time between commit retries (e.g., '1s', '10s').")
-    )
+    COMMIT_MAX_RETRY_WAIT: ConfigOption[timedelta] = ConfigOption(
+        "commit.max-retry-wait", timedelta, default_value=timedelta(seconds=10),
+        description="Maximum wait time between commit retries (e.g., '1s', '10s').")
 
-    ROW_TRACKING_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("row-tracking.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to enable row tracking.")
-    )
+    ROW_TRACKING_ENABLED: ConfigOption[bool] = ConfigOption(
+        "row-tracking.enabled", bool, default_value=False,
+        description="Whether to enable row tracking.")
 
-    ROW_TRACKING_PARTITION_GROUP_ON_COMMIT: ConfigOption[bool] = (
-        ConfigOptions.key("row-tracking.partition-group-on-commit")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "When row-tracking is enabled, whether to group new file metas "
-            "by partition before commit, so that assigned row IDs are "
-            "contiguous within each partition."
-        )
-    )
+    ROW_TRACKING_PARTITION_GROUP_ON_COMMIT: ConfigOption[bool] = ConfigOption(
+        "row-tracking.partition-group-on-commit", bool, default_value=True,
+        description=(
+            "When row-tracking is enabled, whether to group new file metas by partition before commit, so "
+            "that assigned row IDs are contiguous within each partition."))
 
-    DATA_EVOLUTION_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("data-evolution.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to enable data evolution.")
-    )
+    DATA_EVOLUTION_ENABLED: ConfigOption[bool] = ConfigOption(
+        "data-evolution.enabled", bool, default_value=False,
+        description="Whether to enable data evolution.")
 
-    DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = (
-        ConfigOptions.key("data-evolution.merge-into.file-pruning")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Whether MERGE INTO can prune files using matched conditions.")
-    )
+    DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = ConfigOption(
+        "data-evolution.merge-into.file-pruning", bool, default_value=True,
+        description="Whether MERGE INTO can prune files using matched conditions.")
 
-    DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("data-evolution.write-cols-optimization.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether to omit write columns from data file metadata when a "
-            "data evolution file contains all non-dedicated columns. Readers "
-            "always support the omitted metadata, but writing it is disabled "
-            "by default for compatibility with older readers."
-        )
-    )
+    DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED: ConfigOption[bool] = ConfigOption(
+        "data-evolution.write-cols-optimization.enabled", bool, default_value=False,
+        description=(
+            "Whether to omit write columns from data file metadata when a data evolution file contains all "
+            "non-dedicated columns. Readers always support the omitted metadata, but writing it is disabled "
+            "by default for compatibility with older readers."))
 
-    DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("data-evolution.row-id-conflict-rewrite.max-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(256))
-        .with_description(
-            "Maximum total size of current data files whose row-id ranges "
-            "PyPaimon may automatically rebase staged updates against when "
-            "a concurrent compaction changes file boundaries. Set to 0 B "
-            "to disable."
-        )
-    )
+    DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "data-evolution.row-id-conflict-rewrite.max-size", MemorySize,
+        default_value=MemorySize.of_mebi_bytes(256),
+        description=(
+            "Maximum total size of current data files whose row-id ranges PyPaimon may automatically rebase "
+            "staged updates against when a concurrent compaction changes file boundaries. Set to 0 B to "
+            "disable."))
 
-    DATA_EVOLUTION_ROW_SIDECAR_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("data-evolution.row-sidecar.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether to generate row-store sidecar files for normal data files on data evolution tables."
-        )
-    )
+    DATA_EVOLUTION_ROW_SIDECAR_ENABLED: ConfigOption[bool] = ConfigOption(
+        "data-evolution.row-sidecar.enabled", bool, default_value=False,
+        description="Whether to generate row-store sidecar files for normal data files on data evolution tables.")
 
-    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTED_ROWS: ConfigOption[int] = (
-        ConfigOptions.key("data-evolution.row-sidecar.max-selected-rows")
-        .long_type()
-        .default_value(4096)
-        .with_description(
-            "Maximum selected row count for reading a row-store sidecar file."
-        )
-    )
+    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTED_ROWS: ConfigOption[int] = ConfigOption(
+        "data-evolution.row-sidecar.max-selected-rows", int, default_value=4096,
+        description="Maximum selected row count for reading a row-store sidecar file.")
 
-    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTION_RATIO: ConfigOption[float] = (
-        ConfigOptions.key("data-evolution.row-sidecar.max-selection-ratio")
-        .double_type()
-        .default_value(0.05)
-        .with_description(
-            "Maximum selected row ratio for reading a row-store sidecar file."
-        )
-    )
+    DATA_EVOLUTION_ROW_SIDECAR_MAX_SELECTION_RATIO: ConfigOption[float] = ConfigOption(
+        "data-evolution.row-sidecar.max-selection-ratio", float, default_value=0.05,
+        description="Maximum selected row ratio for reading a row-store sidecar file.")
     # External paths options
-    DATA_FILE_EXTERNAL_PATHS: ConfigOption[str] = (
-        ConfigOptions.key("data-file.external-paths")
-        .string_type()
-        .no_default_value()
-        .with_description("External paths for data files, separated by comma.")
-    )
+    DATA_FILE_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
+        "data-file.external-paths", str,
+        description="External paths for data files, separated by comma.")
 
-    DATA_FILE_EXTERNAL_PATHS_STRATEGY: ConfigOption[str] = (
-        ConfigOptions.key("data-file.external-paths.strategy")
-        .string_type()
-        .default_value(ExternalPathStrategy.NONE)
-        .with_description(
-            "Strategy for selecting external paths. "
-            "Options: none, round-robin, specific-fs, entropy-inject, weight-robin."
-        )
-    )
+    DATA_FILE_EXTERNAL_PATHS_STRATEGY: ConfigOption[str] = ConfigOption(
+        "data-file.external-paths.strategy", str, default_value=ExternalPathStrategy.NONE,
+        description=(
+            "Strategy for selecting external paths. Options: none, round-robin, specific-fs, "
+            "entropy-inject, weight-robin."))
 
-    DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS: ConfigOption[str] = (
-        ConfigOptions.key("data-file.external-paths.specific-fs")
-        .string_type()
-        .no_default_value()
-        .with_description("Specific filesystem for external paths when using specific-fs strategy.")
-    )
+    DATA_FILE_EXTERNAL_PATHS_SPECIFIC_FS: ConfigOption[str] = ConfigOption(
+        "data-file.external-paths.specific-fs", str,
+        description="Specific filesystem for external paths when using specific-fs strategy.")
 
-    DATA_FILE_EXTERNAL_PATHS_WEIGHTS: ConfigOption[str] = (
-        ConfigOptions.key("data-file.external-paths.weights")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "Weights for external paths when strategy is weight-robin. "
-            "Format: comma-separated positive integers corresponding to paths in order."
-        )
-    )
+    DATA_FILE_EXTERNAL_PATHS_WEIGHTS: ConfigOption[str] = ConfigOption(
+        "data-file.external-paths.weights", str,
+        description=(
+            "Weights for external paths when strategy is weight-robin. Format: comma-separated positive "
+            "integers corresponding to paths in order."))
 
     # Global Index options
-    GLOBAL_INDEX_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("global-index.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description("Whether to enable global index for scan.")
-    )
+    GLOBAL_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
+        "global-index.enabled", bool, default_value=True,
+        description="Whether to enable global index for scan.")
 
-    GLOBAL_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = (
-        ConfigOptions.key("global-index.search-mode")
-        .enum_type(GlobalIndexSearchMode)
-        .no_default_value()
-        .with_description("Fallback search mode for global index queries.")
-    )
+    GLOBAL_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+        "global-index.search-mode", GlobalIndexSearchMode,
+        description="Fallback search mode for global index queries.")
 
-    SCALAR_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = (
-        ConfigOptions.key("scalar-index.search-mode")
-        .enum_type(GlobalIndexSearchMode)
-        .default_value(GlobalIndexSearchMode.FULL)
-        .with_description("Search mode for ordinary Data Evolution scalar batch scans. An explicit "
-                          "setting also serves as a fallback for scalar prefilters.")
-    )
+    SCALAR_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+        "scalar-index.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FULL,
+        description=(
+            "Search mode for ordinary Data Evolution scalar batch scans. An explicit setting also serves as "
+            "a fallback for scalar prefilters."))
 
-    SCALAR_INDEX_PREFILTER_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = (
-        ConfigOptions.key("scalar-index.prefilter.search-mode")
-        .enum_type(GlobalIndexSearchMode)
-        .default_value(GlobalIndexSearchMode.FAST)
-        .with_description("Search mode for scalar prefilters in vector and full-text search. If unset, "
-                          "use an explicit scalar-index.search-mode, then an explicit "
-                          "global-index.search-mode, then fast.")
-    )
+    SCALAR_INDEX_PREFILTER_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+        "scalar-index.prefilter.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
+        description=(
+            "Search mode for scalar prefilters in vector and full-text search. If unset, use an explicit "
+            "scalar-index.search-mode, then an explicit global-index.search-mode, then fast."))
 
-    VECTOR_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = (
-        ConfigOptions.key("vector-index.search-mode")
-        .enum_type(GlobalIndexSearchMode)
-        .default_value(GlobalIndexSearchMode.FAST)
-        .with_description("Search mode for vector index queries.")
-    )
+    VECTOR_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+        "vector-index.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
+        description="Search mode for vector index queries.")
 
-    FULL_TEXT_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = (
-        ConfigOptions.key("full-text-index.search-mode")
-        .enum_type(GlobalIndexSearchMode)
-        .default_value(GlobalIndexSearchMode.FAST)
-        .with_description("Search mode for full-text index queries.")
-    )
+    FULL_TEXT_INDEX_SEARCH_MODE: ConfigOption[GlobalIndexSearchMode] = ConfigOption(
+        "full-text-index.search-mode", GlobalIndexSearchMode, default_value=GlobalIndexSearchMode.FAST,
+        description="Search mode for full-text index queries.")
 
-    GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = (
-        ConfigOptions.key("global-index.external-paths")
-        .string_type()
-        .no_default_value()
-        .with_description("Comma-separated global index root directories.")
-    )
+    GLOBAL_INDEX_EXTERNAL_PATHS: ConfigOption[str] = ConfigOption(
+        "global-index.external-paths", str,
+        description="Comma-separated global index root directories.")
 
-    GLOBAL_INDEX_FILTER_REFINE_FROM_DATA: ConfigOption[bool] = (
-        ConfigOptions.key("global-index.filter.refine-from-data")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
+    GLOBAL_INDEX_FILTER_REFINE_FROM_DATA: ConfigOption[bool] = ConfigOption(
+        "global-index.filter.refine-from-data", bool, default_value=False,
+        description=(
             "Whether vector search may read filter columns to verify candidate-only scalar index matches. "
-            "When false, inexact index candidates are excluded from the search.")
-    )
+            "When false, inexact index candidates are excluded from the search."))
 
-    GLOBAL_INDEX_THREAD_NUM: ConfigOption[int] = (
-        ConfigOptions.key("global-index.thread-num")
-        .int_type()
-        .default_value(32)
-        .with_description(
-            "The maximum number of concurrent threads for global index I/O. "
-            "Defaults to 32 for optimal I/O parallelism."
-        )
-    )
+    GLOBAL_INDEX_THREAD_NUM: ConfigOption[int] = ConfigOption(
+        "global-index.thread-num", int, default_value=32,
+        description=(
+            "The maximum number of concurrent threads for global index I/O. Defaults to 32 for optimal I/O "
+            "parallelism."))
 
-    GLOBAL_INDEX_ROW_COUNT_PER_SHARD: ConfigOption[int] = (
-        ConfigOptions.key("global-index.row-count-per-shard")
-        .long_type()
-        .default_value(100000)
-        .with_description("Row count per shard for global index.")
-    )
+    GLOBAL_INDEX_ROW_COUNT_PER_SHARD: ConfigOption[int] = ConfigOption(
+        "global-index.row-count-per-shard", int, default_value=100000,
+        description="Row count per shard for global index.")
 
-    GLOBAL_INDEX_BUILD_PARALLELISM: ConfigOption[int] = (
-        ConfigOptions.key("global-index.build.parallelism")
-        .int_type()
-        .default_value(1)
-        .with_description(
-            "Number of global index shards built concurrently by the local "
-            "builder, including native builds. Each shard may also use native worker threads, "
-            "so increase this value conservatively."
-        )
-    )
+    GLOBAL_INDEX_BUILD_PARALLELISM: ConfigOption[int] = ConfigOption(
+        "global-index.build.parallelism", int, default_value=1,
+        description=(
+            "Number of global index shards built concurrently by the local builder, including native "
+            "builds. Each shard may also use native worker threads, so increase this value conservatively."))
 
-    GLOBAL_INDEX_COLUMN_UPDATE_ACTION: ConfigOption[GlobalIndexColumnUpdateAction] = (
-        ConfigOptions.key("global-index.column-update-action")
-        .enum_type(GlobalIndexColumnUpdateAction)
-        .default_value(GlobalIndexColumnUpdateAction.THROW_ERROR)
-        .with_description(
-            "Defines the action to take when an update modifies columns that "
-            "are covered by a global index. IGNORE leaves existing index files "
-            "unchanged and may make the index stale."
-        )
-    )
+    GLOBAL_INDEX_COLUMN_UPDATE_ACTION: ConfigOption[GlobalIndexColumnUpdateAction] = ConfigOption(
+        "global-index.column-update-action", GlobalIndexColumnUpdateAction,
+        default_value=GlobalIndexColumnUpdateAction.THROW_ERROR,
+        description=(
+            "Defines the action to take when an update modifies columns that are covered by a global index. "
+            "IGNORE leaves existing index files unchanged and may make the index stale."))
 
-    BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("btree-index.fallback-scan-max-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(256))
-        .with_description(
-            "The maximum total BTree global index file size to allow fallback index scans."
-        )
-    )
+    BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "btree-index.fallback-scan-max-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
+        description="The maximum total BTree global index file size to allow fallback index scans.")
 
-    BTREE_INDEX_BLOCK_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("btree-index.block-size")
-        .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(64))
-        .with_description("The block size to use for BTree global indexes.")
-    )
+    BTREE_INDEX_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "btree-index.block-size", MemorySize, default_value=MemorySize.of_kibi_bytes(64),
+        description="The block size to use for BTree global indexes.")
 
-    BTREE_INDEX_BLOOM_FILTER_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("btree-index.bloom-filter.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether to enable the Bloom filter for BTree index point lookups."
-        )
-    )
+    BTREE_INDEX_BLOOM_FILTER_ENABLED: ConfigOption[bool] = ConfigOption(
+        "btree-index.bloom-filter.enabled", bool, default_value=False,
+        description="Whether to enable the Bloom filter for BTree index point lookups.")
 
-    SORTED_INDEX_RECORDS_PER_FILE: ConfigOption[int] = (
-        ConfigOptions.key("sorted-index.records-per-file")
-        .long_type()
-        .default_value(25_000_000)
-        .with_description("The expected number of records per sorted global index file.")
-    )
+    SORTED_INDEX_RECORDS_PER_FILE: ConfigOption[int] = ConfigOption(
+        "sorted-index.records-per-file", int, default_value=25_000_000,
+        description="The expected number of records per sorted global index file.")
 
-    BTREE_INDEX_RECORDS_PER_RANGE: ConfigOption[int] = (
-        ConfigOptions.key("btree-index.records-per-range")
-        .long_type()
-        .default_value(10_000_000)
-        .with_description(
-            "The expected number of records per BTree global index file."
-        )
-    )
+    BTREE_INDEX_RECORDS_PER_RANGE: ConfigOption[int] = ConfigOption(
+        "btree-index.records-per-range", int, default_value=10_000_000,
+        description="The expected number of records per BTree global index file.")
 
-    BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("bitmap-index.fallback-scan-max-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(256))
-        .with_description(
-            "The maximum total bitmap global index file size to allow fallback dictionary scans."
-        )
-    )
+    BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "bitmap-index.fallback-scan-max-size", MemorySize, default_value=MemorySize.of_mebi_bytes(256),
+        description="The maximum total bitmap global index file size to allow fallback dictionary scans.")
 
-    BITMAP_INDEX_DICTIONARY_BLOCK_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("bitmap-index.dictionary-block-size")
-        .memory_type()
-        .default_value(MemorySize.of_kibi_bytes(16))
-        .with_description(
-            "The target dictionary block size for bitmap global indexes."
-        )
-    )
+    BITMAP_INDEX_DICTIONARY_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "bitmap-index.dictionary-block-size", MemorySize, default_value=MemorySize.of_kibi_bytes(16),
+        description="The target dictionary block size for bitmap global indexes.")
 
-    BITMAP_INDEX_COMPRESSION: ConfigOption[str] = (
-        ConfigOptions.key("bitmap-index.compression")
-        .string_type()
-        .default_value("none")
-        .with_description("Compression algorithm for bitmap global index blocks.")
-    )
+    BITMAP_INDEX_COMPRESSION: ConfigOption[str] = ConfigOption(
+        "bitmap-index.compression", str, default_value="none",
+        description="Compression algorithm for bitmap global index blocks.")
 
-    BITMAP_INDEX_COMPRESSION_LEVEL: ConfigOption[int] = (
-        ConfigOptions.key("bitmap-index.compression-level")
-        .int_type()
-        .default_value(1)
-        .with_description(
-            "Compression level for bitmap global index block compression."
-        )
-    )
+    BITMAP_INDEX_COMPRESSION_LEVEL: ConfigOption[int] = ConfigOption(
+        "bitmap-index.compression-level", int, default_value=1,
+        description="Compression level for bitmap global index block compression.")
 
-    LOCAL_CACHE_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("local-cache.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Whether to enable local block cache for file reads. "
-            "If local-cache.dir is configured, disk cache is used; otherwise memory cache is used."
-        )
-    )
+    LOCAL_CACHE_ENABLED: ConfigOption[bool] = ConfigOption(
+        "local-cache.enabled", bool, default_value=False,
+        description=(
+            "Whether to enable local block cache for file reads. If local-cache.dir is configured, disk "
+            "cache is used; otherwise memory cache is used."))
 
-    LOCAL_CACHE_DIR: ConfigOption[str] = (
-        ConfigOptions.key("local-cache.dir")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "Directory for local block cache on disk. "
-            "If not configured, memory cache is used instead."
-        )
-    )
+    LOCAL_CACHE_DIR: ConfigOption[str] = ConfigOption(
+        "local-cache.dir", str,
+        description="Directory for local block cache on disk. If not configured, memory cache is used instead.")
 
-    LOCAL_CACHE_MAX_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("local-cache.max-size")
-        .memory_type()
-        .no_default_value()
-        .with_description("Maximum total size of the local block cache. Unlimited by default.")
-    )
+    LOCAL_CACHE_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "local-cache.max-size", MemorySize,
+        description="Maximum total size of the local block cache. Unlimited by default.")
 
-    LOCAL_CACHE_BLOCK_SIZE: ConfigOption[MemorySize] = (
-        ConfigOptions.key("local-cache.block-size")
-        .memory_type()
-        .default_value(MemorySize.of_mebi_bytes(1))
-        .with_description("Block size for local cache.")
-    )
+    LOCAL_CACHE_BLOCK_SIZE: ConfigOption[MemorySize] = ConfigOption(
+        "local-cache.block-size", MemorySize, default_value=MemorySize.of_mebi_bytes(1),
+        description="Block size for local cache.")
 
-    LOCAL_CACHE_WHITELIST: ConfigOption[str] = (
-        ConfigOptions.key("local-cache.whitelist")
-        .string_type()
-        .default_value("meta,global-index")
-        .with_description(
-            "Comma-separated list of file types to cache. "
-            "Supported values: meta, global-index, bucket-index, data, "
-            "structured-data, file-index, or * for all of them."
-        )
-    )
+    LOCAL_CACHE_WHITELIST: ConfigOption[str] = ConfigOption(
+        "local-cache.whitelist", str, default_value="meta,global-index",
+        description=(
+            "Comma-separated list of file types to cache. Supported values: meta, global-index, "
+            "bucket-index, data, structured-data, file-index, or * for all of them."))
 
-    READ_BATCH_SIZE: ConfigOption[int] = (
-        ConfigOptions.key("read.batch-size")
-        .int_type()
-        .default_value(1024)
-        .with_description("Read batch size for any file format if it supports.")
-    )
+    READ_BATCH_SIZE: ConfigOption[int] = ConfigOption(
+        "read.batch-size", int, default_value=1024,
+        description="Read batch size for any file format if it supports.")
 
-    WRITE_LEROBOT_REMUX_EPISODES: ConfigOption[bool] = (
-        ConfigOptions.key("write.lerobot.remux-episodes")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "Remux each LeRobot Episode without re-encoding. When false, "
-            "Ray copies task-exclusive MP4s and remuxes shared files by task.")
-    )
+    WRITE_LEROBOT_REMUX_EPISODES: ConfigOption[bool] = ConfigOption(
+        "write.lerobot.remux-episodes", bool, default_value=False,
+        description=(
+            "Remux each LeRobot Episode without re-encoding. When false, Ray copies task-exclusive MP4s and "
+            "remuxes shared files by task."))
 
-    READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = (
-        ConfigOptions.key("read.video.max-open-decoders")
-        .int_type()
-        .default_value(16)
-        .with_description(
-            "Maximum cached video decoders per video feature in a PyPaimon "
-            "LeRobot DataLoader worker.")
-    )
+    READ_VIDEO_MAX_OPEN_DECODERS: ConfigOption[int] = ConfigOption(
+        "read.video.max-open-decoders", int, default_value=16,
+        description="Maximum cached video decoders per video feature in a PyPaimon LeRobot DataLoader worker.")
 
-    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = (
-        ConfigOptions.key("read.video.max-cached-files")
-        .int_type()
-        .default_value(0)
-        .with_description("Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
-    )
+    READ_VIDEO_MAX_CACHED_FILES: ConfigOption[int] = ConfigOption(
+        "read.video.max-cached-files", int, default_value=0,
+        description="Maximum cached Arrow S3/OSS video file handles per collator. 0 disables pooling.")
 
-    READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = (
-        ConfigOptions.key("read.video.prefetch-max-bytes")
-        .int_type()
-        .default_value(0)
-        .with_description(
-            "Encoded video bytes retained by whole-payload prefetch across cached "
-            "decoders per video feature and worker. 0 disables prefetch. "
-            "Decoder buffers, decoded frames and temporary copies are additional.")
-    )
+    READ_VIDEO_PREFETCH_MAX_BYTES: ConfigOption[int] = ConfigOption(
+        "read.video.prefetch-max-bytes", int, default_value=0,
+        description=(
+            "Encoded video bytes retained by whole-payload prefetch across cached decoders per video "
+            "feature and worker. 0 disables prefetch. Decoder buffers, decoded frames and temporary copies "
+            "are additional."))
 
-    READ_VIDEO_DECODE_PARALLELISM: ConfigOption[int] = (
-        ConfigOptions.key("read.video.decode-parallelism")
-        .int_type()
-        .default_value(16)
-        .with_description(
-            "Maximum concurrent video payload decodes shared by all cameras in a "
-            "PyPaimon LeRobot Dataset worker.")
-    )
+    READ_VIDEO_DECODE_PARALLELISM: ConfigOption[int] = ConfigOption(
+        "read.video.decode-parallelism", int, default_value=16,
+        description=(
+            "Maximum concurrent video payload decodes shared by all cameras in a PyPaimon LeRobot Dataset "
+            "worker."))
 
-    READ_VIDEO_CODEC_THREADS: ConfigOption[int] = (
-        ConfigOptions.key("read.video.codec-threads")
-        .int_type()
-        .default_value(1)
-        .with_description(
-            "FFmpeg threads per PyAV or indexed TorchCodec decoder in a LeRobot worker. "
-            "0 keeps automatic selection; 1 avoids nested codec parallelism.")
-    )
+    READ_VIDEO_CODEC_THREADS: ConfigOption[int] = ConfigOption(
+        "read.video.codec-threads", int, default_value=1,
+        description=(
+            "FFmpeg threads per PyAV or indexed TorchCodec decoder in a LeRobot worker. 0 keeps automatic "
+            "selection; 1 avoids nested codec parallelism."))
 
-    READ_VIDEO_DECODERS_PER_PAYLOAD: ConfigOption[int] = (
-        ConfigOptions.key("read.video.decoders-per-payload")
-        .int_type()
-        .default_value(4)
-        .with_description(
-            "Maximum independent decoders for single-payload LeRobot video windows, "
-            "bounded by read.video.decode-parallelism and read.video.max-open-decoders.")
-    )
+    READ_VIDEO_DECODERS_PER_PAYLOAD: ConfigOption[int] = ConfigOption(
+        "read.video.decoders-per-payload", int, default_value=4,
+        description=(
+            "Maximum independent decoders for single-payload LeRobot video windows, bounded by "
+            "read.video.decode-parallelism and read.video.max-open-decoders."))
 
-    PARQUET_COLUMN_INDEX_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("parquet.filter.columnindex.enabled")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "Enable Parquet page-index pruning. PyPaimon currently uses OffsetIndex "
-            "metadata for contiguous row windows. "
-            "Requires existing offset indexes; nested fields use common leaf row boundaries. "
-            "Unsupported or expensive selections use the ordinary reader. "
-            "Does not enable ColumnIndex predicate filtering."
-        )
-    )
+    PARQUET_COLUMN_INDEX_ENABLED: ConfigOption[bool] = ConfigOption(
+        "parquet.filter.columnindex.enabled", bool, default_value=True,
+        description=(
+            "Enable Parquet page-index pruning. PyPaimon currently uses OffsetIndex metadata for contiguous "
+            "row windows. Requires existing offset indexes; nested fields use common leaf row boundaries. "
+            "Unsupported or expensive selections use the ordinary reader. Does not enable ColumnIndex "
+            "predicate filtering."))
 
-    READ_PARALLELISM: ConfigOption[int] = (
-        ConfigOptions.key("read.parallelism")
-        .int_type()
-        .no_default_value()
-        .with_description(
-            "Parallelism for reading splits within a single TableRead call. "
-            "When unset (the default), reads auto-scale to "
-            "min(number of splits, CPU count). Set to 1 to force serial "
-            "reads, or to a specific value >= 1 to cap the thread pool that "
-            "reads splits concurrently and assembles the result in input "
-            "order. Has no effect when fewer than 2 splits are passed.")
-    )
+    READ_PARALLELISM: ConfigOption[int] = ConfigOption(
+        "read.parallelism", int,
+        description=(
+            "Parallelism for reading splits within a single TableRead call. When unset (the default), reads "
+            "auto-scale to min(number of splits, CPU count). Set to 1 to force serial reads, or to a "
+            "specific value >= 1 to cap the thread pool that reads splits concurrently and assembles the "
+            "result in input order. Has no effect when fewer than 2 splits are passed."))
 
-    ADD_COLUMN_BEFORE_PARTITION: ConfigOption[bool] = (
-        ConfigOptions.key("add-column-before-partition")
-        .boolean_type()
-        .default_value(False)
-        .with_description(
-            "When adding a new column, if the table has partition keys, "
-            "insert the new column before the first partition column by default."
-        )
-    )
+    ADD_COLUMN_BEFORE_PARTITION: ConfigOption[bool] = ConfigOption(
+        "add-column-before-partition", bool, default_value=False,
+        description=(
+            "When adding a new column, if the table has partition keys, insert the new column before the "
+            "first partition column by default."))
 
-    VARIANT_SHREDDING_SCHEMA: ConfigOption[str] = (
-        ConfigOptions.key("variant.shreddingSchema")
-        .string_type()
-        .no_default_value()
-        .with_description(
-            "JSON-encoded ROW type specifying which VARIANT sub-fields to shred when "
-            "writing Parquet (static shredding mode). The top-level fields map VARIANT "
-            "column names to their sub-field schemas. "
-            "Alias: 'parquet.variant.shreddingSchema'. "
-            "Example: '{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"payload\","
-            "\"type\":{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"age\","
-            "\"type\":\"BIGINT\"}]}}]}'"
-        )
-    )
+    VARIANT_SHREDDING_SCHEMA: ConfigOption[str] = ConfigOption(
+        "variant.shreddingSchema", str,
+        description=(
+            "JSON-encoded ROW type specifying which VARIANT sub-fields to shred when writing Parquet "
+            "(static shredding mode). The top-level fields map VARIANT column names to their sub-field "
+            "schemas. Alias: 'parquet.variant.shreddingSchema'. Example: "
+            "'{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"payload\","
+            "\"type\":{\"type\":\"ROW\",\"fields\":[{\"id\":0,\"name\":\"age\",\"type\":\"BIGINT\"}]}}]}'"))
 
-    QUERY_AUTH_ENABLED: ConfigOption[bool] = (
-        ConfigOptions.key("query-auth.enabled")
-        .boolean_type()
-        .default_value(False)
-        .with_description("Whether to enable query auth.")
-    )
+    QUERY_AUTH_ENABLED: ConfigOption[bool] = ConfigOption(
+        "query-auth.enabled", bool, default_value=False,
+        description="Whether to enable query auth.")
 
-    PARTITION_DEFAULT_NAME: ConfigOption[str] = (
-        ConfigOptions.key("partition.default-name")
-        .string_type()
-        .default_value("__DEFAULT_PARTITION__")
-        .with_description(
-            "The default partition name in case the dynamic partition"
-            " column value is null/empty string."
-        )
-    )
+    PARTITION_DEFAULT_NAME: ConfigOption[str] = ConfigOption(
+        "partition.default-name", str, default_value="__DEFAULT_PARTITION__",
+        description="The default partition name in case the dynamic partition column value is null/empty string.")
 
-    PARTITION_GENERATE_LEGACY_NAME: ConfigOption[bool] = (
-        ConfigOptions.key("partition.legacy-name")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "Use legacy Java toString partition names; otherwise use casts to string."
-        )
-    )
+    PARTITION_GENERATE_LEGACY_NAME: ConfigOption[bool] = ConfigOption(
+        "partition.legacy-name", bool, default_value=True,
+        description="Use legacy Java toString partition names; otherwise use casts to string.")
 
-    DYNAMIC_PARTITION_OVERWRITE: ConfigOption[bool] = (
-        ConfigOptions.key("dynamic-partition-overwrite")
-        .boolean_type()
-        .default_value(True)
-        .with_description(
-            "Whether only overwrite dynamic partition when overwriting a partitioned table "
-            "with dynamic partition columns. Works only when the table has partition keys."
-        )
-    )
+    DYNAMIC_PARTITION_OVERWRITE: ConfigOption[bool] = ConfigOption(
+        "dynamic-partition-overwrite", bool, default_value=True,
+        description=(
+            "Whether only overwrite dynamic partition when overwriting a partitioned table with dynamic "
+            "partition columns. Works only when the table has partition keys."))
 
     def __init__(self, options: Options):
         self.options = options
@@ -2067,7 +1536,7 @@ class CoreOptions:
                     CoreOptions.BTREE_INDEX_RECORDS_PER_RANGE.key()):
             value = self.options.to_map().get(key)
             if value is not None:
-                return OptionsUtils.convert_to_long(value)
+                return OptionsUtils.convert_to_int(value)
         return option.default_value()
 
     def bitmap_index_fallback_scan_max_size(self) -> int:
@@ -2157,164 +1626,6 @@ class CoreOptions:
 
     def dynamic_partition_overwrite(self) -> bool:
         return self.options.get(CoreOptions.DYNAMIC_PARTITION_OVERWRITE)
-
-    def field_sum_fail_on_overflow(self, field_name: str) -> bool:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
-                f'{CoreOptions.SUM_FAIL_ON_OVERFLOW}'
-            )
-            .boolean_type()
-            .default_value(False)
-        )
-
-    def field_agg_ignore_retract(self, field_name: str) -> bool:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.IGNORE_RETRACT}'
-            )
-            .boolean_type()
-            .default_value(False)
-        )
-
-    def field_product_fail_on_overflow(self, field_name: str) -> bool:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
-                f'{CoreOptions.PRODUCT_FAIL_ON_OVERFLOW}'
-            )
-            .boolean_type()
-            .default_value(False)
-        )
-
-    def field_listagg_delimiter(self, field_name: str) -> str:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.LIST_AGG_DELIMITER}'
-            )
-            .string_type()
-            .default_value(',')
-        )
-
-    def field_collect_distinct(self, field_name: str) -> bool:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.DISTINCT}'
-            )
-            .boolean_type()
-            .default_value(False)
-        )
-
-    def field_collect_agg_count_limit(self, field_name: str) -> int:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.COUNT_LIMIT}'
-            )
-            .int_type()
-            .default_value(2147483647)  # Integer.MAX_VALUE
-        )
-
-    def field_nested_update_agg_nested_key(self, field_name: str) -> List[str]:
-        key_string = self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.NESTED_KEY}'
-            )
-            .string_type()
-            .no_default_value()
-        )
-
-        if not key_string:
-            return []
-        return list(map(str.strip, key_string.split(",")))
-
-    def field_nested_update_agg_nested_sequence_field(self, field_name: str) -> List[str]:
-        key_string = self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.NESTED_SEQUENCE_FIELD}'
-            )
-            .string_type()
-            .no_default_value()
-        )
-
-        if not key_string:
-            return []
-        return list(map(str.strip, key_string.split(",")))
-
-    def field_nested_update_agg_nested_key_null_strategy(self, field_name: str) -> NestedKeyNullStrategy:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.NESTED_KEY_NULL_STRATEGY}'
-            )
-            .enum_type(NestedKeyNullStrategy)
-            .default_value(NestedKeyNullStrategy.MERGE)
-        )
-
-    def field_nested_update_agg_count_limit(self, field_name: str) -> int:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.COUNT_LIMIT}'
-            )
-            .int_type()
-            .default_value(2147483647)  # Integer.MAX_VALUE
-        )
-
-    def field_merge_map_ts_field(self, field_name: str) -> str:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.MERGE_MAP_TS_FIELD}'
-            )
-            .string_type()
-            .no_default_value()
-        )
-
-    def field_merge_map_overwrite_on_equal_ts(self, field_name: str) -> bool:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS}'
-            )
-            .boolean_type()
-            .default_value(False)
-        )
-
-    def map_storage_layout(self, field_name: str) -> str:
-        return self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.{CoreOptions.MAP_STORAGE_LAYOUT}'
-            )
-            .string_type()
-            .default_value('default')
-        ).lower()
-
-    def map_shared_shredding_max_columns(self, field_name: str) -> int:
-        value = self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
-                f'{CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS}'
-            )
-            .int_type()
-            .default_value(256)
-        )
-        if value <= 0:
-            raise ValueError(
-                '{} must be greater than 0'.format(
-                    CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS))
-        return value
-
-    def map_shared_shredding_column_placement_policy(
-            self, field_name: str) -> str:
-        value = self.options.get(
-            ConfigOptions.key(
-                f'{CoreOptions.FIELDS_PREFIX}.{field_name}.'
-                f'{CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY}'
-            )
-            .string_type()
-            .default_value('lru')
-        ).lower()
-        if value not in ('plain', 'sequential', 'lru'):
-            raise ValueError(
-                "Unsupported shared-shredding column placement policy: {}".format(
-                    value))
-        return value
 
     @property
     def query_auth_enabled(self) -> bool:

@@ -40,7 +40,7 @@ def create_file_io(path, catalog_options):
         return LocalFileIO(path, catalog_options)
 
     if scheme in ("hdfs", "viewfs"):
-        from pypaimon.common.options.config import HdfsOptions
+        from pypaimon.execution.python.common.options import HdfsOptions
         impl_source = "hdfs.client.impl option"
         # Treat an empty option value the same as "unset" so callers can
         # blank it out (common in templated configs) without tripping

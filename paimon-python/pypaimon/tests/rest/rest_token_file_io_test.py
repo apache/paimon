@@ -36,7 +36,8 @@ from pypaimon.execution.python.rest.rest_token import RESTToken
 
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
+from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.row.blob import BlobDescriptor
 

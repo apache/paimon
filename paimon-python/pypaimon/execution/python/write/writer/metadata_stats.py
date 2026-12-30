@@ -19,17 +19,17 @@ import re
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.config_options import ConfigOptions
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 
 
-_DENSE_STORE = ConfigOptions.key('metadata.stats-dense-store').boolean_type().default_value(True)
-_KEEP_FIRST = ConfigOptions.key('metadata.stats-keep-first-n-columns').int_type().default_value(-1)
+_DENSE_STORE = ConfigOption('metadata.stats-dense-store', bool, default_value=True)
+_KEEP_FIRST = ConfigOption('metadata.stats-keep-first-n-columns', int, default_value=-1)
 _PER_LEVEL = 'metadata.stats-mode.per.level'
-_CHANGELOG_MODE = ConfigOptions.key('changelog-file.stats-mode').string_type().no_default_value()
+_CHANGELOG_MODE = ConfigOption('changelog-file.stats-mode', str)
 _TRUNCATE = re.compile(r'truncate\(([0-9]+)\)')
 
 

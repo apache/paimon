@@ -6212,7 +6212,7 @@ class CoalesceRangesTest(unittest.TestCase):
         self.assertTrue(stream.closed)
 
     def test_coalesce_limits_from_file_io_options(self):
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         self.assertEqual(1 << 20, Options({}).get(
             FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes())
         self.assertEqual(8 << 20, Options({}).get(

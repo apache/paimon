@@ -47,6 +47,7 @@ pypaimon/
   common/
     external_path_provider.py   Shared external file placement strategies
     file_io.py                  Storage contract and filesystem factory entry point
+    options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
@@ -76,6 +77,7 @@ pypaimon/
       filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
+        options.py              Python storage, JDBC and per-field options
       schema/                   Type casts and field defaults
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
@@ -228,6 +230,11 @@ to the Python writer. The shared input bucket assigner remains in `index`:
 distributed producers use it to route inputs before either backend writes.
 `input_routing` and `bucket_planning` similarly serve both backends' input
 protocols without retaining a file writer or publishing data.
+
+Shared option definitions use `ConfigOption` directly. The Python backend owns
+its filesystem and JDBC options, aggregate and MAP field settings, and the
+display format for tag retention. Both backends parse durations in nanoseconds.
+Only callers that ask for milliseconds round the result.
 
 External-path round-robin, weighted selection and entropy directories are shared
 path utilities in `common`. Shared path factories retain configuration and
