@@ -86,6 +86,9 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        explain.py              Split summaries and pruning counts from Python scans
+        projection.py           Flat file-reader fields and nested Arrow extraction
+        push_down.py            Predicate pruning and Arrow filter eligibility
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits

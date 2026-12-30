@@ -58,6 +58,34 @@ def _append(table, rows):
         commit.close()
 
 
+def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    builder = table.new_read_builder().with_projection(['id'])
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError('materialized the captured plan')):
+        assert sorted(row.get_field(0) for row in reader.to_iterator(plan)) == [1, 2]
+    plan.splits().clear()
+    assert list(reader.to_iterator(plan)) == []
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
+def test_native_partition_predicate_is_bound_by_rust(table):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    builder = table.new_read_builder()
+    selector = builder.new_predicate_builder().equal('pt', 'b')
+    assert selector.index == 1
+    with patch('pypaimon.read.push_down_utils.bind_predicate_indices',
+               side_effect=AssertionError('bound partition indices in Python')):
+        scan = builder.with_partition_filter(selector).new_scan()
+        assert scan._scan_request().partition_filter is selector
+        assert [entry.partition.values[0] for entry in scan.file_scanner.plan_files()] == ['b']
+        assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [2]
+    assert scan.file_scanner.partition_key_predicate == selector.new_index(0)
+
+
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
@@ -210,8 +238,8 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
     scan = builder.new_scan()
     scan.file_scanner.partition_key_predicate = None
     request = scan._scan_request()
-    assert request.partition_key_predicate == predicate.new_index(0)
-    assert request.explicit_partition_filter is False
+    assert scan.file_scanner.partition_key_predicate == predicate.new_index(0)
+    assert scan.file_scanner._explicit_partition_filter is False
     assert request.partition_filter is None
     requested = []
 
@@ -281,7 +309,7 @@ def test_raw_file_partition_selection_overrides_the_derived_filter(
     assert result.snapshot_id == 1
     assert plan.call_args[0][1].read_predicate == predicate
     if selected_partition is not None:
-        assert plan.call_args[0][1].partition_key_predicate == scanner.partition_key_predicate
+        assert plan.call_args[0][1].partition_filter == scanner.partition_key_predicate
     else:
         assert plan.call_args[0][1].partition_filter is None
 

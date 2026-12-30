@@ -46,7 +46,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(table), request.read_predicate, request.read_limit, projection)
     if request.partition_filter is not None:
-        builder = _with_partition_filter(builder, request.partition_key_predicate)
+        builder = _with_partition_filter(builder, request.partition_filter)
     if request.row_ranges is not None:
         builder = builder.with_row_ranges(request.row_ranges)
     scan = _new_scan(builder, request)
@@ -169,7 +169,7 @@ class NativeTableScan:
             native_builder._native_read_builder(self._scan.table),
             request.predicate, None, None)
         if request.partition_filter is not None:
-            builder = _with_partition_filter(builder, request.partition_key_predicate)
+            builder = _with_partition_filter(builder, request.partition_filter)
         return _new_scan(builder, request, batch_files=batch_files)
 
     def list_partition_entries(self):
@@ -200,6 +200,12 @@ class NativeTableScan:
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
+
+    def explain(self):
+        plan, stats = self.scan_with_stats()
+        summary = plan._captured_plan().summary().to_dict()
+        summary.update(native_planned=True, planning_counters=stats.planning_counters)
+        return plan, summary
 
     def _plan(self, all_files=False) -> Plan:
         try:

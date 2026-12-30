@@ -67,8 +67,8 @@ class TableRead(source.TableRead):
         self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type = table._read_builder_type.reader_type(self)
 
-    def to_iterator(self, splits: List[Split]) -> Iterator:
-        """Lazily read InternalRows, using native reads when available.
+    def to_iterator(self, splits: Union[Plan, List[Split]]) -> Iterator:
+        """Lazily read InternalRows from a scan Plan or its list of splits.
 
         Rows retain their kind separately from projected fields. Like the
         Python split reader, the iterator reuses its row view and visits splits
@@ -78,7 +78,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._reader_type(self).read_rows(splits)
+            yield from self._reader_type(self).read_rows(self._read_input(splits))
 
     def to_arrow_batch_reader(
             self,
@@ -98,7 +98,7 @@ class TableRead(source.TableRead):
         and total worker budget described in :meth:`to_arrow`.
         """
         return self._reader_type(self).to_arrow_batch_reader(
-            self._arrow_input(splits), parallelism, blob_parallelism)
+            self._read_input(splits), parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -107,12 +107,11 @@ class TableRead(source.TableRead):
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
         return self._reader_type(self).managed_arrow_batch_reader(
-            self._arrow_input(splits), parallelism, blob_parallelism)
+            self._read_input(splits), parallelism, blob_parallelism)
 
-    def _arrow_input(self, splits):
-        if isinstance(splits, Plan):
-            splits = splits._read_input()
-        return splits
+    @staticmethod
+    def _read_input(splits):
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
@@ -152,7 +151,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(self._arrow_input(splits), parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(self._read_input(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -220,7 +219,7 @@ class TableRead(source.TableRead):
         """
         import ray
 
-        if not self._arrow_input(splits):
+        if not self._read_input(splits):
             schema = self._output_arrow_schema()
             if self.include_row_kind:
                 schema = self._add_row_kind_to_schema(schema)

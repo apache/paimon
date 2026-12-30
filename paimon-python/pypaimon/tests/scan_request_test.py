@@ -28,7 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.python.read.scanner.file_scanner import apply_push_down_limit
+from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
@@ -152,9 +152,16 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
 
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
-    request = ScanRequest(
-        partition_keys=('pt',), user_predicate=Predicate('equal', 0, 'payload', [1]))
+    scan = _scan()
+    scanner = scan.file_scanner
+    scanner.table = scan.table
+    scanner.limit = None
+    scanner.predicate = None
+    scanner._user_predicate = Predicate('equal', 0, 'payload', [1])
+    scanner._row_ranges = None
     with pytest.raises(ValueError, match='only partition keys'):
-        request.validate_chunk_shuffle_compat()
+        FileScanner._validate_chunk_shuffle_compat(scanner)
+    scanner._user_predicate = None
+    scanner._row_ranges = []
     with pytest.raises(ValueError, match='row ranges'):
-        ScanRequest(row_ranges=()).validate_chunk_shuffle_compat()
+        FileScanner._validate_chunk_shuffle_compat(scanner)

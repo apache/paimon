@@ -81,12 +81,18 @@ class Plan:
         # Keep the actual planning work while describing the returned splits.
         if self._scan_stats is None or self._scan_stats.planning_counters is None:
             return
-        files, data_bytes = 0, 0
-        splits = self.splits()
-        for split in splits:
-            for file in split.files:
-                files += 1
-                data_bytes += max(0, file.file_size)
+        splits = self._captured_plan()
+        if splits is not None:
+            # Core refreshes the output counters when selecting row IDs.
+            stats = splits.stats()
+            files, data_bytes = stats.final_files, stats.planned_data_file_bytes
+        else:
+            files, data_bytes = 0, 0
+            splits = self.splits()
+            for split in splits:
+                for file in split.files:
+                    files += 1
+                    data_bytes += max(0, file.file_size)
         counters = self._scan_stats.planning_counters
         counters.update(final_splits=len(splits), splits_after_limit=len(splits),
                         final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))

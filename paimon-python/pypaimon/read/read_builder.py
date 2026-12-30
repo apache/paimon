@@ -27,7 +27,7 @@ from pypaimon.read.explain import ExplainResult
 from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
 from pypaimon.read.table_read import ROW_KIND_COLUMN, TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, reader_adapter
+from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType
 from pypaimon.table import source
@@ -250,6 +250,9 @@ class ReadBuilder(source.ReadBuilder):
         return scan
 
     def new_read(self) -> TableRead:
+        return self._new_read(include_row_kind=False)
+
+    def _new_read(self, include_row_kind: bool) -> TableRead:
         self._validate_map_key_filter()
         # An alias bound to a leaf must not become a different column after
         # with_projection changes the output, even if the names coincide.
@@ -267,27 +270,30 @@ class ReadBuilder(source.ReadBuilder):
             predicate=self._predicate,
             read_type=self.read_type(),
             output_projection=self._output_projection,
+            include_row_kind=include_row_kind,
             limit=self._limit,
         )
 
     def _nested_name_paths(self):
-        """Derive format-adapter paths; the read type remains authoritative."""
-        _, paths = reader_adapter(self.read_type(), self._table_read_fields(), self._output_projection)
-        return paths if any(len(path) > 1 for path in paths) else None
+        """List-projection paths available to the predicate builder."""
+        if self._output_projection is not None and self._output_projection.named:
+            return None
+        return self._output_name_paths()
 
     def _output_name_paths(self):
-        paths = ([path for _, path in self._output_projection.columns]
-                 if self._output_projection is not None else [[field.name] for field in self.read_type()])
+        if self._output_projection is None:
+            return None
+        paths = [path for _, path in self._output_projection.columns]
         return paths if any(len(path) > 1 for path in paths) else None
 
     def new_predicate_builder(self) -> PredicateBuilder:
-        # List projections expose flat leaf names to the Python predicate
-        # evaluator. Derive that view without changing the reader request.
         fields = self.read_type()
         paths = {}
-        if self._output_projection is not None and not self._output_projection.named:
-            fields, name_paths = reader_adapter(fields, self._table_read_fields(), self._output_projection)
-            paths = {field.name: path for field, path in zip(fields, name_paths)}
+        # Nested list projections already carry the public leaf names and
+        # physical paths. Named aliases apply only to the final output.
+        if self._nested_name_paths() is not None:
+            fields = self._output_fields()
+            paths = dict(self._output_projection.columns)
         elif self._read_type is not None:
             # Bind top-level predicates to their source columns for file pruning.
             paths = {field.name: [field.name] for field in fields}
@@ -305,13 +311,10 @@ class ReadBuilder(source.ReadBuilder):
         ratio, level histogram, files-per-split and split-size
         distribution). With ``verbose=True``, every split is listed.
 
-        Cost: ``explain()`` reads manifest list + manifests but never
-        opens data files. To produce accurate before/after counters it
-        suppresses early bucket and sidecar pruning and counts candidates
-        before applying LIMIT, so it can be measurably
-        heavier than a regular ``new_scan().plan()`` on tables where the
-        early filter usually prunes aggressively (e.g. very wide
-        HASH_FIXED tables with a tight predicate).
+        Native reports the counters collected during ordinary planning.
+        Python counts candidates before LIMIT and suppresses early bucket
+        and sidecar pruning to report before/after counts, so it can read
+        more metadata than a regular ``new_scan().plan()``.
         """
         from pypaimon.read.read_explain import explain
         return explain(self, verbose)
@@ -338,9 +341,7 @@ class ReadBuilder(source.ReadBuilder):
     def _parse_expression_projection(self, expressions: Dict[str, str]):
         if not expressions:
             raise ValueError("Projection expression mapping must not be empty")
-        table_fields = self.table.fields
-        if self.table.options.row_tracking_enabled():
-            table_fields = SpecialFields.row_type_with_row_tracking(table_fields)
+        table_fields = self._table_read_fields()
         projection = []
         variants = {}
         outputs = []
@@ -413,9 +414,7 @@ class ReadBuilder(source.ReadBuilder):
 
     def _resolve_projection_paths(self, names: List[str]) -> List[ProjectionPath]:
         """Translate ROW paths and MAP-key selectors into internal paths."""
-        table_fields = self.table.fields
-        if self.table.options.row_tracking_enabled():
-            table_fields = SpecialFields.row_type_with_row_tracking(table_fields)
+        table_fields = self._table_read_fields()
         top_index = {f.name: i for i, f in enumerate(table_fields)}
 
         paths: List[ProjectionPath] = []
@@ -464,7 +463,10 @@ class ReadBuilder(source.ReadBuilder):
     def _validate_map_key_filter(self):
         if self._predicate is None:
             return
-        unsupported = predicate_field_names(self._predicate) & self._map_key_output_names()
+        keys = self._map_key_output_names()
+        if not keys:
+            return
+        unsupported = predicate_field_names(self._predicate) & keys
         if unsupported:
             raise NotImplementedError("Filtering projected MAP keys is not supported: {}".format(sorted(unsupported)))
 
@@ -472,9 +474,9 @@ class ReadBuilder(source.ReadBuilder):
         if self._output_projection is None or self._output_projection.named:
             # Named result aliases do not participate in source predicates.
             return set()
-        fields = {field.name: field for field in self._table_read_fields()}
+        fields = self._table_read_fields()
         return {alias for alias, path in self._output_projection.columns
-                if any(isinstance(_field_at_path(list(fields.values()), path[:i]).type, MapType)
+                if any(isinstance(_field_at_path(fields, path[:i]).type, MapType)
                        for i in range(1, len(path)))}
 
 

@@ -46,9 +46,9 @@ class TableScan(source.TableScan):
         self._read_type = None
         self._file_scanner = None
         self._execution = None
-        self._scan_configuration = ScanRequest.for_table(
-            table, predicate, limit, partition_predicate)
         self._planner_type = table._read_builder_type.configure_scan(self)
+        self._scan_configuration = ScanRequest.for_table(
+            table, predicate, limit, self.partition_predicate)
 
     @property
     def file_scanner(self):
@@ -70,10 +70,7 @@ class TableScan(source.TableScan):
         from pypaimon.read.file_scanner import FileScanner
         if not isinstance(self._file_scanner, FileScanner):
             return ScanRequest.from_custom_scanner(self, self._file_scanner)
-        request = self._file_scanner._request()
-        return replace(request, read_predicate=request.user_predicate, read_limit=request.limit,
-                       partition_filter=request.partition_key_predicate if request.explicit_partition_filter else None,
-                       read_type=self._read_type_tuple())
+        return self._file_scanner._request()
 
     def _read_type_tuple(self):
         return tuple(self._read_type) if self._read_type is not None else None
