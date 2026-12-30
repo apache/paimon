@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow

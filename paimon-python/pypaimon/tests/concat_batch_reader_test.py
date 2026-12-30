@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.execution.python.read.reader.concat_batch_reader import (DataEvolutionMergeReader, MergeAllBatchReader)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
 
 class _BatchReader(RecordBatchReader):

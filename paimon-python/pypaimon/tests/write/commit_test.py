@@ -23,12 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (

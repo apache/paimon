@@ -34,7 +34,7 @@ from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
-from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
 oss2 = pytest.importorskip("oss2")
 

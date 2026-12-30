@@ -25,7 +25,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.native.write.native_update import NativeShardTableUpdator

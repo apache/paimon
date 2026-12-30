@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 

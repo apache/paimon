@@ -28,7 +28,7 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
 
 class FileSystemCatalogLoader(CatalogLoader):
@@ -68,5 +68,5 @@ class FileSystemCatalogLoader(CatalogLoader):
         Returns:
             A new FileSystemCatalog instance
         """
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
         return FileSystemCatalog(self._context.options, self._context)

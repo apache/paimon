@@ -62,7 +62,7 @@ result.validate_read_type(fields, fields)
 assert result.get_extra_fields([fields[1]], fields) == [fields[0]]
 assert TableQueryAuthResult(None, None).extract_row_filter() is None
 assert TableQueryAuthResult([], None).extract_row_filter() is None
-assert 'pypaimon.common.arrow_predicate' not in sys.modules
+assert 'pypaimon.execution.python.read.arrow_predicate' not in sys.modules
 
 try:
     TableQueryAuthResult([year_filter('missing')], None).validate_against_schema(fields)

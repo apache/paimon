@@ -247,7 +247,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
 
     def test_copy_with_branch_rebranches_snapshot_loader(self):
         from pypaimon.common.identifier import Identifier
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 
         from pypaimon.execution.python.snapshot_manager import SnapshotManager
 

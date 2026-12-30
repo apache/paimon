@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.read.plan import NativeTableScan

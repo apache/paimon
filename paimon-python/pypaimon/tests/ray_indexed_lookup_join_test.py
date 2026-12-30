@@ -510,7 +510,7 @@ def test_actor_keeps_nested_payload_schema_fixed(lookup):
 def test_repeated_lookup_reuses_index_blocks(lookup, kind, shards, key, expected, cache_bytes, monkeypatch):
     import importlib
     from pypaimon.common.file_io import pread
-    from pypaimon.utils.file_type import FileType
+    from pypaimon.execution.python.utils.file_type import FileType
     module = importlib.import_module("pypaimon.execution.python.read.indexed_lookup")
     monkeypatch.setattr(module, "_INDEX_CACHE_BYTES", cache_bytes)
     table, options = lookup

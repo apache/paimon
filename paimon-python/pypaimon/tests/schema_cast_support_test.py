@@ -25,7 +25,7 @@ import textwrap
 import pyarrow as pa
 import pytest
 
-from pypaimon.schema.data_type_casts import can_execute_cast
+from pypaimon.execution.python.schema.data_type_casts import can_execute_cast
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
@@ -81,7 +81,7 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 
 guard = RejectExecution()
 sys.meta_path.insert(0, guard)
-from pypaimon.schema.data_type_casts import can_execute_cast
+from pypaimon.execution.python.schema.data_type_casts import can_execute_cast
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.table_schema import TableSchema

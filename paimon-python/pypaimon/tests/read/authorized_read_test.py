@@ -28,8 +28,8 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available

@@ -122,10 +122,3 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         if baseline is not None and (type(baseline) is not int or not 0 <= baseline < 1 << 63):
             raise ValueError('Invalid row-ID conflict check snapshot')
     return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)
-
-
-def __getattr__(name):
-    if name in ('resolve_write_fields', 'validate_row_id_update_fields'):
-        from pypaimon.execution.python.write.commit import row_id_fields
-        return getattr(row_id_fields, name)
-    raise AttributeError(name)

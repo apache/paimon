@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 
 
@@ -126,7 +126,7 @@ from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.execution.native.read import native_search_plan
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
 catalog.create_database('default', True)

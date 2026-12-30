@@ -94,7 +94,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
 
     def test_python_format_table_lists_directories(self):
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         identifier = self._create_format_table('default.parts_fallback_format')
         self._make_endpoint_not_implemented()
         catalog = RESTCatalog(self.rest_catalog.context, config_required=False)

@@ -26,7 +26,7 @@ from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
-from pypaimon.execution.python.read.predicate import Like
+from pypaimon.execution.python.read.predicate import TESTERS, Like
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
@@ -127,7 +127,7 @@ def _test_leaf(predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
     if key not in literal_cache:
         literal_cache[key] = _prepare_literals(value, predicate)
     nanos, literals = literal_cache[key]
-    tester = Predicate.testers[predicate.method]
+    tester = TESTERS[predicate.method]
     if nanos is not None:
         matches = tester.test_by_value(_timestamp_literal_in_field_units(value, "ns"), nanos)
         if not literals:
@@ -214,7 +214,7 @@ def _validate_filter(predicate: Predicate, system_table) -> bool:
         if current.method in ("and", "or"):
             pending.extend(current.literals or [])
             continue
-        if current.method not in Predicate.testers:
+        if current.method not in TESTERS:
             raise ValueError("Unsupported predicate method: " + current.method)
         if current.method == "isNaN":
             requires_row_filter = True

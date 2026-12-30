@@ -31,7 +31,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, RowType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.schema_manager import SchemaManager
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 

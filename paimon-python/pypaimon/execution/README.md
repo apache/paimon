@@ -97,10 +97,9 @@ pypaimon/
 
 ## Public APIs and dependencies
 
-Compatibility modules at the old import paths re-export the moved Python
-implementations. Code that explicitly imports a concrete Python implementation
-selects that implementation. Common APIs and Native calls can use the public
-models without importing the Python backend.
+Use `CatalogFactory` and table builders to select a backend. Tests of concrete
+implementations import them from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Shared models can be used without loading either backend.
 
 Corresponding Paimon APIs keep configuration, validation and explicit delegation;
 they do not inherit either backend. Documented public method signatures, defaults, class
@@ -111,8 +110,7 @@ The factory selects the built-in filesystem or REST catalog before importing
 its concrete implementation. Both backends share filesystem paths, system
 table routing, REST response conversion and error mapping. Each backend owns
 its table construction, partition operations and external schema resolution.
-Explicit imports of the existing catalog classes remain available. JDBC and
-custom catalog registrations keep their own constructors.
+JDBC and custom catalog registrations keep their own constructors.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK

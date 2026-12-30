@@ -31,8 +31,8 @@ from pypaimon.write.row_id_plan import create_row_id_plan_execution
 def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema, Table
-    from pypaimon.catalog.rust_catalog import RustCatalog
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.rust_table import RustTable
 
     if enabled:
         pytest.importorskip("pypaimon_rust.datafusion")

@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_utils import (
     check_not_branch,
     check_not_system_database,

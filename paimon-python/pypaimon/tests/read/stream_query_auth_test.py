@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.consumer.consumer_manager import ConsumerManager
@@ -263,7 +263,7 @@ def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, win
 
 @pytest.mark.parametrize('custom_policy', ['subclass', 'instance'])
 def test_custom_authorization_environment_keeps_its_python_policy(source, custom_policy):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     _, table, _, _ = source
     policy = TableQueryAuthResult([_filter('EQUAL', 2)], None)

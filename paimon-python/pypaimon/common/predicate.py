@@ -16,7 +16,6 @@
 # under the License.
 
 import calendar
-import sys
 import struct
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -129,12 +128,6 @@ def _null_literal(literals, arity=1) -> bool:
         literal is None for literal in literals[:arity])
 
 
-class _Testers:
-    def __get__(self, instance, owner):
-        from pypaimon.execution.python.read.predicate import TESTERS
-        return TESTERS
-
-
 @dataclass
 class Predicate:
     method: str
@@ -143,8 +136,6 @@ class Predicate:
     literals: Optional[List[Any]] = None
     # Physical source path for predicates built against a flat projection view.
     field_path: Optional[List[str]] = None
-
-    testers = _Testers()
 
     def constant_value(self) -> Optional[bool]:
         if self.method in ('and', 'or') and not self._compound_children():
@@ -259,18 +250,3 @@ class ArrayLiterals(list):
         if isinstance(value, time):
             return pyarrow.types.is_time(t) and value.utcoffset() is None
         return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
-
-
-def __getattr__(name):
-    if name.startswith('__') and name != '__all__':
-        raise AttributeError(name)
-    from pypaimon.execution.python.read import predicate
-    if name == '__all__':
-        return ([key for key in globals() if not key.startswith('_')]
-                + [key for key in vars(predicate) if not key.startswith('_')])
-    return getattr(predicate, name)
-
-
-if sys.version_info < (3, 7):
-    from pypaimon import _LazyModule
-    sys.modules[__name__].__class__ = _LazyModule

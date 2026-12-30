@@ -35,7 +35,7 @@ import pypaimon.multimodal as pm
 from pypaimon import Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot import export as export_module
@@ -44,7 +44,7 @@ from pypaimon.multimodal.lerobot.export import (
 )
 from pypaimon.execution.python.read.lerobot import _FrameLocator
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.tests.lerobot_aggregate_test import source
 
 

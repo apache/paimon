@@ -18,14 +18,14 @@
 """Open the same metadata with each implementation for interoperability tests."""
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
+from pypaimon.execution.native.rust_table import RustTable
 
 
 def python_table(table):
     file_io = FileIO.get(table.table_path, table.file_io.properties)
     if isinstance(table, RustTable):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
         loader = table.catalog_loader
         rest = loader is not None and loader.native_catalog().supports_version_management()
         environment = CatalogEnvironment(

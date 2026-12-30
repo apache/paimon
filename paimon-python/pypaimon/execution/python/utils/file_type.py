@@ -22,7 +22,7 @@ import logging
 import os
 from enum import Enum
 
-logger = logging.getLogger("pypaimon.utils.file_type")
+logger = logging.getLogger(__name__)
 
 
 class FileType(Enum):

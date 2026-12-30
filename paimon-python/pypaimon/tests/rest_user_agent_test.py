@@ -26,7 +26,7 @@ import requests
 from pypaimon import PaimonVirtualFileSystem, build_info
 from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.execution.python.rest.token_loader import HTTPClient
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
 
 IDENTITY = "pypaimon/2.2.dev0"

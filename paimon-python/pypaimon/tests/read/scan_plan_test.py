@@ -28,7 +28,7 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
-from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
+from pypaimon.execution.python.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -63,7 +63,7 @@ def _rust_loader(context=None):
 
 
 def _rust_plan_table():
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     loader = _rust_loader()
     table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), catalog_loader=loader)
     table.current_branch = Mock(return_value='main')
@@ -316,8 +316,8 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(Options({"native.enabled": "false"}).get(CatalogOptions.NATIVE_ENABLED))
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
+        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
         properties = Options({'s3.path-style-access': True, 's3.endpoint': 'http://localhost:9000'})
         # No storage connection is needed to check the resolved context transfer.
@@ -602,14 +602,14 @@ class PlanTest(unittest.TestCase):
             options = {'warehouse': 'oss://bucket/warehouse', 'native.enabled': 'true'}
             if impl is not None:
                 options['fs.oss.impl'] = impl
-            with patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
+            with patch('pypaimon.execution.python.common.jindo.JINDO_AVAILABLE', True), \
                     patch('pypaimon_rust.datafusion.PaimonCatalog') as create:
                 create.return_value.options.return_value = options
                 CatalogFactory.create(options)
             create.assert_called_once_with(options)
 
     def test_cpp_options_survive_python_backend_selection(self):
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
         options = Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
                            'fs.oss.cpp.library.path': '/test/libbridge.so',
@@ -617,7 +617,7 @@ class PlanTest(unittest.TestCase):
         for metastore in ('filesystem', 'rest'):
             options.data['metastore'] = metastore
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
-                    'pypaimon.common.jindo.JINDO_AVAILABLE', True):
+                    'pypaimon.execution.python.common.jindo.JINDO_AVAILABLE', True):
                 OssFileIO('oss://bucket/table', options)
                 native_options = _options_to_native(options.to_map())
             for key, value in options.to_map().items():
@@ -703,7 +703,7 @@ class PlanTest(unittest.TestCase):
 
     def test_rest_catalog_retains_response_for_native_reads(self):
         from pypaimon.execution.python.rest.api_response import GetTableResponse
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         from pypaimon.common.identifier import Identifier
         from pypaimon.schema.schema import Schema
 
@@ -731,7 +731,7 @@ class PlanTest(unittest.TestCase):
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
             'fs.oss.cpp.library.path': '/test/libbridge.so'}))
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.execution.native.rust_table import RustTable
 
         identifier = Identifier('db', 't', branch='dev')
         from pypaimon.execution.native.file_io import RustFileIO

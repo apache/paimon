@@ -177,7 +177,7 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
 
 @pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
 def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_plan, key, monkeypatch):
-    from pypaimon.utils.data_evolution_utils import is_dedicated
+    from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)

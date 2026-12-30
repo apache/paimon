@@ -79,8 +79,3 @@ def check_sequence_field_valid(table) -> None:
             "(primary keys {} do not include all partition fields "
             "{}).".format(table.primary_keys, table.partition_keys)
         )
-
-
-def check_sequence_field_supported(table):
-    from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported as check
-    check(table)

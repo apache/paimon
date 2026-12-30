@@ -68,7 +68,7 @@ modules = [
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
     'pypaimon.common.predicate_json_parser',
-    'pypaimon.common.predicate', 'pypaimon.common.arrow_predicate',
+    'pypaimon.common.predicate',
     'pypaimon.common.external_path_provider',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
     'pypaimon.table.object', 'pypaimon.common.file_io',
@@ -95,61 +95,33 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('name', [
-    'catalog.filesystem_catalog_loader',
-    'catalog.jdbc_catalog',
-    'catalog.jdbc_catalog_loader',
-    'catalog.table_rollback',
-    'common.delta_varint_compressor',
-    'common.jindo',
-    'common.mp4_moov',
-    'common.range_read_session',
-    'common.transform_schema',
-    'common.user_agent',
-    'globalindex.global_index_evaluation',
-    'index.data_evolution_index_source_meta',
-    'index.file_index_format',
-    'index.pk.primary_key_index_source_file',
-    'index.pk.primary_key_index_source_meta',
-    'read.partition_info',
-    'read.reader.iface.record_batch_reader',
-    'read.reader.iface.record_iterator',
-    'read.reader.iface.record_reader',
-    'schema.data_type_casts',
-    'schema.default_value',
-    'snapshot.catalog_snapshot_commit',
-    'snapshot.renaming_snapshot_commit',
-    'snapshot.snapshot_loader',
-    'table.rollback_helper',
-    'table.row.key_value',
-    'table.row.projected_row',
-    'table.source.primary_key_sorted_index_result',
-    'utils.data_evolution_utils',
-    'utils.file_type',
-    'utils.range_helper',
-    'common.blob_index_cache',
-    'common.decimal_arrow_predicate',
-    'read.sequence_fields',
-])
-def test_legacy_execution_imports_resolve_to_the_same_module(name):
-    from importlib import import_module
+def test_snapshot_loader_annotation_resolves():
+    from typing import Optional, get_type_hints
 
-    legacy = import_module('pypaimon.' + name)
-    assert legacy is import_module('pypaimon.execution.python.' + name)
+    from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
+    from pypaimon.execution.python.snapshot_manager import SnapshotManager
+
+    assert get_type_hints(SnapshotManager.__init__)['snapshot_loader'] == Optional[SnapshotLoader]
 
 
-def test_legacy_pickle_names_and_exports():
+@pytest.mark.execution_defaults
+def test_restored_stream_commit_publishes_empty_checkpoints(tmp_path):
     import pickle
-    from pypaimon.execution.python.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
-    from pypaimon.execution.python.read.predicate import Equal
-    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
-    from pypaimon.execution.python.table.row.key_value import KeyValue
+    import pyarrow as pa
+    from pypaimon import CatalogFactory, Schema
 
-    for module, cls in [('catalog.filesystem_catalog_loader', FileSystemCatalogLoader),
-                        ('table.row.key_value', KeyValue), ('common.predicate', Equal),
-                        ('snapshot.time_travel_util', TimeTravelUtil)]:
-        payload = 'cpypaimon.{}\n{}\n.'.format(module, cls.__name__).encode()
-        assert pickle.loads(payload) is cls
-        names = {}
-        exec('from pypaimon.{} import *'.format(module), names)
-        assert names[cls.__name__] is cls
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('db', True)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    table = catalog.get_table('db.t')
+    commit = table.new_stream_write_builder().new_commit()
+    try:
+        commit.commit([], 1)
+        restored = pickle.loads(pickle.dumps(commit))
+    finally:
+        commit.close()
+    try:
+        restored.commit([], 2)
+        assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 2
+    finally:
+        restored.close()

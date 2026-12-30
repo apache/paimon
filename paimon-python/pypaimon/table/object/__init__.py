@@ -15,27 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import sys
-from importlib import import_module
+from pypaimon.table.object.object_split import ObjectSplit
 
-_EXPORTS = {
-    "ObjectTable": "pypaimon.table.object.object_table",
-    "ObjectSplit": "pypaimon.table.object.object_split",
-    "ObjectReadBuilder": "pypaimon.table.object.object_read_builder",
-    "ObjectTableScan": "pypaimon.table.object.object_table_scan",
-    "ObjectTableRead": "pypaimon.table.object.object_table_read",
-}
-__all__ = list(_EXPORTS)
-
-
-def __getattr__(name):
-    if name not in _EXPORTS:
-        raise AttributeError(name)
-    value = getattr(import_module(_EXPORTS[name]), name)
-    globals()[name] = value
-    return value
-
-
-if sys.version_info < (3, 7):
-    from pypaimon import _LazyModule
-    sys.modules[__name__].__class__ = _LazyModule
+__all__ = ["ObjectSplit"]

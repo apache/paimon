@@ -232,7 +232,7 @@ from typing import Optional, get_type_hints
 
 import pypaimon.execution.python.read.table_scan
 import pypaimon.execution.python.read.table_read
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
 assert 'polars' not in sys.modules
 return_type = get_type_hints(RecordBatchReader.read_next_df)['return']

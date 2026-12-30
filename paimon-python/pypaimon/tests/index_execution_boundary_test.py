@@ -50,7 +50,7 @@ from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
 from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
 metadata = IndexFileMeta('btree', 'index', 17, 3,
@@ -153,11 +153,11 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_legacy_index_sources_retain_their_pickle_identity():
+def test_index_sources_retain_their_pickle_identity():
     import pickle
-    from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-    from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 
     source = PrimaryKeyIndexSourceFile('data.parquet', 3)
     metadata = (PrimaryKeyIndexSourceMeta(1, [source]), DataEvolutionIndexSourceMeta(7))

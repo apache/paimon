@@ -30,14 +30,12 @@ manager imports and direct constructors remain available for compatibility.
 Constructing a manager directly from a Python `FileIO` uses the Python implementation.
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
-Existing imports such as `from pypaimon.filesystem.local_file_io import LocalFileIO`
-and pickles using those paths remain supported. The fsspec entry point stays
-at `pypaimon.filesystem.pvfs`.
+The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
+import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
 
-Python catalog loaders, file readers, schema utilities, snapshot handling
-and the Format, Object and Iceberg table implementations now live under
-`pypaimon.execution.python`. Existing import paths and pickles remain
-supported. Use `CatalogFactory` and the table builders to select the backend.
+Use `CatalogFactory` and table builders to select a backend. Code that needs
+a concrete implementation can import it from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Internal module paths can change between releases.
 
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.

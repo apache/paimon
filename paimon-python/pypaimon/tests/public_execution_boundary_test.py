@@ -41,7 +41,6 @@ for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
-    'pypaimon.filesystem.pyarrow_file_io', 'pypaimon.filesystem.resolving_file_io',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils', 'pypaimon.ray.merge_condition',
     'pypaimon.ray.global_index_build',
 ):
@@ -147,9 +146,6 @@ assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
 @pytest.mark.parametrize('module, name', [
     ('local_file_io', 'LocalFileIO'),
     ('local_file_io', 'FuseLocalFileIO'),
-    ('pyarrow_file_io', 'PyArrowFileIO'),
-    ('resolving_file_io', 'ResolvingFileIO'),
-    ('caching_file_io', 'CachingFileIO'),
 ])
 def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, name):
     import importlib
@@ -163,8 +159,8 @@ def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, na
     assert pickle.loads(f'c{old_module}\n{name}\n.'.encode('ascii')) is expected
 
 
-def test_legacy_schema_cast_import():
-    from pypaimon.schema.data_type_casts import supports_cast
+def test_schema_cast_support():
+    from pypaimon.execution.python.schema.data_type_casts import supports_cast
     from pypaimon.schema.data_types import AtomicType
 
     assert supports_cast(AtomicType('INT'), AtomicType('BIGINT'))
