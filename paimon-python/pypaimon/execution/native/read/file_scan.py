@@ -22,14 +22,15 @@ from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
 def manifest_entries(table, entries, *, native=None, drop_stats=False):
+    if not entries:
+        return []
     if native is None:
         native = table._native_table()
-    keys = table.trimmed_primary_keys_fields
     fields = table.partition_keys_fields
     result = []
     for entry, path in zip(entries, native.data_file_paths(entries)):
         partition = GenericRowDeserializer.from_bytes(entry.partition, fields)
-        file = data_file(entry.file, keys, file_path=path, drop_stats=drop_stats)
+        file = data_file(entry.file, file_path=path, drop_stats=drop_stats)
         result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
     return result
 

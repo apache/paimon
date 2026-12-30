@@ -23,7 +23,8 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched
@@ -81,7 +82,7 @@ def test_loaded_schema_append_keeps_original_fields_and_current_snapshot_schema(
         assert isinstance(writer, NativeTableWrite) == isinstance(loaded, RustTable)
         writer.write_arrow(pa.Table.from_pylist([dict(id=4, value=40, name='d')], schema=_SCHEMA))
         messages = writer.prepare_commit()
-        assert all(file.schema_id == loaded.table_schema.id for message in messages for file in message.new_files)
+        assert all(file.schema_id == loaded.table_schema.id for message in messages for file in message_files(message))
         _commit(loaded, messages)
     finally:
         writer.close()

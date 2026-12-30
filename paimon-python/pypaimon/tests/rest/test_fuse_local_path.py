@@ -18,10 +18,10 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from pypaimon.filesystem.fuse_support import FusePathResolver
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import FuseOptions
+from pypaimon.execution.python.common.options import FuseOptions
 
 
 class TestFuseLocalPath(unittest.TestCase):

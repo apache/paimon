@@ -17,7 +17,8 @@
 
 """Parquet vector sidecars must not force row-level updates back to Python."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -53,8 +54,9 @@ def _table(tmp_path):
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit()
-        assert any(file.file_name.endswith('.vector.parquet') for message in messages for file in message.new_files)
-        assert any(file.file_name.endswith('.blob') for message in messages for file in message.new_files)
+        assert any(file.file_name.endswith('.vector.parquet')
+                   for message in messages for file in message.written_files())
+        assert any(file.file_name.endswith('.blob') for message in messages for file in message.written_files())
         commit.commit(messages)
     finally:
         writer.close()
@@ -137,7 +139,7 @@ def test_parquet_vector_and_blob_partial_updates_use_native_core(
     table, schema = _table(tmp_path)
     before = next(_rows(table))
     messages = _update(table, schema, stream, operation, columns, before)
-    files = [file for message in messages for file in message.new_files]
+    files = [file for message in messages for file in message_files(message)]
     if isinstance(table, RustTable):
         assert any(file.file_name.endswith('.vector.parquet') for file in files) == ('embedding' in columns)
         assert any(file.file_name.endswith('.blob') for file in files) == ('payload' in columns)

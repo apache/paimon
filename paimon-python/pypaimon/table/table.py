@@ -44,10 +44,10 @@ class TableOptions(CoreOptions):
 
     def __call__(self) -> Dict[str, str]:
         # Dynamic changes must go through Table.copy and its validation.
-        return dict(self.options.to_map())
+        return dict(self.to_map())
 
     def with_overrides(self, overrides: dict) -> Dict[str, str]:
-        if "type" in overrides and overrides["type"] != self.type():
+        if "type" in overrides and overrides["type"] != self.get(CoreOptions.TYPE):
             raise ValueError("Cannot change table type dynamically")
         options = {**self(), **overrides}
         return {key: value for key, value in options.items() if value is not None}
@@ -70,19 +70,22 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     # Canonical catalog name, usable without importing the optional Rust SDK.
+    FORMAT_TABLE = "format-table"
+    OBJECT_TABLE = "object-table"
     _table_type_name = "table"
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    @property
+    def total_buckets(self):
+        return self.options.get(CoreOptions.BUCKET)
+
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
-        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
         self._set_schema(table_schema)
 
     def _set_schema(self, table_schema):
-        from pypaimon.common.options.options import Options
         self.table_schema = table_schema
         self.fields = table_schema.fields
         self.field_names = [field.name for field in table_schema.fields]
@@ -94,10 +97,9 @@ class Table(ABC):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        self.options = TableOptions(Options(table_schema.options))
+        self.options = TableOptions(table_schema.options)
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
-        self.total_buckets = self.options.bucket()
 
     @staticmethod
     def _path_identifier(table_path: str) -> "Identifier":
@@ -160,9 +162,6 @@ class Table(ABC):
 
     def path_factory(self):
         return self.metadata_reader().path_factory()
-
-    def _create_external_paths(self):
-        return self.metadata_reader()._create_external_paths()
 
     def _require_file_store(self, operation):
         raise self._unsupported(operation)

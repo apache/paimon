@@ -20,21 +20,20 @@ import os
 import shutil
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Optional
 from urllib.parse import urlparse
 
-import pyarrow
 import pyarrow.fs as pafs
 
-from pypaimon.common.file_io import FileIO, create_temp_path, normalize_naive_datetimes
+from pypaimon.common.file_io import create_temp_path
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem.local import PaimonLocalFileSystem
 from pypaimon.common.uri_utils import _file_uri_path, local_path  # noqa: F401 (legacy import)
-from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-class LocalFileIO(FileIO):
+class LocalFileIO(PythonFileIO):
     """
     Local file system implementation of FileIO.
     """
@@ -47,6 +46,11 @@ class LocalFileIO(FileIO):
         self.properties = catalog_options or Options({})
         self.filesystem = PaimonLocalFileSystem()
         self.uri_reader_factory = UriReaderFactory(self.properties)
+
+    @property
+    def _is_plain_local(self):
+        # Subclasses such as FuseLocalFileIO can translate paths.
+        return type(self) is LocalFileIO
 
     def __reduce__(self):
         if type(self) is LocalFileIO:
@@ -269,105 +273,6 @@ class LocalFileIO(FileIO):
         else:
             raise ValueError(f"LocalFileIO only supports file:// scheme, got {uri.scheme}")
 
-    def write_parquet(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.parquet as pq
-
-            file_path = self._to_file(path)
-            parent = file_path.parent
-            if parent and not parent.exists():
-                parent.mkdir(parents=True, exist_ok=True)
-
-            with open(file_path, 'wb') as f:
-                if compression.lower() == 'zstd':
-                    kwargs['compression_level'] = zstd_level
-                pq.write_table(data, f, compression=compression, **kwargs)
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Parquet file {path}: {e}") from e
-
-    def write_orc(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.orc as orc
-
-            file_path = self._to_file(path)
-            parent = file_path.parent
-            if parent and not parent.exists():
-                parent.mkdir(parents=True, exist_ok=True)
-
-            data = self._cast_time_columns_for_orc(data)
-
-            with open(file_path, 'wb') as f:
-                # ORC compression= was added in PyArrow 7.0; PyArrow 6 lacks it.
-                from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
-                if _pyarrow_lt_7():
-                    orc.write_table(data, f, **kwargs)
-                else:
-                    orc.write_table(data, f, compression=compression, **kwargs)
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write ORC file {path}: {e}") from e
-
-    def write_avro(self, path: str, data: pyarrow.Table,
-                   avro_schema: Optional[Dict[str, Any]] = None,
-                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        import fastavro
-        if avro_schema is None:
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
-
-        records_dict = data.to_pydict()
-
-        def record_generator():
-            num_rows = len(list(records_dict.values())[0])
-            for i in range(num_rows):
-                record = {}
-                for col in records_dict.keys():
-                    value = records_dict[col][i]
-                    record[col] = normalize_naive_datetimes(value)
-                yield record
-
-        records = record_generator()
-
-        codec_map = {
-            'null': 'null',
-            'deflate': 'deflate',
-            'snappy': 'snappy',
-            'bzip2': 'bzip2',
-            'xz': 'xz',
-            'zstandard': 'zstandard',
-            'zstd': 'zstandard',
-        }
-        compression_lower = compression.lower()
-
-        codec = codec_map.get(compression_lower)
-        if codec is None:
-            raise ValueError(
-                f"Unsupported compression '{compression}' for Avro format. "
-                f"Supported compressions: {', '.join(sorted(codec_map.keys()))}."
-            )
-
-        file_path = self._to_file(path)
-        parent = file_path.parent
-        if parent and not parent.exists():
-            parent.mkdir(parents=True, exist_ok=True)
-
-        with open(file_path, 'wb') as output_stream:
-            if codec == 'zstandard':
-                kwargs['codec_compression_level'] = zstd_level
-            fastavro.writer(output_stream, avro_schema, records, codec=codec, **kwargs)
-
-    def write_mosaic(self, path: str, data: pyarrow.Table, **kwargs):
-        try:
-            import mosaic
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'wb') as f:
-                mosaic.write_table(data, f, options=kwargs.get("options"))
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Mosaic file {path}: {e}") from e
-
 
 class FuseLocalFileIO(LocalFileIO):
     """LocalFileIO that translates remote OSS paths to FUSE-mounted local paths.
@@ -386,29 +291,6 @@ class FuseLocalFileIO(LocalFileIO):
 
     def _to_file(self, path: str) -> Path:
         return super()._to_file(self._translate(path))
-
-    def _catalog_identifier(self, table, options):
-        """Return the catalog identifier that reproduces this local mount."""
-        from pypaimon.common.identifier import Identifier
-        from pypaimon.common.options.config import FuseOptions
-        from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
-
-        if not options.get(FuseOptions.FUSE_ENABLED):
-            raise RuntimeError('Native catalog would disable the bound FUSE mount')
-        if self.path.rstrip('/') != table.table_path.rstrip('/'):
-            raise RuntimeError('The bound FUSE FileIO belongs to a different table path')
-        candidates = [table.identifier, table._file_io_identifier]
-        # A manually resolved view can omit the original registration. Its usual
-        # main-table binding can still be reconstructed by the same catalog.
-        candidates.append(Identifier.create(table.identifier.get_database_name(), table.identifier.get_table_name()))
-        resolver = FusePathResolver(options, None)
-        local = LocalFileIO()
-        mounted = local._to_file(self.fuse_path).absolute()
-        for identifier in candidates:
-            expected = resolver.resolve_local_path(table.table_path, identifier)
-            if mounted == local._to_file(expected).absolute():
-                return identifier
-        raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
 
     def _translate(self, path: str) -> str:
         if path == self.path or path.startswith(self.path + "/"):

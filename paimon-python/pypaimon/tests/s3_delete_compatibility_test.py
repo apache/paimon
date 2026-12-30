@@ -38,9 +38,9 @@ import pyarrow.fs as pafs
 from packaging.version import parse
 
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions, S3Options
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import (
+from pypaimon.execution.python.common.options import OssOptions, S3Options
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import (
     PyArrowFileIO,
 )
 

@@ -38,6 +38,7 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.read.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -249,7 +250,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                 writer.close()
 
             all_splits = table.new_read_builder().new_scan().plan().splits()
-            self.assertEqual(sum(len(split.files) for split in all_splits), 2)
+            self.assertEqual(sum(len(split_files(split)) for split in all_splits), 2)
             for projection, output in (({'name': 'name'}, 'name'), ({'chosen': 'name'}, 'chosen'), (None, 'name')):
                 builder = table.new_read_builder()
                 if projection is None:
@@ -262,7 +263,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                     with self.subTest(tag=tag, projection=projection, method=method.__name__, literal=literal):
                         builder.with_filter(method('name', literal))
                         splits = builder.new_scan().plan().splits()
-                        self.assertEqual(sum(len(split.files) for split in splits), 1)
+                        self.assertEqual(sum(len(split_files(split)) for split in splits), 1)
                         self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})
 
     def test_append_only_filter_column_outside_projection_still_filters(self):
@@ -378,7 +379,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertIsNone(rewrite_predicate_indices(None, []))
 
     def test_arrow_filter_support_marks_only_unsafe_string_predicates(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         safe = pb.greater_than('c', 1)
@@ -390,7 +391,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertFalse(predicate_supports_arrow_filter(mixed))
 
     def test_arrow_filter_support_rejects_large_boolean_expression(self):
-        from pypaimon.read.push_down_utils import predicate_supports_arrow_filter
+        from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
 
         pb = self._build_predicate()
         large = pb.or_predicates([

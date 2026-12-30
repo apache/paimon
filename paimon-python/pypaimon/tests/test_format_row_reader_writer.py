@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.read.reader.format_row_reader import (FOOTER_SIZE, FormatRowReader)
 from pypaimon.schema.data_types import (
     ArrayType, AtomicType, DataField, MapType, RowType
@@ -740,7 +741,7 @@ class TestFormatRowReaderWriter:
                 'f2': pa.array(['b1', 'b2', 'b3', 'b4', 'b5']),
             })
             table_write.write_arrow(data2)
-            cmts = table_write.prepare_commit()
+            cmts = python_messages(table_write.prepare_commit())
             cmts[0].new_files[0].first_row_id = 0
             table_commit.commit(cmts)
             table_write.close()

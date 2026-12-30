@@ -29,15 +29,17 @@ from typing import (
     TYPE_CHECKING, Callable, Container, Dict, Generator, Iterable, Iterator, List, Optional, Sequence, Tuple,
 )
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
 from pypaimon.globalindex.vector_search import VectorSearch
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, vector_score_order
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.execution.python.read.search.result import vector_score_order
 from pypaimon.table.source.search_types import BatchVectorSearchRead, VectorSearchRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.vector_search_split import (
@@ -220,7 +222,7 @@ class AbstractVectorSearchReadImpl:
     def _refine_scalar_result(self, splits, result, snapshot=None):
         if result is not None and result.is_exact():
             return result.results()
-        if not self._table.options.global_index_filter_refine_from_data():
+        if not self._table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA):
             logging.getLogger(__name__).warning(
                 "Scalar index candidates are excluded because the row filter %s cannot be "
                 "evaluated exactly. Set global-index.filter.refine-from-data=true to verify "
@@ -291,11 +293,11 @@ class AbstractVectorSearchReadImpl:
             # cannot remove raw ranges admitted by a query option override.
             effective_options = dict(_table_options_map(self._table))
             effective_options.update(self._options)
-            effective_core = CoreOptions(Options(effective_options))
+            effective_core = CoreOptions(effective_options)
             include_ranges.extend(
                 scanner.unindexed_ranges(
                     self._filter,
-                    search_mode=effective_core.scalar_prefilter_search_mode(),
+                    search_mode=py_options.scalar_prefilter_search_mode(effective_core),
                     contributing_field_ids=(
                         evaluation.contributing_field_ids),
                 ))
@@ -386,7 +388,7 @@ class AbstractVectorSearchReadImpl:
         splits: "List[Split]"
         table_read, splits = self._plan_raw_read(raw_row_ranges, include_filter, snapshot)
         metric = self._search_metric(index_type)
-        workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
+        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
         if workers <= 1:
             source = table_read._to_managed_arrow_batch_reader(splits)
         else:
@@ -532,7 +534,7 @@ class AbstractVectorSearchReadImpl:
         yield from self._map_index_splits(len(active_indices), search)
 
     def _map_index_splits(self, split_count, operation):
-        option = CoreOptions.GLOBAL_INDEX_THREAD_NUM
+        option = py_options.GLOBAL_INDEX_THREAD_NUM
         key = option.key()
         value = _table_options_map(self._table).get(key, option.default_value())
         try:
@@ -612,7 +614,7 @@ class AbstractVectorSearchReadImpl:
             union_candidates.to_range_list(), include_filter=False, snapshot=snapshot)
         metric = self._search_metric(index_type)
         query_vectors = [self._scoring_query(q, metric) for q in query_vectors]
-        workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
+        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
         if workers <= 1:
             return self._score_refine_splits(
                 table_read, splits, queries_by_row, query_vectors)
@@ -693,7 +695,7 @@ class DataEvolutionVectorRead(AbstractVectorSearchReadImpl, VectorSearchRead):
     def _new_distributed_reader(self, executor):
         if type(self) is not DataEvolutionVectorRead:
             raise ValueError("Custom vector readers must define their own distributed execution.")
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise ValueError("Ray vector search supports only data-evolution tables for this reader.")
         from pypaimon.execution.python.read.search.distributed_search import validate_query_vectors
         from pypaimon.execution.python.read.search.distributed_vector_search import DistributedVectorSearchRead
@@ -757,7 +759,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
     def _new_distributed_reader(self, executor):
         if type(self) is not BatchVectorSearchReadImpl:
             raise ValueError("Custom vector readers must define their own distributed execution.")
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise ValueError("Ray vector search supports only data-evolution tables for this reader.")
         from pypaimon.execution.python.read.search.distributed_search import validate_query_vectors
         from pypaimon.execution.python.read.search.distributed_vector_search import DistributedBatchVectorSearchRead
@@ -813,7 +815,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         table_read, splits = self._plan_raw_read(raw_row_ranges, True, snapshot)
         metric = self._search_metric(index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
-        workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
+        workers = min(len(splits), py_options.read_parallelism(table_read._read_parallelism, None, len(splits)))
         if workers <= 1:
             return self._score_raw_splits(table_read, splits, queries)
 
@@ -1068,7 +1070,7 @@ def _normalize_index_type(index_type):
 
 
 def _table_options_map(table):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     return table_options.to_map() if table_options is not None else {}
 
 

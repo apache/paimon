@@ -19,12 +19,11 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.row_input import RowIdUpdateInputMixin
 
 
-class TableUpdateByRowId(RowIdUpdateInputMixin):
+class TableUpdateByRowId:
     """Incrementally prepare updates addressed by stable row IDs."""
 
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
@@ -42,17 +41,22 @@ class TableUpdateByRowId(RowIdUpdateInputMixin):
         """Messages accumulated by the selected row-ID execution backend."""
         return self._execution.commit_messages
 
-    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[CommitMessage]:
+    def update_columns(self, data: pa.Table, column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage column updates from an Arrow table containing ``_ROW_ID``."""
         return self._execution.update_columns(data, column_names)
 
-    def _write_row_columns(self, update_data, column_names, blob_object_columns):
-        return self._execution._write_row_columns(update_data, column_names, blob_object_columns)
+    def update_row_columns(self, row, row_ids: List[int], column_names: List[str]) -> List[BatchCommitMessage]:
+        """Apply the same values to every target row ID."""
+        return self.update_rows_columns([row], [row_ids], column_names)
+
+    def update_rows_columns(self, rows: List, row_ids_by_row: List[List[int]],
+                            column_names: List[str]) -> List[BatchCommitMessage]:
+        """Stage one set of column values per group of target row IDs."""
+        return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)
 
 
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
     """Select one incremental updater before capturing target files."""
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
-    if isinstance(precomputed, CapturedRowIdPlan):
-        _validate_captured_row_id_plan(table, precomputed)
+    from pypaimon.execution.common.row_id import validate_captured_row_id_plan
+    validate_captured_row_id_plan(table, precomputed)
     return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

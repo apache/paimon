@@ -25,6 +25,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into
+from pypaimon.write import table_update
 from pypaimon.write.table_update import StreamTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
@@ -32,7 +33,7 @@ from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
-    ('new_update_by_row_id', '_new_row_id_updater', 0),
+    ('new_update_by_row_id', 'create_row_id_update_execution', 2),
     ('update_by_arrow_with_row_id', '_update_by_arrow_with_row_id', 1),
     ('upsert_by_arrow_with_key', '_upsert_by_key', 2),
     ('upsert_by_key', '_upsert_by_key', 2),
@@ -76,7 +77,8 @@ def _invoke(update, method, identifier):
 def test_stream_update_rejects_invalid_identifiers_before_delegation(identifier, error, method, hook, position):
     table = SimpleNamespace(options=SimpleNamespace())
     update = StreamTableUpdate(table, 'writer')
-    with patch.object(update, hook, side_effect=AssertionError('An invalid update reached execution')) as execute:
+    target = table_update if method == 'new_update_by_row_id' else update
+    with patch.object(target, hook, side_effect=AssertionError('An invalid update reached execution')) as execute:
         with pytest.raises(error):
             _invoke(update, method, identifier)
         execute.assert_not_called()
@@ -88,7 +90,8 @@ def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identif
     table = SimpleNamespace(options=SimpleNamespace())
     update = StreamTableUpdate(table, 'writer')
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
-    with patch.object(update, hook, return_value=['prepared']) as execute:
+    target = table_update if method == 'new_update_by_row_id' else update
+    with patch.object(target, hook, return_value=['prepared']) as execute:
         assert _invoke(update, method, identifier) == ['prepared']
         forwarded = execute.call_args[0][position]
         assert type(forwarded) is int

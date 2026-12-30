@@ -58,21 +58,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import pytest
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.schema.variant_shredding import (
     VARIANT_ARROW_TYPE,
     VariantSchema,
-    _build_array_value,
-    _build_object_value,
-    _encode_scalar_to_value_bytes,
     build_variant_schema,
     is_shredded_variant,
     parse_metadata_dict,
     parse_shredding_schema_option,
     shredding_schema_to_arrow_type,
 )
+from pypaimon.data.variant_shredding import _build_array_value, _build_object_value, _encode_scalar_to_value_bytes
 from pypaimon.execution.python.read.variant_shredding import (
     _decompose_field_bytes,
     _NULL_VALUE_BYTES,

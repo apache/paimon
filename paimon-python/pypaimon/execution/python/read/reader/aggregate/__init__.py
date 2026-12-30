@@ -28,6 +28,7 @@ regardless of which call site triggers the first lookup.
 
 from typing import Callable, Dict, TYPE_CHECKING
 
+from pypaimon.execution.python.common.options import field_option
 from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
     FieldAggregator,
     FieldIgnoreRetractAgg,
@@ -77,15 +78,14 @@ def create_field_aggregator(
             )
         )
     aggregator = factory(field_type, field_name, options)
-    if options is not None and options.field_agg_ignore_retract(field_name):
-        if options.aggregation_remove_record_on_delete():
-            from pypaimon.common.options.core_options import CoreOptions
+    if options is not None and field_option(options, field_name, 'ignore-retract', bool, False):
+        from pypaimon.execution.python.common import table_options as py_options
+        if py_options.aggregation_remove_record_on_delete(options):
             raise ValueError(
-                "{} and {}.{}.{} have conflicting behavior so should not be enabled at the same time.".format(
-                    CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE.key(),
-                    CoreOptions.FIELDS_PREFIX,
+                "{} and fields.{}.ignore-retract have conflicting behavior so should not be "
+                "enabled at the same time.".format(
+                    py_options.AGGREGATION_REMOVE_RECORD_ON_DELETE.key(),
                     field_name,
-                    CoreOptions.IGNORE_RETRACT,
                 )
             )
         return FieldIgnoreRetractAgg(aggregator)

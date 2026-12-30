@@ -49,7 +49,7 @@ def instrumentation(monkeypatch):
 @pytest.mark.parametrize('execution', ['python', 'native'])
 def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monkeypatch, instrumentation, execution):
     from pypaimon import CatalogFactory
-    from pypaimon.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 
     monkeypatch.setenv('PYPAIMON_TEST_EXECUTION', execution)
     fixture = instrumentation.catalog_execution_default.__wrapped__()
@@ -62,6 +62,27 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
             assert isinstance(CatalogFactory.create(options), RustCatalog) == value
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize('method,operation', [
+    ('_update_by_arrow_with_row_id', 'update.row_id'),
+    ('update_by_arrow_batches_with_row_id', 'update.grouped'),
+])
+def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, instrumentation, method, operation):
+    from pypaimon.execution.native.write import builder
+    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
+
+    cls = TableUpdate if method.startswith('_') else BatchTableUpdate
+    monkeypatch.setattr(cls, method, lambda self, messages: messages)
+    instrumentation._track_operations()
+    update = getattr(cls, method)
+    owner = SimpleNamespace(table=SimpleNamespace(_write=builder))
+    messages = [object()]
+    assert update(owner, messages) is messages
+    assert update(owner, []) == []
+    owner.table._write = object()
+    assert update(owner, messages) is messages
+    assert instrumentation._counts == {operation: 1}
 
 
 def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):

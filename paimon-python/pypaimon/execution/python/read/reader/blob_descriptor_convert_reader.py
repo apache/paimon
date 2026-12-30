@@ -21,9 +21,9 @@ import pyarrow
 from pyarrow import RecordBatch
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob, BlobViewStruct
-from pypaimon.utils.arrow_utils import as_blob_data, clear_blob_data, is_blob_data
+from pypaimon.execution.python.utils.arrow_utils import as_blob_data, clear_blob_data, is_blob_data
 
 
 class BlobDataBatchReader(RecordBatchReader):
@@ -90,12 +90,12 @@ class BlobInlineConvertReader(RecordBatchReader):
         # view resolution (Stage 1) and descriptor-to-data resolution (Stage 2).
         view_fields = CoreOptions.blob_view_fields(table.options)
         resolve_enabled = (
-            CoreOptions.blob_view_resolve_enabled(table.options)
+            table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
             and (not view_fields
                  or self._table.catalog_environment.catalog_context() is not None))
         self._view_fields = view_fields if resolve_enabled else set()
         self._descriptor_fields = CoreOptions.blob_descriptor_fields(table.options)
-        self._blob_as_descriptor = CoreOptions.blob_as_descriptor(table.options)
+        self._blob_as_descriptor = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
         if not self._blob_as_descriptor:
             # Stage 2 materializes descriptor/view fields to payload bytes.
             # Row-level descriptor routing must not re-parse that content.

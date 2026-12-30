@@ -25,13 +25,12 @@ if TYPE_CHECKING:
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
-    from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+    from pypaimon.utils.file_store_path_factory import TablePaths
 
 
 class TableMetadataReader:
     def __init__(self, table: "Table"):
         self._table = table
-        self.options = table.options
         self._paths = None
 
     def schema(self, schema_id: int) -> Optional["TableSchema"]:
@@ -84,30 +83,19 @@ class TableMetadataReader:
     def new_snapshot_commit(self):
         raise NotImplementedError
 
-    def path_factory(self) -> 'FileStorePathFactory':
-        from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-
+    def path_factory(self) -> 'TablePaths':
         if self._paths is None:
-            self._paths = FileStorePathFactory.from_table(self._table)
+            self._paths = self._new_path_factory()
         return self._paths
 
-    def _create_external_paths(self) -> List[str]:
-        from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-        return FileStorePathFactory.external_paths_for(self.options)
+    def _new_path_factory(self):
+        raise NotImplementedError
 
     def check_manifest_exists(self, name: str) -> None:
         self._table.file_io.get_file_status(f"{self.path_factory().manifest_path()}/{name}")
 
     def partition_spec(self, partition) -> dict:
-        values = self.path_factory()._canonical_partition(tuple(partition.values))
-        return dict(zip(self._table.partition_keys, values))
+        raise NotImplementedError
 
     def data_file_path(self, entry) -> str:
-        if entry.file.external_path is not None:
-            return entry.file.external_path
-        # Display the logical bucket path before filesystem URI conversions.
-        from pypaimon.utils.path import resolve_path
-        relative = self.path_factory().relative_bucket_path(
-            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
-        bucket = resolve_path(self._table.location(), relative)
-        return bucket.rstrip('/') + '/' + entry.file.file_name
+        raise NotImplementedError

@@ -35,6 +35,7 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import Move, SchemaChange
@@ -353,7 +354,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         table = self.catalog.get_table('default.pk_rename_trailing_sequence')
         self.assertEqual(self._read_sorted(table), [{'id': 1, 'stamp': 10, 'v': 'early'}])
         self.assertEqual(table.table_schema.options['sequence.field'], 'stamp')
-        self.assertEqual(table.options.sequence_field(), ['stamp'])
+        self.assertEqual(py_options.sequence_field(table.options), ['stamp'])
 
     def test_pk_rename_preserves_java_sequence_field_binding(self):
         nbsp_ts = '\u00a0ts'
@@ -380,7 +381,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
 
                 table = self.catalog.get_table('default.' + name)
                 self.assertEqual(table.table_schema.id, schema_id + 1)
-                self.assertEqual(table.options.sequence_field(), ['t0', new_name])
+                self.assertEqual(py_options.sequence_field(table.options), ['t0', new_name])
                 expected[0][new_name] = expected[0].pop(nbsp_ts)
                 self.assertEqual(self._read_sorted(table), expected)
 
@@ -402,7 +403,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
             ])
         table = self.catalog.get_table('default.pk_rename_empty_sequence')
         self.assertEqual(self._read_sorted(table), [{'id': 1, 't0': 5, 'ts': 10, 'v': 'high'}])
-        self.assertEqual(table.options.sequence_field(), ['t0', 'ts'])
+        self.assertEqual(py_options.sequence_field(table.options), ['t0', 'ts'])
 
     def test_pk_rename_non_trailing_sequence_field_to_empty(self):
         name = 'non_trailing_empty_sequence'
@@ -422,7 +423,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
             self.catalog.alter_table('default.' + name, changes)
         table = self.catalog.get_table('default.' + name)
         self.assertEqual([row['ts'] for row in self._read_sorted(table)], [10])
-        self.assertEqual(table.options.sequence_field(), ['ts', 't0'])
+        self.assertEqual(py_options.sequence_field(table.options), ['ts', 't0'])
 
     # -- B11: drop a value column then re-add the same name --------------
 

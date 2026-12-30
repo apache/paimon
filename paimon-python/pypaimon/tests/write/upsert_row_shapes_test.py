@@ -23,7 +23,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -98,7 +99,7 @@ def _rows(table):
 
 
 def _append_shapes(messages):
-    return {tuple(file.write_cols) for message in messages for file in message.new_files
+    return {tuple(file.write_cols) for message in messages for file in message_files(message)
             if file.write_cols and 'id' in file.write_cols}
 
 
@@ -171,3 +172,20 @@ def test_upsert_rejects_missing_winner_columns_and_inconsistent_appends(
         _upsert(table, stream, input_rows)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert _rows(table) == original
+
+
+@pytest.mark.parametrize('representation', ['dict', 'batch', 'batches'])
+def test_upsert_accepts_named_rows_and_arrow_batches(table_factory, representation):
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
+    rows = [{'id': 1, 'value': 11, 'score': None}, {'id': 2, 'value': 22, 'score': 222}]
+    batch = pa.Table.from_pylist(rows, schema=schema).to_batches()[0]
+    data = {'dict': rows, 'batch': batch, 'batches': [batch.slice(0, 1), batch.slice(1)]}[representation]
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().upsert_by_key(data, ['id'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(table) == rows

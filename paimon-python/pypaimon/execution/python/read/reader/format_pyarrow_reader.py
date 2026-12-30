@@ -29,31 +29,31 @@ import pyarrow.compute as pc
 import pyarrow.dataset as ds
 from pyarrow import RecordBatch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
-from pypaimon.data.map_shared_shredding import (
-    is_map_selected_keys_field,
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
+from pypaimon.execution.python.schema.map_shared_shredding import (
     is_shared_shredding,
-    map_selected_keys,
     parse_shared_shredding_metadata,
     parse_shared_shredding_selection_metadata,
 )
+from pypaimon.data.map_shared_shredding import is_map_selected_keys_field, map_selected_keys
 from pypaimon.execution.python.read.map_shared_shredding import (
     assemble_normal_map_selected_keys,
     assemble_shared_shredding_map,
     assemble_shared_shredding_selected_keys,
     shared_shredding_selected_paths,
 )
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.schema.variant_shredding import (
     VariantSchema,
     build_variant_schema,
     is_shredded_variant,
 )
 from pypaimon.execution.python.read.variant_shredding import assemble_shredded_column
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.schema.arrow_schema import parquet_storage_schema
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -64,7 +64,7 @@ from pypaimon.schema.data_types import (
     RowType,
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import zero_column_batch as _zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch as _zero_column_batch
 
 
 _DEFAULT_FILE_FORMAT_METADATA_CACHE_MAX_SIZE = 50 * 1024 * 1024
@@ -642,7 +642,7 @@ class FormatPyArrowReader(RecordBatchReader):
                 columns = self._row_group_read_columns()
                 if (self._selected_parquet_row_groups is not None
                         and options is not None
-                        and options.parquet_column_index_enabled()):
+                        and options.get(py_options.PARQUET_COLUMN_INDEX_ENABLED)):
                     cache_leaves = []
                     if self._row_group_cache is not None:
                         cache_columns = set(columns)

@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.multimodal.lerobot.dataset import (
     _read_arrow, _resolve_group_tables, _select_source, _selected_episodes,
@@ -35,7 +35,7 @@ from pypaimon.read.query_auth_split import column_masking
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.utils.arrow_utils import reader_from_generator
+from pypaimon.multimodal.arrow_utils import reader_from_generator
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 if TYPE_CHECKING:
@@ -206,7 +206,7 @@ class EpisodeVideos:
         self.names = names
         self.columns = columns
         # A scan must not reapply a stale or partially covered source index.
-        if (frames.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE
+        if (frames.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == GlobalIndexColumnUpdateAction.IGNORE
                 or frames.options.scalar_scan_search_mode() == GlobalIndexSearchMode.FAST):
             self.frames = frames.copy_without_time_travel({"global-index.enabled": "false"})
 

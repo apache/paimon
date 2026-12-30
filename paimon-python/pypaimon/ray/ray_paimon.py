@@ -89,20 +89,10 @@ def read_paimon(
     Returns:
         A ``ray.data.Dataset`` containing the table data.
     """
-    ray_data = _require_ray_data()
+    _require_ray_data()
 
-    from pypaimon.read.datasource.ray_datasource import RayDatasource
+    from pypaimon.read.datasource.ray_datasource import create_ray_dataset
     from pypaimon.read.datasource.split_provider import CatalogSplitProvider
-
-    if snapshot_id is not None and tag_name is not None:
-        raise ValueError(
-            "snapshot_id and tag_name cannot be set at the same time"
-        )
-
-    if override_num_blocks is not None and override_num_blocks < 1:
-        raise ValueError(
-            "override_num_blocks must be at least 1, got {}".format(override_num_blocks)
-        )
 
     split_provider = CatalogSplitProvider(
         table_identifier=table_identifier,
@@ -117,28 +107,13 @@ def read_paimon(
         for_merge=_for_merge,
     )
 
-    if not split_provider.splits():
-        schema = split_provider.arrow_schema()
-        import pyarrow
-        empty_table = pyarrow.Table.from_arrays(
-            [pyarrow.array([], type=field.type) for field in schema],
-            schema=schema,
-        )
-        return ray_data.from_arrow(empty_table)
-
-    datasource = RayDatasource(split_provider)
-    ds = ray_data.read_datasource(
-        datasource,
+    return create_ray_dataset(
+        split_provider,
         ray_remote_args=ray_remote_args,
         concurrency=concurrency,
         override_num_blocks=override_num_blocks,
-        **read_args,
+        read_args=read_args,
     )
-    # Per-task limit short-circuits each worker's reader, but N workers
-    # could collectively overshoot the user-visible limit. Cap on top.
-    if limit is not None:
-        ds = ds.limit(limit)
-    return ds
 
 
 def map_with_blobs(

@@ -34,6 +34,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import python_split, split_rows
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
@@ -47,7 +48,7 @@ from pypaimon.read.datasource.torch_dataset import (
     _resolve_distributed_context,
 )
 from pypaimon.read.table_read import TableRead
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
 
 
@@ -481,7 +482,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
 
     def test_shuffle_drains_before_arrow_offset_overflow(self):
         table = pa.table({"text": [str(i).zfill(4) for i in range(12)]})
-        with patch("pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET", 12):
+        with patch("pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET", 12):
             batches = list(PythonTableRead.shuffle_batches(
                 iter(table.to_batches(max_chunksize=3)), 3, 3))
         self.assertEqual(sorted(row["text"] for b in batches for row in b.to_pylist()),
@@ -724,7 +725,7 @@ class TorchReadTest(unittest.TestCase):
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
     @parameterized.expand([(True,), (False,)])
-    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    @patch('pypaimon.execution.python.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_concurrent_first_range_reads(self, shared):
         from concurrent.futures import ThreadPoolExecutor
         from io import BytesIO
@@ -891,7 +892,8 @@ class TorchReadTest(unittest.TestCase):
                 read.to_torch(splits, cache_blob_descriptors=1)
             with self.assertRaises(ValueError):
                 read.to_torch(splits, cache_blob_descriptors=True, streaming=True)
-            for unsupported in ([QueryAuthSplit(splits[0], auth)], [IndexedSplit(splits[0], [Range(0, 1)])],
+            base = python_split(splits[0])
+            for unsupported in ([QueryAuthSplit(base, auth)], [IndexedSplit(base, [Range(0, 1)])],
                                 [splits[0], splits[0]]):
                 with self.assertRaises(ValueError):
                     read.to_torch(unsupported, cache_blob_descriptors=True)
@@ -904,6 +906,19 @@ class TorchReadTest(unittest.TestCase):
                                 table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
                 with self.assertRaises(ValueError):
                     unsupported.to_torch(splits, cache_blob_descriptors=True)
+
+    def test_missing_row_id_fails_before_reading_valid_rows(self):
+        from pathlib import Path
+
+        table, _ = self._create_blob_table("membership")
+        builder = table.new_read_builder().with_projection(["id"])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan())
+        files = list(Path(self.warehouse, "default.db", table.identifier.get_object_name()).rglob("*.parquet"))
+        self.assertTrue(files)
+        for path in files:
+            path.rename(path.with_suffix(".hidden"))
+        with self.assertRaises(KeyError):
+            dataset.get_by_row_ids([0, 9])
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
@@ -1070,7 +1085,7 @@ class TorchReadTest(unittest.TestCase):
                 self.assertEqual([expected[1], expected[0], expected[1]], batch)
 
         auth = TableQueryAuthResult(filter=None, column_masking=None)
-        protected = [QueryAuthSplit(s, auth) for s in splits]
+        protected = [QueryAuthSplit(python_split(s), auth) for s in splits]
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
@@ -1089,7 +1104,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(descriptors.to_arrow(splits).to_pylist(),
                          descriptors.to_torch(splits, blob_parallelism=64)[:])
 
-        restricted = [IndexedSplit(splits[0], [Range(1, 2), Range(4, 4)])]
+        restricted = [IndexedSplit(python_split(splits[0]), [Range(1, 2), Range(4, 4)])]
         partial = read.to_torch(restricted)
         self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
         from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
@@ -1176,8 +1191,14 @@ class TorchReadTest(unittest.TestCase):
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],
                                  [{'id': row['id'], 'image': row['image']} for row in result])
-                self.assertEqual(1, arrow.call_count)
-                self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
+                if is_rust_table(table):
+                    arrow.assert_not_called()
+                    self.assertEqual(workers, dataset._blob_parallelism)
+                    if not lazy:
+                        self.assertIn(read._row_kind_column, result[0])
+                else:
+                    arrow.assert_called_once()
+                    self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
         for invalid in (0, -1, True, 2.5):
             with self.assertRaisesRegex(ValueError, 'blob_parallelism'):
                 read.to_torch(splits, blob_parallelism=invalid)
@@ -1506,7 +1527,7 @@ class TorchReadTest(unittest.TestCase):
             'default.torch_drop_last', total_rows=10, partition_keys=['dt'])
         builder = table.new_read_builder().with_projection(['user_id'])
         # Give one worker two 3-row splits and the other two 2-row splits.
-        splits = sorted(builder.new_scan().plan().splits(), key=lambda s: s.row_count, reverse=True)
+        splits = sorted(builder.new_scan().plan().splits(), key=split_rows, reverse=True)
         read = builder.new_read()
         stream = read.to_torch(splits, streaming=True)
         map_style = read.to_torch(splits, streaming=False)
@@ -1522,6 +1543,26 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(batch_sizes(stream, 2, drop_last=True), [])
         self.assertEqual(batch_sizes(stream, 0, drop_last=True), [8])
         self.assertEqual(batch_sizes(map_style, 2, drop_last=True), [8])
+
+    def test_streaming_empty_projection_keeps_rows_across_batches(self):
+        schema = Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())]))
+        self.catalog.create_table("default.torch_empty_projection", schema, False)
+        table = self.catalog.get_table("default.torch_empty_projection")
+        for start in (0, 3):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({"id": pa.array(range(start, start + 3), type=pa.int32())}))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        read = table.new_read_builder().with_projection([])
+        for shuffle in (False, True):
+            dataset = read.new_read().to_torch(
+                read.new_scan().plan(), streaming=True, batch_format="pyarrow",
+                batch_size=4, shuffle=shuffle, buffer_size=3)
+            self.assertEqual([(0, 4), (0, 2)], [(b.num_columns, b.num_rows) for b in dataset])
 
     def test_torch_streaming_pyarrow_batches(self):
         schema = Schema.from_pyarrow_schema(
@@ -1725,15 +1766,14 @@ class TorchReadTest(unittest.TestCase):
         )
 
     def test_torch_batch_sizing_respects_arrow_offset_limit(self):
-        from pypaimon.read.datasource.torch_dataset import (
-            _sized_record_batches)
+        from pypaimon.execution.python.read.batches import _sized_record_batches
 
         batches = iter([
             pa.record_batch([pa.array(['aaaa'])], names=['value']),
             pa.record_batch([pa.array(['bbbb'])], names=['value']),
         ])
         with patch(
-            'pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET', 4
+            'pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET', 4
         ):
             actual = list(_sized_record_batches(batches, batch_size=2))
 
@@ -2709,6 +2749,28 @@ class TorchReadTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "streaming=True"):
             table_read.to_torch(splits, streaming=False, shuffle=True)
+
+    def test_distributed_limit_uses_known_upper_bound_for_pk_plan(self):
+        schema = Schema.from_pyarrow_schema(
+            self.pk_pa_schema, primary_keys=['user_id'], options={'bucket': '1', 'write-only': 'true'})
+        name = 'default.test_torch_limit_pk'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+        self._write_test_table(table)
+
+        def rows(limit, rank, expand):
+            builder = table.new_read_builder().with_projection(['user_id']).with_limit(limit)
+            plan = builder.new_scan().plan()
+            dataset = builder.new_read().to_torch(
+                plan.splits() if expand else plan, streaming=True,
+                sharding_rank=rank, sharding_world_size=2)
+            return self._collect_torch_user_ids(dataset, num_workers=0)
+
+        for expand in (False, True):
+            self.assertEqual(sorted(rows(100, 0, expand) + rows(100, 1, expand)), list(range(1, 9)))
+            with self.assertRaisesRegex(ValueError, 'limit is not supported'):
+                rows(1, 0, expand)
 
     def test_torch_streaming_shuffle_accepts_pk_table_splits(self):
         pa_schema = pa.schema([

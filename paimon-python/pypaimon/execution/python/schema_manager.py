@@ -19,6 +19,7 @@ import re
 from collections import Counter
 from typing import List, Optional, Union
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
                                                 ColumnNotExistException)
 from pypaimon.common.file_io import FileIO
@@ -26,12 +27,12 @@ from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.schema.schema_manager import SchemaPaths, _option_bool
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
+from pypaimon.execution.python.common.table_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.schema.column_directive_utils import (
+from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
-from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
+from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
                                         VectorType, contains_decimal256,
@@ -39,7 +40,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.execution.python.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,
@@ -353,7 +354,7 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
     # Booleans are read from the raw values, the way PyPaimon reads them.
     raw_old, raw_new = old_value, new_value
     old_value, new_value = _option_text(old_value), _option_text(new_value)
-    if key in CoreOptions.IMMUTABLE_OPTIONS:
+    if key in py_options.IMMUTABLE_OPTIONS:
         raise NotImplementedError(f"Change '{key}' is not supported yet.")
 
     if key == "data-evolution.nested-field.enabled":
@@ -396,7 +397,7 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
 
 
 def _check_reset_table_option(options: dict, key: str):
-    if key in CoreOptions.IMMUTABLE_OPTIONS:
+    if key in py_options.IMMUTABLE_OPTIONS:
         raise NotImplementedError(f"Change '{key}' is not supported yet.")
 
     if key == "bucket":
@@ -472,15 +473,15 @@ def _validate_blob_fields(
             "other normal columns."
         )
 
-    core_options = CoreOptions(Options(options))
+    core_options = CoreOptions(options)
 
-    configured_blob_fields = core_options.blob_field()
+    configured_blob_fields = py_options.blob_field(core_options)
     for field in configured_blob_fields:
         if field not in blob_field_names:
             raise ValueError(
                 "Field '{}' in '{}' must be a BLOB, ARRAY<BLOB> or MAP<X, BLOB> "
                 "field in table schema.".format(
-                    field, CoreOptions.BLOB_FIELD.key()
+                    field, py_options.BLOB_FIELD.key()
                 )
             )
 
@@ -506,7 +507,7 @@ def _validate_blob_fields(
             raise ValueError(
                 "ARRAY<BLOB> and MAP<X, BLOB> are only supported by '{}'. "
                 "Invalid inline blob fields: {}".format(
-                    CoreOptions.BLOB_FIELD.key(), nested_inline_fields
+                    py_options.BLOB_FIELD.key(), nested_inline_fields
                 )
             )
         raise ValueError(
@@ -582,9 +583,9 @@ def _validate_sequence_group_ordering_fields(
 ):
     """Mirror Java SchemaValidation#validateSequenceGroupOrderingFields and the
     primary-key checks in PartialUpdateMergeFunction.Factory."""
-    from pypaimon.common.options.core_options import MergeEngine
+    from pypaimon.execution.python.common.table_options import MergeEngine
 
-    if core_options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+    if core_options.get(py_options.MERGE_ENGINE) != MergeEngine.PARTIAL_UPDATE:
         return
 
     field_map = {field.name: field for field in fields}
@@ -625,13 +626,13 @@ def _validate_sequence_group_ordering_fields(
 def _validate_partial_update_delete_options(options: dict, primary_keys: List[str]):
     """Mirror the delete checks in Java PartialUpdateMergeFunction.Factory, which Java runs on
     every schema change through SchemaValidation#validateMergeFunction."""
-    from pypaimon.common.options.core_options import MergeEngine
+    from pypaimon.execution.python.common.table_options import MergeEngine
 
-    core_options = CoreOptions(Options(options))
-    if not primary_keys or core_options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+    core_options = CoreOptions(options)
+    if not primary_keys or core_options.get(py_options.MERGE_ENGINE) != MergeEngine.PARTIAL_UPDATE:
         return
 
-    ignore_delete = core_options.ignore_delete()
+    ignore_delete = py_options.ignore_delete(core_options)
     remove_record_on_delete = _option_bool(options.get("partial-update.remove-record-on-delete"))
     remove_record_on_sequence_group = options.get("partial-update.remove-record-on-sequence-group")
     sequence_fields = set()
@@ -659,30 +660,31 @@ def _validate_aggregation_delete_options(
 ):
     """Mirror the delete conflict check in Java FieldAggregatorFactory, which Java runs on
     every schema change through SchemaValidation#validateMergeFunction."""
-    from pypaimon.common.options.core_options import MergeEngine
+    from pypaimon.execution.python.common.options import field_option
 
     core_options = CoreOptions(Options(options))
-    if not primary_keys or core_options.merge_engine() != MergeEngine.AGGREGATE:
+    if not primary_keys or core_options.get(py_options.MERGE_ENGINE) != MergeEngine.AGGREGATE:
         return
-    if not core_options.aggregation_remove_record_on_delete():
+    if not py_options.aggregation_remove_record_on_delete(core_options):
         return
 
-    remove_key = CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE.key()
+    remove_key = py_options.AGGREGATION_REMOVE_RECORD_ON_DELETE.key()
     conflict = "{} and {} have conflicting behavior so should not be enabled at the same time."
     checked = set()
     for field in fields:
         checked.add(field.name)
-        if core_options.field_agg_ignore_retract(field.name):
+        if field_option(core_options, field.name, "ignore-retract", bool, False):
             raise ValueError(conflict.format(
                 remove_key,
-                f"{CoreOptions.FIELDS_PREFIX}.{field.name}.{CoreOptions.IGNORE_RETRACT}",
+                f"fields.{field.name}.ignore-retract",
             ))
-    prefix = f"{CoreOptions.FIELDS_PREFIX}."
-    suffix = f".{CoreOptions.IGNORE_RETRACT}"
+    prefix = "fields."
+    suffix = ".ignore-retract"
     for option_key in options:
         if option_key.startswith(prefix) and option_key.endswith(suffix):
             field_name = option_key[len(prefix):-len(suffix)]
-            if field_name and field_name not in checked and core_options.field_agg_ignore_retract(field_name):
+            if (field_name and field_name not in checked
+                    and field_option(core_options, field_name, "ignore-retract", bool, False)):
                 raise ValueError(conflict.format(remove_key, option_key))
 
 
@@ -697,7 +699,7 @@ def _validate_primary_key_blob_fields(
 ):
     """Mirror Java SchemaValidation#validatePrimaryKeyBlobKeyConfiguration and
     validatePrimaryKeyBlobConfiguration."""
-    from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
+    from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
     from pypaimon.common.options.options_utils import OptionsUtils
 
     managed_blob_fields = [
@@ -724,14 +726,14 @@ def _validate_primary_key_blob_fields(
             raise ValueError(
                 f"Managed BLOB fields cannot be bucket keys: {bucket_blob_fields}."
             )
-        sequence_fields = core_options.sequence_field()
+        sequence_fields = py_options.sequence_field(core_options)
         sequence_blob_fields = [f for f in managed_blob_fields if f in sequence_fields]
         if sequence_blob_fields:
             raise ValueError(
                 f"Managed BLOB fields cannot be sequence fields: {sequence_blob_fields}."
             )
 
-        if core_options.merge_engine() not in (
+        if core_options.get(py_options.MERGE_ENGINE) not in (
             MergeEngine.DEDUPLICATE,
             MergeEngine.PARTIAL_UPDATE,
             MergeEngine.FIRST_ROW,
@@ -740,14 +742,14 @@ def _validate_primary_key_blob_fields(
                 "Primary-key managed BLOB tables only support the deduplicate, "
                 "partial-update or first-row merge engine."
             )
-        if core_options.changelog_producer() != ChangelogProducer.NONE:
+        if core_options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE:
             raise ValueError(
                 "Primary-key managed BLOB tables only support changelog-producer 'none'."
             )
-        if core_options.data_file_external_paths() is not None:
+        if py_options.data_file_external_paths(core_options) is not None:
             raise ValueError(
                 f"Primary-key managed BLOB tables do not support "
-                f"'{CoreOptions.DATA_FILE_EXTERNAL_PATHS.key()}'."
+                f"'{py_options.DATA_FILE_EXTERNAL_PATHS.key()}'."
             )
         if str(options.get('pk-clustering-override', 'false')).lower() == 'true':
             raise ValueError(
@@ -755,8 +757,8 @@ def _validate_primary_key_blob_fields(
             )
 
         if (
-            core_options.merge_engine() == MergeEngine.PARTIAL_UPDATE
-            and not core_options.ignore_delete()
+            core_options.get(py_options.MERGE_ENGINE) == MergeEngine.PARTIAL_UPDATE
+            and not py_options.ignore_delete(core_options)
         ):
             fields_protected_by_sequence_group = set()
             for key, val in options.items():
@@ -818,10 +820,10 @@ def validate_decimal_formats(schema: Union[Schema, TableSchema]):
     if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
                for field in schema.fields):
         return
-    levels = schema.options.get(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), '')
+    levels = schema.options.get(py_options.FILE_FORMAT_PER_LEVEL.key(), '')
     formats = list(levels.values()) if isinstance(levels, dict) else [
         entry.partition(':')[2] for entry in levels.split(',')]
-    formats.extend([options.file_format(), options.changelog_file_format()])
+    formats.extend([options.file_format(), options.get(py_options.CHANGELOG_FILE_FORMAT)])
     if any(fmt and fmt.strip().lower() == 'orc' for fmt in formats):
         raise ValueError("ORC does not support DECIMAL precision above 38.")
 
@@ -854,7 +856,7 @@ def _validate_columns_and_keys(schema: Schema):
 def _validate_sequence_field_option(value: Optional[str]) -> None:
     if value == "":
         raise ValueError(
-            f"Option '{CoreOptions.SEQUENCE_FIELD.key()}' must not be empty. "
+            f"Option '{py_options.SEQUENCE_FIELD.key()}' must not be empty. "
             "Omit or remove it to use the default record ordering."
         )
 
@@ -866,44 +868,45 @@ def validate_table_schema(schema: Schema):
 
 
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
-    from pypaimon.common.options.core_options import MergeEngine
+    from pypaimon.execution.python.common.table_options import MergeEngine
 
     for key in options:
-        CoreOptions.validate_schema_option(key)
+        py_options.validate_schema_option(key)
 
-    key = CoreOptions.MERGE_ENGINE.key()
+    key = py_options.MERGE_ENGINE.key()
     # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
-    previous_engine = (previous_options or {}).get(key, CoreOptions.MERGE_ENGINE.default_value())
+    previous_engine = (previous_options or {}).get(key, py_options.MERGE_ENGINE.default_value())
     if key in options and options[key] != previous_engine:
         value = options[key]
         valid_values = [engine.value for engine in MergeEngine]
         if not isinstance(value, str) or value.lower() not in valid_values:
             raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
 
-    core_options = CoreOptions(Options(options))
-    target_file_row_num = core_options.target_file_row_num()
-    max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+    core_options = CoreOptions(options)
+    target_file_row_num = core_options.get(py_options.TARGET_FILE_ROW_NUM)
+    max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
     if target_file_row_num < 1:
         raise ValueError(
-            f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} should be at least 1"
+            f"{py_options.TARGET_FILE_ROW_NUM.key()} should be at least 1"
         )
     if target_file_row_num > max_value:
         raise ValueError(
-            f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
+            f"{py_options.TARGET_FILE_ROW_NUM.key()} "
             f"should be at most {max_value}"
         )
 
 
 def _validate_sequence_group_sort_order(schema: TableSchema):
-    from pypaimon.common.options.core_options import MergeEngine, SortOrder
+    from pypaimon.execution.python.common.table_options import MergeEngine
+    from pypaimon.execution.python.common.table_options import SortOrder
 
-    prefix = CoreOptions.FIELDS_PREFIX + "."
+    prefix = py_options.FIELDS_PREFIX + "."
     suffix = ".sequence-group.sort-order"
     options = CoreOptions.from_dict(schema.options)
     for key, value in schema.options.items():
         if not (key.startswith(prefix) and key.endswith(suffix)):
             continue
-        if not schema.primary_keys or options.merge_engine() != MergeEngine.PARTIAL_UPDATE:
+        if not schema.primary_keys or options.get(py_options.MERGE_ENGINE) != MergeEngine.PARTIAL_UPDATE:
             raise ValueError(f"Option '{key}' requires a primary-key table with the partial-update merge engine.")
         if not key[len(prefix):-len(suffix)]:
             raise ValueError(f"Missing ordering field in option '{key}'.")
@@ -916,17 +919,17 @@ def _validate_sequence_group_sort_order(schema: TableSchema):
 
 def _validate_row_tracking(options: dict, primary_keys: List[str]):
     """Mirror the row tracking checks of Java SchemaValidation#validateRowTracking."""
-    core_options = CoreOptions(Options(options or {}))
-    row_tracking_enabled = core_options.row_tracking_enabled()
+    core_options = CoreOptions(options or {})
+    row_tracking_enabled = core_options.get(CoreOptions.ROW_TRACKING_ENABLED)
     if row_tracking_enabled:
         if primary_keys:
             raise ValueError("Cannot define primary-key for row tracking table.")
-        if core_options.bucket() != -1:
+        if core_options.get(CoreOptions.BUCKET) != -1:
             raise ValueError(
                 f"Cannot define {CoreOptions.BUCKET.key()} for row tracking table, "
                 f"it only support bucket = -1"
             )
-    if core_options.data_evolution_enabled() and not row_tracking_enabled:
+    if core_options.get(CoreOptions.DATA_EVOLUTION_ENABLED) and not row_tracking_enabled:
         raise ValueError(
             f"Data evolution config must enabled with "
             f"{CoreOptions.ROW_TRACKING_ENABLED.key()}"
@@ -1165,7 +1168,7 @@ class SchemaManager(SchemaPaths):
                 raise ValueError(
                     "External table {} do not match the existing schema.".format(key.replace('_', ' ')))
         for key, value in schema.options.items():
-            if key not in ('owner', CoreOptions.PATH.key()) and (
+            if key not in ('owner', py_options.PATH.key()) and (
                     key not in existing.options or existing.options[key] != value):
                 raise ValueError("External table option '{}' does not match the existing schema.".format(key))
 
@@ -1187,7 +1190,7 @@ class SchemaManager(SchemaPaths):
             )
 
             _validate_columns_and_keys(schema)
-            _validate_sequence_field_option(schema.options.get(CoreOptions.SEQUENCE_FIELD.key()))
+            _validate_sequence_field_option(schema.options.get(py_options.SEQUENCE_FIELD.key()))
             table_schema = TableSchema.from_schema(schema_id=0, schema=schema)
             success = self.commit(table_schema)
             if success:
@@ -1197,7 +1200,7 @@ class SchemaManager(SchemaPaths):
         _validate_options(new_schema.options, previous_options)
         if (new_schema.primary_keys
                 and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
-                and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
+                and Options(new_schema.options).get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE):
             raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
         validate_decimal_formats(new_schema)
         _validate_sequence_group_sort_order(new_schema)
@@ -1271,7 +1274,7 @@ class SchemaManager(SchemaPaths):
             new_table_schema = self._generate_table_schema(old_table_schema, changes)
             try:
                 # Unrelated changes may retain an empty value from an older schema.
-                sequence_field_key = CoreOptions.SEQUENCE_FIELD.key()
+                sequence_field_key = py_options.SEQUENCE_FIELD.key()
                 for change in changes:
                     if isinstance(change, SetOption) and change.key == sequence_field_key:
                         _validate_sequence_field_option(change.value)
@@ -1303,7 +1306,7 @@ class SchemaManager(SchemaPaths):
         sequence_option_fields = old_table_schema.fields
 
         # Get add_column_before_partition option
-        add_column_before_partition = CoreOptions(Options(old_table_schema.options)).add_column_before_partition()
+        add_column_before_partition = Options(old_table_schema.options).get(py_options.ADD_COLUMN_BEFORE_PARTITION)
         partition_keys = old_table_schema.partition_keys
         # Converting a nullable column to NOT NULL is unsafe for existing
         # data and is disabled by default; the table option below opts in.
@@ -1344,7 +1347,7 @@ class SchemaManager(SchemaPaths):
                     _check_alter_table_option(
                         old_options, change.key, old_options.get(change.key), change.value)
                 new_options[change.key] = change.value
-                if change.key == CoreOptions.SEQUENCE_FIELD.key():
+                if change.key == py_options.SEQUENCE_FIELD.key():
                     # Bind the new value to the columns at this point in the batch.
                     sequence_option_fields = list(new_fields)
             elif isinstance(change, RemoveOption):
@@ -1449,10 +1452,10 @@ class SchemaManager(SchemaPaths):
             )
             new_options[bucket_key] = ",".join(new_bucket_columns)
 
-        sequence_field = CoreOptions.SEQUENCE_FIELD.key()
+        sequence_field = py_options.SEQUENCE_FIELD.key()
         if sequence_field in new_options:
             sequence_fields = new_options[sequence_field].split(",")
-            parsed_names = CoreOptions.from_dict(new_options).sequence_field()
+            parsed_names = py_options.sequence_field(CoreOptions.from_dict(new_options))
             final_names = {field.id: field.name for field in new_fields}
             sequence_names = {
                 field.name: final_names[field.id] for field in sequence_option_fields

@@ -19,6 +19,8 @@
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.schema.data_types import PyarrowFieldParser
 
@@ -33,8 +35,8 @@ def prepare_lookup(table, key):
     )
     from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
 
-    if (table.is_primary_key_table or not table.options.data_evolution_enabled()
-            or not table.options.row_tracking_enabled()):
+    if (table.is_primary_key_table or not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            or not table.options.get(CoreOptions.ROW_TRACKING_ENABLED)):
         raise ValueError("indexed_lookup_join requires a data-evolution table with row tracking")
     if table.options.query_auth_enabled:
         raise ValueError("indexed_lookup_join does not support query authorization; use an ordinary Ray join")
@@ -43,7 +45,7 @@ def prepare_lookup(table, key):
     dtype = PyarrowFieldParser.from_paimon_schema(table.fields).field(key).type
     if not (pa.types.is_signed_integer(dtype) or pa.types.is_string(dtype)):
         raise ValueError("indexed_lookup_join supports only integer or string keys")
-    if not table.options.global_index_enabled():
+    if not table.options.get(py_options.GLOBAL_INDEX_ENABLED):
         raise ValueError("Global indexes are disabled; use an ordinary Ray join")
     snapshot = table.resolve_snapshot()
     if snapshot is None:
@@ -72,10 +74,11 @@ class LookupIndex:
         )
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.
+        self.key = key
         self.snapshot = table.resolve_snapshot()
         self.table = table.copy_with_snapshot(self.snapshot)
         self.table.file_io = CachingFileIO(
@@ -102,7 +105,8 @@ class LookupIndex:
                 result = result.or_(matches)
         return result
 
-    def plan(self, builder, predicate):
+    def plan(self, builder, keys):
+        predicate = builder.new_predicate_builder().is_in(self.key, keys.to_pylist())
         result = self.scan(predicate)
         if result is None or not result.is_exact():
             raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")

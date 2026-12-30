@@ -106,7 +106,7 @@ class ExplainResult:
     # File-level aggregates over final splits
     file_count: int = 0
     total_file_size: int = 0
-    estimated_row_count: int = 0
+    estimated_row_count: Optional[int] = 0
     estimated_merged_row_count: Optional[int] = None
     deletion_file_count: int = 0
     level_histogram: Dict[int, int] = field(default_factory=dict)
@@ -214,7 +214,7 @@ def render_explain(result: ExplainResult) -> str:
     _line(out, "Files", str(result.file_count))
     _line(out, "Total size", _format_size(result.total_file_size))
 
-    rows = "{:,}".format(result.estimated_row_count)
+    rows = "unknown" if result.estimated_row_count is None else "{:,}".format(result.estimated_row_count)
     if result.estimated_merged_row_count is not None:
         rows += "   (merged: {:,})".format(result.estimated_merged_row_count)
     _line(out, "Estimated rows", rows)

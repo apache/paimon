@@ -21,8 +21,7 @@ from pypaimon.table import Table, sink
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_options import validate_commit_options
+from pypaimon.table.sink import BatchCommitMessage
 
 
 class TableCommit:
@@ -39,7 +38,6 @@ class TableCommit:
     """
 
     def __init__(self, table: Table, commit_user: str, static_partition: Optional[dict]):
-        validate_commit_options(table.options)
         self.table = table
         self.commit_user = commit_user
         self.overwrite_partition = static_partition
@@ -54,15 +52,14 @@ class TableCommit:
 
     def _commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Publish prepared messages while preserving files on any failure."""
+        from pypaimon.execution.common.commit import prepare_publication
         identifier = validate_commit_identifier(commit_identifier)
-        messages = messages_for_commit(self.table, commit_messages)
-        # Static overwrites can remove a partition even without new files.
-        if (self.overwrite_partition is None and not messages
-                and self.table.options.snapshot_ignore_empty_commit()):
+        messages = prepare_publication(self, commit_messages)
+        if messages is None:
             return
         # Publication may already have succeeded when commit raises. Never abort on error.
         execution, messages = self._prepare(messages)
@@ -71,7 +68,7 @@ class TableCommit:
     def _prepare(self, messages):
         return self.table._write.prepare_commit(self, messages)
 
-    def abort(self, commit_messages: List[CommitMessage]):
+    def abort(self, commit_messages: List[BatchCommitMessage]):
         """Delete explicitly abandoned, known-uncommitted files.
 
         Never call after a commit whose outcome is unknown. Publication may
@@ -105,7 +102,7 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
 
     def commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit once, attaching optional properties to the snapshot."""
         self._check_committed()
@@ -141,7 +138,7 @@ class StreamTableCommit(TableCommit):
 
     def commit(
             self,
-            commit_messages: List[CommitMessage],
+            commit_messages: List[BatchCommitMessage],
             commit_identifier: int,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit a stream checkpoint with optional snapshot properties."""
@@ -152,9 +149,5 @@ class StreamTableCommit(TableCommit):
 
 
 def messages_for_commit(table, messages):
-    # Format committers must validate even empty messages before an overwrite
-    # can clear a partition.
-    from pypaimon.table.format.format_table import FormatTable
-    if table._table_type_name == FormatTable._table_type_name:
-        return list(messages)
-    return [msg for msg in messages if not msg.is_empty()]
+    from pypaimon.execution.common.commit import messages_for_commit as prepare
+    return prepare(table, messages)

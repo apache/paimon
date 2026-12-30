@@ -24,11 +24,11 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.globalindex.index_freshness import _FileRangeIndex, key_indexes_are_fresh
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan

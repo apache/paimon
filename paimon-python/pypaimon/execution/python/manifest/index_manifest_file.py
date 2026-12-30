@@ -22,6 +22,7 @@ from typing import List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.reader import IndexManifestFileReader
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
@@ -31,7 +32,7 @@ from pypaimon.execution.python.manifest.centroid_index_groups import centroid_ro
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
@@ -102,7 +103,7 @@ class IndexManifestFile(IndexManifestFileReader):
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = table.file_io
         self.partition_keys_fields = self.table.partition_keys_fields
-        self._codec = avro_codec(table.options.manifest_compression())
+        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read(self, index_manifest_name: str) -> List[IndexManifestEntry]:
         index_manifest_path = f"{self.manifest_path}/{index_manifest_name}"

@@ -17,7 +17,8 @@
 
 from typing import Sequence, Set, Tuple
 
-from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction
+from pypaimon.execution.python.schema.data_file import data_file_fields
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 
 
 def scan_global_index_entries(table, snapshot):
@@ -60,7 +61,7 @@ def indexed_field_names(global_index_meta, field_by_id) -> set:
 
 def _updated_columns_for_commit(table, messages):
     """Resolve physical update columns by field identity across schema changes."""
-    if table.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE:
+    if table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == GlobalIndexColumnUpdateAction.IGNORE:
         return set(), set()
     current = table.table_schema
     schemas = {current.id: current}
@@ -80,7 +81,7 @@ def _updated_columns_for_commit(table, messages):
             schema = schemas[file.schema_id]
             # None also represents full-row updates and compact normal files.
             # Dedicated Blob/vector files retain their explicit write columns.
-            written = {names_by_id[field.id] for field in schema.data_file_fields(file.write_cols)
+            written = {names_by_id[field.id] for field in data_file_fields(schema, file.write_cols)
                        if field.id in names_by_id}
             if written:
                 columns.update(written)
@@ -97,7 +98,7 @@ def apply_global_index_update_action(
 ) -> list:
     if snapshot is None or not updated_cols or not written_partitions:
         return []
-    action = table.options.global_index_column_update_action()
+    action = table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
     if action == GlobalIndexColumnUpdateAction.IGNORE:
         return []
     entries = scan_global_index_entries(table, snapshot)

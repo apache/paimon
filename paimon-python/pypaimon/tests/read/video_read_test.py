@@ -19,7 +19,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.split_utils import python_split
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.commit import NativeTableCommit
@@ -134,7 +136,7 @@ def test_update_of_normal_columns_keeps_packed_video_frames(tmp_path, rest_clien
             pa.table({'_ROW_ID': [0], 'id': [20]}, schema=pa.schema([('_ROW_ID', pa.int64()), ('id', pa.int32())]))]))
     commit = builder.new_commit()
     try:
-        assert any(file.first_row_id is not None for message in messages for file in message.new_files)
+        assert any(file.first_row_id is not None for message in messages for file in message_files(message))
         with patch('pypaimon.execution.python.write.table_commit.create_python_commit',
                    side_effect=AssertionError('unexpected Python publication')):
             commit.commit(messages)
@@ -156,6 +158,7 @@ def test_video_placeholder_preserves_older_frames_but_null_stops_them(tmp_path):
     split = builder.new_scan().plan().splits()[0]
     read = builder.new_read()
     before = read.to_arrow([split]).to_pylist()
+    split = python_split(split)
     original = next(file for file in split.files if file.file_name.endswith('.video'))
     newer = tmp_path / 'newest.video'
     with newer.open('wb') as output:
@@ -207,7 +210,7 @@ def test_video_deletion_vectors_filter_both_arrow_readers(tmp_path, rest_client)
 def test_variant_projection_with_full_video_split_stays_native(tmp_path):
     table = _table(tmp_path, False, variant=True)
     splits = table.new_read_builder().new_scan().plan().splits()
-    assert any(file.file_name.endswith('.video') for split in splits for file in split.files)
+    assert any(file.file_name.endswith('.video') for split in splits for file in split.data_files())
     builder = table.new_read_builder().with_projection({
         'score': "try_variant_get(payload, '$.score', 'float')"})
     read = builder.new_read()

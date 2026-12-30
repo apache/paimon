@@ -43,6 +43,12 @@ class CommitMessage(BatchCommitMessage):
     compact_index_adds: List['IndexManifestEntry'] = field(default_factory=list)
     compact_index_deletes: List['IndexManifestEntry'] = field(default_factory=list)
 
+    def added_index_count(self):
+        return len(self.index_adds)
+
+    def deleted_index_count(self):
+        return len(self.index_deletes)
+
     def written_files(self) -> List[WrittenFile]:
         return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self.new_files]
 

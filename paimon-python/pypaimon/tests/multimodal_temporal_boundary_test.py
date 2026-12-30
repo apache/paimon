@@ -46,11 +46,7 @@ from pypaimon.read.read_builder import ReadBuilder
 schema = pa.schema([('value', pa.int32())])
 batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
 assert payload_reader() is ReadBuilder.new_read
-read = SimpleNamespace(
-    include_row_kind=False,
-    _read_parallelism=None,
-    _resolve_parallelism=lambda value, count: 1,
-    _resolve_blob_parallelism=lambda value: 1)
+read = SimpleNamespace(include_row_kind=False)
 source = pa.RecordBatchReader.from_batches(schema, [batch])
 with patch.object(NativeTableRead, 'read_batches', return_value=source):
     assert NativeTableRead(read)._materialize([object()]).to_pydict() == {'value': [7]}
@@ -81,8 +77,8 @@ assert not loaded, loaded
     (pa.date32(), {'name': 'YEAR', 'fieldRef': {'name': 'value', 'type': 'DATE'}}),
 ])
 def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
-    from pypaimon.common.arrow_predicate import _apply_predicate_transform
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.read.arrow_predicate import _apply_predicate_transform
 
     schema = pa.schema([pa.field('value', data_type, nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
@@ -105,7 +101,7 @@ def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
     {'name': 'LENGTH', 'inputs': [{'name': 'value', 'type': 'INT'}]},
 ])
 def test_temporal_mask_schema_rejects_invalid_rules(transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
 
     with pytest.raises((ValueError, KeyError, TypeError)):
         effective_masked_schema(pa.schema([('value', pa.string())]), {'value': transform})
@@ -115,12 +111,14 @@ def test_temporal_cache_is_shared_only_within_one_python_join():
     from types import SimpleNamespace
     from pypaimon.execution.python.read.temporal import payload_reader
 
-    builder = SimpleNamespace(_output_name_paths=lambda: None, new_read=SimpleNamespace)
+    builder = SimpleNamespace(_output_name_paths=lambda: None,
+                              new_read=lambda: SimpleNamespace(_execution=SimpleNamespace()))
     new_read = payload_reader()
     first = new_read(builder)
     second = new_read(builder)
-    assert first._parquet_row_group_cache is second._parquet_row_group_cache
-    assert payload_reader()(builder)._parquet_row_group_cache is not first._parquet_row_group_cache
+    cache = first._execution._parquet_row_group_cache
+    assert cache is second._execution._parquet_row_group_cache
+    assert payload_reader()(builder)._execution._parquet_row_group_cache is not cache
 
 
 def test_python_split_readers_share_read_state_without_public_dispatch():
@@ -131,7 +129,8 @@ def test_python_split_readers_share_read_state_without_public_dispatch():
 
     cache = _DecodedRowGroupCache(1024)
     validate = Mock()
-    execution = PythonTableRead(SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate))
+    state = SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate)
+    execution = PythonTableRead(SimpleNamespace(_execution=state))
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
     with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
         first = execution._create_split_read(object())

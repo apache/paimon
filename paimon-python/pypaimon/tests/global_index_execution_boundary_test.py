@@ -76,15 +76,12 @@ table = SimpleNamespace(
 )
 def copy_table(values):
     copied = SimpleNamespace(**vars(table))
-    copied.options = CoreOptions(Options(dict(table.options.options.to_map(), **values)))
+    copied.options = CoreOptions(Options(dict(table.options.to_map(), **values)))
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
 with patch.object(native_index_build, '_native_table', return_value=native_table), \
-        patch.object(native_index_build, 'from_native_commit_messages', side_effect=lambda table, messages: messages), \
-        patch('pypaimon.execution.native.table._native_table', return_value=native_table), \
-        patch('pypaimon.execution.native.write.native_commit.from_native_commit_messages',
-              side_effect=lambda table, messages: messages):
+        patch('pypaimon.execution.native.table._native_table', return_value=native_table):
     for kind in ('btree', 'bitmap', 'full-text') + VINDEX_IDENTIFIERS:
         assert GlobalIndexBuilder(table, 'embedding', index_type=kind).build() == []
         assert GlobalIndexDropper(table, 'embedding', index_type=kind).build() == []
@@ -124,12 +121,12 @@ class RustReader:
             raise failure
         return 'inner_product'
 
-    def search(self, vectors, limit, filter_bytes=None, options=None):
+    def search_scored(self, vectors, limit, filter_bytes=None, options=None):
         assert limit == 2 and filter_bytes is None
         assert options == dict(query_options, **{'ivf.nprobe': '3'})
         if self.failure_phase == 'search':
             raise failure
-        return [{7: .5} for _ in vectors]
+        return [SimpleNamespace(row_ids=lambda: {7: .5}) for _ in vectors]
 
     def close(self):
         pass

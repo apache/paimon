@@ -82,6 +82,59 @@ def test_metadata_only_skips_final_lookup(docs, batch, projection, indexed):
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
 
 
+def test_offset_preserves_native_ranking_and_restored_scores():
+    import pickle
+    GlobalIndexResult = pytest.importorskip('pypaimon_rust').GlobalIndexResult
+    from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
+
+    source = NativeScoredResult(GlobalIndexResult.from_scored_row_ids({1: 0.25, 3: 0.75, 4: 0.5}))
+    best = source.top_k(2).offset(100).top_k(1).offset(10)
+    assert best._bitmap is None and '_id_to_scores' not in vars(source)
+    assert best._native_result.row_ids() == {113: 0.75}
+    restored = pickle.loads(pickle.dumps(best))
+    restored.results().add(111)
+    assert restored.score_getter()(111) == 0.25
+    assert list(restored.offset(2).results()) == [113, 115]
+    assert source._bitmap is None
+
+
+def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
+    single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
+    hits = single._execute_vector(single)
+    assert not hits.is_empty()
+    assert hits.top_k(4) is hits
+    assert hits.top_k(0).is_empty()
+    with pytest.raises(ValueError, match="non-negative"):
+        hits.top_k(-1)
+    best = hits.top_k(2)
+    if is_rust_table(single._table):
+        assert best._native_result.snapshot_id() == hits._native_result.snapshot_id()
+        assert hits._bitmap is best._bitmap is None
+        assert "_id_to_scores" not in vars(hits)
+    assert single._read_global_index_result(best)["id"].to_pylist() == [1, 3]
+    hits.results().remove_all_inplace(best.results())
+    assert single._read_global_index_result(hits.top_k(1))["id"].to_pylist() == [2]
+    hits.results().clear()
+    assert hits.is_empty()
+
+
+@pytest.mark.parametrize("inspect_first", [False, True])
+def test_top_k_can_restore_original_hits(docs, inspect_first):
+    single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
+    hits = single._execute_vector(single)
+    if inspect_first:
+        hits.results()
+    best = hits.top_k(2).top_k(1)
+    if is_rust_table(single._table) and not inspect_first:
+        assert "_id_to_scores" not in vars(hits)
+        best = pickle.loads(pickle.dumps(best))
+    row_id = next(row["_ROW_ID"] for row in docs.scan().select(["id"]).with_row_id().to_list()
+                  if row["id"] == 2)
+    best.results().add(row_id)
+    assert single._read_global_index_result(best).to_pylist() == [
+        {"id": 1, "_score": 1.0}, {"id": 2, "_score": .5}]
+
+
 @pytest.mark.parametrize("column", ["id", "_ROW_ID"])
 def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column, monkeypatch):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
@@ -109,7 +162,7 @@ def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column,
         monkeypatch.setattr(live, "results", unexpected)
         monkeypatch.setattr(transported, "results", unexpected)
         monkeypatch.setattr(RoaringBitmap64, "or_", unexpected)
-        monkeypatch.setattr("pypaimon.globalindex.vector_search_result.vector_score_order", unexpected)
+        monkeypatch.setattr("pypaimon.execution.python.read.search.result.vector_score_order", unexpected)
 
     def check(table, rows, scores):
         assert table[column].to_pylist() == [ids[i] if column == "_ROW_ID" else i for i in rows]
@@ -168,7 +221,7 @@ def test_post_filter_and_deleted_rows_keep_score_alignment(docs, batch):
 
 @pytest.mark.python_only
 def test_query_authorization_keeps_final_lookup(docs):
-    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+    from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
     from pypaimon.tests.table_query_auth_test import _simple_filter_json

@@ -38,6 +38,7 @@ supported yet and is rejected up-front in
 
 from typing import Any, List, Optional
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.reader.aggregate import create_field_aggregator
 from pypaimon.execution.python.read.reader.aggregate.aggregators import (
     NAME_LAST_NON_NULL_VALUE,
@@ -49,7 +50,7 @@ from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
     FieldIgnoreRetractAgg,
 )
 from pypaimon.schema.data_types import DataField
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -103,9 +104,9 @@ def build_field_aggregators(
     ``bool_and`` require boolean) runs inside the registered factory, so
     misconfigured tables fail here rather than at first row.
     """
-    options_map = core_options.options.to_map()
+    options_map = core_options.to_map()
     pk_set = set(primary_keys)
-    sequence_fields = set(core_options.sequence_field())
+    sequence_fields = set(py_options.sequence_field(core_options))
     aggregators = []
     for field in value_fields:
         agg_name = resolve_agg_func_name(

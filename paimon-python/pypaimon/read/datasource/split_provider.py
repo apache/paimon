@@ -25,13 +25,100 @@ a table identifier + catalog options) and the legacy ``TableRead.to_ray()``
 bridge (which already has a fully resolved ``TableRead``).
 """
 
+import heapq
 from abc import ABC, abstractmethod
 from copy import copy
 from functools import partial
-from typing import Dict, List, Optional, Union
+from operator import itemgetter
+from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.read.split import Split
+from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection
+from pypaimon.read.plan import ScanPlan, is_native_plan, resolve_read_input
+from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.table.table import Table
+from pypaimon.utils.path import to_file_io_path
+
+
+def estimate_split_size(split: PlannedSplit) -> int:
+    """Estimate selected bytes using the average on-disk row size."""
+    if is_native_split(split):
+        return split.estimated_size()
+    file_size = max(0, getattr(split, "file_size", 0))
+    if not isinstance(split, IndexedSplit) or not file_size:
+        return file_size
+    selected = split.row_count
+    if not selected:
+        return 0
+    total = DataSplit.row_count_before_deletions(split.files)
+    if selected >= total:
+        return file_size
+    return (file_size * selected + total - 1) // total
+
+
+def _estimated_size(splits):
+    if hasattr(splits, "estimated_size"):
+        return splits.estimated_size()
+    return sum(estimate_split_size(split) for split in splits)
+
+
+def _chunk_row_count(splits, table):
+    # Physical positions cannot count visible keys before a primary-key merge.
+    if table is not None and table.is_primary_key_table:
+        return None
+    if hasattr(splits, "estimated_size"):
+        return splits.merged_row_count()
+
+    total = 0
+    for split in splits:
+        if table is not None and has_nested_selection(split):
+            rows = table._read_builder_type.selected_row_count(table, split)
+        else:
+            count = getattr(split, "merged_row_count", None)
+            rows = count() if count is not None else None
+        if rows is None:
+            return None
+        total += rows
+    return total
+
+
+def _chunk_metadata(splits, table=None):
+    if hasattr(splits, "estimated_size"):
+        paths = [to_file_io_path(path) for path in splits.file_paths()]
+    else:
+        paths = []
+        for split in splits:
+            if is_native_split(split):
+                paths.extend(to_file_io_path(file.path) for file in split.files())
+            else:
+                paths.extend(getattr(split, "file_paths", None) or [])
+    return _chunk_row_count(splits, table), _estimated_size(splits), paths
+
+
+def _split_by_size(
+        splits: Iterable[PlannedSplit], n_chunks: int
+) -> List[List[PlannedSplit]]:
+    """
+    Implement a greedy knapsack algorithm to distribute the splits across tasks,
+    based on their file size, as evenly as possible.
+    """
+    if hasattr(splits, "split_by_size"):
+        return splits.split_by_size(n_chunks)
+    chunks = [list() for _ in range(n_chunks)]
+    chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
+    heapq.heapify(chunk_sizes)
+
+    # From largest to smallest, add the splits to the smallest chunk one at a time
+    sized_splits = ((estimate_split_size(split), split) for split in splits)
+    for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
+        smallest_chunk = heapq.heappop(chunk_sizes)
+        chunks[smallest_chunk[1]].append(split)
+        heapq.heappush(
+            chunk_sizes,
+            (smallest_chunk[0] + split_size, smallest_chunk[1]),
+        )
+
+    return chunks
 
 
 class SplitProvider(ABC):
@@ -45,8 +132,7 @@ class SplitProvider(ABC):
         from pypaimon.read.read_type import output_schema
         schema = output_schema(self._read_schema(), self.output_projection())
         if self.include_row_kind():
-            from pypaimon.read.table_read import TableRead
-            schema = TableRead._add_row_kind_to_schema(schema)
+            schema = _add_row_kind_to_schema(schema)
         return schema
 
     @abstractmethod
@@ -54,7 +140,7 @@ class SplitProvider(ABC):
         """Return the table to read."""
 
     @abstractmethod
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
         """Return the planned splits."""
 
     @abstractmethod
@@ -198,7 +284,7 @@ class CatalogSplitProvider(SplitProvider):
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
         plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
-        self._splits_cached = plan.splits()
+        self._splits_cached = resolve_read_input(plan)
 
     @property
     def table_identifier(self) -> str:
@@ -207,7 +293,12 @@ class CatalogSplitProvider(SplitProvider):
     def table(self):
         return self._ensure_table()
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
+        self._ensure_planned()
+        splits = self._splits_cached
+        return splits.splits() if is_native_plan(splits) else splits
+
+    def read_input(self):
         self._ensure_planned()
         return self._splits_cached
 
@@ -249,11 +340,16 @@ class PreResolvedSplitProvider(SplitProvider):
     skipped.
     """
 
-    def __init__(self, table, splits: List[Split], read_type, predicate=None,
+    @classmethod
+    def from_read(cls, read, splits):
+        return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
+                   output_projection=read.output_projection, include_row_kind=read.include_row_kind)
+
+    def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
         self._table = table
-        self._splits = splits
+        self._splits = resolve_read_input(splits)
         self._read_type = read_type
         self._predicate = predicate
         self._limit = limit
@@ -263,7 +359,11 @@ class PreResolvedSplitProvider(SplitProvider):
     def table(self):
         return self._table
 
-    def splits(self) -> List[Split]:
+    def splits(self) -> List[PlannedSplit]:
+        splits = self._splits
+        return splits.splits() if is_native_plan(splits) else splits
+
+    def read_input(self):
         return self._splits
 
     def read_type(self):

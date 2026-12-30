@@ -18,7 +18,7 @@
 """Stream identifiers obey Java long and Rust i64 before execution starts."""
 
 from decimal import Decimal
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -81,7 +81,7 @@ def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(value, error):
     table = Mock()
-    table.options.snapshot_ignore_empty_commit.return_value = False
+    table.options.get.return_value = False
     commit = StreamTableCommit(table, 'user')
     commit._prepare = Mock(side_effect=AssertionError('Native preparation started'))
     messages = [CommitMessage((), 0, [], deleted_files=[Mock()])]
@@ -107,8 +107,8 @@ def test_stream_prepare_transports_the_normalized_index_value():
     writer._native_writer = Mock()
     writer.table = object()
     identifier = IndexIdentifier(42)
-    with patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
-        assert writer.prepare_commit(identifier) == []
+    expected = writer._native_writer.prepare_commit.return_value
+    assert writer.prepare_commit(identifier) is expected
     writer._native_writer.prepare_commit.assert_called_once_with(True, 42)
     assert identifier.calls == 1
 

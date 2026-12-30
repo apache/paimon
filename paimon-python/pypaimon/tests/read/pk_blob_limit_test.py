@@ -23,6 +23,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.tests.split_utils import split_streaming
+from pypaimon.read.split import split_files
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
@@ -225,7 +227,7 @@ def test_pk_blob_limit_is_shared_across_partitions(tmp_path, parallelism, stream
     _write(table, [dict(id=1, tag=1, payload=payload, output=payload, pt='a'),
                    dict(id=2, tag=1, payload=missing, output=missing, pt='b')])
     splits = sorted(table.new_read_builder().new_scan().plan().splits(),
-                    key=lambda split: split.files[0].file_path)
+                    key=lambda split: split_files(split)[0].file_path)
     assert len(splits) == 2
     assert _read(table, ['id', 'payload'], limit=1, parallelism=parallelism,
                  streaming=streaming, splits=splits) == [dict(id=1, payload=b'yes')]
@@ -256,7 +258,7 @@ def test_streaming_pk_blob_row_kinds_resolve_only_selected_payload(tmp_path, pay
         splits = scan.plan().splits()
     finally:
         scan.close()
-    assert splits and all(split.is_streaming for split in splits)
+    assert splits and all(split_streaming(split) for split in splits)
     predicate = builder.new_predicate_builder().equal('payload', b'selected') if payload_filter else None
     reader = TableRead(table, predicate, builder.read_type(), include_row_kind=True, limit=1)
     with patch(
@@ -269,7 +271,6 @@ def test_streaming_pk_blob_row_kinds_resolve_only_selected_payload(tmp_path, pay
 
 def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
     from pypaimon.execution.native.read.table_read import (native_read)
-    from pypaimon.execution.native.read.split_adapter import (native_split_from_python)
 
     table = _table(tmp_path, partitioned=True)
     payload = _descriptor(tmp_path, 'payload', b'selected')
@@ -283,14 +284,13 @@ def test_pk_row_kind_limit_is_global_across_snapshot_and_delta_splits(tmp_path):
         splits += scan.plan().splits()
     finally:
         scan.close()
-    assert len(splits) == 2 and not splits[0].is_streaming and splits[1].is_streaming
+    assert len(splits) == 2 and not split_streaming(splits[0]) and split_streaming(splits[1])
     # Exercise the Rust quota directly: TableRead's outer truncation must not
     # conceal extra rows or payload reads in the core row-kind path.
     fields = [field for field in table.fields if field.name in ('id', 'payload')]
-    rust_splits = [native_split_from_python(split) for split in splits]
     from pypaimon.read.table_read import TableRead
     read = TableRead(table, None, fields, include_row_kind=True, limit=1)
-    reader = native_read(read, rust_splits)
+    reader = native_read(read, splits)
     try:
         rows = [row for batch in reader for row in batch.to_pylist()]
     finally:

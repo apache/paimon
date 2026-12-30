@@ -17,36 +17,58 @@
 
 from typing import Any, List, Optional
 
-from pypaimon.common.like_optimization import try_optimize_like
 from pypaimon.common.predicate import ARRAY_METHODS, ArrayLiterals, Predicate
 from pypaimon.schema.data_types import AtomicType, DataField
+
+
+def try_optimize_like(literal):
+    """Follow Java LikeOptimization, leaving escaped/underscore patterns intact."""
+    if literal is None:
+        return None
+    pattern = str(literal)
+    if "_" in pattern or "\\" in pattern:
+        return None
+    if "%" not in pattern and pattern:
+        return "equal", pattern
+    if (pattern.startswith("%") and pattern.endswith("%")
+            and pattern.count("%") == 2 and pattern[1:-1]):
+        return "contains", pattern[1:-1]
+    if pattern.startswith("%") and pattern.count("%") == 1 and pattern[1:]:
+        return "ends_with", pattern[1:]
+    if pattern.endswith("%") and pattern.count("%") == 1 and pattern[:-1]:
+        return "starts_with", pattern[:-1]
+    return None
 
 
 class PredicateBuilder:
     """Implementation of PredicateBuilder using Predicate."""
 
     def __init__(self, row_field: List[DataField]):
-        self.field_names = [field.name for field in row_field]
-        self._field_types = [field.type for field in row_field]
+        self.field_names = []
+        self._field_types = []
+        self._indices = {}
+        for index, field in enumerate(row_field):
+            self.field_names.append(field.name)
+            self._field_types.append(field.type)
+            # Preserve the first match when projections contain duplicate names.
+            self._indices.setdefault(field.name, index)
+
+    def field_type(self, field: str):
+        return self._field_types[self._get_field_index(field)]
 
     def _get_field_index(self, field: str) -> int:
         """Get the index of a field in the schema."""
         try:
-            return self.field_names.index(field)
-        except ValueError:
-            raise ValueError(f'The field {field} is not in field list {self.field_names}.')
+            return self._indices[field]
+        except KeyError:
+            raise ValueError(f'The field {field} is not in field list {self.field_names}.') from None
 
     def _build_predicate(self, method: str, field: str, literals: Optional[List[Any]] = None) -> Predicate:
         """Build a predicate with the given method, field, and literals."""
         index = self._get_field_index(field)
         if method in ARRAY_METHODS:
             literals = ArrayLiterals(field, self._field_types[index], literals)
-        return Predicate(
-            method=method,
-            index=index,
-            field=field,
-            literals=literals
-        )
+        return Predicate(method, index, field, literals)
 
     def equal(self, field: str, literal: Any) -> Predicate:
         """Create an equality predicate."""
@@ -154,21 +176,19 @@ class PredicateBuilder:
 
     @staticmethod
     def and_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
-        """Create an AND predicate from multiple predicates."""
-        if len(predicates) == 0:
-            return None
-        if len(predicates) == 1:
-            return predicates[0]
-        return _fold_constants(Predicate('and', None, None, predicates))
+        return _compound('and', predicates)
 
     @staticmethod
     def or_predicates(predicates: List[Predicate]) -> Optional[Predicate]:
-        """Create an OR predicate from multiple predicates."""
-        if len(predicates) == 0:
-            return None
-        if len(predicates) == 1:
-            return predicates[0]
-        return _fold_constants(Predicate('or', None, None, predicates))
+        return _compound('or', predicates)
+
+
+def _compound(method, predicates):
+    if not predicates:
+        return None
+    if len(predicates) == 1:
+        return predicates[0]
+    return _fold_constants(Predicate(method, None, None, predicates))
 
 
 def _validate_compound_children(predicate: Predicate) -> None:

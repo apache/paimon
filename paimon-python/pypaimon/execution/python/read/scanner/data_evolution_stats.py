@@ -17,7 +17,9 @@
 
 from typing import Callable, Dict, List, Tuple
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import TESTERS, matches_stats
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
@@ -192,9 +194,9 @@ class DataEvolutionGroupStatsFilter:
         schema_fields = schema.fields if hasattr(schema, 'fields') else schema
         fields_by_name = {field.name: field for field in schema_fields}
         data_fields = (
-            schema.data_file_fields(None)
+            data_file_fields(schema)
             if file.write_cols is None
-            and hasattr(schema, 'data_file_fields')
+            and hasattr(schema, 'options')
             else self._project_fields(
                 schema_fields, fields_by_name, file.write_cols)
         )
@@ -267,7 +269,7 @@ class DataEvolutionGroupStatsFilter:
         if states[index] == _UNKNOWN:
             return True
         if states[index] == _MISSING:
-            tester = Predicate.testers.get(predicate.method)
+            tester = TESTERS.get(predicate.method)
             return True if tester is None else tester.test_by_value(
                 None, predicate.literals)
         field_type = getattr(self.table_fields[index].type, 'type', None)
@@ -276,4 +278,4 @@ class DataEvolutionGroupStatsFilter:
             # PyArrow min/max can omit NaN, which still matches negative
             # predicates.
             return True
-        return predicate.test_by_simple_stats(stats, row_count)
+        return matches_stats(predicate, stats, row_count)

@@ -28,12 +28,10 @@ def prepare_lookup(table, key):
 class LookupIndex:
     def __init__(self, table, key):
         from pypaimon.execution.native.read.builder import _native_read_builder
-        self.table = table
         self.lookup = _native_read_builder(table).new_indexed_lookup(key)
 
-    def plan(self, builder, predicate):
-        from pypaimon.execution.native.read.plan import _from_native_plan
-        return _from_native_plan(self.table, self.lookup.plan(predicate.literals))
+    def plan(self, builder, keys):
+        return self.lookup.plan(keys)
 
     def close(self):
         self.lookup = None

@@ -17,7 +17,9 @@
 
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 
 
 @pytest.mark.parametrize("options, expected", [
@@ -32,7 +34,7 @@ from pypaimon.common.options.core_options import CoreOptions
       "btree-index.records-per-range": "100"}, 300),
 ])
 def test_sorted_index_records_per_file_default_and_fallback(options, expected):
-    assert CoreOptions.from_dict(options).sorted_index_records_per_range() == expected
+    assert py_options.sorted_index_records_per_range(CoreOptions.from_dict(options)) == expected
 
 
 @pytest.mark.parametrize("index_type", ["btree", "bitmap"])
@@ -43,7 +45,7 @@ def test_primary_key_options_exclude_global_index_file_size(index_type):
         "write-buffer-size": "8 mb",
     })
 
-    resolve_options = getattr(core_options, "%s_index_options" % index_type)
+    resolve_options = getattr(IndexOptions(core_options), "%s_index_options" % index_type)
     options = resolve_options("name").to_map()
 
     assert "sorted-index.records-per-file" not in options

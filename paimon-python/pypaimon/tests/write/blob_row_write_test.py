@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
@@ -202,7 +203,7 @@ def test_blob_row_map_preserves_java_null_keys(tmp_path, stream, blob_object):
             writer.write_row(GenericRow([1, 'a', [(None, value), ('normal', None)]], table.fields))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
         _commit(builder, messages, stream)
-        files = [file for message in messages for file in message.new_files if file.file_name.endswith('.blob')]
+        files = [file for message in messages for file in message_files(message) if file.file_name.endswith('.blob')]
         assert len(files) == 1
         reader = FormatBlobReader(table.file_io, files[0].file_path, ['payload'], [table.fields[2]], None, False)
         try:
@@ -392,7 +393,7 @@ def test_blob_map_row_decimal_keys_round_in_core(tmp_path, operation, type_name,
             finally:
                 writer.close()
     _commit(builder, messages, False)
-    file = next(file for message in messages for file in message.new_files if file.file_name.endswith('.blob'))
+    file = next(file for message in messages for file in message_files(message) if file.file_name.endswith('.blob'))
     reader = FormatBlobReader(table.file_io, file.file_path, ['payload'], [table.fields[2]], None, False)
     try:
         result = reader.read_values_at([0])[0]
@@ -419,7 +420,7 @@ def test_inline_blob_row_objects_keep_real_references(tmp_path, rest_client, opt
                 writer.write_row(GenericRow([4, 'a', 14, value], table.fields))
         assert writer._blob_rows.readers == {}
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
-        assert all(not file.file_name.endswith('.blob') for message in messages for file in message.new_files)
+        assert all(not file.file_name.endswith('.blob') for message in messages for file in message.written_files())
         _commit(builder, messages, stream)
         rows = read_inline(table, descriptors=True, resolve_views=False)
         assert rows[-1] == dict(id=4, pt='a', value=14, payload=reference)

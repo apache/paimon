@@ -25,20 +25,51 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch. The existing
-manager imports and direct constructors remain available for compatibility.
-Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+and `table.branch_manager()` to share the table's backend and branch.
+`ChangelogManager` is the shared interface. To open changelogs directly with a
+Python `FileIO`, import `PythonChangelogManager` from
+`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
+and optional branch.
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
-Existing imports such as `from pypaimon.filesystem.local_file_io import LocalFileIO`
-and pickles using those paths remain supported. The fsspec entry point stays
-at `pypaimon.filesystem.pvfs`.
+The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
+import and the fsspec entry point `pypaimon.filesystem.pvfs` remain available.
+`FileIO.get()` still creates a Python filesystem. Custom Python filesystems can
+extend `PythonFileIO` from `pypaimon.execution.python.file_io` to inherit range
+and BLOB reads, location parsing, atomic writes, file copies and format writers.
+
+Pass table and catalog options as dictionaries as before. Declare custom
+options with `ConfigOption` or `ConfigOptions.key()` from `pypaimon.common.options`.
+Use a string or `Description(text)` for descriptions. Python catalog, FUSE,
+filesystem and JDBC option classes live in `pypaimon.execution.python.common.options`.
+For typed access to Python table settings, import `table_options` from
+`pypaimon.execution.python.common` and use, for example,
+`table.options.get(table_options.READ_BATCH_SIZE)`. Native execution passes
+the original settings to Rust without loading those Python modules.
+
+Python writers select new file locations in
+`pypaimon.execution.python.common.external_path_provider`. For direct use,
+call `ExternalPathProvider.for_bucket(table, partition, bucket)` for data files
+and `IndexPathProvider(table)` for indexes. Use `table.path_factory()` for
+existing files. The selected backend resolves canonical bucket paths.
+The Python implementation lives in
+`pypaimon.execution.python.utils.file_store_path_factory`.
+
+Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
+For direct Python evaluation, import `evaluate`, `matches_stats` and
+`predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.
+These functions take the predicate as their first argument and replace
+`Predicate.test()`, `Predicate.test_by_simple_stats()` and `Predicate.to_arrow()`,
+respectively.
+
+Use `CatalogFactory` and table builders to select a backend. Code that needs
+a concrete implementation can import it from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Internal module paths can change between releases.
 
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
 For row-ID updates, pass the scan plan directly to reuse the captured Rust splits.
-Calling `plan.splits()` still returns a mutable list and subsequent operations
-respect changes to that list.
+A Native plan is immutable. To read an edited list, pass that list to the reader.
 
 # Build
 
@@ -267,8 +298,22 @@ catalogs return a single `RustTable` implementation for ordinary Paimon, Format
 and Object tables. Copies share the Rust catalog client and FileIO. To use
 Python execution, create a separate catalog with `native.enabled=false`.
 
-Use the same read builder for all three table types. Pass the splits from
-`new_scan().plan().splits()` to the reader without reconstructing them.
+Use the same read builder for all three table types. Pass the plan directly to
+the reader or call `plan.splits()` to distribute work across readers.
+Native scans return a `pypaimon_rust.Plan` containing read-only
+`pypaimon_rust.Split` objects. Python scans return
+`pypaimon.execution.python.read.plan.Plan` with Python splits.
+
+- For file-store tables, use `split.files()` for paths and sizes,
+  `split.data_files()` for full metadata and `split.row_ranges()` for inclusive
+  range pairs. A full split has no ranges. Use `split.row_count()` for selected
+  or physical rows and `split.merged_row_count()` for the logical count when known.
+- For Format tables, `split.files()[0]` provides the file's `path` and `file_size`.
+  `split.partition()` returns the partition spec with the configured default
+  name for nulls. The reader returns null values for those partitions.
+- For Object tables, the split captures the directory. `split.files()` is empty
+  because the reader lists objects when it runs.
+
 Object tables are read-only. Format tables stage files until the batch
 committer publishes them. Transfer prepared messages between workers with
 pickle and call `commit()` or `abort()` on the corresponding write builder's
@@ -416,6 +461,13 @@ files roll by payload size, independently of the normal Parquet files. The
 native writer accepts Python Blob objects via the row API and supports custom
 streams and URI readers.
 
+For file-store tables, native writers and update operations return read-only
+`pypaimon_rust.CommitMessage` objects. Pass them directly to `commit()` or
+`abort()`. They can also be pickled for transfer between workers. Use
+`message.written_files()` for file names, row counts and sizes, or
+`message.new_files_increment().new_files()` for full native file metadata.
+Python execution continues to produce mutable Python commit messages.
+
 A successful `prepare_commit()` transfers file ownership to the caller.
 Writer `abort()` and `close()` preserve those prepared files and may clean only
 outputs still owned by the writer. Explicit `commit.abort(messages)` deletes
@@ -457,9 +509,10 @@ finally:
 ```
 
 The native writer and committer exchange standard commit messages using the
-Java v14 wire format. Batch and stream append commits retain the
-builder's commit user, identifier, empty-commit option, and batch one-shot
-lifecycle. Explicit abort also supports native cleanup of uncommitted files.
+Java v14 wire format. Batch append commits honor `snapshot.ignore-empty-commit`.
+Stream commits publish empty checkpoints with their identifier and snapshot
+properties so recovery can track progress even when no records arrive.
+Explicit abort also supports native cleanup of uncommitted files.
 
 For batch overwrite, configure the Python builder as usual:
 
@@ -498,29 +551,23 @@ explanation = builder.explain()
 print(explanation.native_planned)
 ```
 
-For file-store tables, pass the plan directly to `to_arrow()` or
-`to_arrow_batch_reader()`. Native execution can then read and pickle the plan
-without building a Python object for each split. The existing
-`to_arrow(plan.splits())` and `to_arrow_batch_reader(plan.splits())` calls
-remain supported. If you change the returned list or narrow an indexed
-split's row ranges, subsequent reads use those selections.
+Pass the plan directly to `to_arrow()`, `to_arrow_batch_reader()` or
+`to_iterator()`. Native execution can then read and pickle the plan without
+building a Python object for each split. All three methods also accept
+`plan.splits()`. On Native, each call returns a fresh list. Use `plan[:1]` to
+read the first split, or pass an edited list directly to the reader. For
+row-range selection on file-store tables, use `with_row_ranges()` before planning.
 
-The catalog selects the planner. A native planning error propagates to the caller.
-Native plans preserve `plan.snapshot_id`
-even when pruning removes every split. Native explain output includes snapshot
-and split metadata plus counters for actual Native planning work, available in
-`explanation.planning_counters`. Statistics collection retains early manifest,
-sidecar and LIMIT optimizations. The Python scanner's before/after pruning funnel
-is unavailable for Native plans because skipped entries are not decoded.
-Rust prunes partitions and applies LIMIT after shard or slice selection.
-The returned plan uses the final split, file and byte totals from Rust.
-Selecting a subset of splits for a row-ID update changes only the output
-totals and preserves the original planning counters.
-Every Native plan includes lightweight counters. Use
-`plan = builder.new_scan().plan()` followed by `plan.stats()`; conversion to
-Python counters is deferred until this getter is called. The existing
-`plan, stats = builder.new_scan().scan_with_stats()` API remains available
-for both planners. Snapshot metadata is available separately as `plan.snapshot_id`.
+Native plans preserve `plan.snapshot_id()` even when pruning removes every
+split. Python plans keep the `plan.snapshot_id` attribute and their mutable
+split list. Both planners support `plan, stats = builder.new_scan().scan_with_stats()`.
+
+Use `plan.stats().to_dict()` for the Rust planning counters. The same counters
+are available through `explanation.planning_counters`. Rust retains early
+manifest, sidecar and LIMIT optimizations and applies LIMIT after shard or
+slice selection. Slicing a plan, balancing work with `plan.split_by_size(n)`
+and selecting row-ID groups preserve the original planning work and snapshot.
+Split, file and byte totals reflect each selection.
 
 Fixed-bucket Native planning also handles ORs of equality/IN predicates,
 intersects repeated key constraints, and specializes predicates per partition.
@@ -533,7 +580,7 @@ Use the same table for planning and reading.
 ```python
 builder = table.new_read_builder().with_projection(["id", "name"])
 plan = builder.new_scan().plan()
-rows = builder.new_read().to_arrow(plan.splits())
+rows = builder.new_read().to_arrow(plan)
 ```
 
 Native reads return PyArrow batches through the Arrow C Data interface.
@@ -583,7 +630,9 @@ Native planning, reading, writing, updating and committing use the matching
 older extensions. Install the companion release when upgrading PyPaimon.
 Filesystem tables and tables opened with `Table.from_path()` keep their resolved
 schema, FileIO and read options across copies. Use `copy()` for table read options.
-Opening a JDBC catalog or calling `FileStoreTable.from_path()` selects Python.
+JDBC catalogs use the Rust catalog by default on Python 3.10+. Set
+`native.enabled=false` to continue using Python DB-API drivers. Calling
+`FileStoreTable.from_path()` selects Python directly.
 REST tables use `Table.copy_with_resolved_schema()` to preserve the same schema
 and option semantics, including branches whose schemas are catalog-managed.
 Matching REST tables retain the native environment across scans and read-option
@@ -936,7 +985,7 @@ groups, and `viewfs` mount tables. Three options:
 
    ```python
    CatalogFactory.create({
-       "warehouse": "viewfs://cluster/warehouse",
+       "warehouse": "viewfs://cluster/prod/warehouse",
        "dfs.nameservices": "ns1",
        "dfs.ha.namenodes.ns1": "nn1,nn2",
        "dfs.namenode.rpc-address.ns1.nn1": "host-1:8020",
@@ -1008,6 +1057,9 @@ result = (table.new_full_text_search_builder()
           .with_limit(10)
           .execute_local())
 ```
+
+Primary-key full-text indexes accept partition filters only, as in Java.
+Both local and staged searches reject a filter on a non-partition field.
 
 Rust selects one snapshot, prunes partitions, evaluates scalar filters before
 ranking, and searches indexed and uncovered rows. Full-text and scalar

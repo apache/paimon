@@ -24,8 +24,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.identifier import Identifier
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.read.streaming_table_scan import StreamTableScan
@@ -82,7 +83,7 @@ def _read_and_acknowledge(table):
             # Resuming acknowledges the preceding plan before polling for data.
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(iterator.__anext__(), timeout=0.02)
-            return plan.snapshot_id, rows, scan.next_snapshot_id
+            return plan_snapshot_id(plan), rows, scan.next_snapshot_id
         finally:
             await iterator.aclose()
 

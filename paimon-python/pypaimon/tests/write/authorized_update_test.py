@@ -28,7 +28,8 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -358,7 +359,7 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
         create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
@@ -410,13 +411,13 @@ def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, poli
 
 @native
 @pytest.mark.execution_defaults
-def test_update_rejects_custom_python_environment_without_running_it(rest_catalog):
+def test_native_update_uses_only_rust_authorization(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch.object(table.catalog_environment, 'table_query_auth') as custom_auth:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            create_native_update(table, 'test', ['value'])
-    custom_auth.assert_not_called()
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
+               side_effect=AssertionError('Python authorization')):
+        from pypaimon_rust import BatchTableUpdate
+        assert isinstance(create_native_update(table, 'test', ['value']), BatchTableUpdate)
 
 
 def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):
@@ -673,10 +674,10 @@ def test_historical_schema_updates_keep_whole_table_authorization(
         if policy == 'whole':
             messages = operate()
             assert messages
-            assert all(message.check_from_snapshot in (None, snapshot.id) for message in messages)
-            assert any(message.check_from_snapshot == snapshot.id for message in messages)
+            assert all(message_snapshot(message) in (None, snapshot.id) for message in messages)
+            assert any(message_snapshot(message) == snapshot.id for message in messages)
             if operation in ('upsert', 'row-upsert', 'merge'):
-                assert any(message.check_from_snapshot is None for message in messages)
+                assert any(message_snapshot(message) is None for message in messages)
         else:
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 operate()

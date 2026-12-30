@@ -21,18 +21,20 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
-from pypaimon.read.push_down_utils import _get_all_fields
+from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
@@ -61,7 +63,7 @@ class DataEvolutionGlobalIndexScanner:
         composite_files=None,
     ):
         index_files = _supported_scalar_index_files(index_files)
-        self._options = options or CoreOptions(Options.from_none())
+        self._options = options or CoreOptions.from_none()
         self._executor = ThreadPoolExecutor(
             max_workers=thread_num or 32
         )
@@ -158,7 +160,7 @@ class DataEvolutionGlobalIndexScanner:
                 index_path=table.path_factory().global_index_path_factory().index_path(),
                 index_files=scalar_files,
                 composite_files=composite_files,
-                thread_num=core_options.global_index_thread_num(),
+                thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
                 options=core_options,
                 table=table,
                 snapshot=_resolve_snapshot(table, snapshot),
@@ -166,7 +168,7 @@ class DataEvolutionGlobalIndexScanner:
             )
 
         # Scan index files from snapshot using partition_filter and predicate
-        filter_field_names = _get_all_fields(predicate)
+        filter_field_names = predicate_field_names(predicate)
         filter_field_ids = set()
         if predicate is not None:
             for field_item in table.fields:
@@ -175,7 +177,7 @@ class DataEvolutionGlobalIndexScanner:
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             if not (is_supported_scalar_index(entry.index_file)
                     or allow_composite and _is_composite_btree(entry.index_file)):
@@ -200,7 +202,7 @@ class DataEvolutionGlobalIndexScanner:
             index_files=scanned_index_files,
             composite_files=[file for file in scanned_index_files
                              if allow_composite and _is_composite_btree(file)],
-            thread_num=core_options.global_index_thread_num(),
+            thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
             options=core_options,
             table=table,
             snapshot=snapshot,
@@ -289,7 +291,7 @@ class DataEvolutionGlobalIndexScanner:
                 for child in _conjuncts(predicate):
                     if any(child is used for used in plan.covered_predicates):
                         continue
-                    referenced_fields = _get_all_fields(child)
+                    referenced_fields = predicate_field_names(child)
                     # Key residuals stay in the final row filter.
                     if referenced_fields and referenced_fields <= key_fields:
                         continue
@@ -341,7 +343,7 @@ class DataEvolutionGlobalIndexScanner:
         from pypaimon.execution.python.globalindex.btree.composite_btree import plan_composite
 
         fields_by_id = {field.id: field for field in self._fields}
-        predicate_fields = _get_all_fields(predicate)
+        predicate_fields = predicate_field_names(predicate)
         for field_ids in self._composite_groups:
             if (all(field_id in fields_by_id for field_id in field_ids)
                     and fields_by_id[field_ids[0]].name in predicate_fields):
@@ -389,7 +391,7 @@ class DataEvolutionGlobalIndexScanner:
             return []
         serializer = CompositeKeySerializer(fields)
         selected = []
-        budget = self._options.btree_index_fallback_scan_max_size()
+        budget = self._options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes()
         for row_range, metas in files.items():
             shard = []
             for meta in metas:
@@ -507,7 +509,7 @@ class _IndexMetaFileGroup:
 def _resolve_snapshot(table, snapshot):
     if snapshot is not None:
         return snapshot
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
     return TimeTravelUtil.resolve_snapshot(table)
 
 
@@ -555,7 +557,7 @@ def _group_composite_files(index_files):
 def _core_options(table):
     options = getattr(table, "options", None)
     if options is None:
-        return CoreOptions(Options.from_none())
+        return CoreOptions.from_none()
     return options
 
 
@@ -598,8 +600,8 @@ def _create_inner_readers(
         index_type, file_io, index_path, field, io_metas, executor=None, options=None,
         total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
-    core_options = options or CoreOptions(Options.from_none())
-    core_options = CoreOptions(core_options.global_index_options(index_type, field.name))
+    core_options = options or CoreOptions.from_none()
+    core_options = CoreOptions(IndexOptions(core_options).global_index_options(index_type, field.name))
     if index_type == 'btree':
         from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer
@@ -610,7 +612,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.btree_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BTREE_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
             total_row_count=total_row_count,
         )]
 
@@ -624,7 +626,7 @@ def _create_inner_readers(
             index_path=index_path,
             io_metas=io_metas,
             executor=executor,
-            fallback_scan_max_size=core_options.bitmap_index_fallback_scan_max_size(),
+            fallback_scan_max_size=core_options.get(py_options.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE).get_bytes(),
         )]
 
     raise ValueError(

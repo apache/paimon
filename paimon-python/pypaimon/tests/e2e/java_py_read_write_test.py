@@ -26,6 +26,9 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.read.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
@@ -630,7 +633,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Unfiltered scan: count total files
         rb_all = table.new_read_builder()
         all_splits = rb_all.new_scan().plan().splits()
-        all_files_count = sum(len(s.files) for s in all_splits)
+        all_files_count = sum(len(split_files(s)) for s in all_splits)
 
         # Filtered scan: b < 500 should only match a few rows (b in {100,200,300,400})
         # and prune files whose value stats don't overlap
@@ -638,7 +641,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         pred = predicate_builder.less_than('b', 500)
         rb_filtered = table.new_read_builder().with_filter(pred)
         filtered_splits = rb_filtered.new_scan().plan().splits()
-        filtered_files_count = sum(len(s.files) for s in filtered_splits)
+        filtered_files_count = sum(len(split_files(s)) for s in filtered_splits)
         filtered_result = table_sort_by(
             rb_filtered.new_read().to_arrow(filtered_splits), 'a')
 
@@ -1100,7 +1103,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that splits contain .vector.vortex files
         has_vector_file = False
         for split in splits:
-            for f in split.files:
+            for f in split_files(split):
                 if DataFileMeta.is_vector_file(f.file_name):
                     has_vector_file = True
                     self.assertIn('.vector.vortex', f.file_name)
@@ -1166,7 +1169,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # Verify that commit messages contain .vector.vortex files
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(vector_files), 0, "Should have .vector.vortex files")
         for vf in vector_files:
@@ -1266,7 +1269,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         # All vector columns should be in the same .vector.vortex file
         all_files = []
         for msg in commit_messages:
-            all_files.extend(msg.new_files)
+            all_files.extend(message_files(msg))
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertEqual(len(vector_files), 1, "All vector columns should be in a single file")
         self.assertEqual(sorted(vector_files[0].write_cols), ['embed1', 'embed2'])
@@ -2054,7 +2057,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         import subprocess
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_before = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_before = plan_snapshot_id(table.new_read_builder().new_scan().plan())
 
         wb = table.new_batch_write_builder()
         table_update = wb.new_update().with_update_type(['f2'])
@@ -2080,7 +2083,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                          f"Java compact failed:\n{result.stdout}\n{result.stderr}")
 
         table = self.catalog.get_table('default.blob_compact_conflict_test')
-        snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
+        snapshot_after = plan_snapshot_id(table.new_read_builder().new_scan().plan())
         self.assertGreater(snapshot_after, snapshot_before)
 
         # Java accepts a dedicated BLOB range contained in the compacted data
@@ -2189,7 +2192,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'f2': [f'b{i}' for i in range(5)],
         }, schema=pa.schema([('f2', pa.utf8())]))
         table_write.write_arrow(data1)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         cmts[0].new_files[0].first_row_id = 0
         table_commit.commit(cmts)
         table_write.close()

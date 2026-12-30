@@ -23,8 +23,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
@@ -52,7 +53,7 @@ def test_row_sidecar_options_keep_batch_and_stream_writes_native(tmp_path, strea
         writer.write_arrow(pa.Table.from_pydict({'id': [1, 2], 'value': ['a', 'b']}, schema=schema))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
         for message in messages:
-            for file in message.new_files:
+            for file in message_files(message):
                 assert file.extra_files == [file.file_name + '.row']
                 assert all(table.file_io.exists(path) for path in file.collect_files())
         commit = builder.new_commit()
@@ -120,7 +121,7 @@ def _read(table, projection, row_id):
 
 def _remove_primaries(messages):
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             os.remove(file.external_path or file.file_path)
 
 
@@ -206,7 +207,7 @@ def test_sidecars_keep_updates_native_and_apply_deletion_vectors(tmp_path, strea
             messages = (update.update_by_arrow_with_row_id(data, 1) if stream
                         else update.update_by_arrow_with_row_id(data))
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert file.extra_files == [file.file_name + '.row']
     _commit(builder, messages, stream)
     delete_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -277,7 +278,7 @@ def test_missing_selected_sidecar_reports_its_path(tmp_path):
     table = _table(tmp_path)
     messages = _append(table)
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             os.remove(next(path for path in file.collect_files() if path.endswith('.row')))
     with pytest.raises(ValueError, match=r'parquet\.row'):
         _read(table, ['id', 'value'], 5)
@@ -288,7 +289,7 @@ def test_sidecar_generation_uses_parsed_boolean_options(tmp_path, enabled):
     table = _table(tmp_path, options={'data-evolution.row-sidecar.enabled': enabled})
     messages = _append(table, count=2)
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert bool(file.extra_files) == (enabled in ('true', 'on'))
 
 
@@ -309,7 +310,7 @@ def test_dedicated_blob_writers_keep_java_sidecar_exclusion(tmp_path, blob_type)
     try:
         writer.write_arrow(pa.table({'id': [1, 2], 'payload': values}, schema=schema))
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert any(file.file_name.endswith('.blob') for file in files)
         assert any(file.file_name.endswith('.parquet') for file in files)
         assert all(not file.extra_files for file in files)
@@ -325,7 +326,7 @@ def test_explicit_abort_owns_sidecars_but_close_after_prepare_preserves_them(tmp
     writer.write_arrow(pa.table({'id': [1], 'value': ['a']},
                                 schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
     messages = writer.prepare_commit()
-    paths = {path for message in messages for file in message.new_files for path in file.collect_files()}
+    paths = {path for message in messages for file in message_files(message) for path in file.collect_files()}
     assert len(paths) == 2
     writer.close()
     assert all(table.file_io.exists(path) for path in paths)
@@ -370,7 +371,7 @@ def test_bitmap_and_limit_select_expected_source_without_requested_row_ranges(tm
     else:
         # LIMIT alone still reads the primary Parquet file.
         for message in messages:
-            for file in message.new_files:
+            for file in message_files(message):
                 os.remove(next(path for path in file.collect_files() if path.endswith('.row')))
     builder = table.new_read_builder()
     if mode == 'bitmap':

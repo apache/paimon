@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -133,7 +134,7 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
     catalog, server = rest_catalog
     table = _table(catalog, ignore_empty, primary_key=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    prepared = _prepare(builder, _ROWS[:1], 7 if stream else None)
+    prepared = python_messages(_prepare(builder, _ROWS[:1], 7 if stream else None))
     assert sum(len(message.changelog_files) for message in prepared) == 1
     changes = [CommitMessage(message.partition, message.bucket, [],
                              changelog_files=message.changelog_files) for message in prepared]
@@ -167,21 +168,23 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
         assert all(table.file_io.exists(path) for path in paths)
 
         if stream:
-            with _publication(server, commit) as empty_attempts:
-                commit.commit([], 8)
+            with _publication(server, commit, lose_response) as empty_attempts:
+                commit.commit([], 8, snapshot_properties={'checkpoint': 'empty'})
             latest = table.snapshot_manager().get_latest_snapshot()
-            if ignore_empty:
-                assert empty_attempts == []
-                assert latest.id == 1
-                callback.call.assert_called_once()
-            else:
-                assert empty_attempts == [200]
-                assert latest.id == 2
-                assert latest.commit_identifier == 8
-                assert latest.properties is None
-                assert latest.changelog_manifest_list is None
-                assert latest.changelog_record_count is None
-                assert callback.call.call_count == 2
+            assert empty_attempts == [200]
+            assert latest.id == 2
+            assert latest.commit_identifier == 8
+            assert latest.properties == {'checkpoint': 'empty'}
+            assert latest.changelog_manifest_list is None
+            assert latest.changelog_record_count is None
+            assert callback.call.call_count == 2
+            assert callback.call.call_args[0][0].identifier == 8
+            commit.commit([], 9)
+            latest = table.snapshot_manager().get_latest_snapshot()
+            assert latest.id == 3
+            assert latest.commit_identifier == 9
+            assert latest.properties is None
+            assert callback.call.call_count == 3
         else:
             with pytest.raises(RuntimeError, match='one-time'):
                 commit.commit([])
@@ -199,7 +202,7 @@ def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_
     paths = []
     changes = []
     if operation == 'changelog-only':
-        prepared = _prepare(builder, _ROWS[:1])
+        prepared = python_messages(_prepare(builder, _ROWS[:1]))
         changes = [CommitMessage(message.partition, message.bucket, [],
                                  changelog_files=message.changelog_files) for message in prepared]
         assert sum(len(message.changelog_files) for message in changes) == 1

@@ -22,7 +22,7 @@ import uuid
 import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 
 class GCSFileIOTest(unittest.TestCase):

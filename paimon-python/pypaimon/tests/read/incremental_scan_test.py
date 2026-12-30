@@ -24,7 +24,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import python_split, split_bucket, split_deletions, split_snapshot, split_streaming
+from pypaimon.read.split import is_native_split, split_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
@@ -109,7 +112,7 @@ def _read(table, window, predicate=None, limit=None, shard=None,
     with ExitStack() as stack:
         if isinstance(table, RustTable):
             assert all(
-                getattr(split, '_native_split', None) is not None
+                is_native_split(split)
                 for split in plan.splits())
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -145,16 +148,16 @@ def history(catalog):
 def test_timestamp_windows_preserve_append_events_and_end_snapshot(
         history, window, snapshot_id, expected):
     plan, rows = _read(history, window)
-    assert plan.snapshot_id == snapshot_id
+    assert plan_snapshot_id(plan) == snapshot_id
     assert sorted((row['k'], row['v']) for row in rows) == expected
-    assert all(split.snapshot_id == snapshot_id for split in plan.splits())
+    assert all(split_snapshot(split) == snapshot_id for split in plan.splits())
 
 
 def test_predicate_can_select_an_earlier_event(history):
     predicate = history.new_read_builder().new_predicate_builder().equal('v', 'intermediate')
     plan, rows = _read(history, (100, 200), predicate=predicate, with_stats=True)
-    assert plan.snapshot_id == 3
-    assert all(split.snapshot_id == plan.snapshot_id for split in plan.splits())
+    assert plan_snapshot_id(plan) == 3
+    assert all(split_snapshot(split) == plan_snapshot_id(plan) for split in plan.splits())
     assert rows == [{'k': 1, 'v': 'intermediate'}]
 
 
@@ -165,7 +168,7 @@ def test_append_distribution_precedes_limit_in_incremental_window(catalog):
         _write(table, (offset // 3 + 1) * 100, rows[offset:offset + 3])
     for options in ({'shard': (1, 3)}, {'slice_': (3, 8)}):
         plan, actual = _read(table, (100, 400), limit=2, **options)
-        assert plan.snapshot_id == 4
+        assert plan_snapshot_id(plan) == 4
         assert actual == rows[6:8]
 
 
@@ -178,8 +181,8 @@ def test_primary_key_shards_preserve_all_selected_commits(catalog):
     result = []
     for shard in range(4):
         plan, actual = _read(table, (100, 300), shard=(shard, 4))
-        assert plan.snapshot_id == 3
-        assert all(split.bucket % 4 == shard for split in plan.splits())
+        assert plan_snapshot_id(plan) == 3
+        assert all(split_bucket(split) % 4 == shard for split in plan.splits())
         result.extend(actual)
         if actual:
             _, limited = _read(table, (100, 300), shard=(shard, 4), limit=1)
@@ -204,9 +207,9 @@ def test_raw_primary_key_incremental_shards_preserve_file_events(catalog, engine
     events, file_names = [], set()
     for shard in range(5):
         plan, rows = _read(table, (100, 400), shard=(shard, 5))
-        assert plan.snapshot_id == 17
-        assert all(split.is_streaming and split.bucket == 0 for split in plan.splits())
-        names = {file.file_name for split in plan.splits() for file in split.files}
+        assert plan_snapshot_id(plan) == 17
+        assert all(split_streaming(split) and split_bucket(split) == 0 for split in plan.splits())
+        names = {file.file_name for split in plan.splits() for file in split_files(split)}
         assert all(java_file_name_shard(name, 5) == shard for name in names)
         assert not file_names.intersection(names)
         file_names.update(names)
@@ -229,12 +232,12 @@ def test_data_evolution_positions_intersect_incremental_row_ranges(catalog):
         _write(table, (offset // 3 + 1) * 100, rows[offset:offset + 3])
     plan, actual = _read(table, (100, 300), slice_=(1, 5),
                          row_ranges=[Range(5, 7)], limit=2)
-    assert plan.snapshot_id == 3
+    assert plan_snapshot_id(plan) == 3
     assert actual == rows[5:7]
     for selection in ({'slice_': (3, 6)}, {'shard': (1, 2)}):
         plan, actual = _read(table, (100, 300),
                              row_ranges=[Range(7, 7)], **selection)
-        assert plan.snapshot_id == 3
+        assert plan_snapshot_id(plan) == 3
         assert actual == rows[7:8]
     _, actual = _read(table, (100, 300), slice_=(0, 1),
                       row_ranges=[Range(5, 7)])
@@ -250,7 +253,7 @@ def test_incremental_branch_uses_its_own_snapshot_history(catalog):
     _write(branch, 200, [{'k': 2, 'v': 'branch'}])
     _write(table, 300, [{'k': 3, 'v': 'main'}])
     plan, actual = _read(branch, (100, 300))
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     assert actual == [{'k': 2, 'v': 'branch'}]
 
 
@@ -272,10 +275,10 @@ def test_incremental_ignores_deletion_vectors_from_window_end(catalog):
     assert _set_time(table, 300) == 3
 
     historical, actual = _read(table, (100, 200))
-    assert historical.snapshot_id == 2
+    assert plan_snapshot_id(historical) == 2
     assert actual == rows[3:]
     current, actual = _read(table, (100, 300))
-    assert current.snapshot_id == 3
+    assert plan_snapshot_id(current) == 3
     assert actual == rows[3:]
     _, actual = _read(table, (100, 300), slice_=(1, 3), limit=1)
     assert actual == [rows[4]]
@@ -303,7 +306,7 @@ def test_incremental_includes_l0_across_merge_engines(catalog, engine, dv):
             if value is not None else None
         plan, rows = _read(table, (0, 200), predicate=predicate,
                            limit=1 if value else None)
-        assert all(s.is_streaming and not s.data_deletion_files for s in plan.splits())
+        assert all(split_streaming(s) and not split_deletions(s) for s in plan.splits())
         assert sorted(row['v'] for row in rows) == ([value] if value else ['new', 'old'])
 
 
@@ -323,7 +326,6 @@ def test_incremental_does_not_evaluate_endpoint_global_indexes(catalog):
 
 
 def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
     table = _table(catalog, 'invalid_delta', True)
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}], overwrite=True)
@@ -331,33 +333,34 @@ def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
     data = json.loads(table.file_io.read_file_utf8(path))
     data['commitKind'] = 'APPEND'
     table.file_io.write_file(path, json.dumps(data), overwrite=True)
-    # Allow fallback here: both implementations must reject the malformed input.
-    table = table.copy({'incremental-between-timestamp': '0,200'})
+    batch = table.copy({'incremental-between-timestamp': '0,200'})
     with pytest.raises(ValueError, match='only ADD'):
-        table.new_read_builder().new_scan().plan()
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+        batch.new_read_builder().new_scan().plan()
+    scan = table.new_stream_read_builder().new_streaming_scan()
+    scan.restore(2)
     with pytest.raises(ValueError, match='only ADD'):
-        scan._create_delta_plan(table.snapshot_manager().get_snapshot_by_id(2))
+        scan.plan()
+    scan.close()
 
 
 def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
     import pyarrow.parquet as pq
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
     table = _table(catalog, 'row_kinds', True, {'bucket': '1'})
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+    scan = table.new_stream_read_builder().new_streaming_scan()
     expected = []
     for kind in range(4):
         # Write each physical kind through the public API so committed files
         # and manifest metadata remain consistent for both reader paths.
         snapshot_id = _write(table, (kind + 1) * 100, [{'k': 1, 'v': str(kind)}], kind=RowKind(kind))
-        plan = scan._create_delta_plan(table.snapshot_manager().get_snapshot_by_id(snapshot_id))
-        file = plan.splits()[0].files[0]
+        scan.restore(snapshot_id)
+        plan = scan.plan()
+        file = split_files(plan.splits()[0])[0]
         assert pq.read_table(file.file_path, columns=['_VALUE_KIND']).column(0).to_pylist() == [kind]
         assert file.file_size == table.file_io.get_file_size(file.file_path)
         rows = [(row.get_field(1), row.get_row_kind().value)
                 for row in table.new_read_builder().new_read().to_iterator(plan.splits())]
         assert rows == [(str(kind), kind)]
-        assert plan.snapshot_id == snapshot_id
+        assert plan_snapshot_id(plan) == snapshot_id
         expected.append((str(kind), kind))
     builder = table.copy({'incremental-between-timestamp': '0,400'}).new_read_builder()
     batch_scan = builder.new_scan()
@@ -366,7 +369,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')))
-    plan = batch_scan.plan()
+        plan = batch_scan.plan()
     # InternalRow views are reused by the iterator; capture values as it advances.
     rows = [(row.get_field(1), row.get_row_kind().value)
             for row in builder.new_read().to_iterator(plan.splits())]
@@ -383,8 +386,10 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
             arrow.column('_row_kind').to_pylist(),
         )) == [('0', '+I'), ('1', '-U'), ('2', '+U'), ('3', '-D')]
     # Initial streaming bootstrap remains a merged snapshot, where the last -D removes the key.
-    initial = scan._create_initial_plan(table.snapshot_manager().get_snapshot_by_id(4))
-    assert all(not split.is_streaming for split in initial.splits())
+    scan.restore()
+    initial = scan.plan()
+    scan.close()
+    assert all(not split_streaming(split) for split in initial.splits())
     assert list(table.new_read_builder().new_read().to_iterator(initial.splits())) == []
 
 
@@ -475,13 +480,13 @@ def test_streaming_changelog_frames_use_native_plan_and_read(catalog):
                 'streaming changelog native plan fell back to Python')):
         plans = asyncio.run(first_two_frames())
 
-    assert [plan.snapshot_id for plan in plans] == [1, 2]
+    assert [plan_snapshot_id(plan) for plan in plans] == [1, 2]
     assert all(
-        getattr(split, '_native_split', None) is not None
+        is_native_split(split)
         for plan in plans for split in plan.splits())
     assert all(
         file.file_name.startswith('changelog-')
-        for plan in plans for split in plan.splits() for file in split.files)
+        for plan in plans for split in plan.splits() for file in split_files(split))
 
     with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -524,7 +529,7 @@ def test_streaming_overwrite_is_skipped_by_default_like_java(catalog):
             return plan
 
     plan = asyncio.run(next_plan())
-    assert plan.snapshot_id == 3
+    assert plan_snapshot_id(plan) == 3
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [
         {'_row_kind': '+I', 'v': 'next'}]
 
@@ -542,7 +547,7 @@ def test_streaming_reader_honors_explicit_split_deletion_vector(catalog, tmp_pat
     path = tmp_path / 'explicit-dv'
     path.write_bytes(encoded)
     assert len(plan.splits()) == 1
-    split = plan.splits()[0]
+    split = python_split(plan.splits()[0])
     assert split.is_streaming
     # The planner cannot attach an endpoint DV. Build the reader input split
     # with that DV instead of mutating a previously planned (and cached) split.
@@ -572,7 +577,7 @@ def test_empty_table_timestamp_windows_follow_java(catalog, window):
     table = _table(catalog, 'empty_window')
     plan, rows = _read(table, window)
     assert rows == []
-    assert plan.snapshot_id is None
+    assert plan_snapshot_id(plan) is None
 
 
 def test_reverse_window_is_rejected_when_snapshots_exist(catalog):
@@ -585,7 +590,7 @@ def test_reverse_window_is_rejected_when_snapshots_exist(catalog):
 def test_equal_window_is_empty_for_populated_tables(history):
     plan, rows = _read(history, (100, 100))
     assert rows == []
-    assert plan.snapshot_id is None
+    assert plan_snapshot_id(plan) is None
 
 
 def test_timestamp_selection_is_deferred_until_planning(catalog):
@@ -600,7 +605,7 @@ def test_timestamp_selection_is_deferred_until_planning(catalog):
             stack.enter_context(patch.object(
                 scan, '_create_file_scanner', side_effect=AssertionError('Python scanner ran')))
         plan = scan.plan()
-    assert plan.snapshot_id == 1
+    assert plan_snapshot_id(plan) == 1
     assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'k': 1, 'v': 'selected'}]
 
 
@@ -610,9 +615,9 @@ def test_timestamp_auto_reads_physical_changelog(catalog):
     _write(table, 200, [{'k': 1, 'v': 'new'}, {'k': 2, 'v': 'insert'}])
     _write(table, 300, [{'k': 9, 'v': 'overwrite'}], overwrite=True)
     plan, rows = _read(table, (100, 300))
-    assert plan.snapshot_id == 3
-    assert all(split.snapshot_id == 3 for split in plan.splits())
-    assert all(file.file_name.startswith('changelog-') for split in plan.splits() for file in split.files)
+    assert plan_snapshot_id(plan) == 3
+    assert all(split_snapshot(split) == 3 for split in plan.splits())
+    assert all(file.file_name.startswith('changelog-') for split in plan.splits() for file in split_files(split))
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'new'), (2, 'insert')]
 
 
@@ -668,8 +673,7 @@ def _read_incremental_options(table, options, configure_scanner=False):
     builder = table.copy(options).new_read_builder()
     scan = builder.new_scan()
     if configure_scanner:
-        assert scan.file_scanner.is_streaming
-        assert not scan.file_scanner.skip_level0
+        assert scan.file_scanner.skip_level0 is None
     plan = scan.plan()
     return plan, builder.new_read().to_arrow(plan.splits()).to_pylist()
 
@@ -690,8 +694,8 @@ def test_event_window_does_not_use_python_scanner(catalog, options):
     with patch('pypaimon.execution.python.read.table_scan.PythonTableScan',
                side_effect=AssertionError('native event window fell back to Python')):
         plan, rows = _read_incremental_options(table, options)
-    assert plan.snapshot_id == 2
-    assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+    assert plan_snapshot_id(plan) == 2
+    assert all(is_native_split(split) for split in plan.splits())
     assert rows == [{'k': 2, 'v': 'change'}]
 
 
@@ -706,7 +710,7 @@ def test_snapshot_id_window(catalog, primary_key, window, expected):
         _write(table, key * 100, [{'k': key, 'v': str(key)}])
     plan, rows = _read_incremental_options(table, {'incremental-between': window}, configure_scanner=True)
     assert sorted(row['k'] for row in rows) == expected
-    assert plan.snapshot_id == (max(expected) if expected else None)
+    assert plan_snapshot_id(plan) == (max(expected) if expected else None)
 
 
 @pytest.mark.parametrize('window,message', [
@@ -745,7 +749,7 @@ def test_snapshot_id_window_empty_table(catalog):
 def test_snapshot_id_window_expired_start(history):
     manager = history.snapshot_manager()
     history.file_io.delete_quietly(manager.get_snapshot_path(1))
-    assert _read_incremental_options(history, {'incremental-between': '1,2'})[0].snapshot_id == 2
+    assert plan_snapshot_id(_read_incremental_options(history, {'incremental-between': '1,2'})[0]) == 2
     with pytest.raises(ValueError, match=r'available snapshotId range \[2, 5\]'):
         _read_incremental_options(history, {'incremental-between': '0,2'})
 
@@ -755,7 +759,7 @@ def test_snapshot_id_window_earliest_beyond_default_probe(history):
     for snapshot_id in (1, 2):
         history.file_io.delete_quietly(manager.get_snapshot_path(snapshot_id))
     with patch('pypaimon.execution.python.snapshot_manager.EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM', 1):
-        assert _read_incremental_options(history, {'incremental-between': '2,3'})[0].snapshot_id == 3
+        assert plan_snapshot_id(_read_incremental_options(history, {'incremental-between': '2,3'})[0]) == 3
 
 
 @pytest.mark.parametrize('names', [('tag1', 'tag2'), ('1', '2')])
@@ -765,7 +769,7 @@ def test_tag_window_resolves_tags_before_snapshot_ids(history, names):
         history.tag_manager().create_tag(manager.get_snapshot_by_id(snapshot_id), name)
     plan, rows = _read_incremental_options(history, {
         'incremental-between': ','.join(names), 'incremental-between-tag-to-snapshot': 'true'})
-    assert plan.snapshot_id == 3
+    assert plan_snapshot_id(plan) == 3
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'latest'), (4, 'fourth')]
 
 
@@ -773,8 +777,13 @@ def test_tag_window_default_diff_and_ordering(history):
     manager = history.snapshot_manager()
     for name, snapshot_id in [('start', 1), ('end', 3)]:
         history.tag_manager().create_tag(manager.get_snapshot_by_id(snapshot_id), name)
-    with pytest.raises(NotImplementedError, match='diff'):
-        _read_incremental_options(history, {'incremental-between': 'start,end'})
+    if isinstance(history, RustTable):
+        plan, rows = _read_incremental_options(history, {'incremental-between': 'start,end'})
+        assert plan_snapshot_id(plan) == 3
+        assert sorted((row['k'], row['v']) for row in rows) == [(1, 'latest'), (3, 'third'), (4, 'fourth')]
+    else:
+        with pytest.raises(NotImplementedError, match='diff'):
+            _read_incremental_options(history, {'incremental-between': 'start,end'})
     with pytest.raises(ValueError) as error:
         _read_incremental_options(history, {'incremental-between': 'end,start'})
     assert str(error.value) == 'Tag end start with snapshot id 1 should be >= tag start end with snapshot id 3'
@@ -815,7 +824,7 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
     assert sorted(row['v'] for row in rows) == ([] if mode == 'changelog' and producer == 'none' else ['1', '2'])
     changelog = mode == 'changelog' or (mode == 'auto' and producer != 'none')
     assert all(file.file_name.startswith('changelog-') == changelog
-               for split in plan.splits() for file in split.files)
+               for split in plan.splits() for file in split_files(split))
 
 
 def test_incremental_scan_mode_skips_compact_and_overwrite(history):
@@ -825,7 +834,7 @@ def test_incremental_scan_mode_skips_compact_and_overwrite(history):
     snapshot['commitKind'] = 'COMPACT'
     history.file_io.overwrite_file_utf8(path, json.dumps(snapshot))
     plan, rows = _read_incremental_options(history, {'incremental-between': '1,5'})
-    assert plan.snapshot_id == 5
+    assert plan_snapshot_id(plan) == 5
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'intermediate'), (3, 'third'), (5, 'fifth')]
 
 
@@ -858,8 +867,8 @@ def test_incremental_to_auto_tag_uses_previous_period(catalog, kind):
     builder = table.copy({'incremental-to-auto-tag': '2026-10-27'}).new_read_builder()
     plan = builder.new_scan().plan()
     reader = builder.new_read()
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     assert reader.to_arrow(plan)['v'].to_pylist() == ['after']
     # Inspecting metadata must preserve the before-image used to suppress unchanged keys.
-    assert plan.splits()[0].files
+    assert split_files(plan.splits()[0])
     assert reader.to_arrow(plan.splits())['v'].to_pylist() == ['after']

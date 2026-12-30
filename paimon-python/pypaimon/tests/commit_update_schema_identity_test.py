@@ -24,8 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.global_index_update_action_test import _index_entry
@@ -91,8 +92,8 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
     values = {'_ROW_ID': [0], 'value': [11]}
     if evolution == 'complete_row':
         values['id'] = [1]
-    messages = source.new_batch_write_builder().new_update().new_update_by_row_id().update_columns(
-        pa.table(values), columns)
+    messages = python_messages(source.new_batch_write_builder().new_update().new_update_by_row_id().update_columns(
+        pa.table(values), columns))
     assert messages
     if evolution == 'complete_row':
         # Java/Native may omit an explicit full column list. The physical

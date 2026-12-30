@@ -33,12 +33,12 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
-from pypaimon.read.read_support import (
-    _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source)
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.read.plan import is_native_plan
+from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking, split_auth
+from pypaimon.read.read_support import close_read_source
+from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
@@ -125,6 +125,8 @@ def _resolve_distributed_context(
 
 
 def _balanced_slice(values: List[Any], shard_id: int, shard_count: int):
+    if shard_count == 1:
+        return values
     base_size, remainder = divmod(len(values), shard_count)
     start = shard_id * base_size + min(shard_id, remainder)
     size = base_size + (1 if shard_id < remainder else 0)
@@ -140,7 +142,7 @@ class TorchDataset(Dataset):
     rows into Python objects.
     """
 
-    def __init__(self, table_read: TableRead, splits: List[Split], *,
+    def __init__(self, table_read: TableRead, splits: List[PlannedSplit], *,
                  blob_parallelism: Optional[int] = None,
                  cache_blob_descriptors: bool = False,
                  descriptor_cache_max_bytes: Optional[int] = None):
@@ -177,7 +179,7 @@ class TorchDataset(Dataset):
         if cache_blob_descriptors and not lazy:
             raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
         if lazy:
-            self._row_id_index = table_read.table._read_builder_type.row_id_index(splits)
+            self._row_id_index = table_read.table._row_id_index(splits)
             self._row_ids = self._compact_row_id_index()
             if cache_blob_descriptors:
                 if self._row_ids is None:
@@ -221,22 +223,23 @@ class TorchDataset(Dataset):
         self.close()
 
     def _supports_lazy_row_id_read(self) -> bool:
-        if not self.table_read.table.options.row_tracking_enabled():
+        if not self.table_read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return False
-        if not self.table_read.table.options.data_evolution_enabled():
+        if not self.table_read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             return False
-        if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
+        reader_type = getattr(self.table_read, "_reader_type", None)
+        if reader_type is None or not reader_type.supports_row_id_projection(self.table_read):
             return False
-        return isinstance(self.splits, Plan) or all(
+        return is_native_plan(self.splits) or all(
             self._supports_indexed_split(split) for split in self.splits)
 
     @staticmethod
     def _supports_indexed_split(split) -> bool:
+        if SpecialFields.ROW_ID.name in column_masking(split):
+            return False
         if isinstance(split, QueryAuthSplit):
-            if SpecialFields.ROW_ID.name in column_masking(split):
-                return False
             split = split.split
-        if isinstance(split, IndexedSplit):
+        if is_native_split(split) or isinstance(split, IndexedSplit):
             return split.scores() is None
         return isinstance(split, DataSplit)
 
@@ -244,15 +247,15 @@ class TorchDataset(Dataset):
         if self.table_read.predicate is not None:
             return None
         self._has_auth_splits = False
-        if isinstance(self.splits, Plan):
+        if is_native_plan(self.splits):
             return self._row_id_index.positions()
         for split in self.splits:
-            if isinstance(split, QueryAuthSplit):
+            auth = split_auth(split)
+            if auth is not None:
                 self._has_auth_splits = True
-                if getattr(split.auth_result, "filter", None):
+                if auth.filter:
                     return None
-                split = split.split
-            deletion_files = split.data_deletion_files or []
+            deletion_files = (split.deletion_files() if is_native_split(split) else split.data_deletion_files) or []
             if any(deletion is not None for deletion in deletion_files):
                 return None
         return self._row_id_index.positions()
@@ -378,7 +381,7 @@ class _BaseTorchIterDataset(IterableDataset):
     def __init__(
         self,
         table_read: TableRead,
-        splits: List[Split],
+        splits: List[PlannedSplit],
         auto_detect_rank: bool = False,
         sharding_rank: Optional[int] = None,
         sharding_world_size: Optional[int] = None,
@@ -436,9 +439,14 @@ class _BaseTorchIterDataset(IterableDataset):
         limit = self.table_read.limit
         if limit is None:
             return True
+        if hasattr(self.splits, "row_count_upper_bound"):
+            rows = self.splits.row_count_upper_bound()
+            return rows is not None and rows <= limit
         total_rows = 0
         for split in self.splits:
             physical_row_count = getattr(split, "row_count", None)
+            if callable(physical_row_count):
+                physical_row_count = physical_row_count()
             if (
                 isinstance(physical_row_count, bool)
                 or not isinstance(physical_row_count, int)
@@ -463,7 +471,7 @@ class _BaseTorchIterDataset(IterableDataset):
                 return False
         return True
 
-    def _worker_splits(self, worker_info) -> List[Split]:
+    def _worker_splits(self, worker_info) -> List[PlannedSplit]:
         rank, world_size = self._distributed_context()
         worker_id = worker_info.id if worker_info is not None else 0
         num_workers = worker_info.num_workers if worker_info is not None else 1
@@ -505,7 +513,7 @@ class TorchIterDataset(_BaseTorchIterDataset):
     def __init__(
         self,
         table_read: TableRead,
-        splits: List[Split],
+        splits: List[PlannedSplit],
         prefetch_concurrency: int = 1,
         auto_detect_rank: bool = False,
         sharding_rank: Optional[int] = None,
@@ -543,19 +551,23 @@ class TorchIterDataset(_BaseTorchIterDataset):
         worker_info = torch.utils.data.get_worker_info()
         splits_to_process = self._worker_splits(worker_info)
 
-        # A binding limit needs one reader quota across all selected splits.
-        if self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
+        reader_type = getattr(self.table_read, '_reader_type', None)
+        if self.prefetch_concurrency > 1 and hasattr(reader_type, 'prefetch_rows'):
+            # A single ordered reader shares the row quota across all splits.
+            worker_iterator = reader_type(self.table_read).prefetch_rows(
+                splits_to_process, self.prefetch_concurrency)
+        elif self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
             yield from self._iter_rows(splits_to_process)
             return
-
-        worker_iterator = self.table_read.to_iterator(splits_to_process)
+        else:
+            worker_iterator = self.table_read.to_iterator(splits_to_process)
         try:
             for offset_row in worker_iterator:
                 yield self._row_to_dict(offset_row)
         finally:
             close_read_source(worker_iterator, sys.exc_info()[1])
 
-    def _iter_rows(self, splits: List[Split]):
+    def _iter_rows(self, splits: List[PlannedSplit]):
         n = min(self.prefetch_concurrency, len(splits))
         if n == 0:
             return
@@ -616,62 +628,6 @@ class TorchIterDataset(_BaseTorchIterDataset):
             stop.set()
             for t in threads:
                 t.join(timeout=self._PREFETCH_JOIN_TIMEOUT_SEC)
-
-
-def _concat_record_batches(batches: List[pa.RecordBatch]) -> pa.RecordBatch:
-    if len(batches) == 1:
-        return batches[0]
-    return pa.RecordBatch.from_arrays(
-        [
-            pa.concat_arrays([batch.column(i) for batch in batches])
-            for i in range(batches[0].num_columns)
-        ],
-        schema=batches[0].schema,
-    )
-
-
-def _sized_record_batches(
-    batches: Iterator[pa.RecordBatch],
-    batch_size: Optional[int],
-) -> Iterator[pa.RecordBatch]:
-    if batch_size is None:
-        yield from batches
-        return
-
-    pending: List[pa.RecordBatch] = []
-    pending_rows = 0
-    offset_usage = {}
-    for batch in batches:
-        offset = 0
-        while offset < batch.num_rows:
-            take = min(batch_size - pending_rows, batch.num_rows - offset)
-            piece = batch.slice(offset, take)
-            piece_usage = _batch_offset_usage(piece)
-            if pending and any(
-                offset_usage.get(path, 0) + value > _MAX_ARROW_OFFSET
-                for path, value in piece_usage.items()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-                continue
-
-            pending.append(piece)
-            pending_rows += take
-            offset += take
-            for path, value in piece_usage.items():
-                offset_usage[path] = offset_usage.get(path, 0) + value
-            if pending_rows == batch_size or any(
-                value >= _MAX_ARROW_OFFSET for value in offset_usage.values()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-
-    if pending:
-        yield _concat_record_batches(pending)
 
 
 def _default_to_tensor(batch: pa.RecordBatch) -> dict:
@@ -781,7 +737,7 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
     def __init__(
         self,
         table_read: TableRead,
-        splits: List[Split],
+        splits: List[PlannedSplit],
         batch_format: str,
         batch_size: Optional[int],
         to_tensor_fn: Optional[Callable[[pa.RecordBatch], Any]] = None,
@@ -816,11 +772,12 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
             raw_batches.close()
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return _sized_record_batches(
-            self._limit_batches(raw_batches), self.batch_size)
+        if self.batch_size is None:
+            return raw_batches
+        return self.table_read._reader_type.rebatch(raw_batches, self.batch_size)
 
     def _arrow_batches_for_splits(
-        self, splits: List[Split]
+        self, splits: List[PlannedSplit]
     ) -> Iterator[pa.RecordBatch]:
         reader = self.table_read.to_arrow_batch_reader(splits)
         try:
@@ -831,19 +788,6 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
             close = getattr(reader, "close", None)
             if close is not None:
                 close()
-
-    def _limit_batches(
-        self, batches: Iterator[pa.RecordBatch]
-    ) -> Iterator[pa.RecordBatch]:
-        remaining = self.table_read.limit
-        for batch in batches:
-            if remaining is not None:
-                if remaining <= 0:
-                    return
-                if batch.num_rows > remaining:
-                    batch = batch.slice(0, remaining)
-                remaining -= batch.num_rows
-            yield batch
 
 
 class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
@@ -856,7 +800,7 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
 
     def _prepare_batches(self, raw_batches, worker_id):
         return self.table_read._reader_type.shuffle_batches(
-            self._limit_batches(raw_batches), self.buffer_size, self._shuffle_seed(worker_id),
+            raw_batches, self.buffer_size, self._shuffle_seed(worker_id),
             batch_size=self.batch_size)
 
     def _arrow_batches_for_splits(self, splits):
@@ -865,14 +809,14 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
             yield from super()._arrow_batches_for_splits(splits)
             return
 
-        split_iter = iter(splits)
+        split_iter = (splits[i:i + 1] for i in range(len(splits)))
         active = deque()
         read_batches = super()._arrow_batches_for_splits
 
         def add_next():
             split = next(split_iter, None)
             if split is not None:
-                active.append(read_batches([split]))
+                active.append(read_batches(split))
 
         try:
             for _ in range(min(self.max_buffer_input_splits, len(splits))):
@@ -902,7 +846,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
     def __init__(
         self,
         table_read: TableRead,
-        splits: List[Split],
+        splits: List[PlannedSplit],
         seed: int = 0,
         buffer_size: int = 1000,
         max_buffer_input_splits: int = 10,
@@ -931,7 +875,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
             rows = self._iter_interleaved_rows(splits_to_process)
         yield from self._iter_buffer_shuffled_rows(rows, worker_id)
 
-    def _iter_ordered_rows(self, splits: List[Split]) -> Iterator[dict]:
+    def _iter_ordered_rows(self, splits: List[PlannedSplit]) -> Iterator[dict]:
         source = self.table_read.to_iterator(splits)
         try:
             for offset_row in source:
@@ -939,11 +883,11 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
         finally:
             close_read_source(source, sys.exc_info()[1])
 
-    def _iter_interleaved_rows(self, splits: List[Split]) -> Iterator[dict]:
+    def _iter_interleaved_rows(self, splits: List[PlannedSplit]) -> Iterator[dict]:
         if not splits:
             return
 
-        split_iter = iter(splits)
+        split_iter = (splits[i:i + 1] for i in range(len(splits)))
         active: List[Iterator] = []
 
         def add_next_split() -> bool:
@@ -951,7 +895,7 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
                 split = next(split_iter)
             except StopIteration:
                 return False
-            active.append(self.table_read.to_iterator([split]))
+            active.append(self.table_read.to_iterator(split))
             return True
 
         for _ in range(min(self.max_buffer_input_splits, len(splits))):

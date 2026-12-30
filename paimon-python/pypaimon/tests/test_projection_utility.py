@@ -18,8 +18,8 @@
 import unittest
 from itertools import product
 
-from pypaimon.schema.data_types import AtomicType, DataField, RowType
-from pypaimon.utils.projection import (NestedProjection, Projection,
+from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
+from pypaimon.utils.projection import (MapKey, NestedProjection, Projection,
                                        TopLevelProjection)
 
 
@@ -78,6 +78,16 @@ class TopLevelProjectionTest(unittest.TestCase):
 
 
 class NestedProjectionTest(unittest.TestCase):
+    def test_dotted_map_key_uses_one_literal_path_and_a_unique_alias(self):
+        value = AtomicType("INT", False)
+        fields = [DataField(1, "m", MapType(False, AtomicType("STRING"), value)), _atomic(2, "m_a_b")]
+        projection = Projection.of([[0, MapKey("a.b")], [1]])
+        columns = projection.columns(fields)
+        assert columns == [("m_a_b__0", ["m", "a.b"]), ("m_a_b", ["m_a_b"])]
+        projected = projection.project(fields)
+        assert [field.name for field in projected] == [name for name, _ in columns]
+        assert projected[0].type.nullable and not value.nullable
+
     def test_nullable_is_inherited_from_all_ancestors(self):
         for outer_nullable, inner_nullable, leaf_nullable in product(
             (False, True), repeat=3

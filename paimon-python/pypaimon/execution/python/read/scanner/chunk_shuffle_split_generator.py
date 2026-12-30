@@ -22,6 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterator, List, Optional, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -30,9 +31,9 @@ from pypaimon.execution.python.read.scanner.split_generator import AbstractSplit
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
-from pypaimon.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def _null_safe_partition_key(partition_values) -> tuple:
@@ -410,7 +411,7 @@ class AppendChunkShuffleSplitGenerator(ChunkShuffleSplitGeneratorBase):
     def _chunk_to_split(self, chunk: _Chunk) -> Split:
         files: List[DataFileMeta] = []
         row_ranges = []
-        ranges_use_row_ids = self.table.options.row_tracking_enabled()
+        ranges_use_row_ids = self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
         split_offset = 0
         for seg in chunk.segments:
             files.append(seg.file)

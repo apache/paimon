@@ -38,8 +38,8 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType
     [(b'target', b'first'), (b'target', b'second')],
 ])
 def test_align_zero_column_schema_preserves_rows_and_metadata(num_rows, num_columns, metadata):
-    from pypaimon.read.table_read import TableRead
-    from pypaimon.utils.arrow_utils import zero_column_batch
+    from pypaimon.execution.python.read.batches import _try_to_pad_batch_by_schema
+    from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
     if num_columns:
         batch = pa.RecordBatch.from_arrays([pa.array(range(num_rows), type=pa.int64())], names=['id'])
@@ -47,11 +47,11 @@ def test_align_zero_column_schema_preserves_rows_and_metadata(num_rows, num_colu
         batch = zero_column_batch(num_rows)
     batch = batch.replace_schema_metadata({b'source': b'original'})
     target = pa.schema([], metadata=metadata)
-    result = TableRead._try_to_pad_batch_by_schema(batch, target)
+    result = _try_to_pad_batch_by_schema(batch, target)
     assert result.num_rows == num_rows
     assert result.num_columns == 0
     assert result.schema.equals(target, check_metadata=True)
-    assert TableRead._try_to_pad_batch_by_schema(batch, batch.schema) is batch
+    assert _try_to_pad_batch_by_schema(batch, batch.schema) is batch
 
 
 @pytest.mark.parametrize('chunked', [False, True])
@@ -81,7 +81,7 @@ def test_schema_helpers_do_not_load_native_execution(monkeypatch, chunked):
 
 
 def test_read_schema_preserves_runtime_nulls_without_relaxing_write_constraints():
-    from pypaimon.read.table_read import TableRead
+    from pypaimon.execution.python.read.batches import _try_to_pad_batch_by_schema
 
     decimal = AtomicType('DECIMAL(3,2)', False)
     row = RowType(False, [DataField(2, 'amount', decimal)])
@@ -107,7 +107,7 @@ def test_read_schema_preserves_runtime_nulls_without_relaxing_write_constraints(
     rows_array = pa.array(values, type=rows.type)
     rows_array.validate(full=True)
     batch = pa.record_batch([rows_array], names=['rows'])
-    aligned = TableRead._try_to_pad_batch_by_schema(batch, pa.schema([rows]))
+    aligned = _try_to_pad_batch_by_schema(batch, pa.schema([rows]))
     assert aligned.schema.equals(pa.schema([rows]))
     assert aligned.column(0).to_pylist() == values
     maps = [[('a', {'amount': None}), ('b', None)], None, []]

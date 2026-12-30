@@ -24,9 +24,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.consumer.consumer_manager import ConsumerManager
@@ -175,7 +176,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     assert consumer.consumer('auth-progress').next_snapshot == 2
     filtered = scan.plan()
     if filtered is not None:
-        assert filtered.snapshot_id == 2
+        assert plan_snapshot_id(filtered) == 2
         assert _rows(builder, filtered) == []
     assert scan.checkpoint() == 3
     # No new data does not bypass a revoked permission.
@@ -213,7 +214,7 @@ def test_pinned_incremental_worker_keeps_bounds_and_uses_current_grant(source):
     restored = pickle.loads(captured)
     builder = restored.new_read_builder().with_projection(['id', 'name'])
     plan = builder.new_scan().plan()
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     rows = builder.new_read().to_arrow(pickle.loads(pickle.dumps(plan.splits()))).to_pylist()
     assert sorted(rows, key=lambda row: row['id']) == [{'id': 3, 'name': 'CAROL'}, {'id': 4, 'name': 'DAVE'}]
 
@@ -263,7 +264,7 @@ def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, win
 
 @pytest.mark.parametrize('custom_policy', ['subclass', 'instance'])
 def test_custom_authorization_environment_keeps_its_python_policy(source, custom_policy):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     _, table, _, _ = source
     policy = TableQueryAuthResult([_filter('EQUAL', 2)], None)
@@ -279,12 +280,8 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
             custom.table_query_auth = lambda options, identifier: lambda select: policy
         selected.catalog_environment = custom
 
-    selected = table
-    install_policy(selected)
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        selected.new_stream_read_builder().with_projection(['id']).new_streaming_scan()
-
-    context = table.catalog_environment.catalog_loader.context()
+    assert not hasattr(table, 'catalog_environment')
+    context = table.catalog_context()
     python = CatalogFactory.create({**context.options.to_map(), 'native.enabled': False})
     selected = python.get_table(table.identifier)
     install_policy(selected)

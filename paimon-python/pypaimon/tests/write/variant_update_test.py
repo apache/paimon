@@ -17,7 +17,8 @@
 
 """Native preferences retain Java-compatible shredded VARIANT files."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import json
 from contextlib import ExitStack, contextmanager
@@ -172,7 +173,7 @@ def test_variant_partial_updates(tmp_path, stream, key, enabled, operation):
                         else update.upsert_by_key(source, ['id']))
     assert messages
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             physical = pq.read_schema(file.file_path)
             if 'payload' in physical.names:
                 names = [field.name for field in physical.field('payload').type]
@@ -215,7 +216,7 @@ def test_scalar_updates_with_unmatched_inserts_keep_variant_field_ids(tmp_path, 
             messages = update.merge_into(source, on=['id'], when_matched=[
                 WhenMatched.update({'value': source_col('value')})], when_not_matched=[WhenNotMatched('*')])
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             physical = pq.read_schema(file.file_path)
             if 'payload' in physical.names:
                 assert all(field.metadata and b'PARQUET:field_id' in field.metadata

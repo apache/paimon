@@ -103,7 +103,6 @@ def native_protocol(monkeypatch):
     # which leaves stale package attributes for Python 3.10's mock resolver.
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     with patch(module + '._native_table', return_value=native_table), \
-            patch(module + '.from_native_commit_messages', side_effect=lambda table, messages: messages), \
             patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder',
                   side_effect=AssertionError('Python index execution')):
         yield core, shards, scheduler
@@ -161,8 +160,8 @@ def test_vector_index_authorization_belongs_to_rust(tmp_path, native_protocol, e
     core, _, scheduler = native_protocol
     request = _request(tmp_path)
     request._table = request._table.copy({'query-auth.enabled': 'true'})
-    with patch.object(request._table.catalog_environment, 'table_query_auth',
-                      side_effect=AssertionError('unexpected Python authorization')):
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
+               side_effect=AssertionError('unexpected Python authorization')):
         if execution == 'ray':
             assert request.build(execution='ray', concurrency=2) == ['message-0', 'message-1', 'message-2']
             core.plan.assert_called_once_with()

@@ -21,18 +21,18 @@ from typing import TYPE_CHECKING, List, NamedTuple
 
 
 if TYPE_CHECKING:
-    from pypaimon.read.plan import Plan
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.sink import BatchCommitMessage
 
 
 class RowIdRewriteGroup(NamedTuple):
     columns: List[str]
-    staged: 'Plan'
-    current: 'Plan'
+    staged: 'ScanPlan'
+    current: 'ScanPlan'
 
 
 class RowIdRewritePlan(NamedTuple):
-    remaining_messages: List['CommitMessage']
+    remaining_messages: List['BatchCommitMessage']
     rewritten_file_count: int
     groups: List[RowIdRewriteGroup]
 
@@ -107,6 +107,12 @@ def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
     return error
 
 
+def message_snapshot(message):
+    """Rust messages expose a method, Python messages a mutable field."""
+    snapshot = message.check_from_snapshot
+    return snapshot() if callable(snapshot) else snapshot
+
+
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
     """Check logical writes before a rebase, without opening a publisher."""
     if (any(not isinstance(value, int) or isinstance(value, bool)
@@ -114,21 +120,4 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
             for value in (latest_snapshot_id, check_from_snapshot))
             or check_from_snapshot > latest_snapshot_id):
         raise ValueError('Row-ID conflict checks require 0 < check-from snapshot <= latest snapshot')
-    baselines = [message.check_from_snapshot for message in messages if message.check_from_snapshot is not None]
-    invalid_baseline = any(
-        not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > (1 << 63) - 1
-        for value in baselines)
-    missing_baseline = any(
-        message.check_from_snapshot is None and any(
-            file.first_row_id is not None for file in message.new_files + message.deleted_files)
-        for message in messages)
-    if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
-        raise ValueError('Row-ID conflict check baseline must match the commit messages')
     return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)
-
-
-def __getattr__(name):
-    if name in ('resolve_write_fields', 'validate_row_id_update_fields'):
-        from pypaimon.execution.python.write.commit import row_id_fields
-        return getattr(row_id_fields, name)
-    raise AttributeError(name)

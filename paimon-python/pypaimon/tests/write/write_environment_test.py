@@ -17,16 +17,16 @@
 
 """Native write/commit routing and failure ownership contracts."""
 
-from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
@@ -118,92 +118,22 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
     batch.close.assert_called_once_with()
 
 
-def _bind_fuse(table, root, cached=False):
-    from pypaimon.filesystem.fuse_support import FusePathResolver
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
-
-    options = table.catalog_environment.catalog_loader.context().options
-    options.data.update({'fuse.enabled': 'true', 'fuse.root': root.as_uri(),
-                         'fuse.mode': 'pvfs', 'fuse.validation-mode': 'none'})
-    mount = LocalFileIO()._to_file(FusePathResolver(options, None).resolve_local_path(
-        table.table_path, table.identifier)).absolute()
-    mount.parent.mkdir(parents=True, exist_ok=True)
-    mount.symlink_to(LocalFileIO()._to_file(table.table_path), target_is_directory=True)
-    io = FuseLocalFileIO(table.table_path, str(mount), options)
-    table.file_io = CachingFileIO(io, Mock()) if cached else io
-    return mount
-
-
-@pytest.mark.parametrize('cached', [False, True])
-def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, rest_client, cached):
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-
-    table = _table(tmp_path, rest_client)
-    mount = _bind_fuse(table, tmp_path / 'fuse', cached)
-    assert create_native_write_table(table).uuid() == table.catalog_environment.uuid
-
-    class CustomFuse(FuseLocalFileIO):
-        pass
-
-    table.file_io = CustomFuse(table.table_path, str(mount))
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        create_native_write_table(table)
-
-
-@pytest.mark.parametrize('cached', [False, True])
-@pytest.mark.parametrize('invalid', [None, 'source-uuid', 'target-path', 'target-branch'])
-def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
-        tmp_path, rest_client, cached, invalid):
-    original = _table(tmp_path, rest_client)
-    _bind_fuse(original, tmp_path / 'fuse', cached)
-    original.branch_manager().create_branch('dev')
-    table = original.copy_without_time_travel({'branch': 'dev'})
-    assert table.catalog_environment.uuid is None
-
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    module.PaimonCatalog = Mock()
-    target = Mock(spec=['location', 'uuid', 'branch'])
-    target.location.return_value = table.table_path if invalid != 'target-path' else '/different'
-    target.uuid.return_value = original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement'
-    target.branch.return_value = 'dev' if invalid != 'target-branch' else 'main'
-    table._native = Mock()
-    table._native.uuid.return_value = original.catalog_environment.uuid
-    table._native._with_catalog.return_value = target
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        if invalid == 'target-branch':
-            with pytest.raises(RuntimeError, match='requested branch'):
-                create_native_write_table(table)
-            return
-        if invalid is not None:
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                create_native_write_table(table)
-        else:
-            assert create_native_write_table(table) is target
-    module.PaimonCatalog.return_value.get_table.assert_not_called()
-    assert table._native._with_catalog.call_args.kwargs == {'branch': 'dev', 'schema_json': None}
-
-
-def test_copied_fuse_write_requires_original_table(tmp_path, rest_client):
-    table = _table(tmp_path, rest_client)
-    _bind_fuse(table, tmp_path / 'fuse')
-    table.branch_manager().create_branch('dev')
-    table = table.copy_without_time_travel({'branch': 'dev'})
-    table._native = None
-    with pytest.raises(NotImplementedError, match='native.enabled=false'):
-        create_native_write_table(table)
-
-
 @native
 @pytest.mark.parametrize('copied_branch', [False, True])
-def test_fuse_native_write_commit_and_truncate_preserve_bound_mount(
-        tmp_path, rest_client, copied_branch):
+@pytest.mark.parametrize('fuse', [False, True])
+def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_client, copied_branch, fuse):
     table = _table(tmp_path, rest_client)
-    _bind_fuse(table, tmp_path / 'fuse')
+    if fuse:
+        mount = tmp_path / 'mount'
+        (mount / 'default' / 't').mkdir(parents=True)
+        options = table.catalog_loader.context().options.to_map().copy()
+        options.update({'fuse.enabled': 'true', 'fuse.root': str(mount), 'fuse.validation-mode': 'none'})
+        table = CatalogFactory.create(options).get_table(table.identifier)
     if copied_branch:
         table.branch_manager().create_branch('dev')
         table = table.copy({'branch': 'dev'})
+    assert _native_table(table) is table._native
+    assert table.uuid() == rest_client.get_table(table.identifier).uuid()
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativeTableWrite)
@@ -217,6 +147,8 @@ def test_fuse_native_write_commit_and_truncate_preserve_bound_mount(
         writer.close()
         commit.close()
 
+    if fuse:
+        assert any(mount.rglob('*.parquet'))
     assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
     commit = table.new_batch_write_builder().new_commit()
     try:
@@ -344,7 +276,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.ray.data_evolution_merge_transform import _merge_callable_input
+    from pypaimon.write.merge_transform import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -357,13 +289,15 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
-    from pypaimon.ray.data_evolution_merge_into import _resolve_target_projection
-    from pypaimon.ray.data_evolution_merge_transform import _NormalizedClause
+    from pypaimon.execution.python.write.merge_transform import plan_merge
+    from pypaimon.write.merge_types import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
-    assert _resolve_target_projection(clauses, ['_ROW_ID'], ['value'], fields,
-                                      callable_columns=['value']) == ['value']
-    assert _resolve_target_projection(clauses, ['id'], ['value'], fields) == fields
+    schema = pa.schema([(field, pa.int64()) for field in fields])
+    plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
+    assert plan.updates.target_columns == ['_ROW_ID', 'value']
+    plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
+    assert plan.updates.target_columns == ['_ROW_ID'] + fields
 
 
 def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
@@ -404,7 +338,7 @@ def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], schema=schema))
         writer.write_arrow(pa.Table.from_pylist([{'id': n, 'pt': 'a'} for n in [3, 4, 5, 6]], schema=schema))
         messages = writer.prepare_commit()
-        assert {m.partition: m.total_buckets for m in messages} == {('a',): 3, ('b',): 1}
+        assert {m.partition: m.total_buckets for m in python_messages(messages)} == {('a',): 3, ('b',): 1}
         builder.new_commit().commit(messages)
     finally:
         writer.close()

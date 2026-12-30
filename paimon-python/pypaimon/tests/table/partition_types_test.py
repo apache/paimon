@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -99,7 +100,7 @@ def test_partition_write_read_and_file_paths(tmp_path, partition_type, values, n
     assert _read(table) == pa.Table.from_pylist(rows, schema=schema).to_pylist()
     paths = []
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert table.file_io.exists(file.file_path)
             if placement == 'external':
                 assert file.external_path is not None
@@ -138,7 +139,7 @@ def test_non_finite_partitions_use_java_names_for_python_reads(tmp_path, partiti
         'partition.legacy-name': str(legacy).lower()})
     rows = [dict(id=i, p=value, value=i) for i, value in enumerate([float('inf'), float('-inf'), 1.5])]
     messages = _write(table, schema, rows)
-    paths = [file.file_path for message in messages for file in message.new_files]
+    paths = [file.file_path for message in messages for file in message_files(message)]
     assert paths and all(table.file_io.exists(path) for path in paths)
     for name in ['Infinity', '-Infinity', '1.5']:
         assert any('/p=' + name + '/' in path for path in paths)
@@ -155,7 +156,7 @@ def test_python_binary_partitions_use_java_paths_and_native_reads(tmp_path, part
     rows = [dict(id=i, p=value, value=i) for i, value in enumerate(values)]
     messages = _write(table, schema, rows)
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert table.file_io.exists(file.file_path)
     reader = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': True})
     assert _read(reader.get_table('db.t')) == rows
@@ -261,7 +262,7 @@ def test_commit_binary_partition_capability_precedes_execution(tmp_path, legacy)
 
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
-    with patch('pypaimon.execution.native.write.native_commit.create_native_write_table') as native:
+    with patch('pypaimon.execution.native.write.native_commit._native_table') as native:
         committer = create_native_commit(table, 'user')
         assert committer is not None
         native.assert_called_once_with(table)
@@ -281,7 +282,7 @@ def test_python_binary_partition_write_commit_and_reopen(tmp_path, legacy, mode)
             assert table.file_io.exists(file.file_path)
             # Resolve independently from the typed partition bytes, as a
             # reopened reader does; no Python bytes repr or object identity.
-            from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+            from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
             assert file.file_path == canonical_data_file_path(
                 table, message.partition, message.bucket, file.file_name)
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})

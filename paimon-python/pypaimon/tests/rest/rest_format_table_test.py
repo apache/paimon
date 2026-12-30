@@ -23,7 +23,8 @@ from parameterized import parameterized
 
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.table.format import FormatTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.read.split import is_native_split
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -114,7 +115,7 @@ class RESTFormatTableTest(RESTBaseTest):
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(3, len(splits))
         splits_by_name = {
-            split.data_path().rsplit("/", 1)[-1]: split
+            (split.files()[0].path if is_native_split(split) else split.data_path()).rsplit("/", 1)[-1]: split
             for split in splits
         }
         row_counts = [

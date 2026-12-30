@@ -24,8 +24,11 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import evaluate, matches_stats
 from pypaimon.globalindex import ScoredGlobalIndexResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -35,16 +38,13 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
 from pypaimon.read.push_down_utils import (
-    exclude_predicate_with_fields,
-    predicate_for_physical_fields,
-    remove_row_id_filter,
-    trim_and_transform_predicate)
+    bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    has_non_partition_filter,
-    normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
+    normalize_row_ranges, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -66,6 +66,12 @@ from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
+
+
+def new_scan_stats() -> ScanStats:
+    """Only Python tracks partition and bucket identities during manifest filtering."""
+    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
+                     buckets_seen=set(), buckets_after_pruning=set())
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -251,8 +257,8 @@ class FileScanner:
 
         options = self.table.options
         # Get split target size and open file cost from table options
-        self.target_split_size = options.source_split_target_size()
-        self.open_file_cost = options.source_split_open_file_cost()
+        self.target_split_size = options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes()
+        self.open_file_cost = options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes()
 
         self.idx_of_this_subtask = None
         self.number_of_para_subtasks = None
@@ -260,9 +266,9 @@ class FileScanner:
         self.end_pos_of_this_subtask = None
         self.chunk_shuffle: Optional[Tuple[int, int]] = None
 
-        self.only_read_real_buckets = options.bucket() == BucketMode.POSTPONE_BUCKET.value
-        self.data_evolution = options.data_evolution_enabled()
-        self.deletion_vectors_enabled = options.deletion_vectors_enabled()
+        self.only_read_real_buckets = options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
+        self.data_evolution = options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+        self.deletion_vectors_enabled = options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         self.skip_level0 = skip_level0
         self.level_filter: Optional[Callable[[int], bool]] = None
         self.is_streaming = is_streaming
@@ -292,9 +298,10 @@ class FileScanner:
             remove_row_id_filter(physical) if row_ranges is not None else physical)
         self.predicate_for_stats = exclude_predicate_with_fields(
             self.predicate_for_stats, SpecialFields.SYSTEM_FIELD_NAMES | set(self.table.partition_keys))
-        self.primary_key_predicate = trim_and_transform_predicate(
-            physical, self.table.field_names, self.table.trimmed_primary_keys)
-        self.partition_key_predicate = scan_partition_predicate(self.table, predicate, self._partition_predicate)
+        self.primary_key_predicate = bind_key_predicate(
+            physical, self.table.trimmed_primary_keys)
+        self.partition_key_predicate = bind_key_predicate(
+            self._partition_predicate if self._explicit_partition_filter else physical, self.table.partition_keys)
         self._bucket_selector = self._init_bucket_selector()
 
     def _schema_fields(self, schema_id: int):
@@ -431,15 +438,15 @@ class FileScanner:
     def _apply_primary_key_sorted_indexes(self, splits, snapshot=None):
         snapshot = snapshot if snapshot is not None else self._scanned_snapshot
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
-        if (not self.table.options.global_index_enabled()
+        if (not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or predicate is None
                 or snapshot is None
                 or not splits):
             return splits
 
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-        from pypaimon.table.source.primary_key_sorted_index_result import (
+        from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+        from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
@@ -495,7 +502,7 @@ class FileScanner:
             if i == len(ranges) or not anchor.overlaps(ranges[i]):
                 continue
             vector = DeletionVector.read(self.table.file_io, deletion)
-            for r in Range.to_ranges(vector.bit_map()):
+            for r in vector.bit_map().to_range_list():
                 if r.to >= anchor.count():
                     raise ValueError("Deletion vector exceeds its data evolution anchor")
                 deleted.append(Range(anchor.from_ + r.from_, anchor.from_ + r.to))
@@ -610,7 +617,7 @@ class FileScanner:
             return None
 
         # Check if global index is enabled
-        if not self.table.options.global_index_enabled():
+        if not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED):
             return None
 
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -655,7 +662,7 @@ class FileScanner:
     def read_manifest_entries(self, manifest_files: List[ManifestFileMeta],
                               row_ranges=None,
                               keep_stats=False) -> List[ManifestEntry]:
-        max_workers = self.table.options.scan_manifest_parallelism(os.cpu_count() or 8)
+        max_workers = self.table.options.get(py_options.SCAN_MANIFEST_PARALLELISM, os.cpu_count() or 8)
         if self.scan_stats is not None:
             self.scan_stats.manifest_files_total += len(manifest_files)
             # ``num_added_files + num_deleted_files`` is the entry count
@@ -744,22 +751,25 @@ class FileScanner:
         return self
 
     def with_row_ranges(self, row_ranges) -> 'FileScanner':
-        self._row_ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        self._row_ranges = (Range.sort_and_merge_overlap(ranges, True)
+                            if isinstance(ranges, list) else Range.to_ranges(ranges.to_pylist()))
         return self
 
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
         """Run one scan pass while recording :class:`ScanStats` counters.
 
-        Side-effects: forces single-thread manifest reads and disables the
-        early bucket filter so every entry reaches
-        ``_filter_manifest_entry`` exactly once. The scanner is one-shot
-        in this mode — call ``scan()`` on a fresh instance afterwards if
-        you need the regular hot path.
+        Collecting statistics temporarily disables early pruning and parallel
+        manifest reads. Restore ordinary planning even when a hook fails.
         """
-        self.scan_stats = ScanStats()
-        plan = self.scan()
-        plan._scan_stats = self.scan_stats
-        return plan, self.scan_stats
+        previous = self.scan_stats
+        self.scan_stats = stats = new_scan_stats()
+        try:
+            plan = self.scan()
+            plan._scan_stats = stats
+            return plan, stats
+        finally:
+            self.scan_stats = previous
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'FileScanner':
         validate_chunk_shuffle(seed, chunk_size)
@@ -796,7 +806,9 @@ class FileScanner:
         )
 
     def _has_non_partition_filter(self) -> bool:
-        return has_non_partition_filter(self.predicate, self.table.partition_keys)
+        return self.predicate is not None and (
+            not predicate_matches_physical_names(self.predicate)
+            or not predicate_field_names(self.predicate).issubset(self.table.partition_keys or ()))
 
     def _filter_manifest_file(self, file: ManifestFileMeta) -> bool:
         # explain() counts bucket rejections at entry level, as with the early
@@ -813,8 +825,8 @@ class FileScanner:
                 return False
         if not self.partition_key_predicate:
             return True
-        return self.partition_key_predicate.test_by_simple_stats(
-            file.partition_stats,
+        return matches_stats(
+            self.partition_key_predicate, file.partition_stats,
             file.num_added_files + file.num_deleted_files)
 
     def _init_bucket_selector(self):
@@ -836,7 +848,7 @@ class FileScanner:
         predicate = predicate_for_physical_fields(self.predicate, self.table.fields)
         if predicate is None:
             return None
-        # ``bucket_mode()`` returns HASH_FIXED only when ``options.bucket()
+        # ``bucket_mode()`` returns HASH_FIXED only when ``options.get(CoreOptions.BUCKET)
         # > 0``; other modes (DYNAMIC / POSTPONE / UNAWARE / CROSS_PARTITION)
         # have no fixed hash → bucket mapping at write time and must NOT
         # be pruned here.
@@ -901,9 +913,9 @@ class FileScanner:
         # only sees ``(bucket, total_buckets)`` and never enforces
         # partition predicates, so this check is the sole partition gate
         # at the entry level — not a "redundant safety net".
-        if self.partition_key_predicate and not self.partition_key_predicate.test(entry.partition):
+        if self.partition_key_predicate and not evaluate(self.partition_key_predicate, entry.partition):
             return False
-        if self.auth_partition_predicate and not self.auth_partition_predicate.test(entry.partition):
+        if self.auth_partition_predicate and not evaluate(self.auth_partition_predicate, entry.partition):
             return False
         if stats is not None:
             stats.entries_after_partition += 1
@@ -939,15 +951,12 @@ class FileScanner:
             if self.skip_level0 and entry.file.level == 0:
                 return False
             if self.primary_key_predicate:
-                if not self.primary_key_predicate.test_by_simple_stats(
-                    entry.file.key_stats,
-                    entry.file.row_count
-                ):
+                if not matches_stats(self.primary_key_predicate, entry.file.key_stats, entry.file.row_count):
                     return False
             # Java enables value filtering only when batch scans exclude L0.
             # With L0 present, pruning an update can expose an older value.
             if (self.skip_level0 and stats_predicate
-                    and self.table.options.merge_engine() != MergeEngine.SPARSE_UPDATE):
+                    and self.table.options.get(py_options.MERGE_ENGINE) != MergeEngine.SPARSE_UPDATE):
                 if entry.file.value_stats_cols is None and entry.file.write_cols is not None:
                     stats_fields = entry.file.write_cols
                 else:
@@ -957,10 +966,7 @@ class FileScanner:
                     entry.file.row_count,
                     stats_fields
                 )
-                if not stats_predicate.test_by_simple_stats(
-                    evolved_stats,
-                    entry.file.row_count
-                ):
+                if not matches_stats(stats_predicate, evolved_stats, entry.file.row_count):
                     return False
             if stats is not None:
                 stats.entries_after_stats += 1
@@ -982,10 +988,7 @@ class FileScanner:
                 entry.file.row_count,
                 stats_fields
             )
-            kept = stats_predicate.test_by_simple_stats(
-                evolved_stats,
-                entry.file.row_count
-            )
+            kept = matches_stats(stats_predicate, evolved_stats, entry.file.row_count)
             if kept and stats is not None:
                 stats.entries_after_stats += 1
             return kept
@@ -1083,7 +1086,6 @@ def validate_chunk_shuffle_compat(
         *, is_primary_key_table, start_pos_of_this_subtask, limit,
         global_index_result, row_ranges, auth_has_non_partition_filter,
         user_predicate, partition_keys) -> None:
-    from pypaimon.read.push_down_utils import _get_all_fields, predicate_matches_physical_names
     if is_primary_key_table:
         raise ValueError("chunk_shuffle only supports append tables")
     if start_pos_of_this_subtask is not None:
@@ -1100,7 +1102,7 @@ def validate_chunk_shuffle_compat(
     # the chunk_size contract expected by DataLoader callers.
     if user_predicate is not None:
         partition_keys = set(partition_keys or [])
-        non_partition_fields = _get_all_fields(user_predicate) - partition_keys
+        non_partition_fields = predicate_field_names(user_predicate) - partition_keys
         if non_partition_fields or not predicate_matches_physical_names(user_predicate):
             raise ValueError(
                 "chunk_shuffle predicate must reference only partition keys; "

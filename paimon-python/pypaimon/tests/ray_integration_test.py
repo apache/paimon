@@ -26,7 +26,8 @@ import pyarrow as pa
 import ray
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.tests.split_utils import python_split
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 
 
@@ -294,6 +295,7 @@ class RayIntegrationTest(unittest.TestCase):
             'function': 'EQUAL', 'literals': [1],
         })], None)
         masked = TableQueryAuthResult(None, {'id': json.dumps({'name': 'NULL'})})
+        splits = [python_split(s) for s in splits]
         empty = DataSplit([], splits[0].partition, splits[0].bucket, raw_convertible=True)
         cases = [
             ('known', splits, 4),

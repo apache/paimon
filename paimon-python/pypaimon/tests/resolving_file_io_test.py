@@ -22,9 +22,9 @@ import unittest
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
 
 class ResolvingFileIOTest(unittest.TestCase):

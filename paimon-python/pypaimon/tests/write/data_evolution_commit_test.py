@@ -23,10 +23,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files, python_message
+from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
@@ -106,7 +109,6 @@ def test_append_groups_partitions_assigns_versions_and_publishes_sidecars(
     builder = table.new_batch_write_builder()
     messages = (_prepare(builder, [10, 11], 'a') + _prepare(builder, [20], 'b')
                 + _prepare(builder, [12], 'a'))
-    validate_file_store_messages(table, messages)
     _commit(builder, messages)
     snapshot, metas, entries = _delta(table)
     assert snapshot.next_row_id == 4
@@ -144,7 +146,7 @@ def test_partial_column_update_keeps_row_ids_and_checks_conflicts(rest_client, s
     first = prepare('v', 10)
     conflicting = prepare('v', 20)
     disjoint = prepare('w', 30)
-    assert all(m.check_from_snapshot == 1 for m in first + conflicting + disjoint)
+    assert all(message_snapshot(m) == 1 for m in first + conflicting + disjoint)
     _commit(builder, first, 7 if stream else None)
     # Give each logical transaction a separate commit identity.
     other = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -209,7 +211,6 @@ def test_preassigned_row_id_updates_use_native_commit(rest_client, rewrite_size)
     builder = table.new_batch_write_builder()
     messages = builder.new_update().new_update_by_row_id().update_columns(
         pa.table({'_ROW_ID': [0], 'v': [99]}), ['v'])
-    validate_file_store_messages(table, messages)
     _commit(builder, messages)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.id == 2
@@ -224,7 +225,7 @@ def test_partition_group_option_uses_python_boolean_normalization(rest_client, g
     _commit(builder, _prepare(builder, [1], 'a') + _prepare(builder, [2], 'b')
             + _prepare(builder, [3], 'a'))
     _, _, entries = _delta(table)
-    expected = [['a'], ['a'], ['b']] if table.options.row_tracking_partition_group_on_commit() else [
+    expected = [['a'], ['a'], ['b']] if table.options.get(py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT) else [
         ['a'], ['b'], ['a']]
     assert [entry.partition.values for entry in entries] == expected
 
@@ -236,7 +237,7 @@ def test_stream_abort_preserves_published_row_ids(rest_client):
     _commit(builder, messages, 7)
     assert table.snapshot_manager().get_latest_snapshot().next_row_id == 2
     pending = _prepare(builder, [3], identifier=8)
-    pending_paths = [file.file_path for message in pending for file in message.new_files]
+    pending_paths = [file.file_path for message in pending for file in message_files(message)]
     assert pending_paths and all(table.file_io.exists(path) for path in pending_paths)
     commit = builder.new_commit()
     try:
@@ -333,7 +334,7 @@ def test_blob_update_rejects_stale_range_before_publication(rest_client, rewrite
     # from another engine replacing a former [0, 9] normal file.
     _commit(builder, prepare(list(range(5))) + prepare(list(range(5, 10))))
     staged = prepare(list(range(10)))
-    source = staged[0]
+    source = python_message(staged[0])
     blob = next(file for file in source.new_files if file.file_name.endswith('.blob'))
     assert blob.row_count == 10
     blob = replace(blob, first_row_id=0, min_sequence_number=0, max_sequence_number=0)

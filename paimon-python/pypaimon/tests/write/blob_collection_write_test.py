@@ -20,9 +20,10 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -83,7 +84,7 @@ def test_collection_blob_write_cross_reads_and_rolls(tmp_path, external, descrip
             writer.write_arrow(data)
             expected.extend(rows)
             messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
-            files = [file for message in messages for file in message.new_files]
+            files = [file for message in messages for file in message_files(message)]
             for name in ('items', 'attrs'):
                 dedicated = [file for file in files if file.write_cols == [name]]
                 assert dedicated and all(file.file_name.endswith('.blob') for file in dedicated)
@@ -107,7 +108,8 @@ def test_collection_blob_descriptors_are_payload_ranges(tmp_path, rest_client, o
         assert isinstance(writer, NativeTableWrite)
         writer.write_arrow(data)
         messages = writer.prepare_commit()
-        normal = [file for message in messages for file in message.new_files if file.file_name.endswith('.parquet')]
+        normal = [file for message in messages for file in message_files(message)
+                  if file.file_name.endswith('.parquet')]
         assert all(file.write_cols == (None if optimize else ['id']) for file in normal)
         commit.commit(messages)
         from pypaimon.execution.native.write.commit import NativeTableCommit
@@ -170,7 +172,7 @@ def test_stream_collection_failure_keeps_already_committed_groups(tmp_path, acti
         data, expected = _data(table, tmp_path, False, 1)
         writer.write_arrow(data)
         messages = writer.prepare_commit(1)
-        committed = {file.file_name for message in messages for file in message.new_files}
+        committed = {file.file_name for message in messages for file in message.written_files()}
         commit.commit(messages, 1)
         assert writer.prepare_commit(2) == []
         if action == 'failed-write':

@@ -16,15 +16,16 @@
 # under the License.
 
 
-from pypaimon.table.source.search_types import (FullTextRead)
-"""Full-text read to read index files."""
+"""Read full-text indexes with the Python executor."""
+
+from pypaimon.execution.python.common import table_options as py_options
 
 from copy import copy
 from concurrent.futures import wait
 from io import BytesIO
-from typing import Dict, List
+from typing import Dict, List, TYPE_CHECKING
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.full_text_search import FullTextSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
@@ -35,6 +36,7 @@ from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
+from pypaimon.table.source.search_types import FullTextRead
 from pypaimon.table.source.full_text_search_split import (
     FullTextSearchSplit,
     IndexFullTextSearchSplit,
@@ -43,6 +45,9 @@ from pypaimon.table.source.full_text_search_split import (
 from pypaimon.execution.python.read.search.full_text_scan import FullTextScanPlan
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+if TYPE_CHECKING:
+    from pypaimon.execution.python.file_store_table import FileStoreTable
 
 _UNSET = object()
 
@@ -116,7 +121,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import (
             DataEvolutionGlobalIndexCoverage,
         )
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         covered = RoaringBitmap64()
         files = {}
@@ -130,7 +135,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         snapshot = getattr(self, '_snapshot', None)
         if snapshot is None:
             snapshot = TimeTravelUtil.resolve_snapshot(self._table)
-        mode = self._table.options.scalar_prefilter_search_mode()
+        mode = py_options.scalar_prefilter_search_mode(self._table.options)
         scalar_files = list(files.values())
         coverage = DataEvolutionGlobalIndexCoverage(self._table, snapshot, self._partition_filter, scalar_files)
         raw_ranges = coverage.unindexed_ranges(self._table.fields, self._filter, mode)
@@ -144,7 +149,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 candidates = RoaringBitmap64.and_(scalar_result.results(), decided)
                 if scalar_result.is_exact():
                     matched = candidates
-                elif self._table.options.global_index_filter_refine_from_data():
+                elif self._table.options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA):
                     matched = self._matching_rows(candidates)
             elif mode != GlobalIndexSearchMode.FAST:
                 unindexed = RoaringBitmap64.or_(unindexed, decided)
@@ -295,7 +300,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 "pypaimon[full-text]."
             ) from e
 
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         writer = FullTextIndexWriter(
             NativeFullTextIndexOptions.from_options(
@@ -395,12 +400,12 @@ def _search_raw_full_text(index_bytes, row_range_start, query, limit, include_ro
 
 
 def _raw_search_options(table, column):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     if table_options is not None:
         options = dict(table_options.to_map())
     else:
         options = dict(getattr(getattr(table, "table_schema", None), "options", {}) or {})
-    resolved = CoreOptions(Options(options)).global_index_options("full-text", column).to_map()
+    resolved = IndexOptions(Options(options)).global_index_options("full-text", column).to_map()
     resolved["full-text.searcher-pool.max-size"] = "0"
     return resolved
 

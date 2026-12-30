@@ -21,9 +21,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -103,7 +104,7 @@ def test_cross_partition_engines_rebuild_full_primary_keys(
             assert writer._native_writer is not None
             messages = writer.prepare_commit()
             # Global index is rebuilt from data, not the HASH index of local dynamic buckets.
-            assert all(not m.index_adds and not m.index_deletes for m in messages)
+            assert all(not m.added_index_count() and not m.index_deletes for m in python_messages(messages))
             _commit(commit, messages)
         finally:
             writer.close()
@@ -242,7 +243,7 @@ def test_cross_partition_abort_preserves_prepared_and_committed_files(tmp_path, 
     try:
         writer.write_arrow_batch(_batch([('x', 'a', 1, 10), ('x', 'b', 1, 20)]))
         messages = writer.prepare_commit()
-        paths = [f.file_path for m in messages for f in m.new_files]
+        paths = [f.file_path for m in messages for f in message_files(m)]
         assert paths and all(table.file_io.exists(p) for p in paths)
         if committed:
             commit.commit(messages)

@@ -66,6 +66,7 @@ result — sound but possibly wider than the per-partition tight set.
 from itertools import product
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
+from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
@@ -258,7 +259,7 @@ def _evaluate_partition_leaf(predicate: Predicate,
     away an evaluable False).
     """
     field_value = partition_values.get(predicate.field)
-    tester = Predicate.testers.get(predicate.method)
+    tester = TESTERS.get(predicate.method)
     if tester is None:
         return None
     try:

@@ -17,30 +17,8 @@
 
 """Use the Rust table directly and resolve manually supplied views when needed."""
 
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.common.native_support import python_file_io, unsupported_native
-from pypaimon.execution.native.catalog.rust_catalog import (
-    RustCatalogLoader, _options_to_native, native_file_io_supported, native_filesystem_path, schema_json,
-)
-from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
 from pypaimon.table.table_factory import is_rust_table
-
-
-def _catalog_metastore(loader):
-    return loader.metastore if type(loader) is RustCatalogLoader else None
-
-
-def validate_native_blob_view(table, read_names):
-    """Only check whether Rust can reproduce the caller's Python catalog context."""
-    if (table.options.blob_view_fields().isdisjoint(read_names)
-            or not table.options.blob_view_resolve_enabled()):
-        return
-    env = table.catalog_environment
-    if env.catalog_loader is None and env.catalog_context() is None:
-        return
-    kind = _catalog_metastore(env.catalog_loader)
-    if kind != 'rest' and not (kind == 'filesystem' and native_file_io_supported(table.file_io)):
-        unsupported_native("BLOB view resolution with this catalog or FileIO")
 
 
 def _resolved_schema_json(table):
@@ -50,45 +28,24 @@ def _resolved_schema_json(table):
 def _native_table(table):
     if not is_rust_table(table):
         raise TypeError("Native execution requires a RustTable")
-    env = table.catalog_environment
-    if type(env) is not CatalogEnvironment or 'table_query_auth' in vars(env):
-        unsupported_native('custom Python catalog environment')
-    loader = env.catalog_loader
-    if loader is not None and type(loader) is not RustCatalogLoader:
-        unsupported_native('this catalog or FileIO')
-
-    native, branch = table._native, table.current_branch()
-    source = table.identifier
-    python_io = type(table.file_io) is not RustFileIO
-    if python_io:
-        binding = python_file_io(table.file_io)
-        if loader is None:
-            return binding.standalone_table(table, _standalone_table)
-        source = binding.fuse_identifier(table, rest=loader.metastore == 'rest') or source
-
-    if native is not None:
-        changed = table._native_schema != (table.table_schema, table.table_schema.options)
-        if not python_io and not changed and native.branch() == branch:
-            return native
-        catalog = loader.native_catalog() if python_io else None
-        encoded = _resolved_schema_json(table) if changed else None
-        native = native._with_catalog(catalog, branch=branch, schema_json=encoded)
-    elif loader is None:
-        return _standalone_table(table, table.file_io.properties.to_map())
-    else:
-        path = native_filesystem_path(table.table_path) if loader.metastore == 'filesystem' else table.table_path
-        native = loader.native_catalog().table_from_resolved_schema(
-            (source.get_database_name(), source.get_object_name()), path, _resolved_schema_json(table), branch=branch)
-    if branch != 'main' and native.branch() != branch:
-        raise RuntimeError("Native table did not resolve the requested branch")
+    native = table._native
+    if native is None:
+        return _from_schema(table)
+    if table._native_schema != (table.table_schema, table.table_schema.options):
+        return native.copy_with_resolved_schema(_resolved_schema_json(table))
     return native
 
 
-def _standalone_table(table, properties):
-    from pypaimon_rust.datafusion import Table
-    # Paths without a catalog identity may contain a literal "$branch_".
-    identity = table.catalog_environment.identifier
-    return Table.from_resolved_schema(
-        table.table_path, _resolved_schema_json(table), branch=table.current_branch(),
-        database=identity and identity.get_database_name(), table=identity and identity.get_table_name(),
-        options=_options_to_native(properties))
+def _from_schema(table):
+    """Only manually constructed tables lack a Rust handle."""
+    loader = table.catalog_loader
+    branch = table.current_branch()
+    if loader is None:
+        from pypaimon_rust.datafusion import Table
+        return Table.from_resolved_schema(
+            table.table_path, _resolved_schema_json(table), branch=branch,
+            options=_options_to_native(table.file_io.properties.to_map()))
+    name = table.identifier
+    return loader.native_catalog().table_from_resolved_schema(
+        (name.get_database_name(), name.get_object_name()), table.table_path,
+        _resolved_schema_json(table), branch=branch)

@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -39,7 +40,7 @@ def _append(table, start):
         writer.with_write_type(['id', 'payload'])
         writer.write_arrow(pa.table(data, schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         messages = writer.prepare_commit()
-        assert all('p' not in file.write_cols for message in messages for file in message.new_files)
+        assert all('p' not in file.write_cols for message in messages for file in message_files(message))
         commit.commit(messages)
     finally:
         writer.close()
@@ -110,7 +111,7 @@ def test_omitted_partitions_survive_partial_updates_and_deletion_vectors(rest_cl
     messages = update.update_by_arrow_with_row_id(pa.table({
         'id': pa.array([11], type=pa.int32()), '_ROW_ID': pa.array([row_ids[1]], type=pa.int64()),
     }))
-    assert all(file.write_cols == ['id'] for message in messages for file in message.new_files)
+    assert all(file.write_cols == ['id'] for message in messages for file in message_files(message))
     builder.new_commit().commit(messages)
     builder.new_commit().commit(builder.new_update().delete_by_row_id([row_ids[3]]))
     splits = table.new_read_builder().new_scan().plan().splits()

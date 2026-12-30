@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Sequence, Union
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.execution.python.schema.map_shared_shredding import (
     _FIELD_MAPPING,
     _OVERFLOW,
     _PHYSICAL_COLUMN_PREFIX,

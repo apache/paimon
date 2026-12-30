@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.schema.schema_change import SchemaChange
 
@@ -70,7 +71,7 @@ def _commit_file(catalog, overwrite=False, pt='a/b'):
     try:
         writer.write_arrow(pa.table({'id': pa.array([1, 2], pa.int32()), '列🙂': pa.array([3, 4], pa.int32()),
                                      'pt': [pt, pt]}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         yield messages[0].new_files[0]
         commit.commit(messages)
     finally:
@@ -317,7 +318,7 @@ class _MetadataStream:
 
 
 def test_only_metadata_ranges_are_read():
-    from pypaimon.index.file_index_format import read_file_index_metadata
+    from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
 
     for stream in (_MetadataStream(V1[:-5], 5, b''), _MetadataStream(V2[:12], 5, V2[17:])):
         assert len(read_file_index_metadata(stream, stream.size)) == 4
@@ -337,14 +338,14 @@ def test_only_metadata_ranges_are_read():
     V2[:-1], V2[:-12] + struct.pack('>i', -1) + V2[-8:],
 ], ids=['magic', 'version', 'truncated-header', 'header-length', 'tail-magic', 'footer-length'])
 def test_corrupt_directory_is_an_error(container):
-    from pypaimon.index.file_index_format import read_file_index_metadata
+    from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
 
     with pytest.raises(ValueError):
         read_file_index_metadata(io.BytesIO(container), len(container))
 
 
 def test_duplicate_index_for_same_column():
-    from pypaimon.index.file_index_format import read_file_index_metadata
+    from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
 
     duplicate = V2.replace(b'custom', b'bitmap')
     with pytest.raises(ValueError, match='Duplicate.*bitmap.*列🙂'):

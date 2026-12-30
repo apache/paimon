@@ -25,13 +25,13 @@ import pytest
 
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 from pypaimon.tests import read_backend_retention_test as retention
 from pypaimon.write.table_update import ShardTableUpdator
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 
 search_table = retention.search_table
 _forbid_native = retention._forbid_native
@@ -251,9 +251,8 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
         scan.plan()
     scanner.scan.assert_not_called()
     del scanner.scan
-    expected = Plan([], 42)
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
-        assert scan.plan().snapshot_id == expected.snapshot_id
+    with patch('pypaimon.execution.native.read.plan.native_plan') as native:
+        assert scan.plan() is native.return_value
     from pypaimon.execution.native.read.plan import NativeTableScan
     assert isinstance(scan._execution, NativeTableScan)
 
@@ -305,7 +304,7 @@ def test_scanner_hook_never_bypasses_authorization(search_table, method):
     from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
-    scan._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
+    scan._execution._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
     scanner = scan.file_scanner
     name = 'scan' if method in ('plan', 'plan_all') else method
     hook = Mock(side_effect=AssertionError('Unauthorized scanner hook ran'))

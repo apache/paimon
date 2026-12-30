@@ -24,7 +24,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -109,9 +110,10 @@ def test_dv_merge_engines_fold_and_restore_across_commits(
         rest_client, engine, bucket, stream, changelog):
     table, schema = _table(rest_client, engine, bucket, changelog)
     first = _write(table, schema, _first_rows(), stream)
-    assert sum(file.row_count for message in first for file in message.new_files) == 2
-    assert all(file.level == 0 and file.delete_row_count == 0 for message in first for file in message.new_files)
-    assert sum(file.row_count for message in first for file in message.changelog_files) == (3 if changelog else 0)
+    assert sum(file.row_count for message in first for file in message.written_files()) == 2
+    assert all(file.level == 0 and file.delete_row_count == 0 for message in first for file in message_files(message))
+    changelog_rows = sum(file.row_count for message in python_messages(first) for file in message.changelog_files)
+    assert changelog_rows == (3 if changelog else 0)
     expected = [dict(p='a', id=1, value=10, text='patched'), dict(p='b', id=2, value=20, text='second')]
     assert _rows(table) == expected
     # Java batchScanSkipLevel0 keeps the default materialized view empty.
@@ -119,7 +121,7 @@ def test_dv_merge_engines_fold_and_restore_across_commits(
     if changelog:
         inputs = []
         for message in first:
-            for file in message.changelog_files:
+            for file in python_message(message).changelog_files:
                 for row in pq.ParquetFile(file.file_path).read().to_pylist():
                     inputs.append((row['p'], row['id'], row['value'], row['text'], row['_VALUE_KIND']))
         assert sorted(inputs, key=lambda row: (row[0], row[1], row[3])) == [
@@ -128,10 +130,10 @@ def test_dv_merge_engines_fold_and_restore_across_commits(
     second = _write(table, schema, [[
         dict(p='a', id=1, value=3, text=None), dict(p='c', id=3, value=30, text='third'),
     ]], stream, 2)
-    previous_max = max(file.max_sequence_number for message in first if message.partition == ('a',)
+    previous_max = max(file.max_sequence_number for message in python_messages(first) if message.partition == ('a',)
                        for file in message.new_files)
-    assert all(file.min_sequence_number > previous_max for message in second if message.partition == ('a',)
-               for file in message.new_files)
+    assert all(file.min_sequence_number > previous_max for message in python_messages(second)
+               if message.partition == ('a',) for file in message.new_files)
     expected[0]['value'] = 13 if engine == 'aggregation' else 3
     expected.append(dict(p='c', id=3, value=30, text='third'))
     assert _rows(table) == expected
@@ -151,7 +153,7 @@ def test_dv_merge_engines_overwrite_and_dynamic_restore(rest_client, engine, buc
     ]
     overwritten = _write(table, schema, [[dict(p='a', id=1, value=100, text=None)]], overwrite={'p': 'a'})
     # Overwrite resets the partition's merge state and does not publish INPUT logs.
-    assert not any(message.changelog_files for message in overwritten)
+    assert not any(message.changelog_files for message in python_messages(overwritten))
     assert _rows(table) == [
         dict(p='a', id=1, value=100, text=None), dict(p='b', id=2, value=20, text='second'),
     ]
@@ -188,8 +190,8 @@ def test_dv_merge_engines_preserve_values_across_buffer_flushes(rest_client, eng
         [dict(p='a', id=1, value=2, text=None)],
         [dict(p='a', id=1, value=3, text='last')],
     ])
-    assert len([file for message in messages for file in message.new_files]) == 3
-    assert sum(file.row_count for message in messages for file in message.changelog_files) == 3
+    assert len([file for message in messages for file in message_files(message)]) == 3
+    assert sum(file.row_count for message in python_messages(messages) for file in message.changelog_files) == 3
     assert _rows(table) == [dict(p='a', id=1, value=6 if engine == 'aggregation' else 3, text='last')]
 
 
@@ -200,8 +202,8 @@ def test_dv_postpone_fixed_bucket_append_and_rescale(rest_client, engine):
         [dict(p='a', id=1, value=10, text='first')],
         [dict(p='a', id=1, value=20, text=None)],
     ])
-    assert all(message.total_buckets == 3 and 0 <= message.bucket < 3 for message in first)
-    assert sum(file.row_count for message in first for file in message.new_files) == 1
+    assert all(message.total_buckets == 3 and 0 <= message.bucket < 3 for message in python_messages(first))
+    assert sum(file.row_count for message in first for file in message.written_files()) == 1
     expected_text = None if engine == 'deduplicate' else 'first'
     expected = [dict(p='a', id=1, value=30 if engine == 'aggregation' else 20, text=expected_text)]
     assert _rows(table) == expected
@@ -210,14 +212,14 @@ def test_dv_postpone_fixed_bucket_append_and_rescale(rest_client, engine):
     appended = _write(replacement, schema, [[
         dict(p='a', id=1, value=30, text='after'), dict(p='b', id=2, value=40, text='new'),
     ]])
-    assert {message.partition: message.total_buckets for message in appended} == {('a',): 3, ('b',): 5}
+    assert {message.partition: message.total_buckets for message in python_messages(appended)} == {('a',): 3, ('b',): 5}
     assert _rows(replacement) == [
         dict(p='a', id=1, value=60 if engine == 'aggregation' else 30, text='after'),
         dict(p='b', id=2, value=40, text='new'),
     ]
     messages = _write(replacement, schema, [[dict(p='a', id=1, value=100, text=None)]], overwrite={'p': 'a'})
-    assert all(message.total_buckets == 5 and 0 <= message.bucket < 5 for message in messages)
-    assert not any(message.changelog_files for message in messages)
+    assert all(message.total_buckets == 5 and 0 <= message.bucket < 5 for message in python_messages(messages))
+    assert not any(message.changelog_files for message in python_messages(messages))
     assert _rows(replacement) == [
         dict(p='a', id=1, value=100, text=None), dict(p='b', id=2, value=40, text='new'),
     ]

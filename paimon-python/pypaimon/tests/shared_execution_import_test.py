@@ -41,11 +41,12 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 handle = Mock()
 handle.branch.return_value = 'main'
 table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
+assert not hasattr(table, 'catalog_environment')
 assert table._native_table() is handle
 handle._with_catalog.assert_not_called()
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
@@ -55,26 +56,9 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_explicit_legacy_file_io_preserves_overrides():
-    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import LocalFileIO
-
-    class CustomLocal(LocalFileIO):
-        pass
-
-    local = LocalFileIO()
-    cached = CachingFileIO(local, object())
-    assert native_file_io_supported(cached)
-    assert not native_file_io_supported(CustomLocal())
-    for target in (cached, local):
-        with patch.object(target, 'exists'):
-            assert not native_file_io_supported(cached)
-
-
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     class ForkSafetyError(RuntimeError):
         pass
@@ -94,7 +78,7 @@ def test_loaded_fork_error_is_propagated_without_loading_native(link):
 
 
 def test_loaded_fork_error_check_terminates_on_cyclic_exception_chain():
-    from pypaimon.common.native_support import propagate_fork_safety_error
+    from pypaimon.execution.native.runtime import propagate_fork_safety_error
 
     sdk = ModuleType('pypaimon_rust')
     sdk.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
@@ -156,7 +140,9 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory, canonical_data_file_path
+from pypaimon.execution.native.metadata import RustTablePaths
+from pypaimon.common.options import CoreOptions
+from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 fields = [DataField(0, 'nested', RowType(False, [
     DataField(1, 'values', ArrayType(False, AtomicType('INT', nullable=False)))]))]
@@ -167,15 +153,20 @@ assert schema.field('nested').type.field('values').type.value_field.nullable
 assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type).to_pylist() == [
     {'values': [1, None]}, None]
 
-factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',
-    False, False, 'zstd', external_paths=['file:///external/a', 'file:///external/b'],
-    external_path_strategy='entropy-inject', index_file_in_data_file_dir=True,
-    partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
-table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))
-path = canonical_data_file_path(table, partition, 0, 'data.parquet')
-assert '/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0/' in path
+fields = [DataField(0, 'amount', AtomicType('DECIMAL(10,2)')),
+          DataField(1, 'created', AtomicType('TIMESTAMP(6)'))]
+def bucket_path(raw, bucket):
+    assert tuple(GenericRowDeserializer.from_bytes(raw, fields).values) == partition
+    assert bucket == 0
+    return '/warehouse/from-rust/bucket-0'
+table = SimpleNamespace(table_path='/warehouse', partition_keys=['amount', 'created'],
+                        partition_keys_fields=fields,
+                        options=CoreOptions.from_dict({'index-file-in-data-file-dir': 'true'}),
+                        _native_table=lambda: SimpleNamespace(bucket_path=bucket_path))
+factory = RustTablePaths(table)
+table.path_factory = lambda: factory
+path = '/warehouse/from-rust/bucket-0/data.parquet'
 index = SimpleNamespace(file_name='index-1', external_path=None)
 assert factory.bucket_index_path(partition, 0, index) == path.rsplit('/', 1)[0] + '/index-1'
 index.external_path = '/previous-external-root/index-1'

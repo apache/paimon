@@ -22,6 +22,7 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -80,7 +81,7 @@ def test_initial_frame_selects_only_published_changelog_levels(tmp_path, produce
     scan = AsyncStreamingTableScan(table)
     try:
         plan = scan._create_initial_plan(snapshot)
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         assert sorted(file.level for split in plan.splits() for file in split.files) == expected
         assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == expected
         assert all(not split.is_streaming for split in plan.splits())
@@ -96,7 +97,7 @@ def test_initial_frame_with_only_level_zero_is_empty(tmp_path, producer):
     scan = AsyncStreamingTableScan(table)
     try:
         plan = scan._create_initial_plan(snapshot)
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         assert plan.splits() == []
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0
     finally:

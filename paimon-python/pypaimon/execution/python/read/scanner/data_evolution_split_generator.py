@@ -18,13 +18,25 @@
 from collections import defaultdict
 from typing import List, Optional, Tuple
 
-from pypaimon.globalindex.indexed_split import IndexedSplit, scores_for_ranges
+from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
 from pypaimon.read.split import DataSplit, Split
+
+
+def _scores_for_ranges(score_getter, row_ranges):
+    """Scores follow row-id order, as in Java IndexedSplit, not relevance order."""
+    scores = []
+    for row_range in row_ranges:
+        for row_id in range(row_range.from_, row_range.to + 1):
+            score = score_getter(row_id)
+            if score is None:
+                raise ValueError("Missing score for selected row id %s" % row_id)
+            scores.append(score)
+    return scores
 
 
 class DataEvolutionSplitGenerator(AbstractSplitGenerator):
@@ -276,7 +288,7 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
                 # No intersection, skip this split
                 continue
 
-            scores = (scores_for_ranges(self.score_getter, expected)
+            scores = (_scores_for_ranges(self.score_getter, expected)
                       if self.score_getter is not None else None)
 
             indexed_splits.append(IndexedSplit(split, expected, scores))

@@ -19,11 +19,12 @@ from dataclasses import dataclass
 
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluator
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _map_future
+from pypaimon.globalindex.global_index_reader import GlobalIndexReader
+from pypaimon.execution.python.globalindex.futures import map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import _create_inner_readers
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import should_read
 from pypaimon.execution.python.index.pksorted.pk_sorted_bucket_index_state import PkSortedBucketIndexState
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -215,9 +216,9 @@ class _SharedGlobalIndexReader(GlobalIndexReader):
     def localize(self, future, source_index):
         partitions = self._localized_results.get(future)
         if partitions is None:
-            partitions = _map_future(future, self._partition_by_source)
+            partitions = map_future(future, self._partition_by_source)
             self._localized_results[future] = partitions
-        return _map_future(partitions, lambda results: results[source_index])
+        return map_future(partitions, lambda results: results[source_index])
 
     def _partition_by_source(self, result):
         source_count = len(self._source_offsets) - 1

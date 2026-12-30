@@ -31,7 +31,11 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options import CoreOptions
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
@@ -47,10 +51,8 @@ from pypaimon.execution.python.globalindex.create_global_index import PythonGlob
 from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeFileFooter
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTREE_IDENTIFIER
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.globalindex.full_text_options import (
-    FULL_TEXT_IDENTIFIER,
-    NativeFullTextIndexOptions,
-)
+from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
+from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
@@ -70,7 +72,6 @@ from pypaimon.tests.data_evolution_test_helpers import (
     DataEvolutionTestBase,
 )
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import IndexPathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -276,7 +277,7 @@ class GlobalIndexBuildTest(
         vector_id = table.field_dict['embedding'].id
         status_id = table.field_dict['status'].id
         partition = GenericRow([], [])
-        from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+        from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         source = DataEvolutionIndexSourceMeta(1, table.table_schema.id).serialize()
 
         def entry(name, rows, metadata, fields=None, size=100):
@@ -402,8 +403,7 @@ class GlobalIndexBuildTest(
                 native.build.return_value = []
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                        patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
-                        patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
+                        patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
                     self.assertEqual([], request.build())
                 captured = bridge.call_args[0][0]
                 self.assertTrue(hasattr(captured, '_read_snapshot'))
@@ -466,9 +466,7 @@ class GlobalIndexBuildTest(
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
-                patch.object(native_index_build, 'from_native_commit_messages',
-                             side_effect=lambda table, messages: messages):
+                patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
             self.assertEqual([], request.build())
         self._captured_native_table = bridge.call_args[0][0]
         from pypaimon.execution.native.table import _resolved_schema_json
@@ -523,8 +521,9 @@ class GlobalIndexBuildTest(
                   .with_query_vector([1.0, 0.0]))
         batch = (table.new_batch_vector_search_builder().with_vector_column('embedding').with_limit(1)
                  .with_query_vectors([[0.0, 1.0]]))
-        self.assertFalse(single._is_primary_key_vector_search())
-        self.assertFalse(batch._is_primary_key_vector_search())
+        from pypaimon.execution.python.read.search.factories import _is_primary_key_vector_search
+        self.assertFalse(_is_primary_key_vector_search(single))
+        self.assertFalse(_is_primary_key_vector_search(batch))
         self.assertEqual([0], list(single.execute_local().results()))
         self.assertEqual([1], list(batch.execute_batch_local()[0].results()))
 
@@ -714,7 +713,7 @@ class GlobalIndexBuildTest(
             'id',
             options={'sorted-index.records-per-range': '2'},
         ).build()
-        self.assertGreater(sum(len(message.index_adds) for message in messages), 0)
+        self.assertGreater(sum(message.added_index_count() for message in messages), 0)
 
         overwrite_wb = table.new_batch_write_builder().overwrite({})
         overwrite_write = overwrite_wb.new_write()
@@ -1356,11 +1355,7 @@ class GlobalIndexBuildTest(
 
     def test_fulltext_writer_accepts_jieba_tokenizer(self):
         table = self._create_table()
-        index_path = (
-            table.path_factory()
-            .global_index_path_factory()
-            .global_index_root_path()
-        )
+        index_path = IndexPathProvider(table).root
         ftindex = _FakeFullTextForBuild()
         old_ftindex = sys.modules.get("paimon_ftindex")
         sys.modules["paimon_ftindex"] = ftindex
@@ -1442,8 +1437,8 @@ class GlobalIndexBuildTest(
             schema_file, JSON.to_json(legacy_schema, indent=2))
 
         legacy_table = self.catalog.get_table(name)
-        self.assertEqual(bucket, legacy_table.options.bucket())
-        self.assertTrue(legacy_table.options.row_tracking_enabled())
+        self.assertEqual(bucket, legacy_table.options.get(CoreOptions.BUCKET))
+        self.assertTrue(legacy_table.options.get(CoreOptions.ROW_TRACKING_ENABLED))
         return legacy_table
 
     def test_create_sorted_global_index_rejects_legacy_fixed_bucket_table(self):
@@ -1756,7 +1751,7 @@ class GlobalIndexBuildTest(
         table = self._create_table(pa_schema=schema, options=self.table_options)
         writer = VindexVectorIndexWriter(
             table.file_io,
-            table.path_factory().global_index_path_factory().global_index_root_path(),
+            IndexPathProvider(table).root,
             ArrayType(True, AtomicType('FLOAT')),
             'ivf-flat',
             {'ivf-flat.dimension': '2'},
@@ -1811,9 +1806,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
     def setUp(self):
         self.builder = object.__new__(PythonGlobalIndexBuilder)
         self.builder._table = Mock()
-        self.builder._core_options = Mock()
-        self.builder._core_options.global_index_row_count_per_shard.return_value = 10
-        self.builder._core_options.global_index_build_parallelism.return_value = 1
+        self.builder._core_options = CoreOptions.from_dict({'global-index.row-count-per-shard': '10'})
         self.builder._index_columns = ['embedding']
         self.builder._index_type = 'ivf-flat'
         self.writer = Mock()
@@ -1822,6 +1815,12 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.read = Mock()
         self.read.to_arrow.side_effect = AssertionError('Must not materialize a shard')
         self.events = []
+
+    def _index_paths(self, roots=None):
+        paths = self.builder._table.path_factory.return_value
+        paths.index_path.return_value = '/unused'
+        self.builder._table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
+        return IndexPathProvider(self.builder._table)
 
     def _batch(self, values, row_ids):
         return pa.RecordBatch.from_arrays([
@@ -1847,7 +1846,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
             (_FakeSplit([]), Range(10, 19)),
         ]), patch(module + '._to_index_manifest_entries', return_value=[]):
             return self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
     def test_batches_are_written_before_reading_the_next_batch(self):
         self.builder._index_type = 'lucene'
@@ -1938,26 +1937,18 @@ class GenericIndexStreamingTest(unittest.TestCase):
                     self.writer.finish.assert_not_called()
 
     def test_build_parallelism_defaults_to_one_and_accepts_override(self):
-        from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.common.options.options import Options
-
-        self.assertEqual(
-            1, CoreOptions(Options({})).global_index_build_parallelism())
-        self.assertEqual(
-            3,
-            CoreOptions(Options({
-                'global-index.build.parallelism': '3',
-            })).global_index_build_parallelism(),
-        )
+        option = py_options.GLOBAL_INDEX_BUILD_PARALLELISM
+        self.assertEqual(1, CoreOptions.from_dict({}).get(option))
+        self.assertEqual(3, CoreOptions.from_dict({'global-index.build.parallelism': '3'}).get(option))
 
     def test_build_parallelism_must_be_positive(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 0
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 0)
         with self.assertRaisesRegex(
                 ValueError, "global-index.build.parallelism.*greater than 0"):
             self._build([self._batch([[10.0]], [10])])
 
     def test_python_parallel_build_keeps_shard_order_and_rotates_paths(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)
@@ -1990,12 +1981,12 @@ class GenericIndexStreamingTest(unittest.TestCase):
         roots = ['file:///a', 'file:///b']
         with patch(module + '._split_by_global_index_shard', return_value=shards):
             messages = self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused', roots))
+                [], [], Mock(), self.read, self._index_paths(roots))
 
         self.assertEqual(2, max_active)
         self.assertEqual(
             [(0,), (10,), (20,), (30,)],
-            [message.partition for message in messages],
+            [message.partition for message in python_messages(messages)],
         )
         calls = self.builder._build_generic_shard.call_args_list
         allocated = [call.args[-1] for call in sorted(calls, key=lambda call: call.args[1].from_)]
@@ -2003,7 +1994,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.assertEqual(allocated[:2], allocated[2:])
 
     def test_parallel_failure_deletes_completed_uncommitted_indexes(self):
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(0, 9)),
             (_FakeSplit([]), Range(10, 19)),
@@ -2035,7 +2026,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         with patch(module + '._split_by_global_index_shard', return_value=shards), \
                 self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')
@@ -2044,7 +2035,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         # ThreadPoolExecutor.submit() enqueues the work item before starting an
         # extra worker, so a submission that raises can still have its shard run
         # on an already running worker. Rollback must cover those outputs.
-        self.builder._core_options.global_index_build_parallelism.return_value = 2
+        self.builder._core_options.set(py_options.GLOBAL_INDEX_BUILD_PARALLELISM, 2)
         shards = [
             (_FakeSplit([]), Range(start, start + 9))
             for start in (0, 10, 20, 30)
@@ -2087,7 +2078,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
                 patch.object(threading.Thread, 'start', failing_start), \
                 self.assertRaisesRegex(RuntimeError, "can't start new thread"):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         deleted = {
             call[0][0]
@@ -2128,7 +2119,7 @@ class GenericIndexStreamingTest(unittest.TestCase):
         with patch(module + '._split_by_global_index_shard', return_value=shards), \
                 self.assertRaisesRegex(RuntimeError, 'injected shard failure'):
             self.builder._build_generic_index(
-                [], [], Mock(), self.read, IndexPathFactory('/unused'))
+                [], [], Mock(), self.read, self._index_paths())
 
         self.builder._table.file_io.delete_quietly.assert_called_once_with(
             '/index/completed.index')

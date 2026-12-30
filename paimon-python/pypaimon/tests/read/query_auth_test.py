@@ -26,10 +26,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
@@ -134,6 +133,20 @@ def _filter(field, function, literals, type_='INT'):
                        'function': function, 'literals': literals})
 
 
+def test_distributed_limit_with_authorized_row_filter(guarded_table):
+    pytest.importorskip('torch')
+    table, server = guarded_table
+    server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
+        filter=[_filter('id', 'GREATER_THAN', [1])])
+    builder = table.new_read_builder().with_projection(['id']).with_limit(100)
+    plan = builder.new_scan().plan()
+    rows = []
+    for rank in range(2):
+        dataset = builder.new_read().to_torch(plan, streaming=True, sharding_rank=rank, sharding_world_size=2)
+        rows.extend(row['id'] for row in dataset)
+    assert sorted(rows) == [2, 3, 4]
+
+
 def test_auth_filter_precedes_masks_and_user_filter_precedes_limit(guarded_table):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
@@ -159,7 +172,7 @@ def test_plan_retains_captured_policy(guarded_table, mode):
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
             side_effect=AssertionError('Native plan fell back')):
         splits = scan.plan().splits()
-    assert all(isinstance(split, QueryAuthSplit) for split in splits)
+    assert all(split.auth_result() is not None for split in splits)
     assert splits
     # A policy re-fetch would be observably wrong. Reads must enforce the
     # response captured by this plan, even if the server now grants all rows.
@@ -296,7 +309,7 @@ def test_pk_row_kind_does_not_shift_a_hidden_string_filter(rest_catalog):
     predicate = PredicateBuilder(table.fields).contains('secret', 'vis')
     builder = table.new_read_builder().with_projection(['id']).with_filter(predicate)
     plan = builder.new_scan().plan()
-    assert any(not split.raw_convertible for split in plan.splits())
+    assert any(not split.raw_convertible() for split in plan.splits())
     reader = TableRead(table, predicate, builder.read_type(), include_row_kind=True)
     rows = reader.to_arrow(plan.splits()).sort_by([('id', 'ascending')]).to_pylist()
     assert rows == [{'_row_kind': '+I', 'id': 1}, {'_row_kind': '+I', 'id': 2}]

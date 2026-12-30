@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.read.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import os
 from contextlib import contextmanager
@@ -113,7 +114,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 self._write_arrow(table, original)
                 updates = pa.Table.from_pydict({'id': [13], 'score': [-1]}, schema=schema)
                 messages = self._upsert(table, updates, ['id'], ['score'])
-                files = [f for message in messages for f in message.new_files]
+                files = [f for message in messages for f in message_files(message)]
                 self.assertEqual(len(files), 1)
                 metadata = pq.read_metadata(files[0].file_path)
                 self.assertEqual(metadata.num_row_groups, 1)
@@ -243,7 +244,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
             for row in updates:
                 expected[row['id']] = row
             self.assertEqual(self._read_all(table).to_pydict(), as_table(expected).to_pydict())
-            files = [f for msg in messages for f in msg.new_files]
+            files = [f for msg in messages for f in message_files(msg)]
             self.assertEqual(len(files), 1)
             self.assertEqual((files[0].first_row_id, files[0].row_count), (0, 12))
             scores = [r['score'] for r in expected if r['score'] is not None]
@@ -321,7 +322,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         old_files = [
             file
             for split in plan.splits()
-            for file in split.files
+            for file in split_files(split)
         ]
         current = read_builder.new_read().to_arrow(plan.splits()).sort_by(
             [(SpecialFields.ROW_ID.name, "ascending")]
@@ -330,7 +331,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         wb = table.new_batch_write_builder()
         writer = wb.new_write()
         writer.write_arrow(current)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         self.assertEqual(1, len(messages))
         self.assertEqual(1, len(messages[0].new_files))
         messages[0].new_files = [
@@ -419,6 +420,11 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
     def test_row_upsert_mixed_update_and_append(self):
         from pypaimon.table.row.generic_row import GenericRow
 
+        class CountedRow(GenericRow):
+            def get_field(self, pos):
+                self.reads.append(pos)
+                return super().get_field(pos)
+
         table = self._create_table()
         self._write_arrow(table, pa.Table.from_pydict({
             'id': [1, 2],
@@ -428,10 +434,14 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         }, schema=self.pa_schema))
 
         rows = [
-            GenericRow([2, 'Bob_row', 31, 'LA2'], table.fields),
-            GenericRow([3, 'Carol', 35, 'Chicago'], table.fields),
+            CountedRow([2, 'Bob_row', 31, 'LA2'], table.fields),
+            CountedRow([3, 'Carol', 35, 'Chicago'], table.fields),
         ]
+        for row in rows:
+            row.reads = []
         self._upsert(table, rows, upsert_keys=['id'])
+        for row in rows:
+            self.assertEqual(sorted(row.reads), [0, 1, 2, 3])
 
         result = self._read_all(table)
         actual = {
@@ -653,7 +663,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         stale_paths = [
             file.file_path
             for message in messages
-            for file in message.new_files
+            for file in message_files(message)
         ]
 
         self._compact_all_data_files(table)
@@ -698,26 +708,28 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                     update = wb.new_update().with_update_type(columns)
                     messages.extend(self._apply_upsert(
                         update, pa.Table.from_pydict(data, schema=self.pa_schema), ['id'], cid))
-                staged_paths = [file.file_path for message in messages for file in message.new_files]
+                staged_paths = [file.file_path for message in messages for file in message_files(message)]
                 self._compact_all_data_files(table)
                 snapshot_id = table.snapshot_manager().get_latest_snapshot().id
                 prepared_paths = []
                 calls = []
-                original_update = TableUpdateByRowId.update_columns
+                original_update = PythonTableUpdateByRowId.update_columns
 
                 def fail_second_group(updater, data, columns):
                     calls.append(columns)
                     if len(calls) == 2 and not fail_after_prepare:
                         raise RuntimeError('second rewrite group failed')
                     result = original_update(updater, data, columns)
-                    prepared_paths.extend(file.file_path for message in result for file in message.new_files)
+                    prepared_paths.extend(file.file_path for message in result for file in message_files(message))
                     if len(calls) == 2:
                         raise RuntimeError('second rewrite group failed')
                     return result
 
                 commit = wb.new_commit()
                 try:
-                    with mock.patch.object(TableUpdateByRowId, 'update_columns', fail_second_group):
+                    with mock.patch.object(TableUpdateByRowId, '__init__',
+                                           side_effect=AssertionError('re-entered public update')), \
+                            mock.patch.object(PythonTableUpdateByRowId, 'update_columns', fail_second_group):
                         with self.assertRaisesRegex(RuntimeError, 'second rewrite group failed'):
                             self._apply_commit(commit, messages, cid)
                     # Preserve messages for retry; do not explicitly discard them after a failed commit.
@@ -1270,7 +1282,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
             self._read_all(table).to_pydict(),
             {'id': [1], 'name': ['Alice'], 'age': [99], 'city': ['NYC']},
         )
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual([file.write_cols for file in files], [['age']])
 
     def test_not_null_update_across_read_batches(self):
@@ -1295,7 +1307,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
             pa.array([0, 1, 99, 3], type=pa.int32()),
         )
         self.assertTrue(self._read_all(table).equals(expected.cast(read_arrow_schema(table.fields))))
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual(len(files), 1)
         self.assertFalse(pq.read_schema(files[0].file_path).field('score').nullable)
 
@@ -1478,18 +1490,14 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
     def test_non_data_evolution_table_raises(self):
         """Upsert on a table without data-evolution enabled is rejected."""
-        plain = pa.schema([
-            ('id', pa.int32()),
-            ('name', pa.string()),
-        ])
-        # No data-evolution / row-tracking options
-        table = self._create_table(pa_schema=plain, options={})
-        data = pa.Table.from_pydict({'id': [1], 'name': ['A']}, schema=plain)
-        with self.assertRaises(ValueError) as ctx:
-            wb = self._make_write_builder(table)
-            tu = wb.new_update()
-            self._apply_upsert(tu, data, ['id'], self._next_commit_id())
-        self.assertIn('data-evolution.enabled', str(ctx.exception))
+        for key_type, key in [(pa.int32(), 1), (pa.list_(pa.int32()), [1])]:
+            with self.subTest(key_type=key_type):
+                plain = pa.schema([('id', key_type), ('name', pa.string())])
+                table = self._create_table(pa_schema=plain, options={})
+                data = pa.table({'id': [key], 'name': ['A']}, schema=plain)
+                update = self._make_write_builder(table).new_update()
+                with self.assertRaisesRegex(ValueError, 'data-evolution.enabled'):
+                    self._apply_upsert(update, data, ['id'], self._next_commit_id())
 
 
 # ======================================================================

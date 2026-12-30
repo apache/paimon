@@ -26,6 +26,9 @@ import pytest
 
 from pypaimon import Schema
 
+from pypaimon.tests.commit_utils import message_files, python_message
+from pypaimon.write.row_id_conflict import message_snapshot
+
 pytestmark = pytest.mark.execution_defaults
 
 
@@ -103,7 +106,7 @@ def test_direct_public_mutation_constructors_select_native(rest_client, operatio
             finally:
                 update.close()
         expected = dict(p=['a', 'a'], id=[1, 2], value=[100, 200])
-    assert messages and all(message.check_from_snapshot == 1 for message in messages)
+    assert messages and all(message_snapshot(message) == 1 for message in messages)
     builder.new_commit().commit(messages)
     assert _rows(table) == expected
 
@@ -119,7 +122,7 @@ def test_shard_updates_use_the_captured_reader_order(rest_client, stream):
         assert batch.schema.names == ['id']
         updater.update_by_arrow_batch(pa.record_batch([pc.multiply(batch['id'], 100)], names=['value']))
     messages = updater.prepare_commit()
-    assert all(message.check_from_snapshot == 1 for message in messages)
+    assert all(message_snapshot(message) == 1 for message in messages)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     builder.new_commit().commit(messages, 27) if stream else builder.new_commit().commit(messages)
     updater.close()
@@ -146,10 +149,11 @@ def test_shards_are_balanced_by_file_group(rest_client, partitions, count):
             # One input table may span physical files and partitions.
             updater.update_by_arrow_batch(pa.record_batch([pc.multiply(ids, 100).combine_chunks()], names=['value']))
         messages = updater.prepare_commit()
-        assert all(message.check_from_snapshot == snapshot_id for message in messages)
+        assert all(message_snapshot(message) == snapshot_id for message in messages)
         for message in messages:
-            assert message.bucket == 0
-            assert all(file.first_row_id is not None and file.write_cols == ['value'] for file in message.new_files)
+            assert python_message(message).bucket == 0
+            assert all(file.first_row_id is not None and file.write_cols == ['value']
+                       for file in message_files(message))
         table.new_batch_write_builder().new_commit().commit(messages)
         updater.close()
     base, remainder = divmod(5, count)
@@ -170,7 +174,7 @@ def test_shard_deleted_rows_do_not_shift_updates(rest_client):
     assert data.to_pydict() == {'id': [1, 3], '_ROW_ID': [0, 2]}
     updater.update_by_arrow_batch(pa.record_batch([pa.array([111, 333], type=pa.int32())], names=['value']))
     messages = updater.prepare_commit()
-    assert all(file.row_count == 4 and file.first_row_id == 0 for m in messages for file in m.new_files)
+    assert all(file.row_count == 4 and file.first_row_id == 0 for m in messages for file in message_files(m))
     table.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(table) == dict(p=['a', 'a'], id=[1, 3], value=[111, 333])
 
@@ -196,7 +200,8 @@ def test_shard_invalid_batch_does_not_consume_row_ids(rest_client, bad):
     updater.update_by_arrow_batch(pa.record_batch([pa.array([200, 300], type=pa.int32())], names=['value']))
     messages = updater.prepare_commit()
     repeated = updater.prepare_commit()
-    assert [f.file_name for m in messages for f in m.new_files] == [f.file_name for m in repeated for f in m.new_files]
+    assert [f.file_name for m in messages for f in m.written_files()] == [
+        f.file_name for m in repeated for f in m.written_files()]
     updater.close()
     table.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(table)['value'] == [100, 200, 300]
@@ -235,7 +240,7 @@ def test_shard_no_row_count_rolling_and_full_column_update(rest_client):
             pa.array([i + 100 for i in ids], type=pa.int32()),
         ], names=['id', 'p', 'value']))
     messages = updater.prepare_commit()
-    assert len([file for m in messages for file in m.new_files]) == 1
+    assert len([file for m in messages for file in message_files(m)]) == 1
     table.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(table) == dict(p=['new'] * 5, id=list(range(10, 15)), value=list(range(100, 105)))
 
@@ -347,9 +352,9 @@ def test_shard_read_type_preserves_nested_map_and_alias_outputs(
 
 
 def test_shard_rejects_malformed_read_type_before_starting(rest_client):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     table, _ = _table(rest_client, [dict(p='a', id=1, value=10)])
-    native = create_native_write_table(table)
+    native = _native_table(table)
     update = native.new_batch_write_builder().new_update().with_update_type(['value'])
     for read_type in ('{', '{"type": "INT"}'):
         with pytest.raises(ValueError, match='invalid Paimon read type'):

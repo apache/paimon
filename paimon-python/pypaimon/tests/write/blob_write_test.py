@@ -25,7 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
@@ -143,7 +144,7 @@ def test_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize):
                 writer.write_arrow(data)
                 expected.extend(data.to_pylist())
             messages = writer.prepare_commit(identifier)
-            files = [file for message in messages for file in message.new_files]
+            files = [file for message in messages for file in message_files(message)]
             normal = [file for file in files if file.file_name.endswith('.parquet')]
             assert len(normal) == 3
             assert all(file.row_count == 2 and file.extra_files for file in normal)
@@ -636,7 +637,7 @@ def test_blob_row_target_rolls_normal_files_at_batch_boundaries(tmp_path):
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert [file.row_count for file in files if file.file_name.endswith('.parquet')] == [7]
         for name in ('large', 'small'):
             assert [file.row_count for file in files if file.write_cols == [name]] == [3, 3, 1]

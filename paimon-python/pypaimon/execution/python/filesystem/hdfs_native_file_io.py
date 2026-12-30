@@ -20,6 +20,7 @@
 import logging
 import os
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import Dict, Optional
@@ -28,12 +29,11 @@ from urllib.parse import urlparse
 import pyarrow
 import pyarrow.fs as pafs
 
-from pypaimon.common.file_io import FileIO, normalize_naive_datetimes
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import HdfsOptions, SecurityOptions
+from pypaimon.execution.python.common.options import HdfsOptions, SecurityOptions
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem import _kerberos
-from pypaimon.schema.data_types import PyarrowFieldParser
 
 
 class _HdfsFileInfo:
@@ -161,7 +161,7 @@ class _HdfsReaderAdapter:
         return False
 
 
-class HdfsNativeFileIO(FileIO):
+class HdfsNativeFileIO(PythonFileIO):
     """HDFS FileIO that speaks the HDFS RPC protocol directly.
 
     No JVM, no libhdfs, no Hadoop install required. Hadoop xml is still
@@ -544,87 +544,11 @@ class HdfsNativeFileIO(FileIO):
         except (PermissionError, OSError):
             return False
 
-    def write_parquet(self, path: str, data: pyarrow.Table,
-                      compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.parquet as pq
-            if compression.lower() == 'zstd':
-                kwargs['compression_level'] = zstd_level
-            with self.new_output_stream(path) as raw_stream:
-                stream = pyarrow.PythonFile(raw_stream, mode='wb')
-                try:
-                    pq.write_table(
-                        data, stream, compression=compression, **kwargs)
-                finally:
-                    stream.close()
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Parquet file {path}: {e}") from e
-
-    def write_orc(self, path: str, data: pyarrow.Table,
-                  compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.orc as orc
-            data = self._cast_time_columns_for_orc(data)
-            with self.new_output_stream(path) as raw_stream:
-                stream = pyarrow.PythonFile(raw_stream, mode='wb')
-                try:
-                    # ORC compression= was added in PyArrow 7.0; PyArrow 6 lacks it.
-                    from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
-                    if _pyarrow_lt_7():
-                        orc.write_table(data, stream, **kwargs)
-                    else:
-                        orc.write_table(
-                            data, stream, compression=compression, **kwargs)
-                finally:
-                    stream.close()
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write ORC file {path}: {e}") from e
-
-    def write_avro(self, path: str, data: pyarrow.Table,
-                   avro_schema=None, compression: str = 'zstd',
-                   zstd_level: int = 1, **kwargs):
-        import fastavro
-        if avro_schema is None:
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
-
-        records_dict = data.to_pydict()
-
-        def record_generator():
-            num_rows = len(list(records_dict.values())[0])
-            for i in range(num_rows):
-                record = {}
-                for col in records_dict.keys():
-                    value = records_dict[col][i]
-                    record[col] = normalize_naive_datetimes(value)
-                yield record
-
-        codec_map = {
-            'null': 'null', 'deflate': 'deflate', 'snappy': 'snappy',
-            'bzip2': 'bzip2', 'xz': 'xz', 'zstandard': 'zstandard',
-            'zstd': 'zstandard',
-        }
-        codec = codec_map.get(compression.lower())
-        if codec is None:
-            raise ValueError(
-                f"Unsupported compression '{compression}' for Avro format. "
-                f"Supported compressions: {', '.join(sorted(codec_map.keys()))}."
-            )
-        if codec == 'zstandard':
-            kwargs['codec_compression_level'] = zstd_level
-        with self.new_output_stream(path) as output_stream:
-            fastavro.writer(output_stream, avro_schema,
-                            record_generator(), codec=codec, **kwargs)
-
-    def write_mosaic(self, path: str, data: pyarrow.Table, **kwargs):
-        try:
-            import mosaic
-            with self.new_output_stream(path) as output_stream:
-                mosaic.write_table(data, output_stream, options=kwargs.get("options"))
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Mosaic file {path}: {e}") from e
+    @contextmanager
+    def _arrow_output_stream(self, path):
+        with self.new_output_stream(path) as raw_stream:
+            with pyarrow.PythonFile(raw_stream, mode='wb') as stream:
+                yield stream
 
     def close(self):
         self._client = None

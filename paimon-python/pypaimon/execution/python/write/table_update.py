@@ -30,6 +30,7 @@ from pypaimon.common.options.core_options import (
 )
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -45,14 +46,15 @@ from pypaimon.read.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.common.predicate import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 from pypaimon.execution.python.read.auth_support import _authorize_update
 
@@ -126,13 +128,34 @@ class PythonTableUpdate:
         self._has_array = has_array
 
     def update_by_arrow_with_row_id(self, data):
-        context = self._context
-        columns = context.update_cols if context.update_cols is not None else [
-            name for name in data.column_names if name != SpecialFields.ROW_ID.name]
+        columns = self._columns_for_input(data)
+        if not data.num_rows:
+            return []
         return self._new_row_id_updater(self._commit_identifier).update_columns(data, columns)
 
     def update_by_arrow_batches_with_row_id(self, tables):
         return self._update_by_arrow_batches_with_row_id(tables, self._commit_identifier)
+
+    def _columns_for_input(self, table):
+        columns = self._context.update_cols
+        if columns is None:
+            columns = [name for name in table.column_names if name != SpecialFields.ROW_ID.name]
+        if not columns:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        return columns
+
+    def _update_by_arrow_batches_with_row_id(
+            self, tables: Iterable[pa.Table], commit_identifier: int
+    ) -> List[CommitMessage]:
+        updater = None
+        for table in tables:
+            columns = self._columns_for_input(table)
+            if updater is None:
+                updater = self._new_row_id_updater(commit_identifier)
+            updater.update_columns(table, columns)
+        return [] if updater is None else updater.commit_messages
 
     def delete_by_row_id(self, row_ids):
         return self._delete_rows_with_python(row_ids)
@@ -146,12 +169,9 @@ class PythonTableUpdate:
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
     def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
-        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+        from pypaimon.execution.python.write.builder import create_row_id_update
         context = self._context
-        _authorize_update(context.table)
-        return PythonTableUpdateByRowId(
-            context.table, context.commit_user, commit_identifier,
-            _precomputed_files_info=_precomputed_files_info)
+        return create_row_id_update(context.table, context.commit_user, commit_identifier, _precomputed_files_info)
 
     def _matched_delete_row_ids(
             self, predicate: Optional[Predicate]) -> List[int]:
@@ -171,26 +191,6 @@ class PythonTableUpdate:
         if matched.num_rows == 0:
             return []
         return matched[SpecialFields.ROW_ID.name].to_pylist()
-
-    def _update_by_arrow_batches_with_row_id(
-            self, tables: Iterable[pa.Table], commit_identifier: int
-    ) -> List[CommitMessage]:
-        context = self._context
-        updater = None
-        try:
-            for table in tables:
-                cols = context.update_cols if context.update_cols is not None else [
-                    c for c in table.column_names
-                    if c != SpecialFields.ROW_ID.name
-                ]
-                if updater is None:
-                    updater = self._new_row_id_updater(commit_identifier)
-                updater.update_columns(table, cols)
-            return [] if updater is None else updater.commit_messages
-        except Exception:
-            # Never delete files from CommitMessage on failure.
-            # A commit can succeed even when its response raises an exception.
-            raise
 
     @staticmethod
     def _predicate_update_file_groups(splits):
@@ -382,7 +382,7 @@ class PythonTableUpdate:
         return [
             entry for entry in IndexManifestFile(context.table).read(
                 snapshot.index_manifest)
-            if partition_filter.test(entry.partition)
+            if evaluate(partition_filter, entry.partition)
         ]
 
     def _partition_only_delete_filter(
@@ -563,11 +563,6 @@ class ShardTableUpdator:
         self._failed = False
         self._closed = False
         self._messages = None
-
-    @staticmethod
-    def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        ranges = [file.row_id_range() for file in files]
-        return Range.sort_and_merge_overlap(ranges, True, False)
 
     def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
         self._ensure_active()

@@ -125,13 +125,15 @@ def test_lookup_read_sizing(
     blocks: Optional[int], read_concurrency: int,
 ) -> None:
     from pypaimon.ray.search_result import _read_lookup_splits
+    from pypaimon.execution.python.read.plan import Plan
 
     reader = Mock()
     splits: List["Split"] = [Mock(file_size=size) for size in sizes]
+    plan = Plan(splits)
     target_bytes = None if target_mib is None else target_mib * 1024**2
     with patch.object(ray.data.DataContext.get_current(), "target_max_block_size", target_bytes):
-        _read_lookup_splits(reader, splits, 4, {"num_cpus": 1}, override)
-    reader.to_ray.assert_called_once_with(splits, concurrency=read_concurrency,
+        _read_lookup_splits(reader, plan, 4, {"num_cpus": 1}, override)
+    reader.to_ray.assert_called_once_with(plan, concurrency=read_concurrency,
                                           ray_remote_args={"num_cpus": 1}, override_num_blocks=blocks)
 
 

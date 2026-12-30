@@ -15,12 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 """Full-text scan to scan index files."""
 
 from collections import defaultdict
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.table.source.full_text_search_split import (
@@ -53,7 +54,7 @@ class DataEvolutionFullTextScan(FullTextScan):
         text_column_ids = {field.id for field in self._text_columns}
         id_to_column = {field.id: field.name for field in self._text_columns}
 
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         snapshot = TimeTravelUtil.resolve_snapshot(self._table)
         if snapshot is None:
             return FullTextScanPlan([])
@@ -63,7 +64,7 @@ class DataEvolutionFullTextScan(FullTextScan):
 
         def index_file_filter(entry):
             if partition_filter is not None:
-                if not partition_filter.test(entry.partition):
+                if not evaluate(partition_filter, entry.partition):
                     return False
             global_index_meta = entry.index_file.global_index_meta
             if global_index_meta is None:
@@ -73,14 +74,14 @@ class DataEvolutionFullTextScan(FullTextScan):
                 and _supports_full_text_search(entry.index_file.index_type)
             )
 
-        from pypaimon.read.push_down_utils import _get_all_fields
-        filter_names = _get_all_fields(self._filter) if self._filter is not None else set()
+        from pypaimon.read.push_down_utils import predicate_field_names
+        filter_names = predicate_field_names(self._filter) if self._filter is not None else set()
         filter_ids = {field.id for field in self._table.fields if field.name in filter_names}
 
         def selected(entry):
             if index_file_filter(entry):
                 return True
-            if partition_filter is not None and not partition_filter.test(entry.partition):
+            if partition_filter is not None and not evaluate(partition_filter, entry.partition):
                 return False
             file = entry.index_file
             meta = file.global_index_meta
@@ -120,7 +121,7 @@ class DataEvolutionFullTextScan(FullTextScan):
             all_index_files,
         ).unindexed_ranges(
             list(text_column_ids),
-            search_mode=self._table.options.full_text_index_search_mode(),
+            search_mode=py_options.full_text_index_search_mode(self._table.options),
         )
         if raw_row_ranges:
             splits.append(RawFullTextSearchSplit(raw_row_ranges))

@@ -27,6 +27,7 @@ from unittest import mock
 
 import pyarrow as pa
 
+from pypaimon.utils import path_options
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 
@@ -124,7 +125,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         prepare.assert_called_once_with(
             table, builder.commit_user, None, False,
             restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None)
-        self.assertEqual(prepare.call_args[0][0].options.options.to_map()['data-file.path-directory'], 'data')
+        self.assertEqual(prepare.call_args[0][0].options.to_map()['data-file.path-directory'], 'data')
         batch = pa.record_batch(
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
@@ -233,7 +234,8 @@ def test_data_directory_cannot_change_on_table_copy(tmp_path, stored, requested)
     table = catalog.get_table('db.t')
     for copy in (table.copy, table.copy_without_time_travel):
         if stored == requested:
-            assert copy({'data-file.path-directory': requested}).options.data_file_path_directory() == stored
+            copied = copy({'data-file.path-directory': requested})
+            assert copied.options.get(path_options.DATA_FILE_PATH_DIRECTORY) == stored
         else:
             with pytest.raises(ValueError, match='immutable option'):
                 copy({'data-file.path-directory': requested})

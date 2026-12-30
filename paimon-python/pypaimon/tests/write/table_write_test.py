@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.read.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 import datetime
 import glob
 import os
@@ -542,7 +544,7 @@ class TableWriteTest(unittest.TestCase):
 
         self.assertEqual([{'id': 1, 'value': 3}], self._read_sorted(table, 'id').to_pylist())
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split.files))
+        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split_files(split)))
         self.assertEqual(value, selected.table_schema.options[selector])
 
     def test_write_row_append_only_partitioned_table(self):
@@ -933,7 +935,7 @@ class TableWriteTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/snapshot/snapshot-1"))
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/manifest"))
         self.assertEqual(len(glob.glob(self.warehouse + "/default.db/test_postpone/manifest/*")), 3)
-        self.assertEqual({2}, {message.total_buckets for message in commit_messages})
+        self.assertEqual({2}, {message.total_buckets for message in python_messages(commit_messages)})
         self.assertEqual(
             1,
             len(glob.glob(
@@ -1036,8 +1038,8 @@ class TableWriteTest(unittest.TestCase):
         }, schema=self.pk_pa_schema)
 
         messages = self._commit_arrow(table, expected)
-        self.assertEqual({-2}, {message.bucket for message in messages})
-        files = [file for message in messages for file in message.new_files]
+        self.assertEqual({-2}, {message.bucket for message in python_messages(messages)})
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual(1, len(files))
         self.assertIn('/bucket-postpone/', files[0].file_path)
         self.assertTrue(table.file_io.exists(files[0].file_path))
@@ -1066,7 +1068,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(1, total_buckets[('small',)])
             self.assertEqual(3, total_buckets[('large',)])
@@ -1329,7 +1331,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x' * 500],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {message.total_buckets for message in messages})
+            self.assertEqual({3}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1356,7 +1358,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x'] * 8,
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({8}, {message.total_buckets for message in messages})
+            self.assertEqual({8}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1394,7 +1396,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(8, total_buckets[('rows',)])
             self.assertEqual(8, total_buckets[('mixed',)])
@@ -1421,7 +1423,7 @@ class TableWriteTest(unittest.TestCase):
             self.pk_expected.schema.get_field_index('dt'), self.pk_expected.schema.field('dt'),
             pa.array(['p'] * self.pk_expected.num_rows))
         pending = self._commit_arrow(table, staged)
-        self.assertEqual({-2}, {message.bucket for message in pending})
+        self.assertEqual({-2}, {message.bucket for message in python_messages(pending)})
         append_planner = PostponeBucketPlanner(table)
         append_plan = append_planner.plan({('p',): (1, 10)})
         self.assertEqual(1, append_plan.num_buckets(('p',)))
@@ -1460,8 +1462,8 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             small_messages = small_write.prepare_commit()
             large_messages = large_write.prepare_commit()
-            self.assertEqual({1}, {m.total_buckets for m in small_messages})
-            self.assertEqual({3}, {m.total_buckets for m in large_messages})
+            self.assertEqual({1}, {m.total_buckets for m in python_messages(small_messages)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(large_messages)})
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
                 commit.commit(small_messages + large_messages)
         finally:
@@ -1496,11 +1498,11 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             messages = (
                 small_write.prepare_commit() + large_write.prepare_commit())
-            self.assertEqual({1, 3}, {m.total_buckets for m in messages})
+            self.assertEqual({1, 3}, {m.total_buckets for m in python_messages(messages)})
             paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
 
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
@@ -1539,7 +1541,7 @@ class TableWriteTest(unittest.TestCase):
                 'id': [2], 'dt': ['p'], 'value': ['new'],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {m.total_buckets for m in messages})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages)})
             commit.commit(messages)
         finally:
             write.close()
@@ -1626,7 +1628,7 @@ class TableWriteTest(unittest.TestCase):
             messages = second_write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(2, total_buckets[(7, day)])
             self.assertEqual(3, total_buckets[(8, day)])
@@ -1664,7 +1666,7 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.pk_pa_schema))
             messages = fixed_write.prepare_commit()
             # Legacy -2 files do not define a real bucket count.
-            self.assertEqual({2}, {m.total_buckets for m in messages})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages)})
             fixed_commit.commit(messages)
 
         scanner = PythonTableScan(fixed.new_read_builder().new_scan())._file_scanner()
@@ -1766,13 +1768,13 @@ class TableWriteTest(unittest.TestCase):
 
             messages_two = write_two.prepare_commit()
             messages_three = write_three.prepare_commit()
-            self.assertEqual({2}, {m.total_buckets for m in messages_two})
-            self.assertEqual({3}, {m.total_buckets for m in messages_three})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages_two)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages_three)})
 
             losing_paths = [
                 file.external_path or file.file_path
                 for message in messages_three
-                for file in message.new_files
+                for file in message_files(message)
             ]
             self.assertTrue(all(
                 table_three_buckets.file_io.exists(path)
@@ -1821,7 +1823,7 @@ class TableWriteTest(unittest.TestCase):
             data_paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
             uncertain_error = TimeoutError('lost commit response')
             file_store_commit = python_commit(commit).file_store_commit
@@ -2210,8 +2212,8 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions.copy(table.options)
-        options.set(CoreOptions.TARGET_FILE_SIZE, str(target))
+        options = CoreOptions(table.options.copy())
+        options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,
             max_seq_number=0, options=options,

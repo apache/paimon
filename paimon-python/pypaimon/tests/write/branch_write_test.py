@@ -21,7 +21,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -29,7 +32,7 @@ from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
@@ -76,7 +79,7 @@ def _commit(builder, messages, checkpoint=None, overwrite=False):
 
 def _write(table, rows):
     builder = (table.new_postpone_fixed_bucket_write_builder()
-               if table.options.bucket() == -2 else table.new_batch_write_builder())
+               if table.options.get(CoreOptions.BUCKET) == -2 else table.new_batch_write_builder())
     _commit(builder, _prepare(builder, rows))
 
 
@@ -91,7 +94,7 @@ def _rows(table):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     splits = (scan.plan_all() if table.is_primary_key_table
-              and table.options.merge_engine() == MergeEngine.FIRST_ROW else scan.plan()).splits()
+              and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW else scan.plan()).splits()
     reader = builder.new_read()
     if isinstance(table, RustTable):
         with patch(
@@ -364,7 +367,7 @@ def test_branch_blob_append_and_overwrite_leave_shared_payloads_readable(tmp_pat
     builder = branch.new_batch_write_builder()
     added = {'id': 2, 'value': b'branch', 'p': 'a'}
     messages = _prepare(builder, pa.Table.from_pylist([added], schema=schema))
-    assert any(file.file_name.endswith('.blob') for message in messages for file in message.new_files)
+    assert any(file.file_name.endswith('.blob') for message in messages for file in message.written_files())
     _commit(builder, messages)
     assert _rows(main) == [seed]
     assert _rows(branch) == [seed, added]
@@ -383,7 +386,7 @@ def test_branch_abort_removes_only_unpublished_output(tmp_path, rest_client, res
     branch = _branch(catalog, main)
     builder = branch.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 2, 'value': 20, 'p': 'a'}])
-    paths = [file.file_path for message in messages for file in message.new_files]
+    paths = [file.file_path for message in messages for file in message_files(message)]
     assert paths and all(branch.file_io.exists(path) for path in paths)
     commit = builder.new_commit()
     try:

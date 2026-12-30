@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import uuid
 from abc import ABC
 from typing import Optional
 
@@ -29,8 +28,9 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
+        from pypaimon.execution.common.commit import new_commit_user
         self.table = table
-        self.commit_user = self._create_commit_user()
+        self.commit_user = new_commit_user(table)
         self.restore_snapshot_id = None
 
     def new_write(self) -> TableWrite:
@@ -44,11 +44,9 @@ class WriteBuilder(ABC):
 
     def with_restore_snapshot(self, snapshot_id: int):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
-        from pypaimon.table.bucket_mode import BucketMode
-        if BucketMode.from_table(self.table) != BucketMode.HASH_DYNAMIC:
-            raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
+        self.table._write.validate_restore_snapshot(self.table, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 
@@ -63,16 +61,7 @@ class WriteBuilder(ABC):
         self.commit_user = commit_user
         return self
 
-    def _create_commit_user(self):
-        commit_user_prefix = self.table.options.commit_user_prefix()
-        if commit_user_prefix is not None:
-            return f"{commit_user_prefix}_{uuid.uuid4()}"
-        else:
-            return str(uuid.uuid4())
-
     def _new_writer(self, *args, **kwargs):
-        from pypaimon.read.merge_engine_support import check_sequence_field_supported
-        check_sequence_field_supported(self.table)
         return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 
@@ -109,21 +98,3 @@ class StreamWriteBuilder(WriteBuilder):
 
     def new_commit(self) -> StreamTableCommit:
         return StreamTableCommit(self.table, self.commit_user)
-
-
-def _new_update_by_row_id(
-        table, commit_user: str, commit_identifier: int,
-        _precomputed_files_info=None):
-    """Build an internal updater with an operation's existing commit identity."""
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-
-    if commit_identifier == BATCH_COMMIT_IDENTIFIER:
-        return (table.new_batch_write_builder()
-                .with_commit_user(commit_user)
-                .new_update()
-                .new_update_by_row_id(_precomputed_files_info))
-    return (table.new_stream_write_builder()
-            .with_commit_user(commit_user)
-            .new_update()
-            .new_update_by_row_id(
-                commit_identifier, _precomputed_files_info))

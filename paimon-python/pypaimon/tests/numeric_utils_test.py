@@ -23,7 +23,7 @@ from decimal import Decimal
 
 import pytest
 
-from pypaimon.utils.numeric_utils import java_double_decimal_text, java_floating_sort_key
+from pypaimon.execution.python.utils.numeric_utils import java_double_decimal_text, java_floating_sort_key
 
 
 def test_java_floating_sort_key():

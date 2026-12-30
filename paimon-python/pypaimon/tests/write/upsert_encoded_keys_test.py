@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.native.write.native_update import create_native_upsert
 
@@ -269,7 +269,7 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     native_table = MagicMock()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
+    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table):
         selected = create_native_upsert(table, 'null-keys', source, ['key'], ['value'])
     assert selected is not None
     native_table.new_batch_write_builder.assert_called_once()

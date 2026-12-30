@@ -27,11 +27,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
@@ -80,7 +81,6 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
     from urllib.parse import unquote
 
     from pypaimon.execution.python.rest.rest_token import RESTToken
-    from pypaimon.execution.native.table import _native_table
 
     sdk = impl in ('jindo', 'cpp')
     if sdk:
@@ -128,7 +128,6 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
             table = table._copy_with_snapshot(None)
         handle = _native_table(table)
         assert handle is table._native
-        assert create_native_write_table(table) is handle
         thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
@@ -146,7 +145,7 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, 
         finally:
             store.shutdown()
             thread.join()
-        assert table.catalog_environment.catalog_loader.context().options.to_map().get('fs.oss.impl') == impl
+        assert table.catalog_loader.context().options.to_map().get('fs.oss.impl') == impl
         assert _native_table(table) is handle
         if missing:
             assert not uploads
@@ -254,8 +253,8 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
     assert underlying.write_arrow.call_args[0][0].schema.names == SCHEMA.names
-    underlying.with_write_type.assert_not_called()
-    assert writer._native_writer is not None
+    underlying.with_write_type.assert_called_once_with(list(names))
+    assert writer._native_writer is underlying
 
 
 @pytest.mark.parametrize('full_input', [False, True])
@@ -299,7 +298,8 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
         writer.write_arrow(pa.Table.from_pylist([dict(id=2, pt='a', value='latest')], schema=SCHEMA), bucket=1)
         messages = writer.prepare_commit(2)
-        new_bucket = [file for message in messages if message.bucket == 1 for file in message.new_files]
+        new_bucket = [file for message in python_messages(messages)
+                      if message.bucket == 1 for file in message.new_files]
         assert len(new_bucket) == 1
         assert new_bucket[0].min_sequence_number == 3
         commit.commit(messages, 2)
@@ -308,7 +308,7 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
         # Refreshing restore state must not reset an already-open bucket's counter.
         writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='a', value='retained')], schema=SCHEMA), bucket=0)
         messages = writer.prepare_commit(3)
-        assert messages[0].new_files[0].min_sequence_number == 1
+        assert message_files(messages[0])[0].min_sequence_number == 1
         commit.commit(messages, 3)
         assert _rows(table) == [dict(id=1, pt='a', value='retained'), dict(id=2, pt='a', value='latest')]
     finally:
@@ -317,9 +317,8 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
 
 @pytest.mark.parametrize('query_auth', ['true', 'on'])
-@pytest.mark.parametrize('invalid', [None, 'captured-uuid', 'captured-path', 'captured-branch'])
 @pytest.mark.execution_defaults
-def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth, invalid):
+def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
@@ -327,26 +326,9 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    captured = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    captured.location.return_value = '/different' if invalid == 'captured-path' else table.table_path
-    captured.uuid.return_value = (
-        'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
-    captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
-    captured.copy_with_resolved_schema.return_value = captured
-    loader = table.catalog_environment.catalog_loader
-    with patch.object(loader, 'native_catalog', side_effect=AssertionError('reopen')), \
-            patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
-        if invalid is not None:
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                create_native_write_table(table)
-        else:
-            assert create_native_write_table(table) is captured
-    restore.assert_called_once_with(table)
-    captured.copy_with_resolved_schema.assert_not_called()
-    if invalid is not None:
-        return
-    from pypaimon.execution.native.table import _native_table
-    assert _native_table(table).schema().options()['query-auth.enabled'] == 'true'
+    with patch.object(table.catalog_loader, 'native_catalog', side_effect=AssertionError('reopen')):
+        assert _native_table(table) is table._native
+        assert table._native.schema().options()['query-auth.enabled'] == 'true'
 
 
 @pytest.mark.execution_defaults
@@ -355,7 +337,7 @@ def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_ca
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
         create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
@@ -430,8 +412,8 @@ def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, 
             writer.write_arrow(pa.Table.from_pylist([
                 {'id': 1, 'pt': 'a', 'value': 'restored'}, {'id': 3, 'pt': 'a', 'value': 'another'}], schema=SCHEMA))
             messages = writer.prepare_commit()
-            assert {message.bucket for message in messages} == {0, 1}
-            files = {message.bucket: message.new_files[0] for message in messages}
+            assert {message.bucket for message in python_messages(messages)} == {0, 1}
+            files = {message.bucket: message.new_files[0] for message in python_messages(messages)}
             assert files[0].min_sequence_number == restore_id
             assert files[1].min_sequence_number == 0
             # These messages are explicitly abandoned, never submitted for

@@ -22,7 +22,8 @@ import io
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.tests.write.blob_write_test import _table, _read
@@ -347,7 +348,7 @@ def test_managed_blob_copies_use_the_configured_reader_factory(tmp_path, mode):
         if mode == 'pending':
             import pyarrow.parquet as pq
             from pypaimon.table.row.blob import Blob
-            file = messages[0].new_files[0]
+            file = message_files(messages[0])[0]
             with table.file_io.new_input_stream(file.file_path) as source:
                 row = pq.ParquetFile(source).read().to_pylist()[0]
             assert Blob.from_descriptor_bytes(row['payload'], table.file_io).to_data() == b'PAYLOAD'

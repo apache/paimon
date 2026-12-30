@@ -24,22 +24,12 @@ tracking.
 
 from typing import List, Optional
 
-from pypaimon.read.split import Split
+from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.split import Split, _SelectedSplit
+from pypaimon.utils.range import Range
 
 
-def scores_for_ranges(score_getter, row_ranges):
-    """Scores follow row-id order, as in Java IndexedSplit, not relevance order."""
-    scores = []
-    for row_range in row_ranges:
-        for row_id in range(row_range.from_, row_range.to + 1):
-            score = score_getter(row_id)
-            if score is None:
-                raise ValueError("Missing score for selected row id %s" % row_id)
-            scores.append(score)
-    return scores
-
-
-class IndexedSplit(Split):
+class IndexedSplit(_SelectedSplit):
 
     def __init__(
         self,
@@ -47,13 +37,9 @@ class IndexedSplit(Split):
         row_ranges: List['Range'],
         scores: Optional[List[float]] = None,
     ):
-        self._data_split = data_split
+        super().__init__(data_split)
         self._row_ranges = row_ranges
         self._scores = scores
-
-    def data_split(self) -> 'Split':
-        """Return the underlying data split."""
-        return self._data_split
 
     def row_ranges(self) -> List['Range']:
         """Return ranges in the coordinate system of the read path."""
@@ -63,73 +49,22 @@ class IndexedSplit(Split):
         """Return the scores for each row ID, or None if not available."""
         return self._scores
 
-    # Implement SplitBase abstract methods
-
-    @property
-    def files(self) -> List['DataFileMeta']:
-        """Delegate to data_split."""
-        return self._data_split.files
-
-    @property
-    def partition(self) -> 'GenericRow':
-        """Delegate to data_split."""
-        return self._data_split.partition
-
-    @property
-    def bucket(self) -> int:
-        """Delegate to data_split."""
-        return self._data_split.bucket
-
     @property
     def row_count(self) -> int:
-        """
-        Return the total row count based on row_ranges.
-
-        Following Java's IndexedSplit.rowCount():
-        rowRanges.stream().mapToLong(r -> r.to - r.from + 1).sum()
-        """
         return sum(r.count() for r in self._row_ranges)
 
     def merged_row_count(self):
+        # Nested selections need the table to resolve their intersection.
+        if isinstance(self._data_split, (_SelectedSplit, QueryAuthSplit)):
+            return None
+        # The selected ranges can overlap deletions. Their intersection is unknown.
+        if any(file is not None for file in self.data_deletion_files or ()):
+            return None
         return self.row_count
-
-    # Delegate other properties to data_split
-
-    @property
-    def file_paths(self):
-        """Delegate to data_split."""
-        return self._data_split.file_paths
-
-    @property
-    def file_size(self):
-        """Delegate to data_split."""
-        return self._data_split.file_size
-
-    @property
-    def is_streaming(self):
-        return getattr(self._data_split, 'is_streaming', False)
-
-    @property
-    def raw_convertible(self):
-        """Delegate to data_split."""
-        return self._data_split.raw_convertible
-
-    @property
-    def data_deletion_files(self):
-        """Delegate to data_split."""
-        return self._data_split.data_deletion_files
-
-    @property
-    def snapshot_id(self):
-        """Delegate to data_split."""
-        return self._data_split.snapshot_id
 
     def contains_row_id(self, row_id: int) -> bool:
         """Check if the given row ID is in the row ranges."""
-        for r in self._row_ranges:
-            if r.contains(row_id):
-                return True
-        return False
+        return any(r.contains(row_id) for r in self._row_ranges)
 
     def get_score(self, row_id: int) -> Optional[float]:
         """
@@ -169,3 +104,24 @@ class IndexedSplit(Split):
     def __repr__(self):
         return (f"IndexedSplit(data_split={self._data_split}, "
                 f"row_ranges={self._row_ranges}, scores={self._scores})")
+
+
+def has_nested_selection(split):
+    if isinstance(split, QueryAuthSplit):
+        split = split.split
+    return isinstance(split, _SelectedSplit) and isinstance(split.data_split(), (_SelectedSplit, QueryAuthSplit))
+
+
+def split_selections(split):
+    """Separate selectors from the physical split, keeping authorization on the latter."""
+    selectors = []
+
+    def physical(value):
+        while isinstance(value, _SelectedSplit):
+            selectors.append(value)
+            value = value.data_split()
+        if isinstance(value, QueryAuthSplit):
+            return QueryAuthSplit(physical(value.split), value.auth_result)
+        return value
+
+    return physical(split), selectors

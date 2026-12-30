@@ -37,6 +37,29 @@ from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatP
 from pypaimon.read.table_scan import TableScan
 
 
+def test_asof_empty_authorized_right_table(rest_catalog):
+    from pypaimon import Schema
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
+    from pypaimon.multimodal.table import MultimodalTable
+
+    catalog, server = rest_catalog
+
+    def create(name, value, authorized):
+        schema = pa.schema([("episode", pa.int32()), ("time", pa.int64()), (value, pa.int32())])
+        options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true"}
+        if authorized:
+            options["query-auth.enabled"] = "true"
+        catalog.create_table(name, Schema.from_pyarrow_schema(schema, options=options), False)
+        return MultimodalTable(catalog, name, catalog.get_table(name))
+
+    left = create("default.anchors", "a", False)
+    left.add([{"episode": 1, "time": 1, "a": 3}])
+    right = create("default.events", "b", True)
+    server.table_query_auth_store[right.raw_table.identifier.get_full_name()] = AuthTableQueryResponse()
+    assert pmm.join_asof(left.scan(), right.scan(), on="time", by="episode").to_list() == [
+        {"episode": 1, "time": 1, "a": 3, "b": None}]
+
+
 class MultimodalTemporalTest(unittest.TestCase):
 
     def test_row_id_fetch_preserves_request_order(self):
@@ -67,15 +90,22 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             self._row_id_fetcher([]).fetch(np.array([], dtype=np.int64)).num_rows, 0)
 
+    def test_row_id_fetch_preserves_unrelated_key_errors(self):
+        fetcher = self._row_id_fetcher([1])
+        error = KeyError("missing column")
+        fetcher._read.to_arrow.side_effect = error
+        with self.assertRaises(KeyError) as caught:
+            fetcher.fetch([1])
+        self.assertIs(caught.exception, error)
+
     @staticmethod
     def _row_id_fetcher(ids):
         fetcher = temporal._RowIdFetcher.__new__(temporal._RowIdFetcher)
         fetcher._schema = pa.schema([("value", pa.int64())])
-        fetcher._row_id_name = temporal._ROW_ID
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         fetcher._row_id_index = PythonRowIdReadIndex([])
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
-        fetcher._read = mock.Mock()
+        fetcher._read = mock.Mock(output_projection=None)
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
             temporal._ROW_ID: pa.array(ids, type=pa.int64()),
@@ -654,6 +684,18 @@ class MultimodalTemporalTest(unittest.TestCase):
             {row["event_time"]: row["value"] for row in rows},
         )
 
+    def test_temporal_source_with_only_keys_preserves_anchor_rows(self):
+        fields = {"episode_id": pa.int32(), "event_time": pa.int64()}
+        anchors = self._table("anchors_keys_only", fields)
+        states = self._table("states_keys_only", fields)
+        rows = [{"episode_id": 1, "event_time": 5}, {"episode_id": 2, "event_time": 5}]
+        anchors.add(rows)
+        states.add([{"episode_id": 1, "event_time": 0}, {"episode_id": 1, "event_time": 10}])
+        for align in (pmm.join_asof, pmm.interpolate):
+            with self.subTest(operation=align.__name__):
+                result = align(anchors.scan(), states.scan(), on="event_time", by="episode_id", tolerance=5)
+                self.assertEqual(sorted(result.to_list(), key=lambda row: row["episode_id"]), rows)
+
     def test_linear_interpolation_stays_in_group_without_extrapolation(self):
         anchors = self._table("linear_anchors", {
             "episode_id": pa.int32(),
@@ -762,14 +804,14 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = 5
         source._following_key = 0
         source.closed = "both"
-        specifications = (
-            ("average", "value", "mean"),
-            ("first_label", "label", "first"),
-            ("minimum", "value", "min"),
-            ("last_label", "label", "last"),
-            ("maximum", "value", "max"),
-            ("valid_count", "label", "count"),
-        )
+        specifications = {
+            "average": ("value", "mean"),
+            "first_label": ("label", "first"),
+            "minimum": ("value", "min"),
+            "last_label": ("label", "last"),
+            "maximum": ("value", "max"),
+            "valid_count": ("label", "count"),
+        }
         values = pa.table({
             "value": pa.array([1, None, 5, None], type=pa.int32()),
             "label": pa.array(["a", None, "c", None], type=pa.string()),
@@ -786,8 +828,9 @@ class MultimodalTemporalTest(unittest.TestCase):
             "last": pa.array(["a", "c", None, None], type=pa.string()),
             "count": pa.array([1, 1, 0, 0], type=pa.int64()),
         }
-        for aggregations in (specifications[:1], specifications[::2],
-                             specifications):
+        names = list(specifications)
+        for selected in (names[:1], names[::2], names):
+            aggregations = {name: specifications[name] for name in selected}
             with self.subTest(aggregations=aggregations):
                 source.aggregations = aggregations
                 fetcher = mock.Mock(schema=values.schema)
@@ -798,7 +841,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
                 fetcher.fetch.assert_called_once_with([11, 12, 13, 14])
                 self.assertEqual(len(aggregations), len(arrays))
-                for (_, _, operation), array in zip(aggregations, arrays):
+                for (_, operation), array in zip(aggregations.values(), arrays):
                     self.assertEqual(expected[operation].type, array.type)
                     self.assertEqual(expected[operation], array)
                 take.assert_not_called()
@@ -852,7 +895,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = size - 1
         source._following_key = 0
         source.closed = "both"
-        source.aggregations = (("count", "value", "count"),)
+        source.aggregations = {"count": ("value", "count")}
         values = pa.table({"value": pa.array(range(size), type=pa.int64())})
         fetcher = mock.Mock(schema=values.schema)
         fetcher.fetch.return_value = values

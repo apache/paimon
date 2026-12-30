@@ -25,11 +25,12 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -219,10 +220,10 @@ def test_null_key_restores_nonzero_dynamic_bucket(rest_catalog, first_native):
     table = _table(rest_catalog[0], 'nonzero_null_key', -1,
                    extra={'dynamic-bucket.target-row-num': '1'})
     initial = _write(rust_table(table) if first_native else python_table(table), [(None, 0, 100), (None, None, 10)])
-    assert {message.bucket for message in initial} == {0, 1}
+    assert {message.bucket for message in python_messages(initial)} == {0, 1}
     for native, value in [(not first_native, 20), (first_native, 30)]:
         messages = _write(rust_table(table) if native else python_table(table), [(None, None, value)])
-        assert {message.bucket for message in messages} == {1}
+        assert {message.bucket for message in python_messages(messages)} == {1}
     assert _read(table) == [(None, None, 30), (None, 0, 100)]
 
 
