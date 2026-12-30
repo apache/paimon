@@ -56,7 +56,6 @@ pypaimon/
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     input_adapter.py            Pandas transport and distributed input conversion
-    merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
     merge_transform.py          Shared Arrow assignments and callable inputs
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
@@ -99,7 +98,7 @@ pypaimon/
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    Row-kind filtering, file writers, commits and updates
+      write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
@@ -207,10 +206,10 @@ execution, corresponding to Rust Core's deletion-vector implementation.
 `DeletionFile` and `DeletionVectorMeta` remain shared metadata in `table/source`
 and `index`; importing or transporting them does not load either backend.
 
-Primary-key index source selection, payload eligibility and sorted-index coverage
-planning belong to `execution/python/index`. Index definitions, source metadata
-and their wire formats remain in `index`, shared with public builders and Native
-adapters. Native index planning performs source selection and grouping in Rust.
+Python builds primary-key index definitions and selects index sources in
+`execution/python/index`. Native search builders ask Rust whether a query
+uses primary-key file positions or global row IDs, even when the plan is empty.
+The public adapters wrap the resulting plans and scores in `table/source`.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
 numeric, calendar and metadata text helpers stay in `utils`; Native read and
