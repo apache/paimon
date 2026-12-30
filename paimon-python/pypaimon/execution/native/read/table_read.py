@@ -25,16 +25,23 @@ from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
+from pypaimon.schema.data_types import AtomicType
 
 
 def _table_reader(read, blob_parallelism=None):
     from pypaimon_rust import TableType
     # Object metadata has a fixed schema, including the required path and size.
     objects = read.table.table_type is TableType.OBJECT_TABLE
+    # Missing columns and casts can produce NULL even for required fields.
+    # Nested fields also need the runtime projection to widen their children.
+    read_type = read.read_type
+    if objects or (read_type is read.table.fields and
+                   all(isinstance(f.type, AtomicType) and f.type.nullable for f in read_type)):
+        read_type = None
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit,
         [field.name for field in read.read_type] if objects else None,
-        read_type=None if objects or read.read_type is read.table.fields else read.read_type,
+        read_type=read_type,
         include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)

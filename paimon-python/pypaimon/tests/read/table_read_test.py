@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import sys
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -294,6 +295,7 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
 
 def test_read_preserves_physical_row_kinds():
     read = _table_read()
+    read.read_type = list(read.table.fields)
     read.include_row_kind = True
     split = _Split()
     split._native_split = object()
@@ -437,10 +439,12 @@ def test_read_transports_explicit_order_without_opening_groups(ordered):
 
 
 @pytest.mark.parametrize('ordered', [None, False, True])
-def test_read_bridge_transports_current_ordered_api(ordered):
+@pytest.mark.parametrize('nullable', [False, True])
+def test_read_bridge_transports_current_ordered_api(ordered, nullable):
     from pypaimon.execution.native.read import table_read as native
 
     read = _table_read(limit=2)
+    read.table.fields[0].type.nullable = nullable
     splits = [object(), object()]
     builder = Mock()
     reader = builder.new_read.return_value
@@ -452,7 +456,12 @@ def test_read_bridge_transports_current_ordered_api(ordered):
     assert result is reader.read_arrow.return_value
     result.project.assert_not_called()
     builder.with_limit.assert_called_once_with(2)
-    builder.with_read_type.assert_called_once()
+    if nullable:
+        builder.with_read_type.assert_not_called()
+    else:
+        builder.with_read_type.assert_called_once()
+        assert json.loads(builder.with_read_type.call_args.args[0])['fields'][0]['type'] == 'INT'
+        assert not read.table.fields[0].type.nullable
     reader.read_arrow.assert_called_once_with(splits, parallelism=2, ordered=bool(ordered))
 
 
