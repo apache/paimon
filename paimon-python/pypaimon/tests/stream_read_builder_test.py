@@ -180,7 +180,7 @@ class TestStreamFactory:
         from pypaimon.execution.native.read import builder as native_builder
         mock_scan_table._read = native_builder
         builder = StreamReadBuilder(mock_scan_table)
-        with patch('pypaimon.execution.native.read.plan.native_stream_scan',
+        with patch('pypaimon.execution.native.read.builder._native_read_builder',
                    side_effect=ImportError('optional native runtime unavailable')):
             with pytest.raises(ImportError, match='optional native runtime unavailable'):
                 builder.new_streaming_scan()
@@ -191,8 +191,11 @@ class TestStreamFactory:
         mock_scan_table._read = native_builder
         native = MagicMock()
         native.plan.side_effect = failure
-        with patch('pypaimon.execution.native.read.plan.native_stream_scan', return_value=native):
+        with patch.object(native_builder, '_native_read_builder') as builder:
+            configured = builder.return_value.with_read_type.return_value
+            configured.new_stream_scan.return_value = native
             scan = StreamReadBuilder(mock_scan_table).new_streaming_scan()
+            assert scan is native
         with patch('pypaimon.execution.python.read.streaming_table_scan.FileScanner') as python_planner:
             with pytest.raises(LookupError) as caught:
                 scan.plan()

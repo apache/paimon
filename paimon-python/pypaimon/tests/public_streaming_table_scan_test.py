@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""The builder returns one cursor for planning, polling and progress."""
+"""The builder returns the selected backend scan directly."""
 
 import asyncio
 from unittest.mock import patch
@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
 
 
@@ -57,20 +58,20 @@ def test_latest_delta_is_rejected_for_streaming_scans(table):
 
 
 @pytest.mark.execution_defaults
-def test_native_builder_returns_its_cursor_without_python_resources(table):
+def test_native_builder_returns_sdk_scan_without_python_resources(table):
     with patch('pypaimon.execution.python.read.streaming_table_scan.AsyncStreamingTableScan',
                side_effect=AssertionError('Python cursor created')):
         scan = table.new_stream_read_builder().new_streaming_scan()
         try:
             from pypaimon_rust import StreamTableScan
-            assert isinstance(scan._scan, StreamTableScan)
+            assert type(scan) is StreamTableScan
             assert scan.plan() is None
         finally:
             scan.close()
 
 
 @pytest.mark.python_only
-def test_python_builder_returns_its_cursor_without_consulting_native_runtime(table):
+def test_python_builder_returns_its_scan_without_consulting_native_runtime(table):
     with patch('pypaimon.execution.native.runtime.native_runtime_available') as runtime:
         scan = table.new_stream_read_builder().new_streaming_scan()
         try:
@@ -83,42 +84,44 @@ def test_python_builder_returns_its_cursor_without_consulting_native_runtime(tab
 
 @pytest.mark.parametrize('synchronous', [False, True])
 def test_polling_acknowledges_on_resume_and_cancels_on_early_close(table, synchronous):
-    scan = table.new_stream_read_builder().new_streaming_scan()
-    acknowledgements = []
+    builder = table.new_batch_write_builder()
+    for value in (1, 2):
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.table({'id': pa.array([value], pa.int32())}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    scan = (table.new_stream_read_builder().with_consumer_id('job')
+            .with_poll_interval_ms(10).new_streaming_scan())
+    assert scan.poll_interval == 0.01
+    scan.restore(1)
+    consumers = table.consumer_manager()
 
     async def consume():
         iterator = scan.stream()
         try:
-            assert await iterator.__anext__() == 1
-            assert acknowledgements == []
-            assert await iterator.__anext__() == 2
+            assert plan_snapshot_id(await iterator.__anext__()) == 1
+            assert consumers.consumer('job') is None
+            assert plan_snapshot_id(await iterator.__anext__()) == 2
         finally:
             await iterator.aclose()
 
-    position = 0
-
-    def plan():
-        nonlocal position
-        position += 1
-        return position
-
-    scan.plan = plan
-    scan.checkpoint = lambda: position
-    scan.notify_checkpoint_complete = acknowledgements.append
     try:
-        with patch.object(scan, 'cancel_prefetch') as cancel:
-            if synchronous:
-                iterator = scan.stream_sync()
-                try:
-                    assert next(iterator) == 1
-                    assert acknowledgements == []
-                    assert next(iterator) == 2
-                finally:
-                    iterator.close()
-            else:
-                asyncio.run(consume())
-            assert acknowledgements == [1]
-            assert scan._pending_consumer_snapshot is None
-            cancel.assert_called_once()
+        if synchronous:
+            iterator = scan.stream_sync()
+            try:
+                assert plan_snapshot_id(next(iterator)) == 1
+                assert consumers.consumer('job') is None
+                assert plan_snapshot_id(next(iterator)) == 2
+            finally:
+                iterator.close()
+        else:
+            asyncio.run(consume())
+        assert scan.checkpoint() == 3
+        assert consumers.consumer('job').next_snapshot == 2
+        if isinstance(scan, PythonStreamScan):
+            assert scan._prefetch_future is None
     finally:
         scan.close()

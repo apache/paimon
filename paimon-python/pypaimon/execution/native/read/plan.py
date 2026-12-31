@@ -66,18 +66,6 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
     return scan.plan_all() if all_files else scan.plan()
 
 
-def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
-    """Create Rust's stateful StreamTableScan with the canonical reader type."""
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), predicate, None, None, read_type=read_type)
-    scan = builder.new_stream_scan()
-    if bucket_filter is not None:
-        scan.with_bucket_filter(bucket_filter)
-    if consumer_id is not None:
-        scan.with_consumer_id(consumer_id)
-    return scan
-
-
 def group_by_bucket(scan):
     return scan.plan().group_by_bucket()
 

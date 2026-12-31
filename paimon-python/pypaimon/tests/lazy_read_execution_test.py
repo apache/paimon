@@ -162,17 +162,19 @@ def test_stream_scan_does_not_construct_python_executors(table):
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        core = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.native_stream_scan')).return_value
+        configure = stack.enter_context(patch(
+            'pypaimon.execution.native.read.builder._configure_native_read_builder'))
+        core = configure.return_value.new_stream_scan.return_value
         expected = _empty_plan()
         core.plan.return_value = expected
         scan = table.new_stream_read_builder().new_streaming_scan()
+        assert scan is core
         assert scan.plan() is expected
         core.plan.assert_called_once()
 
 
 def test_stream_propagates_setup_failure(table):
-    with patch('pypaimon.execution.native.read.plan.native_stream_scan',
+    with patch('pypaimon.execution.native.read.builder._native_read_builder',
                side_effect=RuntimeError('prepare')) as native:
         with pytest.raises(RuntimeError, match='prepare'):
             table.new_stream_read_builder().new_streaming_scan()

@@ -168,11 +168,19 @@ def metadata_scan(scan):
     return planner._scan_builder(scan.table, scan._request).new_scan()
 
 
-def stream_scan(table, *, poll_interval_ms, **options):
-    from pypaimon.execution.common.stream_cursor import StreamCursor
+def stream_scan(table, *, predicate=None, read_type=None, poll_interval_ms=1000,
+                bucket_filter=None, consumer_id=None):
     from pypaimon.execution.native import runtime
     try:
-        return StreamCursor(poll_interval_ms, planner.native_stream_scan(table, **options))
+        builder = _configure_native_read_builder(
+            _native_read_builder(table), predicate, None, None, read_type=read_type)
+        scan = builder.new_stream_scan()
+        scan.poll_interval = poll_interval_ms / 1000.0
+        if bucket_filter is not None:
+            scan.with_bucket_filter(bucket_filter)
+        if consumer_id is not None:
+            scan.with_consumer_id(consumer_id)
+        return scan
     except Exception as error:
         runtime.propagate_fork_safety_error(error)
         raise

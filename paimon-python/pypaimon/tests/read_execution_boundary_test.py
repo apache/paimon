@@ -134,10 +134,12 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             batches = reader.to_arrow_batch_reader([])
             batches.close()
             assert list(reader.to_iterator([])) == []
-            native = SimpleNamespace(checkpoint=lambda: 8)
-            with patch('pypaimon.execution.native.read.plan.native_stream_scan', return_value=native):
-                stream = StreamReadBuilder(table).new_streaming_scan()
-                assert stream.checkpoint() == 8
+            from pypaimon_rust import StreamTableScan
+            stream = StreamReadBuilder(table).new_streaming_scan()
+            assert isinstance(stream, StreamTableScan)
+            stream.restore(8)
+            assert stream.checkpoint() == 8
+            stream.close()
         assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
     """)
 

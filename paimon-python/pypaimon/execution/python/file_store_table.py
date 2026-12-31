@@ -127,6 +127,8 @@ class PythonReadBuilder(ReadBuilder):
     @staticmethod
     def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         return AsyncStreamingTableScan(table, **options)
 
 

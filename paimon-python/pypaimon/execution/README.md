@@ -95,7 +95,6 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
-      stream_cursor.py          Polling, restore and progress for both streaming backends
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -521,7 +520,7 @@ types at that boundary.
 | --- | --- | --- |
 | Batch scan | `PythonTableScan` | `TableScan` |
 | Split read | `PythonTableRead` | `TableRead` |
-| Stream scan | `AsyncStreamingTableScan` | `StreamCursor` polling Rust `StreamTableScan` |
+| Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` |
 | Write | `PythonTableWrite` | `BatchTableWrite` / `StreamTableWrite` |
 | Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
@@ -534,8 +533,8 @@ types at that boundary.
 The public scan and reader hold Rust SDK objects directly. Each scan binds
 its current filters, projection and distribution settings. Metadata scans
 use the filters before projection and limit. Reads can override BLOB worker
-counts and request row kinds independently on each Arrow stream. The public
-stream cursor polls the SDK scan and acknowledges consumed frames on resume.
+counts and request row kinds independently on each Arrow stream. The SDK
+stream scan owns polling and acknowledges consumed frames on resume.
 Worker serialization retains the table and request and rebuilds SDK handles
 locally. Row iterators expose standard `BlobRef` values. The Rust file system
 opens their descriptor ranges directly.
@@ -553,10 +552,8 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. Both backends use `StreamCursor` for polling, cancellation
-and checkpoint acknowledgement. Each cursor owns its generation
-and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
-late restore cannot reopen a closed cursor.
+batch arguments. Restoring or closing either stream scan invalidates any
+in-flight plan. A closed scan cannot be reopened.
 
 Batch writers expose a one-time `prepare_commit()`. Stream writers require
 `prepare_commit(identifier)` for each checkpoint.
