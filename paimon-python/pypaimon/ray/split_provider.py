@@ -32,10 +32,10 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.read.read_support import _add_row_kind_to_schema
-from pypaimon.globalindex.indexed_split import IndexedSplit, has_nested_selection
-from pypaimon.read.plan import ScanPlan, is_native_plan, resolve_read_input
-from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
+from pypaimon.table.source.plan import ScanPlan, is_native_plan, resolve_read_input
+from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
 
@@ -71,7 +71,7 @@ def _chunk_row_count(splits, table):
 
     total = 0
     for split in splits:
-        if table is not None and has_nested_selection(split):
+        if table is not None and (isinstance(split, IndexedSplit) or has_nested_selection(split)):
             rows = table._read_builder_type.selected_row_count(table, split)
         else:
             count = getattr(split, "merged_row_count", None)
@@ -124,6 +124,8 @@ def _split_by_size(
 class SplitProvider(ABC):
     """Source of the planning artefacts required by ``RayDatasource``."""
 
+    _worker_options = {}
+
     def _read_schema(self):
         from pypaimon.schema.data_types import PyarrowFieldParser
         return PyarrowFieldParser.from_paimon_schema(self.read_type())
@@ -174,19 +176,19 @@ class SplitProvider(ABC):
 
     def reader_factory(self, limit):
         """Create a worker reader without serializing the provider or its full split list."""
-        return partial(_resolved_reader, self.table(), self.predicate(), self.read_type(),
-                       limit, self.output_projection(), self.include_row_kind())
+        return partial(_resolved_reader, table=self.table(), predicate=self.predicate(), read_type=self.read_type(),
+                       limit=limit, output_projection=self.output_projection(),
+                       include_row_kind=self.include_row_kind(), **self._worker_options)
 
     def output_projection(self):
         """Final result aliases/order, separate from the canonical reader type."""
         return None
 
 
-def _resolved_reader(table, predicate, read_type, limit, output_projection, include_row_kind):
+def _resolved_reader(**options):
     # TableRead.to_ray() already resolved its physical fields and output mapping.
     from pypaimon.read.table_read import TableRead
-    return TableRead(table, predicate, read_type, limit=limit,
-                     output_projection=output_projection, include_row_kind=include_row_kind)
+    return TableRead(**options)
 
 
 class CatalogSplitProvider(SplitProvider):
@@ -343,19 +345,19 @@ class PreResolvedSplitProvider(SplitProvider):
 
     @classmethod
     def from_read(cls, read, splits):
-        return cls(read.table, splits, read.read_type, predicate=read.predicate, limit=read.limit,
-                   output_projection=read.output_projection, include_row_kind=read.include_row_kind)
+        return cls(splits=splits, **read._read_options())
 
     def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
-                 include_row_kind: bool = False):
-        self._table = table
+                 include_row_kind: bool = False, **options):
         self._splits = resolve_read_input(splits)
+        self._table = table
         self._read_type = read_type
         self._predicate = predicate
         self._limit = limit
         self._output_projection = output_projection
         self._include_row_kind = include_row_kind
+        self._worker_options = options
 
     def table(self):
         return self._table
@@ -387,9 +389,3 @@ class PreResolvedSplitProvider(SplitProvider):
         if hasattr(identifier, 'get_full_name'):
             return identifier.get_full_name()
         return str(identifier)
-
-
-# Keep pickled datasets readable on workers using the original import paths.
-CatalogSplitProvider.__module__ = 'pypaimon.read.datasource.split_provider'
-PreResolvedSplitProvider.__module__ = 'pypaimon.read.datasource.split_provider'
-SplitProvider.__module__ = 'pypaimon.read.datasource.split_provider'

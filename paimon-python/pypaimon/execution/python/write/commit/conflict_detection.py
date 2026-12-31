@@ -454,7 +454,11 @@ class ConflictDetection:
             if stale is not None and (
                     current.file.first_row_id != stale.file.first_row_id
                     or current.file.row_count != stale.file.row_count):
-                return RowIdExistenceConflict._from_delete(stale, current)
+                error = RowIdExistenceConflict._from_fields(
+                    stale.file.file_name, stale.file.first_row_id, stale.file.row_count, stale.bucket,
+                    current.file.first_row_id, current.file.row_count)
+                error.entry = stale
+                return error
 
         if next_row_id is None:
             return None

@@ -18,8 +18,8 @@
 from dataclasses import dataclass, replace
 import math
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.utils.range import Range
 

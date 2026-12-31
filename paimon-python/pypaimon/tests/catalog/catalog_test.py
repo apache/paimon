@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.schema_change import SchemaChange

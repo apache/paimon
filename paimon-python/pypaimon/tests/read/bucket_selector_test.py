@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.split_utils import split_bucket
-from pypaimon.read.split import split_files, split_partition
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)

@@ -17,7 +17,7 @@
 
 from dataclasses import replace
 
-from pypaimon.read.plan import SplitPlan
+from pypaimon.table.source.plan import SplitPlan
 
 
 class Plan(SplitPlan):

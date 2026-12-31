@@ -1418,7 +1418,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['embedding', 'image']), first_row_id=1)
 
         from pypaimon.execution.native.runtime import native_runtime_available
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.tests.split_utils import python_split
 
         native = is_rust_table(table) and native_runtime_available()

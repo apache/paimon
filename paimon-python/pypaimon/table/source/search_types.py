@@ -23,7 +23,7 @@ from typing import List, Optional
 
 from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.read.split import PlannedSplit
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 

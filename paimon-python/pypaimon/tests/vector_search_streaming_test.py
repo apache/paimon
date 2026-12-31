@@ -30,7 +30,7 @@ from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatc
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery
 from pypaimon.execution.python.read.search import vector_search_read as search
 from pypaimon.multimodal.query import VectorQuery
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 from pypaimon.tests.vector_search_filter_test import _field
 from pypaimon.utils.range import Range

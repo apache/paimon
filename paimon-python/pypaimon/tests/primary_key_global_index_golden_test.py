@@ -23,7 +23,7 @@ import tarfile
 import pytest
 
 from pypaimon.tests.commit_utils import python_messages
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -166,7 +166,7 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
     from pypaimon.execution.python.read.search.primary_key_vector_scan import _residual_row_ranges
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.table.source.deletion_file import DeletionFile
 
     table = python_catalog.get_table("default.test_pk_vector_golden").copy({"read.batch-size": "2"})
@@ -290,7 +290,7 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     from unittest.mock import patch
     import pyarrow.parquet as pq
     from pypaimon.execution.python.read import split_read
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
     _require_native("paimon_vindex")

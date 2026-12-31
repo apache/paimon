@@ -18,26 +18,18 @@
 
 """Arrow inputs shared by MERGE callbacks and distributed updates."""
 
-from typing import Sequence
+from typing import TYPE_CHECKING
 
-import pyarrow as pa
+if TYPE_CHECKING:
+    from pypaimon.execution.common.merge_arrow import (
+        _merge_callable_input, build_delete_schema, build_update_schema, restore_join_keys,
+    )
 
-
-def build_update_schema(target_pa_schema: pa.Schema, update_cols: Sequence[str], row_id_name: str) -> pa.Schema:
-    from pypaimon.execution.common.merge_arrow import build_update_schema as build
-    return build(target_pa_schema, update_cols, row_id_name)
-
-
-def build_delete_schema(row_id_name: str) -> pa.Schema:
-    from pypaimon.execution.common.merge_arrow import build_delete_schema as build
-    return build(row_id_name)
+__all__ = ['build_delete_schema', 'build_update_schema', 'restore_join_keys', '_merge_callable_input']
 
 
-def restore_join_keys(batch: pa.Table, on_pairs):
-    from pypaimon.execution.common.merge_arrow import restore_join_keys as restore
-    return restore(batch, on_pairs)
-
-
-def _merge_callable_input(batch: pa.Table, on_pairs):
-    from pypaimon.execution.common.merge_arrow import _merge_callable_input as prepare
-    return prepare(batch, on_pairs)
+def __getattr__(name):
+    if name in __all__:
+        from pypaimon.execution.common import merge_arrow
+        return getattr(merge_arrow, name)
+    raise AttributeError(name)

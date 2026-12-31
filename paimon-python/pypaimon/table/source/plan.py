@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, List, Optional, Union
 
 if TYPE_CHECKING:
     from pypaimon.diagnostics.scan_stats import ScanStats
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
     from pypaimon_rust import Plan as NativePlan
 
 

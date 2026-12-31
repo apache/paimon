@@ -23,6 +23,13 @@ from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 
+def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
+                                   stream=None, owner=None):
+    """Select one incremental updater before capturing target files."""
+    return table._write.create_row_id_update(
+        table, commit_user, commit_identifier, precomputed, stream=stream, owner=owner)
+
+
 class TableUpdateByRowId:
     """Incrementally prepare updates addressed by stable row IDs."""
 
@@ -53,8 +60,3 @@ class TableUpdateByRowId:
                             column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage one set of column values per group of target row IDs."""
         return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)
-
-
-def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
-    """Select one incremental updater before capturing target files."""
-    return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

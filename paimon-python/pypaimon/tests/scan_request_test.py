@@ -44,12 +44,13 @@ class _Split:
         return self._merged
 
 
-def _scan():
+def _scan(ranges=((1, 3),)):
     predicate = Predicate('equal', 0, 'pt', [1])
     scan = TableScan.__new__(TableScan)
     scan.table = SimpleNamespace(
-        is_primary_key_table=False, partition_keys=['pt'], options=CoreOptions(Options({})))
-    scan._scan_configuration = ScanRequest(row_ranges=((1, 3),))
+        is_primary_key_table=False, partition_keys=['pt'],
+        options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
+    scan._scan_configuration = ScanRequest(row_ranges=ranges)
     scan.file_scanner = None
     scan.predicate = predicate
     scan.limit = 10
@@ -63,10 +64,10 @@ def test_request_captures_shared_scanner_settings_and_local_projection():
     source = _scan()
     scanner = scan.file_scanner = source.file_scanner
     before = scan._scan_request()
-    scanner._row_ranges[0].to = 8
+    scanner.with_row_ranges([Range(1, 8)])
     scanner.limit = 2
     scanner.predicate = None
-    scanner.idx_of_this_subtask, scanner.number_of_para_subtasks = 1, 3
+    scanner.with_shard(1, 3)
     scan._read_type.append(DataField(1, 'extra', AtomicType('STRING')))
     after = scan._scan_request()
 
@@ -92,11 +93,11 @@ def test_partition_inspection_resolves_aliases_without_using_nested_leaves():
 def test_local_update_captures_live_borrowed_filters_and_ranges():
     source, scan = _scan(), _scan()
     scan.file_scanner = source.file_scanner
-    source.file_scanner._row_ranges[0].to = 8
+    source.file_scanner.with_row_ranges([Range(1, 8)])
     source.partition_predicate = {'pt': 'one'}
     source.limit = 2
     scan.with_chunk_shuffle(7, 4)
-    source.file_scanner._row_ranges[0].to = 9
+    source.file_scanner.with_row_ranges([Range(1, 9)])
     source.partition_predicate['pt'] = 'two'
     source.limit = 3
     request = scan._scan_request()
@@ -108,10 +109,9 @@ def test_local_update_captures_live_borrowed_filters_and_ranges():
 
 
 def test_local_limit_preserves_the_borrowed_index_selection():
-    source, scan = _scan(), _scan()
+    source, scan = _scan(ranges=None), _scan()
     result = object()
-    source.file_scanner._row_ranges = None
-    source.file_scanner._global_index_result = result
+    source.file_scanner.with_global_index_result(result)
     scan.file_scanner = source.file_scanner
     scan.limit = 2
     assert scan._scan_request().read_limit == 2
@@ -130,8 +130,8 @@ def test_borrowed_scanner_validates_before_detaching():
 
 def test_borrowed_scanner_keeps_target_table_constraints():
     source, scan = _scan(), _scan()
-    scan._scan_configuration = ScanRequest(is_primary_key_table=True)
-    source.file_scanner.data_evolution = True
+    scan.table.is_primary_key_table = True
+    scan.table.options = CoreOptions(Options({}))
     scan.file_scanner = source.file_scanner
     with pytest.raises(NotImplementedError, match='Primary key tables'):
         scan.with_slice(0, 1)
@@ -147,22 +147,17 @@ def test_custom_scanner_does_not_supply_the_authorized_query():
     assert request.read_predicate is scan.predicate
 
 
-def test_empty_selection_clears_in_place_scanner_edits():
+def test_file_scanner_captures_range_values_and_preserves_an_empty_selection():
     scan = _scan()
-    scan.table.options = CoreOptions.from_dict({'data-evolution.enabled': 'true'})
-    scan.with_row_ranges([])
-    scan.file_scanner._row_ranges.append(Range(0, 0))
-    assert scan._scan_request().row_ranges == ((0, 0),)
-    scan.with_row_ranges([])
-    assert scan._scan_request().row_ranges == ()
-
-
-def test_file_scanner_edits_survive_recreating_the_view():
-    scan = _scan()
-    scan.file_scanner._row_ranges[0].to = 5
+    ranges = [Range(1, 5)]
+    scan.file_scanner.with_row_ranges(ranges)
+    ranges[0].to = 7
+    ranges.clear()
     scan.file_scanner = None
     assert scan._scan_request().row_ranges == ((1, 5),)
-    assert scan.file_scanner._row_ranges[0].to == 5
+    scan.file_scanner.with_row_ranges(ranges)
+    ranges.append(Range(0, 0))
+    assert scan._scan_request().row_ranges == ()
 
 
 def test_copy_freezes_projection_and_partition_filter_before_opening_a_scanner():
@@ -188,12 +183,12 @@ def test_copy_rebinds_an_existing_file_scanner():
     assert scan._scan_request().idx_of_this_subtask is None
 
 
-def test_copied_scan_keeps_its_own_mutable_ranges():
+def test_copied_scan_keeps_its_own_range_selection():
     scan = _scan()
     scan.table._read_builder_type = SimpleNamespace(create_scan=NativeTableScan)
-    scan.file_scanner._row_ranges[0].to = 5
+    scan.file_scanner.with_row_ranges([Range(1, 5)])
     copied = copy(scan)
-    copied.file_scanner._row_ranges[0].to = 9
+    copied.file_scanner.with_row_ranges([Range(1, 9)])
     assert scan._scan_request().row_ranges == ((1, 5),)
     assert copied._scan_request().row_ranges == ((1, 9),)
 
@@ -204,8 +199,7 @@ def test_prepare_observes_the_latest_public_scanner_configuration():
             patch('pypaimon.execution.native.read.plan.native_plan') as native:
         assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ((1, 3),)
-        scan.file_scanner._row_ranges = []
-        scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 3
+        scan.file_scanner.with_row_ranges([]).with_shard(1, 3)
         assert NativeTableScan(scan).plan() is native.return_value
         assert native.call_args[0][1].row_ranges == ()
         request = native.call_args[0][1]
@@ -264,7 +258,7 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
     scanner = SimpleNamespace(
-        table=_scan().table, start_pos_of_this_subtask=None, limit=None, _global_index_result=None,
+        table=_scan().table, _request=ScanRequest(), limit=None,
         _row_ranges=None, auth_has_non_partition_filter=False,
         _user_predicate=Predicate('equal', 0, 'payload', [1]))
     with pytest.raises(ValueError, match='only partition keys'):

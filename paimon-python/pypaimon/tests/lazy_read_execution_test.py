@@ -79,9 +79,9 @@ def test_preparation_failure_does_not_construct_python_scanner(table):
         with pytest.raises(RuntimeError, match='prepare'):
             scan.plan()
         create.assert_not_called()
-        assert scan.file_scanner.idx_of_this_subtask == 1
-        assert scan.file_scanner.number_of_para_subtasks == 3
-        assert [(r.from_, r.to) for r in scan.file_scanner._row_ranges] == [(1, 4)]
+        request = scan._scan_request()
+        assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
+        assert request.row_ranges == ((1, 4),)
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])

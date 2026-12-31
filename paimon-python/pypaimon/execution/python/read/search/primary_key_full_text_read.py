@@ -28,8 +28,8 @@ from pypaimon.table.source.primary_key_scored_result import (
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     _active_file_names, _allowed, _deleted_positions, _live_positions,
     _localize, _position_allowed)
-from pypaimon.read.split import DataSplit
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 
 

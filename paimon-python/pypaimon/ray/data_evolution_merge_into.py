@@ -27,7 +27,6 @@ import pyarrow as pa
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
@@ -41,7 +40,6 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.execution.common.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
@@ -160,13 +158,13 @@ def _prepare(
     target, source, catalog_options, when_matched, when_not_matched, on,
     read_columns=None,
 ):
-    target_on_cols, source_on_cols = _normalize_on(on)
-
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
     check_update_access(table)
+    transforms = table._write.merge_transforms()
+    target_on_cols, source_on_cols = transforms.normalize_on(on)
     if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
@@ -185,14 +183,14 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    matched_specs, not_matched_specs = _prepare_clauses(
-        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
-    )
     read_columns = tuple(dict.fromkeys(read_columns or ()))
+    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
+        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge, read_columns,
+    )
     has_callable = any(
         callable(value) and not isinstance(value, type)
-        for clause in matched_specs
-        for value in clause.spec.values()
+        for clause in when_matched if not clause.delete and clause.update != '*'
+        for value in clause.update.values()
     )
     if read_columns and not has_callable:
         raise ValueError("read_columns requires a callable SET value.")
@@ -213,11 +211,10 @@ def _prepare(
         else:
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
-    _validate_source_columns(table, source_names, source_on_cols, matched_specs, not_matched_specs)
+    transforms.validate_source_columns(table, source_names, source_on_cols, required)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
-    transforms = table._write.merge_transforms()
     plan = transforms.plan_merge(
         full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
         matched_specs, not_matched_specs, read_columns,
@@ -397,13 +394,7 @@ def _execute_and_commit(
                 ray_remote_args=ray_remote_args, concurrency=concurrency,
             )
             commit_messages.extend(insert_msgs)
-            num_inserted = sum(
-                f.row_count
-                for m in insert_msgs
-                for f in m.written_files()
-                if not DataFileMeta.is_blob_file(f.file_name)
-                and not DataFileMeta.is_vector_file(f.file_name)
-            )
+            num_inserted = sum(message.new_files_row_count() for message in insert_msgs)
 
         all_msgs: list = list(commit_messages)
         if all_msgs:

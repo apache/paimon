@@ -518,7 +518,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
     def test_masked_range_col_untrusted(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         schema = pa.schema([("k", pa.int64())])
         name = "default.rj_masked"

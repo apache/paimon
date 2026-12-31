@@ -65,14 +65,13 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
 
 
 @pytest.mark.parametrize('method,operation', [
-    ('_update_by_arrow_with_row_id', 'update.row_id'),
+    ('update_by_arrow_with_row_id', 'update.row_id'),
     ('update_by_arrow_batches_with_row_id', 'update.grouped'),
 ])
 def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, instrumentation, method, operation):
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
+    from pypaimon.write.table_update import BatchTableUpdate as cls
 
-    cls = TableUpdate if method.startswith('_') else BatchTableUpdate
     monkeypatch.setattr(cls, method, lambda self, messages: messages)
     instrumentation._track_operations()
     update = getattr(cls, method)
@@ -83,6 +82,22 @@ def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, in
     owner.table._write = object()
     assert update(owner, messages) is messages
     assert instrumentation._counts == {operation: 1}
+
+
+def test_merge_tracking_forwards_owner(monkeypatch, instrumentation):
+    from pypaimon.execution.native.write import native_merge_into
+
+    request = object()
+    messages = [object()]
+
+    def merge(table, *, owner):
+        assert owner is request
+        return messages
+
+    monkeypatch.setattr(native_merge_into, 'create_native_merge_into', merge)
+    instrumentation._track_operations()
+    assert native_merge_into.create_native_merge_into(object(), owner=request) is messages
+    assert instrumentation._counts == {'update.merge': 1}
 
 
 def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):

@@ -32,17 +32,18 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.read.scan_distribution import filter_files
+from pypaimon.table.source.split import DataSplit
 from pypaimon.common.read_projection import OutputProjection
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
-from pypaimon.read.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -61,15 +62,14 @@ from pypaimon.execution.python.read.auth_support import _authorize_update
 logger = logging.getLogger(__name__)
 
 
+def compute_from_files(files):
+    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], True, False)
+
+
 def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total_tasks: int) -> List[DataSplit]:
-    list_ranges = []
-    for split in splits:
-        for file in split.files:
-            if not (DataFileMeta.is_blob_file(file.file_name) or DataFileMeta.is_vector_file(file.file_name)):
-                list_ranges.append(file.row_id_range())
-
-    sorted_ranges = Range.sort_and_merge_overlap(list_ranges, True, False)
-
+    sorted_ranges = compute_from_files(
+        file for split in splits for file in split.files
+        if not (DataFileMeta.is_blob_file(file.file_name) or DataFileMeta.is_vector_file(file.file_name)))
     start_range, end_range = _divide_ranges(sorted_ranges, sub_task_id, total_tasks)
     if start_range is None or end_range is None:
         return []
@@ -82,7 +82,7 @@ def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total
     filtered_splits = []
 
     for split in splits:
-        split = split.filter_file(filter_data_file)
+        split = filter_files(split, filter_data_file)
         if split is not None:
             filtered_splits.append(split)
 

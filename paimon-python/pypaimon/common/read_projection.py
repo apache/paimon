@@ -22,13 +22,13 @@ and order never change the reader type.
 """
 
 from copy import copy
-from typing import NamedTuple
+from typing import Iterable, List, NamedTuple, Set
 
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
-from pypaimon.schema.data_types import DataField, MapType, RowType
+from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType
 
 ROW_KIND_COLUMN = "_row_kind"
 
@@ -134,3 +134,37 @@ def output_fields(read_type, projection):
         data_type.nullable = nullable
         result.append(DataField(field.id, alias, data_type, field.description, field.default_value))
     return result
+
+
+def blob_field_indices(fields: List[DataField]) -> Set[int]:
+    return {
+        i for i, f in enumerate(fields)
+        if hasattr(f.type, 'type') and f.type.type == 'BLOB'
+    }
+
+
+def descriptor_field_indices(
+        fields: List[DataField], descriptor_field_names: Iterable[str]) -> Set[int]:
+    names = set(descriptor_field_names)
+    if not names:
+        return set()
+    return {i for i, f in enumerate(fields) if f.name in names}
+
+
+def descriptor_field_names_for_table(table) -> Set[str]:
+    names = set(CoreOptions.blob_descriptor_fields(table.options))
+    # Video readers return lazy frame references even in payload mode. Keep
+    # their frame/index locators through row filters and result projection.
+    names |= CoreOptions.video_frame_fields(table.options)
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
+        names |= CoreOptions.blob_view_fields(table.options)
+    return names
+
+
+def descriptor_field_indices_for_table(table, fields: List[DataField]) -> Set[int]:
+    return descriptor_field_indices(
+        fields, descriptor_field_names_for_table(table))
+
+
+def vector_field_indices(fields: List[DataField]) -> Set[int]:
+    return {i for i, f in enumerate(fields) if isinstance(f.type, VectorType)}

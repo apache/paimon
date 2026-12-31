@@ -31,7 +31,7 @@ from pypaimon.multimodal.lerobot.episode_clips import (
     _CLIP, append_video_columns, plan_episode_spans,
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
-from pypaimon.read.query_auth_split import column_masking
+from pypaimon.table.source.query_auth_split import column_masking
 from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -130,7 +130,7 @@ class _EpisodePlan:
             if predicate is not None:
                 builder.with_filter(predicate)
         self.metadata_plan = None if episodes == [] else builder.new_scan().plan()
-        from pypaimon.read.plan import policy_splits, resolve_read_input
+        from pypaimon.table.source.plan import policy_splits, resolve_read_input
         self.split_count = 0 if self.metadata_plan is None else len(resolve_read_input(self.metadata_plan))
         if episodes and not self.split_count:
             raise ValueError(f"Missing Episode indices: {episodes[:20]}")
