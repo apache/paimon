@@ -24,51 +24,27 @@ under the License.
 
 # HDFS and OSS
 
-These settings apply to Python `FileIO`, which you can use through
-`FileIO.get()` or a catalog opened with `native.enabled=false`. For Rust
-storage backends, see [Installation](./installation#optional-oss-c-backend)
+These settings apply to catalogs opened with `native.enabled=false`.
+For native OSS access, see [Installation](./installation#optional-oss-c-backend)
 and [PyJindoSDK](./pyjindosdk-support).
 
 ## HDFS and ViewFS
 
-For `hdfs://` and `viewfs://` URIs, Python FileIO defaults to
-[`hdfs-native`](https://github.com/Kimahriman/hdfs-native), a Rust client
-with PyO3 bindings. It speaks the HDFS protocol directly, so it needs no
-Hadoop installation, JDK, `libhdfs`, `CLASSPATH` or `LD_LIBRARY_PATH`.
-Install the [`hdfs` extra](./installation#optional-dependencies) where supported.
+Install [`pypaimon[hdfs]`](./installation#optional-dependencies) to use
+`hdfs://` and `viewfs://` without a Hadoop installation or a JDK.
 
-To use the PyArrow client with `libhdfs` and a JVM, including on older Python
-versions, select it when creating the catalog.
-
-```python
-from pypaimon import CatalogFactory
-
-catalog = CatalogFactory.create({
-    "warehouse": "hdfs://ns1/warehouse",
-    "native.enabled": "false",
-    "hdfs.client.impl": "pyarrow",
-})
-```
-
-The `hdfs.client.impl` option selects the HDFS client within Python FileIO.
-If the default client fails to load or initialize with `ImportError` or
-`RuntimeError`, Python FileIO logs a warning and tries PyArrow. Set
-`hdfs.client.fallback-to-pyarrow=false` to propagate the failure instead.
-This setting does not change the table's execution backend.
+If the default HDFS client is unavailable or fails to initialize, PyPaimon
+tries PyArrow, which requires `libhdfs` and a JVM. Set
+`hdfs.client.fallback-to-pyarrow=false` to disable this fallback or
+`hdfs.client.impl=pyarrow` to use PyArrow directly.
 
 ### Cluster configuration
 
-The client needs NameNode addresses, high-availability failover groups and
-any ViewFS mount tables. You can combine three configuration sources.
-Catalog options take precedence over XML.
-
-1. **Local XML.** Set `HADOOP_CONF_DIR` or `hdfs.conf-dir` to a directory
-   containing `core-site.xml` and `hdfs-site.xml`.
-2. **Catalog options.** PyPaimon forwards Hadoop keys beginning with `dfs.`,
-   `fs.`, `hadoop.`, `ipc.` or `io.` unchanged. A REST catalog can return
-   them in its response, so workers need no local XML files.
-3. **Additional keys.** Pass `hdfs.config.<key>` to forward any other Hadoop
-   setting as `<key>`.
+Set `HADOOP_CONF_DIR` or `hdfs.conf-dir` to the directory containing
+`core-site.xml` and `hdfs-site.xml`. You can also supply Hadoop settings
+as catalog options, which take precedence over XML. Pass keys starting with
+`dfs.`, `fs.`, `hadoop.`, `ipc.` or `io.` directly. For other keys, use
+`hdfs.config.<key>`.
 
 The following catalog maps `viewfs://cluster/prod` to `hdfs://ns1/prod`.
 
@@ -86,73 +62,37 @@ catalog = CatalogFactory.create({
 })
 ```
 
-### Kerberos
-
-A secured cluster still needs the GSSAPI system library
-(`libgssapi-krb5-2` on Debian/Ubuntu, `krb5` via Homebrew on macOS,
-`krb5-libs` on RHEL) plus a `krb5.conf`. See the
-[filesystem catalog examples](./catalogs#create-catalog)
-for keytab and ticket cache configuration.
+Kerberos requires the GSSAPI system library and a `krb5.conf` file.
+See the [catalog examples](./catalogs#create-catalog) for keytab and ticket cache configuration.
 
 ## OSS metadata commits
 
-Install `pypaimon[oss]` (legacy PyArrow data access) or `pypaimon[jindo]`
-(Jindo data access). Both include `oss2` for atomic metadata writes.
-Configure `fs.oss.accessKeyId`, `fs.oss.accessKeySecret` and `fs.oss.endpoint`,
-plus `fs.oss.securityToken` when using STS. An endpoint without a scheme uses
-HTTPS for metadata writes. Credentials supplied only through an underlying
-filesystem's credential provider must also be supplied through these options.
+Install `pypaimon[oss]` for PyArrow or `pypaimon[jindo]` for Jindo.
+For metadata writes, configure `fs.oss.accessKeyId`, `fs.oss.accessKeySecret`
+and `fs.oss.endpoint` in the catalog, even if the filesystem already has
+credentials. Include `fs.oss.securityToken` when using STS.
 
-Metadata requests always use OSS Signature V4 for both AK and STS credentials,
-independently of the Jindo data-access signer setting. Set `fs.oss.region` to the
-bucket's region ID, such as `cn-hangzhou`. If unset, it is inferred from standard
-`oss-<region>.aliyuncs.com` or `oss-<region>-internal.aliyuncs.com` endpoints.
-Other endpoints, including acceleration endpoints, require an explicit region.
+PyPaimon infers the bucket region from standard OSS endpoints. For custom
+or acceleration endpoints, set `fs.oss.region` explicitly, for example
+`cn-hangzhou`.
 
 ### Conditional creation
-
-For `oss://` paths, `FileIO.get(path, options)` selects `OssFileIO`. You can
-also construct it directly. It inherits filesystem initialization, path handling
-and ordinary PyArrow or Jindo operations from `PyArrowFileIO`. REST token
-refresh and `ResolvingFileIO` also route atomic writes through `OssFileIO`.
-The implementation loads the optional `oss2` SDK when it needs to create
-metadata atomically. The FileIO interface and table format stay independent
-of this SDK.
 
 :::warning Concurrent writers
 
 Conditional creation requires a bucket that has **never enabled versioning**.
 Grant `oss:GetBucketVersioning` and ensure that **every writer** uses
-conditional creation. Clients that overwrite snapshot objects can overwrite a
-successful commit. These guarantees are specific to OSS.
+conditional creation. If versioning is enabled, suspended or unknown, or
+the versioning check returns `403 AccessDenied`, PyPaimon logs a warning
+and falls back to a method that **cannot guarantee safe concurrent commits**.
+
+Reopen the catalog after changing bucket versioning or permissions.
 
 :::
 
-On an unversioned bucket, `OssFileIO.try_to_write_atomic` issues a single PUT
-with `x-oss-forbid-overwrite=true`. Only one writer can create the object.
-`FileAlreadyExists` returns `False` so the snapshot commit can retry. Other
-SDK errors raise `OSError` with the original cause. If the PUT response is
-lost, the SDK does not retry it. The snapshot commit loop checks the commit
-user and identifier before retrying.
-
-The first atomic write on each `OssFileIO` instance calls
-`GetBucketVersioning` and caches the result, including a denial of access.
-Concurrent first writes may repeat the check and warning.
-
-- If versioning is enabled, suspended or unrecognized, or if the check returns
-  `403 AccessDenied`, the instance logs a warning and uses the PyArrow or
-  Jindo temporary-file-and-rename path. This fallback **does not guarantee
-  safe concurrent commits**. The backend's own encryption settings apply.
-- Other errors, including invalid credentials, expired tokens and missing
-  buckets, propagate to the caller and are not cached.
-
-Keep versioning and query permissions stable for the lifetime of the instance.
-Recreate the FileIO after changing either. A change can invalidate the
-conditional-write guarantee without raising an error.
-
 ### Server-side encryption
 
-Atomic metadata PUTs use the same option resolution as Java `OSSFileIO`.
+These options apply to conditional metadata writes. OSS uses the bucket default if none are set.
 
 | Option | Behavior |
 | --- | --- |
@@ -161,7 +101,4 @@ Atomic metadata PUTs use the same option resolution as Java `OSSFileIO`.
 | `fs.oss.server-side-data-encryption` | `SM4` with `KMS`. Implies `KMS` if the method is unset |
 | `fs.oss.server-side-encryption-algorithm` | Legacy method fallback, used only if all three options above are unset |
 
-The first three options reject blank values and invalid combinations before
-sending a request. Without encryption options, the PUT omits encryption
-headers and OSS applies the bucket default. Ordinary data writes use the
-configured PyArrow or Jindo filesystem and its encryption capabilities.
+For data files and fallback writes, configure encryption in PyArrow or Jindo.

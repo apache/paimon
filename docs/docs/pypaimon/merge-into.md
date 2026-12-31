@@ -172,17 +172,9 @@ table_commit.close()
 
 ## Merge Into
 
-Use `merge_into` when your source data should update or delete matched target
-rows and optionally insert rows that do not match, similar to SQL `MERGE INTO`.
-`merge_into` is exposed from `TableUpdate`, so it follows the same
-commit-message lifecycle as other PyPaimon update APIs. The PyPaimon
-implementation runs in a single process and materializes the rows it needs
-locally.
-
-Matched rows are updated by `_ROW_ID` internally, or deleted through deletion
-vectors for delete clauses. Only the columns touched by update clauses are
-rewritten. `merge_into` derives the update columns from the `WhenMatched`
-clauses; `with_update_type` is not needed.
+Use `merge_into` to update or delete matching rows and optionally insert new
+rows. It runs in a single process and returns messages for an explicit commit.
+Specify the update columns in `WhenMatched` clauses. You can omit `with_update_type`.
 
 **Requirements**
 
@@ -190,13 +182,14 @@ clauses; `with_update_type` is not needed.
   `row-tracking.enabled = true`.
 - Matched delete clauses require `deletion-vectors.enabled = true`.
 - `source` must be a `pyarrow.Table`, `pandas.DataFrame`, or another PyPaimon
-  table object. When the source is a table, open it with the same execution
-  backend as the target.
+  table object. Open a table source with the same backend as the target.
+  The source can be an ordinary append or primary-key table. Its snapshot
+  and scan options apply to the merge.
 - `on` can be a list of same-named key columns, or `{target_col: source_col}`
   for renamed source keys.
-- NULL join keys do not match. If multiple source rows match the same target
-  `_ROW_ID`, `merge_into` raises an error before evaluating action conditions.
-  The exception is a single unconditional `WhenMatched.delete()` clause.
+- NULL join keys do not match. If multiple source rows match one target row,
+  the merge fails before evaluating conditions, unless the only matched
+  clause is an unconditional `WhenMatched.delete()`.
 
 ```python
 import pyarrow as pa
@@ -288,8 +281,7 @@ Conditions use SQL-style expressions with `s.` (source) and `t.` (target)
 column prefixes. `WhenNotMatched` conditions may only reference source columns
 (`s.*`). For the Python backend, install `pypaimon[datafusion]` on Python
 3.10 or newer. The `pypaimon[sql]` extra also includes this dependency.
-The native backend evaluates conditions through the Rust DataFusion adapter
-without loading the Python DataFusion package.
+Native execution requires no additional package for conditions.
 
 ```python
 messages = table_update.merge_into(
@@ -315,37 +307,7 @@ messages = table_update.merge_into(
 
 **Notes**
 
-- Multiple clauses are evaluated in order; the first matching condition wins.
-- Matched clauses cannot update partition key columns, because cross-partition
-  row movement is not implemented.
-- Matched delete clauses use deletion vectors, so the target table must enable
-  `deletion-vectors.enabled`.
+- Matched clauses cannot update partition key columns.
 - Blob columns can be updated and inserted by `merge_into`. With `update="*"`
   or `insert="*"`, the source must include the corresponding blob columns.
   If an insert mapping omits a blob column, that column is written as `NULL`.
-
-### Native MERGE execution
-
-With `native.enabled=true`, batch and stream `merge_into` use Rust for eligible
-Data Evolution Parquet targets, including self-merge on `_ROW_ID`. Rust pins
-the target snapshot, matches keys, selects the first satisfied clause and
-prepares updates, deletion vectors and inserts. Python passes normalized
-clauses to Rust and returns the commit messages.
-
-Rust evaluates SQL conditions, including subqueries. For a table source,
-Rust independently pins the selected source branch and
-snapshot. It reads only keys and referenced columns. Ordinary append and
-primary-key sources do not need Data Evolution. Both backends honor source
-scan options and any captured snapshot, including a fixed empty view or
-retained snapshot metadata. Rust resolves numeric
-`incremental-between-timestamp` windows.
-
-For current main-branch REST sources with `query-auth.enabled=true`, Rust
-requests authorization for every source column on each MERGE, even for a
-key-only delete. A row filter, column mask or denied grant fails the operation
-before target actions, as with Python's `plan_all()`.
-
-For Python execution of non-REST BLOB views that require catalog resolution
-or packed-video inserts, open the tables with `native.enabled=false` before
-starting the merge. Native failures propagate to the caller. PyPaimon
-preserves files from earlier prepared actions and does not retry in Python.

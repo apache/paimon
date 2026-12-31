@@ -81,11 +81,7 @@ finally:
 ```
 
 Arrow BLOB values can contain payload bytes or serialized descriptors.
-Columns listed in `blob-descriptor-field` remain inline and require descriptors.
-HTTP(S) references use decoded response streams, including gzip and deflate.
-BLOB files roll by payload size independently of Parquet files. The native
-writer also accepts Python `Blob` objects through the row API and supports
-custom streams and URI readers.
+Columns listed in `blob-descriptor-field` require serialized descriptors.
 
 For frame tables, configure `video-frame-field`. The high-level multimodal
 API creates `VideoFrameDescriptor` values, packs multiple complete videos in
@@ -143,24 +139,11 @@ queries can still send requests concurrently.
 
 ### Coalesced BLOB reads
 
-FileIO can merge nearby BLOB ranges into a single read. Set
-`file-io.read-coalesce.max-gap` to control the largest gap between ranges
-(default 1 MiB) and `file-io.read-coalesce.max-block` to limit the size of
-a merged block (default 8 MiB). Set these options on the catalog or connection.
-
-```python
-import pypaimon.multimodal as pmm
-
-connection = pmm.connect(options={
-    "warehouse": "/tmp/warehouse",
-    "file-io.read-coalesce.max-gap": "64 kb",
-    "file-io.read-coalesce.max-block": "16 mb",
-})
-```
-
-A single BLOB range can exceed `max-block` because FileIO never splits an
-individual range to meet the limit. For automatic OSS tuning in map-style
-datasets, see [PyTorch](./pytorch).
+To reduce the number of requests, PyPaimon can read nearby BLOB ranges together.
+Use the catalog options `file-io.read-coalesce.max-gap` (default 1 MiB) and
+`file-io.read-coalesce.max-block` (default 8 MiB) to limit the gap between
+ranges and the size of a combined read. A single BLOB can exceed the block limit.
+For automatic OSS tuning in map-style datasets, see [PyTorch](./pytorch).
 
 For coalesced Python range reads, the catalog option
 `file-io.read-coalesce.max-lanes-per-path` limits concurrent streams per

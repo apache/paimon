@@ -116,29 +116,18 @@ table_commit.close()
 #   'f1': [-1001, 1002]
 ```
 
-### Select columns with a row ID updater
-
-You can also pass column names directly to `update_columns()`. Use the
-`data2` Arrow table from the previous example, which contains `_ROW_ID` and
-`f0`. Create the updater and committer from the same builder so they share
-a commit user.
+Alternatively, pass the column names to `update_columns()`. The following
+two lines replace the call to `update_by_arrow_with_row_id(data2)` above.
 
 ```python
-builder = table.new_batch_write_builder()
-updater = builder.new_update().new_update_by_row_id()
-messages = updater.update_columns(data2, ["f0"])
-commit = builder.new_commit()
-try:
-    commit.commit(messages)
-finally:
-    commit.close()
+updater = write_builder.new_update().new_update_by_row_id()
+cmts = updater.update_columns(data2, ["f0"])
 ```
 
 For [stream updates](#stream-mode), use `table.new_stream_write_builder()`
 and pass the same identifier to
 `new_update().new_update_by_row_id(commit_identifier)` and
-`commit.commit(messages, commit_identifier)`. When reusing a native scan
-for a row ID update, pass the plan directly to preserve the captured Rust splits.
+`commit.commit(messages, commit_identifier)`.
 
 ## Update Columns By Predicate
 
@@ -288,7 +277,8 @@ rb = table.new_read_builder().with_filter(pb.equal('_ROW_ID', 0))
 result = rb.new_read().to_arrow(rb.new_scan().plan().splits())
 ```
 
-To select ranges directly, use [`with_row_ranges()`](./reading#shards-slices-and-row-ranges).
+To select an inclusive range of row IDs, use
+`rb.new_scan().with_row_ranges([(10, 20)]).plan()`. An empty list selects no rows.
 For contiguous ranges, see [Parquet page-index reads](./reading#parquet-page-index-reads).
 
 ## Upsert By Key

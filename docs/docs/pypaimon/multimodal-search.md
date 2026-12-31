@@ -52,10 +52,11 @@ docs.create_index("content", index_type="full-text")
 
 ### Creating and dropping global indexes
 
-Use a fresh [Python API table](./python-api) from the target branch for
-`create_global_index()` and `drop_global_index()`. Both operations reject
-pinned views, time travel selectors and incremental scans. The same rule
-applies to `dry_run=True` and the explicit builders.
+With the [Python API](./python-api), call `create_global_index()` or
+`drop_global_index()` on a fresh table from the target branch. Both methods
+return a file count. Use `drop_global_index(..., dry_run=True)` to preview
+the number of files affected. Both operations require the latest snapshot
+and reject pinned views, time travel and incremental scans, even for a dry run.
 
 | Selection | Effect on create and drop |
 | --- | --- |
@@ -65,33 +66,12 @@ applies to `dry_run=True` and the explicit builders.
 | `partition_filter=predicate` | Partitions matching a predicate on partition columns |
 | An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
 
-A partition spec and the equivalent predicate accept the same Arrow scalar
-literals. For example, `partitions={"region": pa.scalar("us")}` selects the same
-rows as `partition_filter=builder.equal("region", "us")`.
-
-With native execution, both local operations run in Rust and return file
-counts. To commit separately, import `GlobalIndexBuilder` or
-`GlobalIndexDropper` from `pypaimon.globalindex` and call `build()` to
-obtain commit messages.
-
-Index commits can retry after an unrelated append. They reject missing
-source rows, changed indexed columns in Data Evolution tables and stale file
-deletions. Set `commit.user-prefix` to label commits as `<prefix>_<uuid>`.
-
-To inspect the branch head, call `table.metadata_reader().index_entries()`.
-For a pinned view, pass `table.resolve_snapshot()` as the first argument
-and an optional entry filter as the second. Passing `None` explicitly returns
-an empty list, even if a writer has since committed to the branch.
-
 ### Centroid shards and Bitmap filters
 
-On a Parquet Data Evolution append table, use `ivf-flat.sharding=centroid`
-to train a router and build a vector shard for each populated centroid.
-Use `extra_fields` to map scalar column names to `bitmap`. Each independent row-ID range
-must contain at least one non-null vector. Paimon writes one Bitmap per configured scalar
-column, even if every value of that column is null.
-Searches can use these Bitmaps for equality, `IN`, null checks, and their `AND`
-and `OR` combinations before ranking.
+On a Parquet Data Evolution append table, set `ivf-flat.sharding=centroid`
+and use `extra_fields` to create Bitmap indexes for scalar filters.
+Each row-ID range must contain at least one non-null vector.
+You can filter on equality, `IN`, null checks and their `AND` and `OR` combinations.
 Building with `extra_fields` requires `global-index.column-update-action` to
 be `THROW_ERROR` (the default) or `DROP_PARTITION_INDEX`.
 
@@ -105,13 +85,11 @@ neighbors = docs.search([0.1, 0.2, 0.3], column="embedding",
                         pre_filter="category = 'lake'").limit(10).to_arrow()
 ```
 
-Builds and searches use native execution on local filesystem and supported REST tables.
-Use a `pypaimon-rust` build that supports the 30-byte centroid descriptor and MultiVector APIs.
-The source is available on the [paimon-rust main branch](https://github.com/apache/paimon-rust/tree/main/bindings/python).
-When a search selects both range and centroid indexes of the same type, it uses
-native planning for all selected ranges. With a scalar predicate and no
-applicable scalar index, the search filters the ANN candidates returned by the probes.
-Probe options and rebuild behavior are described in the [Centroid Vector Index guide](../multimodal-table/global-index/centroid-vector).
+Centroid indexes require native execution on a local filesystem or a supported
+REST table. Without a matching scalar index, the filter applies only to the
+candidates returned by the vector search.
+See the [Centroid Vector Index guide](../multimodal-table/global-index/centroid-vector)
+for probe options and rebuild behavior.
 
 ### Build vector indexes with Ray
 
@@ -126,18 +104,14 @@ docs.create_index(
 )
 ```
 
-The driver plans row ranges from one snapshot. Range builds skip existing index
-coverage. Centroid builds replace the prior indexes for the selected partitions.
-Workers build files and the driver commits the additions and replacements after
-all shards succeed. `concurrency` bounds running shards.
-`global-index.build.parallelism` controls local thread-based builds.
-Install the same Python dependencies and native runtime on every worker and use
-storage accessible to the entire cluster.
+Range builds skip indexed rows. Centroid builds replace indexes in the selected
+partitions. Set `concurrency` to limit parallel Ray tasks and
+`global-index.build.parallelism` for local builds.
 
-Write tasks require `max_retries=0` and `retry_exceptions=False` by default.
-On a task failure, the driver stops submissions and waits for dispatched tasks.
-Uncommitted outputs can remain for orphan-file maintenance. Retain the source
-snapshot's files until the build and its commit finish.
+Install the same dependencies on every worker and use shared storage.
+Keep the source snapshot available until the build commits. Leave task retries
+disabled (`max_retries=0` and `retry_exceptions=False`). A failed build can
+leave uncommitted files for orphan-file cleanup.
 
 ## Search
 
@@ -153,14 +127,13 @@ accept SQL-like predicate strings. On data-evolution tables, full-text
 `pre_filter` supports ordinary data columns as well as partition columns.
 For primary-key full-text search, only partition predicates are supported.
 
-Full-text data predicates are evaluated before Top-K selection. PyPaimon reads
-the predicate's columns and row IDs at the search snapshot, then passes the
-matching row IDs to the full-text index. Scalar indexes can prune this read,
-but partial scalar-index coverage does not exclude matching rows covered by
-the full-text search plan. This filter read can scan all candidate rows;
-partition-only predicates keep the existing partition-pruning path. For
-unindexed data in `full-text-index.search-mode=full`, filtering preserves the
-unfiltered corpus used to calculate BM25 statistics.
+All full-text search modes require a full-text index, including `full` and
+`detail`. Filtering on data columns can scan all candidate rows.
+See [full-text filtering and scoring](../multimodal-table/global-index/full-text#row-filters).
+
+For native vector search, `vindex.read.parallelism` limits concurrent reads
+per index reader. The default is 4 for remote files and 1 for local files.
+Set it to 1 to disable parallel range reads.
 
 For data-evolution vector search, a scalar index may return candidates rather than exact
 matches, for example for BTree string-prefix or substring predicates, or when
@@ -270,114 +243,7 @@ hits = (
 )
 ```
 
-Use `select([]).with_score()` for scores alone. When either score method is
-enabled and the explicit projection contains only `_ROW_ID` or is empty, the
-query skips final row lookup if there is no `where()` and query authorization
-is disabled. Raw search, prefiltering, and vector refinement can still read
-data. Historical snapshot and deletion semantics remain the same. Plain
-`select([])` without either method retains its existing behavior.
-
-## Native local search
-
-These examples use a [Python API table](./python-api) from
-`catalog.get_table()`. The `docs` object above uses the higher-level
-multimodal API. Choose the execution backend when opening the catalog or
-table. Native errors propagate to the caller. Use `native.enabled=false`
-for Python-only features.
-
-### Vector search
-
-With `native.enabled=true`, Rust executes local
-[vector searches](../multimodal-table/global-index/vector#vector-search)
-on filesystem and REST tables. Single-vector searches support Data Evolution
-and configured primary-key vector indexes. Batch searches use the Data
-Evolution result API.
-
-Rust plans one snapshot, applies scalar and partition filters before Top-K,
-searches indexes, scans uncovered rows and performs refinement. The returned
-Python result can be passed to `with_global_index_result` for row lookup, including
-scored physical-position splits for primary-key tables. Distributed Ray searches keep the
-selected backend for planning and reading.
-
-### Full-text search
-
-On filesystem and REST Data Evolution tables with row tracking and Parquet
-files, `native.enabled=true` delegates local full-text search to Rust.
-For a table with an indexed `content` field and a `category` column, use
-`with_filter()` to restrict matches before ranking.
-
-```python
-import json
-
-predicate = table.new_read_builder().new_predicate_builder().equal('category', 'news')
-result = (table.new_full_text_search_builder()
-          .with_query('content', json.dumps({'match': {'query': 'paimon'}}))
-          .with_filter(predicate)
-          .with_limit(10)
-          .execute_local())
-```
-
-Primary-key full-text indexes accept only partition filters. Both local and
-staged searches reject a filter on a non-partition field. All modes require
-a full-text index definition, including `full` and `detail`.
-
-Rust uses one snapshot and applies the documented
-[row filter and BM25 scoring rules](../multimodal-table/global-index/full-text#row-filters).
-The `fast`, `full` and `detail` modes follow Java coverage semantics.
-Scalar candidate refinement obeys `global-index.filter.refine-from-data`.
-Search predicates `contains`, `endsWith`, and residual `LIKE` require
-refinement for both BTree and bitmap indexes, as in Java. Simple `LIKE`
-patterns are first rewritten to equality, prefix, suffix or substring
-predicates. Equality and prefix retain the underlying index's exactness.
-
-### Vector index range reads
-
-Native vector indexes (`ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, and `diskann`)
-read multiple file ranges concurrently when the input stream supports
-thread-safe positional reads. Set the table option `vindex.read.parallelism`
-to a positive integer to control the maximum number of concurrent reads per
-index reader, including reads from concurrent native query callbacks.
-
-The default is **4** for remote index paths and **1** for local paths (including
-`file://`). Setting it to **1** disables range-level concurrency. Streams that
-only support `seek` and `read` remain serialized. Workers are created lazily
-and released when the index reader closes. Separate readers have separate
-budgets. Shard search and native compute concurrency are independent of this
-setting.
-
-### Local index builds
-
-With `native.enabled=true`, Rust builds local full-text and vector indexes
-for eligible filesystem and REST Data Evolution tables. Set
-[`global-index.build.parallelism`](../multimodal-table/global-index/manage-indexes#shared-options)
-on the table or per build. Each shard owns its writer. Commit messages retain
-shard plan order.
-
-`GlobalIndexBuilder.build()` returns unpublished messages for either committer.
-A failed build waits for started shards and cleans its private outputs.
-After messages are returned, the caller owns those files. A failed or uncertain
-commit retains them. Abort only when the messages will never be committed.
-
-### Vector index training
-
-The native vector index writer submits training vectors in bounded batches.
-`<index-type>.train.sample-ratio` (or its field-level override) selects
-the same evenly spaced non-null vectors in the same order. Native training
-receives the final corpus size for automatic IVF sizing. This bounds Python
-training buffers. Native training and index construction have their own
-memory requirements.
-
-### Vector fallback scoring and refinement
-
-Raw vector fallback and refinement score regular FLOAT vectors in bounded
-blocks using NumPy. List, large-list and fixed-size-list Arrow arrays are
-supported, including slices and multiple chunks. Null or unsupported blocks
-use the scalar path. Candidate filters are applied before scoring.
-
-L2 and cosine retain scalar accumulation order. Inner product retains Python
-`sum` semantics, including its behavior on newer Python versions. Existing
-Top-K tie-breaking rules are preserved. The same scoring path is used for raw and
-refined primary-key vector results.
+Use `select([]).with_score()` to return scores alone.
 
 ## Distributed Vector Search
 

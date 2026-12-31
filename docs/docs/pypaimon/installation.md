@@ -45,16 +45,11 @@ The package includes the core catalog, table, Arrow, and pandas APIs, as well as
 the `paimon` command. Core table reads and writes do not require a JVM or a
 running Flink or Spark cluster.
 
-On Python 3.10 and newer, installation includes `pypaimon-rust>=0.6.0rc2`.
-The `native.enabled` catalog option defaults to `true`. It selects Rust for supported
-filesystem and REST catalog operations, split planning, reads, writes, updates
-and commits. Native filesystem and REST catalogs return a `RustTable` for ordinary
-Paimon tables, Format tables and Object tables. Use the same builder to create
-the writer and committer for a batch. Format tables publish staged files on
-commit. Object tables support reads only.
+On Python 3.10 and newer, pip installs `pypaimon-rust` and PyPaimon enables
+native execution by default. Python 3.6–3.9 use the Python backend.
 
-To use Python for all these operations, choose the backend when opening the catalog
-or table by path.
+To select the Python backend, set `native.enabled=false` when opening the
+catalog or table.
 
 ```python
 from pypaimon import CatalogFactory, Table
@@ -64,13 +59,9 @@ table = catalog.get_table("default.orders")
 by_path = Table.from_path("/tmp/warehouse/default.db/orders", {"native.enabled": False})
 ```
 
-The setting belongs to the client. Table copies and branch changes preserve the
-selected backend. Python 3.6–3.9 default to Python execution. With native execution
-enabled, a missing extension or an unsupported operation raises an error. To use a
-Python-only feature, reopen the catalog or table with `native.enabled=false`.
-PyPaimon never retries a failed native operation through the Python backend.
-When upgrading PyPaimon, install the matching `pypaimon-rust` release. Native
-operations call its APIs directly without probing for older versions.
+Table copies and branch changes preserve the selected backend.
+If a native operation fails, PyPaimon reports the error without retrying
+the operation in Python.
 
 ## Optional dependencies
 
@@ -109,10 +100,11 @@ file-format extra.
 
 ## Install from source
 
-Development builds on Python 3.10+ require the Rust bindings from the
+These guides describe the current source tree. A published package may
+not yet include every feature. On Python 3.10+, development builds require
+the Rust bindings from the
 [revision pinned in CI](https://github.com/apache/paimon/blob/@@BRANCH@@/.github/workflows/ci-python.yml).
 Build and install that wheel before installing PyPaimon from this checkout.
-The published `pypaimon-rust` 0.6.0 RC2 wheel lacks some of these bindings.
 
 Run the following command from the repository root to install the Python module.
 

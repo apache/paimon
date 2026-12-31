@@ -194,35 +194,8 @@ credential refresh according to its `Expiration` field.
 
 PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
 
-Use this catalog for the database and table operations below. For Python FileIO
-configuration, see [HDFS and OSS](./filesystems).
-
-### Table copies and REST snapshots
-
-Use `table.copy(options)` to change read options. Filesystem tables and tables
-opened with `Table.from_path()` retain the resolved schema, FileIO and existing
-read options across copies. Calling `FileStoreTable.from_path()` directly
-selects Python execution.
-
-Native filesystem and REST table copies share the Rust catalog client and
-FileIO. For REST tables, PyPaimon calls the Rust binding's
-`Table.copy_with_resolved_schema()` to preserve the schema and options,
-including branch schemas managed by the catalog. Scans and read-option copies
-reuse the native environment and its FileIO caches. Deserialization on a worker
-creates a fresh environment.
-
-The native table retains REST credentials, token refresh and catalog snapshot
-resolution. Database and table names containing dots are passed as separate
-identifier components. REST snapshot results, including empty results, take
-precedence over filesystem snapshots. REST errors, including HTTP 501,
-propagate to the caller.
-
-Rust FileIO honors the [FUSE options](./fuse-support) `fuse.enabled`,
-`fuse.root`, `fuse.mode` and `fuse.validation-mode`. It resolves and validates
-the mount even for historical reads, without requesting cloud credentials for
-mounted data. Native planning and reads require a mount consistent with the
-catalog and a supported FileIO. Choose `native.enabled=false` for a custom
-Python FileIO or a Python-only catalog loader.
+For storage configuration, see [HDFS and OSS](./filesystems) and [FUSE](./fuse-support).
+Set `native.enabled=false` when using a custom Python FileIO or a Python-only catalog loader.
 
 ## OSS and custom S3 checksums
 

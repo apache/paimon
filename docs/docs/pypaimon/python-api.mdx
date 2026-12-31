@@ -61,12 +61,9 @@ print(preview(table))
 print(preview(catalog.get_table("default.events$snapshots")))
 ```
 
-For file-store tables, `to_arrow()` and `to_arrow_batch_reader()` also accept the plan directly. Passing the plan lets Native execution skip creating Python split objects. The existing split-list APIs remain supported.
+For file-store tables, you can also pass a plan directly to the [reader](./reading#generate-splits).
 
 Native catalogs also expose `$audit_log`, `$binlog` and `$physical_files_size` through `catalog.get_table()`. Read them with the same builders as `$snapshots`.
-
-Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to work with the table's current branch and execution backend.
 
 Use `table.row_type()` for the logical schema, `table.comment()` for the comment, and `table.options()` for the option map. Apply overrides with `table.copy({"read.parallelism": "2"})`. To open a Paimon table directly from its directory, use `Table.from_path(path)`.
 
