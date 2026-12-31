@@ -542,7 +542,8 @@ assert result.num_rows == (0 if native else 1)
     assert result.returncode == 0, result.stderr
 
 
-def test_ray_merge_binds_condition_before_source_projection(tmp_path):
+@pytest.mark.parametrize('source_mode', ['latest-full', 'latest-delta'])
+def test_ray_merge_binds_condition_before_source_projection(tmp_path, source_mode):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
     from pypaimon.table.data_evolution_merge_into import WhenMatched
@@ -554,13 +555,17 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
         schema = pa.schema([(field, pa.int32()) for field in fields])
         catalog.create_table('default.' + name, Schema.from_pyarrow_schema(schema, options={
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+            'scan.mode': source_mode if name == 'src' else 'latest-full',
         }), False)
     with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
-    assert {f.name for f in load.call_args.args[0].read_type} == {'key', 'flag'}
+    read = load.call_args.args[0]
+    assert read.table.is_snapshot_pinned()
+    assert read.update_read == (source_mode == 'latest-full')
+    assert {f.name for f in read.read_type} == {'key', 'flag'}
     assert ctx.plan.updates.source_columns == ['key', 'flag']
     assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id']
 

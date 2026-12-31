@@ -190,12 +190,17 @@ def _prepare(
     else:
         from pypaimon.table.special_fields import SpecialFields
 
+        # Update reads require a full snapshot. Check for a source window before
+        # pinning, since pinning itself marks the table as a selected view.
+        source_windowed = _has_selected_read_view(source_table)
         source_table = source_table.pin_read_view()
         source_names = list(source_table.field_names)
         if SpecialFields.ROW_ID.name in actions.source_keys:
             source_names.append(SpecialFields.ROW_ID.name)
         plan = actions.plan(source_names)
-        reader = source_table.new_read_builder().for_update()
+        reader = source_table.new_read_builder()
+        if not source_windowed:
+            reader.for_update()
         if plan.source_projection is not None:
             reader.with_projection(plan.source_projection)
         source_ds = reader.new_read().to_ray(reader.new_scan().plan())
