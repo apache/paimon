@@ -229,8 +229,8 @@ belong to the selected search implementation.
 A row-tracked scan can pass Arrow row IDs directly to the Rust read builder.
 The scan returns a set of visible rows. Ordered batch sampling applies the
 requested order and repetitions after the scan. A window dataset reuses the
-input checked when it built the window index. Torch asks the execution engine
-for a lookup index. The dataset reads the projected rows up front for scored
+input checked when it built the window index. Torch calls `supports_lookup()`
+on the same row ID index used for range selection. It reads rows up front for scored
 splits, untracked files and any query authorization. Ordinary filters and
 deletions can require a separate read of the visible IDs.
 

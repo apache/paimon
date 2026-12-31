@@ -115,11 +115,7 @@ class NativeTableRead:
         from pypaimon_rust.data import shuffle_rows
         return shuffle_rows(rows, buffer_size, seed)
 
-    @staticmethod
-    def lookup_index(read, splits):
-        from pypaimon_rust import RowIdReadIndex
-        from pypaimon.execution.native.read.split_adapter import read_splits
-        return RowIdReadIndex.for_lookup(read_splits(read.table, splits))
+    can_project_row_id = True
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):

@@ -190,11 +190,20 @@ class TorchDataset(Dataset):
         self.splits = splits
         self._data = None
         self._row_ids = None
-        self._row_id_index = self._lookup_index()
+        self._row_id_index = None
+        table = table_read.table
+        if (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+                and table_read._execution.can_project_row_id):
+            index = table._row_id_index(splits)
+            if index.supports_lookup():
+                self._row_id_index = index
         if cache_blob_descriptors and self._row_id_index is None:
             raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
         if self._row_id_index is not None:
-            if table_read.predicate is None and self._row_id_index.position_count() is not None:
+            # An empty plan stays empty under any predicate. No system column read is needed.
+            count = self._row_id_index.position_count()
+            if count == 0 or (count is not None and table_read.predicate is None):
                 self._row_ids = self._row_id_index
             if cache_blob_descriptors:
                 if self._row_ids is None:
@@ -232,14 +241,6 @@ class TorchDataset(Dataset):
 
     def __del__(self):
         self.close()
-
-    def _lookup_index(self):
-        options = self.table_read.table.options
-        if not options.get(CoreOptions.ROW_TRACKING_ENABLED) or not options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            return None
-        execution = getattr(self.table_read, "_execution", None)
-        if execution is not None:
-            return execution.lookup_index(self.table_read, self.splits)
 
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
