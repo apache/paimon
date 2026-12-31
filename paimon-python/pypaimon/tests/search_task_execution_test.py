@@ -18,8 +18,6 @@
 """Search scheduling preserves backend selection and opaque task ownership."""
 
 from concurrent.futures import CancelledError
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -61,116 +59,8 @@ def test_hybrid_execute_without_scheduler_retains_a_local_instance_override():
     builder.execute_local.assert_called_once_with()
 
 
-def test_search_schedules_opaque_tasks_without_constructing_python_reader():
-    def execute_task(payload, shared):
-        assert shared == b'shared-context'
-        return payload.replace(b'task', b'result')
-
-    table = SimpleNamespace(execute_search_task=execute_task)
-    executor = InlineExecutor()
-    callback = executor.bind_search(table)
-    assert list(callback(b'shared-context', [b'index-task', b'raw-task'])) == [b'index-result', b'raw-result']
-    callback.close()
-    assert [task.item for task in executor.tasks] == [b'index-task', b'raw-task']
-    assert all(task.context is executor.tasks[0].context for task in executor.tasks)
-    assert executor.tasks[0].context == (table, b'shared-context')
-    assert executor.closed == 1
-
-
-@pytest.mark.parametrize('values', [[], [(1, b'wrong-order')], [(0, b'ok'), (0, b'duplicate')]])
-def test_task_adapter_rejects_missing_or_misordered_results(values):
-    executor = MapExecutor(lambda tasks, ordered: iter(values))
-    with pytest.raises(ValueError, match='Search task executor'):
-        list(executor.bind_search(object())(b'context', [b'one-task']))
-
-
-def test_scheduler_cancellation_is_not_replaced_by_cleanup_failure_or_python_replay():
-    failure = CancelledError('query cancelled')
-
-    class FailedResults:
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            raise failure
-
-        def close(self):
-            raise RuntimeError('cleanup failed')
-
-    executor = MapExecutor(lambda tasks, ordered: FailedResults())
-    with pytest.raises(CancelledError) as caught:
-        list(executor.bind_search(object())(b'context', [b'task']))
-    assert caught.value is failure
-
-
-def test_closed_scheduler_callback_does_not_accept_additional_work():
-    executor = InlineExecutor()
-    callback = executor.bind_search(object())
-    callback.close()
-    with pytest.raises(CancelledError):
-        list(callback(b'context', [b'additional-task']))
-    callback.close()
-    assert executor.tasks == []
-
-
-def test_sibling_cancellation_during_slow_cleanup_preserves_the_original_worker_error():
-    failure = ValueError('worker could not read the pinned index')
-    closing, release = Event(), Event()
-
-    class FailedResults:
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            raise failure
-
-        def close(self):
-            closing.set()
-            assert release.wait(10)
-
-    def read(executor):
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            failed = pool.submit(lambda: list(executor(b'context', [b'failed-task'])))
-            assert closing.wait(10)
-            try:
-                # Model the SDK receiving the sibling cancellation first while
-                # the actual failure is still closing its pending resources.
-                list(executor(b'context', [b'sibling-task']))
-            finally:
-                release.set()
-                with pytest.raises(ValueError) as original:
-                    failed.result(timeout=10)
-                assert original.value is failure
-
-    callback = MapExecutor(lambda tasks, ordered: FailedResults()).bind_search(object())
-    with pytest.raises(CancelledError):
-        read(callback)
-    with pytest.raises(ValueError) as caught:
-        callback.close()
-    assert caught.value is failure
-
-
-def test_closing_callback_iterator_does_not_replace_a_core_error_with_generator_exit():
-    callback = MapExecutor(lambda tasks, ordered: iter([(0, b'result')])).bind_search(object())
-    results = callback(b'context', [b'task'])
-    assert next(results) == b'result'
-    results.close()
-    callback.close()
-
-
-def test_closing_callback_after_a_core_error_does_not_promote_a_cleanup_failure():
-    class FailedCleanup:
-        def __iter__(self):
-            return iter([(0, b'result')])
-
-        def close(self):
-            raise RuntimeError('worker cleanup failed')
-
-    callback = MapExecutor(lambda tasks, ordered: FailedCleanup()).bind_search(object())
-    results = callback(b'context', [b'task'])
-    assert next(results) == b'result'
-    results.close()
-    callback.close()
+def test_public_scheduler_has_no_native_binding():
+    assert not hasattr(SearchTaskExecutor, 'bind_search')
 
 
 @pytest.mark.parametrize('columns,expected', [

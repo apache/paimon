@@ -16,7 +16,9 @@
 # under the License.
 
 import os
+from concurrent.futures import CancelledError
 from contextlib import closing
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import call, patch
 
@@ -66,6 +68,31 @@ def add_rows(table, vectors, start=0):
     ids = list(range(start, start + len(vectors)))
     table.add(pa.table({"id": ids, "category": ["yes" if i % 2 == 0 else "no" for i in ids],
                         "embedding": vectors}, schema=SCHEMA))
+
+
+@pytest.mark.execution_defaults
+def test_native_ray_workers_execute_sdk_search_tasks(tmp_path, ray_cluster):
+    sdk = pytest.importorskip("pypaimon_rust")
+    docs = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": True}).create_table(
+        "vectors", schema=SCHEMA, options={"vector-index.search-mode": "full", "vector.file.format": "parquet"})
+    add_rows(docs, VECTORS[:3])
+    add_rows(docs, VECTORS[3:], 3)
+    builder = (docs.raw_table.new_vector_search_builder().with_vector_column("embedding")
+               .with_query_vector([1., 1.]).with_limit(3))
+    plan = builder.new_vector_search_scan().scan()
+    reader = builder.new_vector_search_read()
+    assert isinstance(reader, sdk.VectorRead)
+    expected = reader.read_plan(plan).row_ids()
+    assert len(expected) == 3
+
+    scheduler = RaySearchTaskExecutor(2)
+    assert reader.read_plan(plan, executor=scheduler).row_ids() == expected
+    cancelled = Event()
+    with scheduler.cancellation_scope(cancelled):
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            reader.read_plan(plan, executor=scheduler)
+    assert reader.read_plan(plan, executor=scheduler).row_ids() == expected
 
 
 def build_index(table, metric="l2"):

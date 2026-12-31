@@ -135,7 +135,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_file_writer.py",
             "pypaimon/table/source/search_execution.py",
             "pypaimon/ray/search_execution.py",
-            "pypaimon/execution/native/read/search_execution.py",
             "pypaimon/execution/python/read/search/distributed_search.py",
             "pypaimon/execution/python/read/search/batch_vector_search.py",
             "pypaimon/execution/python/read/search/distributed_vector_search.py",
@@ -319,6 +318,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("common", "python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/execution/native/read/search_execution.py",
             "pypaimon/branch/catalog_branch_manager.py",
             "pypaimon/branch/filesystem_branch_manager.py",
             "pypaimon/common/like_optimization.py",

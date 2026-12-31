@@ -363,7 +363,10 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
 
     class SerializedExecutor(SearchTaskExecutor):
         def map(self, tasks, ordered=False):
+            from pypaimon_rust import SearchTask
             assert ordered
+            assert all(type(task) is SearchTask for task in tasks)
+            assert all(task.context is tasks[0].context for task in tasks)
             if not appended:
                 indexes._append(table, hybrid._rows(12, 4), hybrid.SCHEMA)
                 appended.append(True)

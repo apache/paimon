@@ -21,7 +21,7 @@ from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import threading
 
-from pypaimon.table.source.search_execution import SearchTask, SearchTaskExecutor
+from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
 def execution_options(concurrency, ray_remote_args):
@@ -44,7 +44,7 @@ def require_ray():
 
 
 def _execute_task(operation, context, item, *dependencies):
-    return SearchTask(operation, context, item).execute(*dependencies)
+    return operation(context, item, *dependencies)
 
 
 class _TaskBudget:
