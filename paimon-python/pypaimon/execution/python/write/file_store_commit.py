@@ -22,7 +22,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version

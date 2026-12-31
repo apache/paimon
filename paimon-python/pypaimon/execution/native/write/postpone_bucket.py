@@ -21,9 +21,8 @@ from functools import cached_property
 
 import pyarrow as pa
 
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan, _partition_columns, _partition_schema
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.common.bucket_plan import _partition_schema, _partition_columns
-from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
 def _plan_dict(plan):

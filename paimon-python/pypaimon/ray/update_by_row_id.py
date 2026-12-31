@@ -42,7 +42,7 @@ from pypaimon.ray.partitioning import (
 )
 from pypaimon.schema.data_types import is_blob_file_field
 from pypaimon.table.table import Table
-from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.execution.common.row_input import normalize_row_ids
 
 __all__ = ["update_by_row_id"]
 

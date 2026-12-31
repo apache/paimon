@@ -20,12 +20,12 @@
 import uuid
 
 from pypaimon.execution.python.read.auth_support import _authorize_update
-from pypaimon.write import commit_options
+from pypaimon.execution.python.common import table_options
 
 
 def new_commit_user(table):
     """Create one identity for the builder, including distributed workers."""
-    prefix = table.options.get(commit_options.COMMIT_USER_PREFIX)
+    prefix = table.options.get(table_options.COMMIT_USER_PREFIX)
     user = str(uuid.uuid4())
     return user if prefix is None else f"{prefix}_{user}"
 

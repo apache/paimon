@@ -29,6 +29,7 @@ from pypaimon.common.options.core_options import (
     GlobalIndexSearchMode,
 )
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.common.row_id import compute_from_files
 from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
@@ -60,10 +61,6 @@ from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 from pypaimon.execution.python.read.auth_support import _authorize_update
 
 logger = logging.getLogger(__name__)
-
-
-def compute_from_files(files):
-    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], True, False)
 
 
 def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total_tasks: int) -> List[DataSplit]:

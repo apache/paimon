@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 
 @pytest.mark.execution_defaults
@@ -74,7 +74,7 @@ def test_table_bound_operations_reject_mixed_backends(tmp_path, native_target):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema
     from pypaimon.table.data_evolution_merge_into import merge_into
-    from pypaimon.write.table_delete import create_row_id_delete_execution
+    from pypaimon.write.table_delete import TableDeleteByRowId
 
     pytest.importorskip('pypaimon_rust.datafusion')
     native = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -90,4 +90,4 @@ def test_table_bound_operations_reject_mixed_backends(tmp_path, native_target):
         merge_into(target, source, on='id', commit_user='test')
     captured = capture_row_id_plan(source)
     with pytest.raises(ValueError, match='same execution backend'):
-        create_row_id_delete_execution(target, captured)
+        TableDeleteByRowId(target, captured)

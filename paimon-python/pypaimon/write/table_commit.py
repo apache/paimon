@@ -23,11 +23,6 @@ from pypaimon.write.commit_callback import CommitCallback
 from pypaimon.table.sink import BatchCommitMessage
 
 
-def messages_for_commit(table, messages):
-    from pypaimon.execution.common.commit import messages_for_commit as prepare
-    return prepare(table, messages)
-
-
 class TableCommit:
     """Common base for batch and stream table commits.
 

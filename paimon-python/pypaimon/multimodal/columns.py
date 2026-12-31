@@ -35,8 +35,6 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_input import normalize_row_ids
-from pypaimon.write.update_validation import check_update_access
 
 
 @dataclass(frozen=True)
@@ -87,7 +85,7 @@ def _validate_update(table):
             or options.get("scan.mode", "default")
             not in ("default", "latest", "latest-full")):
         raise ValueError("Column updates require a current full-table view.")
-    check_update_access(table)
+    table._write.check_update_access(table)
 
 
 class _InvalidRowId(ValueError):
@@ -156,7 +154,7 @@ class _ColumnUpdate:
         # Ordinary calls keep the caller's existing handle, like add/update/merge.
         raw = self.owner.catalog.get_table(self.owner.identifier).copy_without_time_travel(
             getattr(self.raw, "_applied_dynamic_options", {}))
-        check_update_access(raw)
+        raw._write.check_update_access(raw)
         self.raw = self.owner.raw_table = self.owner.table = raw
         self.added_columns = tuple(field.name for field in fields)
 
@@ -287,6 +285,7 @@ def update_columns_by_row_id(owner, data, *, columns):
     for name in columns:
         if data.column_names.count(name) != 1:
             raise ValueError("Input must contain exactly one %s column." % name)
+    from pypaimon.execution.common.row_input import normalize_row_ids
     row_ids = normalize_row_ids(data[row_id])
     target_schema = _target_schema(raw)
     schema = pa.schema([target_schema.field(name) for name in columns])

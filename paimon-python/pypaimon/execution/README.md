@@ -63,9 +63,8 @@ pypaimon/
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
     scan_request.py             Batch scan request shared by both backends
-  write/                        Public write/update/commit APIs and compatibility imports
-    input_adapter.py            Distributed bucket routing factories
-    merge_transform.py          Update schema and MERGE callback entry points
+  write/                        Public write, update and commit APIs
+    merge_types.py              MERGE clauses and column references
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
@@ -93,14 +92,17 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
+      bucket_plan.py            Partition bucket counts shared by both write backends
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
-      commit.py                 Commit identity, callbacks and file increment filtering
+      commit.py                 Publication, callbacks and file increment filtering
+      commit_options.py         Commit settings and retry limits shared with Ray
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
-      merge_inputs.py           MERGE clauses and source column validation
+      merge_inputs.py           MERGE backend checks and self-merge detection
       pandas_input.py           DataFrame conversion using the writer's column layout
-      row_input.py              Named row values, upsert iterators and row ID inputs
+      row_id.py                 Row ID plans, shard ranges and conflict checks
+      row_input.py              Named row values, format columns and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -286,8 +288,10 @@ and column comment conversion. Native execution uses the Rust schema and
 file reader. Table MERGE action selection belongs to the selected backend.
 Python execution evaluates standalone Arrow assignments and SQL conditions.
 Native MERGE passes a table source's read builder directly to Rust, which resolves
-its schema and metadata columns on the selected snapshot. Both executors use
-`execution/common/merge_inputs.py` for clause normalization and
+its schema and metadata columns on the selected snapshot. Rust normalizes
+the join keys, resolves clauses and validates source columns through `MergePlan`.
+The Python backend handles those steps in `execution/python/write/merge_inputs.py`.
+Both backends use `execution/common/merge_inputs.py` to identify self-merges and
 `execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
 
 Ray routes Data Evolution updates by the first row ID of each captured file
@@ -296,7 +300,9 @@ Deletion vectors are shared within a partition and bucket, so deletes keep
 their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Python dynamic bucket assignment, HASH index restoration and publication live
-in `execution/python/write`. The native input assigner uses Rust. Both backends
+in `execution/python/write`. The native input assigner uses Rust. Ray and Daft
+use the table's write backend to create routers and assigners. Ray also uses
+that backend to resolve postpone bucket counts before workers write. Both backends
 expose index manifest entries through `table.metadata_reader().index_entries()`.
 Callers that have already selected a snapshot pass it to the reader, including
 `None` for an empty view. Only omitting the argument looks up the branch head.

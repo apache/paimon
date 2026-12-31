@@ -20,14 +20,7 @@ from typing import Iterable, List
 import pyarrow as pa
 
 from pypaimon.table.sink import BatchCommitMessage
-from pypaimon.write.commit_identifier import validate_commit_identifier
-
-
-def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
-                                   stream=None, owner=None):
-    """Select one incremental updater before capturing target files."""
-    return table._write.create_row_id_update(
-        table, commit_user, commit_identifier, precomputed, stream=stream, owner=owner)
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 
 class TableUpdateByRowId:
@@ -40,7 +33,7 @@ class TableUpdateByRowId:
         self.table = table
         self.commit_user = commit_user
         self.commit_identifier = validate_commit_identifier(commit_identifier)
-        self._execution = create_row_id_update_execution(
+        self._execution = table._write.create_row_id_update(
             table, commit_user, self.commit_identifier, _precomputed_files_info)
 
     @property

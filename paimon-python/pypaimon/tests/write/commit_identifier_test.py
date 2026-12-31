@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import StreamTableCommit
 from pypaimon.write.table_write import StreamTableWrite

@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER

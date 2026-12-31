@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_rows
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 pytestmark = pytest.mark.python_only
 
@@ -409,7 +409,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
 
 @pytest.mark.execution_defaults
 def test_planned_native_authorization_error_is_not_replayed(table):
-    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
+    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
@@ -418,7 +418,7 @@ def test_planned_native_authorization_error_is_not_replayed(table):
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:
-            create_row_id_update_execution(table, 'user', 1, captured)
+            TableUpdateByRowId(table, 'user', 1, captured)
     assert raised.value is failure
 
 
@@ -426,8 +426,8 @@ def test_planned_native_authorization_error_is_not_replayed(table):
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('operation', ['update', 'delete'])
 def test_foreign_row_id_plan_is_rejected_before_writing(tmp_path, native, operation):
-    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
-    from pypaimon.write.table_delete import create_row_id_delete_execution
+    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    from pypaimon.write.table_delete import TableDeleteByRowId
 
     source, target = [_create_table(tmp_path / name, **{'native.enabled': native})
                       for name in ('source', 'target')]
@@ -436,9 +436,9 @@ def test_foreign_row_id_plan_is_rejected_before_writing(tmp_path, native, operat
     worker = pickle.loads(pickle.dumps(capture_row_id_plan(source).for_group(0)))
     with pytest.raises(ValueError, match='different table'):
         if operation == 'update':
-            create_row_id_update_execution(target, 'user', 1, worker)
+            TableUpdateByRowId(target, 'user', 1, worker)
         else:
-            create_row_id_delete_execution(target, worker)
+            TableDeleteByRowId(target, worker)
 
 
 def test_captured_split_requires_the_complete_group(table):

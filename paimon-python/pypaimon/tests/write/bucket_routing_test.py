@@ -28,7 +28,6 @@ from pypaimon import Schema
 from pypaimon_rust.datafusion import BucketRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.ray.shuffle import _make_bucket_udf
-from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter, PostponeFixedBucketInputRouter
 
@@ -57,7 +56,7 @@ def test_ray_bucket_hashes_match_writer_for_reordered_subset(rest_client, bucket
     with patch.object(FixedBucketInputRouter, '_extract_partitions_batch',
                       side_effect=AssertionError('Python partitions')), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code', side_effect=AssertionError('Python hashes')):
-        router = create_input_router(table)
+        router = table._write.create_input_router(table)
         assert isinstance(router, BucketRouter)
         restored = pickle.loads(pickle.dumps(router))
         chunked = pa.concat_tables([pa.Table.from_batches([batch.slice(0, 2)]),
@@ -91,7 +90,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
     with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                       side_effect=AssertionError('Python row sizes')), \
             patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
-        planner = create_postpone_bucket_planner(table, {('known',): 3})
+        planner = table._write.create_postpone_bucket_planner(table, {('known',): 3})
         assert isinstance(planner, NativePostponeBucketPlanner)
         restored = pickle.loads(pickle.dumps(planner))
         stats = restored.input_partition_stats(pa.Table.from_batches([batch.slice(0, 2), batch.slice(2)]))
@@ -104,7 +103,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
     expected_buckets = reference_router.extract_partition_bucket_batch(batch)[1]
     with patch.object(PostponeFixedBucketInputRouter, 'extract_partition_bucket_batch',
                       side_effect=AssertionError('Python postpone hashes')):
-        router = create_input_router(table, plan)
+        router = table._write.create_input_router(table, plan)
         assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected_buckets
         # A worker reconstructs from the immutable plan without SDK pickling.
@@ -114,7 +113,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
 def test_postpone_known_empty_skips_metadata_and_stats_failure_is_terminal(rest_client):
     table = _table(rest_client, pa.schema([('id', pa.int64()), ('p', pa.string())]), {'bucket': '-2'})
     with patch.object(NativePostponeBucketPlanner, '_load_bucket_metadata', side_effect=AssertionError('metadata')):
-        planner = create_postpone_bucket_planner(table, {})
+        planner = table._write.create_postpone_bucket_planner(table, {})
         assert isinstance(planner, NativePostponeBucketPlanner)
         assert planner.current_plan().as_dict() == {}
         assert planner.plan({('west',): (9, 0)}).as_dict() == {('west',): 8}
@@ -144,7 +143,7 @@ def test_nullable_noncompact_bucket_keys_match_java(rest_client, key_type, value
     # and -684602128 for noncompact TIMESTAMP/LTZ; Java abs(hash % 100) follows.
     assert expected[0] == expected[2] == null_bucket
     with patch.object(FixedBucketInputRouter, '_binary_row_hash_code', side_effect=AssertionError('Python hashes')):
-        router = create_input_router(table)
+        router = table._write.create_input_router(table)
         assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected
 
@@ -176,7 +175,7 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
     with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                       side_effect=AssertionError('Python statistics')), \
             patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
-        planner = create_postpone_bucket_planner(table, {})
+        planner = table._write.create_postpone_bucket_planner(table, {})
         assert isinstance(planner, NativePostponeBucketPlanner)
         assert planner.input_partition_stats(batch) == expected_stats
         assert planner.input_partition_stats(chunked) == expected_stats
@@ -185,7 +184,7 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
         assert planner.input_partition_stats(chunked) == {}
     with patch.object(PostponeFixedBucketInputRouter, 'extract_partition_bucket_batch',
                       side_effect=AssertionError('Python bucket hashing')):
-        router = create_input_router(table, plan)
+        router = table._write.create_input_router(table, plan)
         assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected_buckets
         assert router.route(chunked).to_pylist() == expected_buckets

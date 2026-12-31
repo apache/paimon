@@ -27,8 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
-from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
-from pypaimon.write.bucket_plan import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
@@ -60,9 +59,9 @@ def test_bucket_router_selection_finishes_before_input(tmp_path):
                side_effect=RuntimeError('unsupported table environment')) as prepare:
         if isinstance(table, RustTable):
             with pytest.raises(RuntimeError, match='unsupported table environment'):
-                create_input_router(table)
+                table._write.create_input_router(table)
         else:
-            assert isinstance(create_input_router(table), FixedBucketInputRouter)
+            assert isinstance(table._write.create_input_router(table), FixedBucketInputRouter)
     assert prepare.call_count == int(isinstance(table, RustTable))
 
 
@@ -72,7 +71,7 @@ def test_bucket_router_selection_finishes_before_input(tmp_path):
 def test_python_router_returns_arrow_buckets_for_the_shared_route_interface(tmp_path, bucket, chunked):
     table = _table(tmp_path, bucket=bucket)
     plan = PostponeBucketPlan({('west',): 3, ('east',): 2}) if bucket == '-2' else None
-    router = create_input_router(table, plan)
+    router = table._write.create_input_router(table, plan)
     batch = pa.record_batch([['west', 'east', 'west'], [1, 2, 3]], names=['p', 'id'])
     expected = router.extract_partition_bucket_batch(batch)[1]
     data = pa.Table.from_batches([batch.slice(0, 1), batch.slice(1)]) if chunked else batch
@@ -96,7 +95,7 @@ def test_router_passes_arrow_without_python_row_hashing(tmp_path, sdk):
                return_value=native_table), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code',
                          side_effect=AssertionError('Python input hashing')):
-        router = create_input_router(table)
+        router = table._write.create_input_router(table)
         assert router is sdk.BucketRouter.return_value
         assert router.route(batch) is buckets
     sdk.BucketRouter.assert_called_once_with(native_table.schema.return_value)
@@ -113,7 +112,8 @@ def _uncombined_table(batch):
 @pytest.mark.execution_defaults
 def test_router_preserves_every_batch_of_binary_input(tmp_path, sdk):
     batch = pa.record_batch([['west', 'east', 'west'], [1, 2, 3]], names=['p', 'id'])
-    router = create_input_router(_table(tmp_path))
+    table = _table(tmp_path)
+    router = table._write.create_input_router(table)
     router.route.return_value = pa.array([2, 1, 3], type=pa.int32())
     data = _uncombined_table(batch)
     assert router.route(data).to_pylist() == [2, 1, 3]
@@ -122,7 +122,8 @@ def test_router_preserves_every_batch_of_binary_input(tmp_path, sdk):
 
 @pytest.mark.execution_defaults
 def test_router_later_batch_failure_is_terminal(tmp_path, sdk):
-    router = create_input_router(_table(tmp_path))
+    table = _table(tmp_path)
+    router = table._write.create_input_router(table)
     failure = ValueError('later routing batch failed')
     router.route.side_effect = failure
     data = _uncombined_table(pa.record_batch([[1, 2, 3]], names=['id']))
@@ -135,7 +136,7 @@ def test_router_later_batch_failure_is_terminal(tmp_path, sdk):
 @pytest.mark.execution_defaults
 def test_router_failure_propagates_without_selecting_python(tmp_path, sdk):
     table = _table(tmp_path)
-    router = create_input_router(table)
+    router = table._write.create_input_router(table)
     failure = ValueError('Input must contain a routing column')
     router.route.side_effect = failure
     with patch.object(FixedBucketInputRouter, '__init__', side_effect=AssertionError('Python replay')):
@@ -148,7 +149,7 @@ def test_router_failure_propagates_without_selecting_python(tmp_path, sdk):
 def test_router_passes_bucket_plan_to_rust(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2')
     plan = PostponeBucketPlan({('west',): 3})
-    router = create_input_router(table, plan)
+    router = table._write.create_input_router(table, plan)
     native = sdk.BucketRouter.return_value
     assert router is native.with_bucket_plan.return_value
     assert native.with_bucket_plan.call_args[0][0].equals(plan.to_arrow(table))
@@ -158,7 +159,7 @@ def test_router_passes_bucket_plan_to_rust(tmp_path, sdk):
 @pytest.mark.parametrize('partition', ['row_count', 'data_size', 'total_buckets'])
 def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
     table = _table(tmp_path, bucket='-2', partition=partition)
-    planner = create_postpone_bucket_planner(table, known_num_buckets={})
+    planner = table._write.create_postpone_bucket_planner(table, known_num_buckets={})
     data = pa.table({'id': [1, 2, 3, 4], partition: ['west', 'east', 'west', 'west'],
                      'value': ['data'] * 4})
     workers = [pickle.loads(pickle.dumps(planner)) for _ in range(2)]
@@ -179,7 +180,7 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
         plan = pickle.loads(pickle.dumps(planner.plan(stats)))
         assert consumed == [0, 1]
         assert plan.to_arrow(table).num_rows == 2
-        assert len(create_input_router(table, plan).route(data)) == 4
+        assert len(table._write.create_input_router(table, plan).route(data)) == 4
     assert plan.as_dict() == {('west',): 2, ('east',): 1}
 
 
@@ -198,7 +199,7 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
             patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
             patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
-        planner = create_postpone_bucket_planner(table, known_num_buckets={})
+        planner = table._write.create_postpone_bucket_planner(table, known_num_buckets={})
         assert isinstance(planner, NativePostponeBucketPlanner)
         assert not isinstance(planner, PythonPostponeBucketPlanner)
         batch = pa.table({'id': [1, 2, 3], 'row_count': ['west'] * 3, 'value': ['data'] * 3})
@@ -231,7 +232,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path):
     from pypaimon_rust.datafusion import PostponeBucketPlanner
 
     table = _table(tmp_path, bucket='-2')
-    planner = create_postpone_bucket_planner(table, {})
+    planner = table._write.create_postpone_bucket_planner(table, {})
     expected = planner.plan({('west',): (13, 0)})
     with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                side_effect=AssertionError('Reloaded table on worker')):

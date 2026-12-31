@@ -21,8 +21,7 @@ import pyarrow as pa
 
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 
 if TYPE_CHECKING:
     from ray.data import Dataset

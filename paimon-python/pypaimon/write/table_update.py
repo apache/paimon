@@ -17,7 +17,6 @@
 
 from typing import TYPE_CHECKING, Any, Iterable, List, Mapping, Optional, Sequence, Union
 
-import pyarrow
 import pyarrow as pa
 
 from pypaimon.table.sink import BatchCommitMessage
@@ -26,11 +25,9 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.utils.range import Range
 
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table.table import Table
-from pypaimon.write.row_input import RowIdInput, prepare_delete_row_ids
-from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
+from pypaimon.write.table_delete import RowIdInput
 
 if TYPE_CHECKING:
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -80,7 +77,7 @@ class BatchTableUpdate(TableUpdate):
     def new_update_by_row_id(
             self, _precomputed_files_info=None) -> "Union[TableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater using this batch update's commit user."""
-        return create_row_id_update_execution(
+        return self.table._write.create_row_id_update(
             self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info, owner=self)
 
     def update_by_arrow_with_row_id(self, table: pa.Table) -> List[BatchCommitMessage]:
@@ -125,6 +122,7 @@ class BatchTableUpdate(TableUpdate):
 
     def delete_by_row_id(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow ``_ROW_ID`` values using deletion vectors."""
+        from pypaimon.execution.common.row_input import prepare_delete_row_ids
         return self.table._write.row_update(self).delete_by_row_id(prepare_delete_row_ids(row_ids))
 
     def merge_into(
@@ -153,7 +151,7 @@ class StreamTableUpdate(TableUpdate):
             _precomputed_files_info=None) -> "Union[TableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return create_row_id_update_execution(
+        return self.table._write.create_row_id_update(
             self.table, self.commit_user, commit_identifier, _precomputed_files_info,
             stream=True, owner=self)
 
@@ -210,6 +208,7 @@ class StreamTableUpdate(TableUpdate):
         """Delete rows by ``_ROW_ID`` using deletion vectors,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
+        from pypaimon.execution.common.row_input import prepare_delete_row_ids
         return self.table._write.row_update(self).delete_by_row_id(prepare_delete_row_ids(row_ids), commit_identifier)
 
     def merge_into(
@@ -240,10 +239,10 @@ class ShardTableUpdator:
 
     @staticmethod
     def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        from pypaimon.execution.python.write.table_update import compute_from_files
+        from pypaimon.execution.common.row_id import compute_from_files
         return compute_from_files(files)
 
-    def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
+    def arrow_reader(self) -> pa.ipc.RecordBatchReader:
         return self._execution.arrow_reader()
 
     def prepare_commit(self) -> List[BatchCommitMessage]:

@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Arrow transport for per-partition bucket counts and statistics."""
+"""Per-partition bucket counts shared by Python and native writers."""
+
+from typing import Dict, Tuple
 
 import pyarrow as pa
 
@@ -33,12 +35,32 @@ def _partition_columns(values, schema, label):
             for i, field in enumerate(schema)]
 
 
-def bucket_plan_batch(table, plan):
-    schema = _partition_schema(table)
-    columns = _partition_columns(plan, schema, 'Bucket plan')
-    if any(isinstance(count, bool) or not isinstance(count, int)
-           or not 0 < count <= 2147483647 for count in plan.values()):
-        raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
-    schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
-    columns.append(pa.array(list(plan.values()), type=pa.int32()))
-    return pa.RecordBatch.from_arrays(columns, schema=schema)
+class PostponeBucketPlan:
+    """Resolved bucket counts by partition."""
+
+    def __init__(self, num_buckets: Dict[Tuple, int]):
+        self._num_buckets = dict(num_buckets)
+
+    def to_arrow(self, table) -> pa.RecordBatch:
+        """Encode resolved per-partition bucket counts as Arrow transport."""
+        plan = self._num_buckets
+        schema = _partition_schema(table)
+        columns = _partition_columns(plan, schema, 'Bucket plan')
+        if any(isinstance(count, bool) or not isinstance(count, int)
+               or not 0 < count <= 2147483647 for count in plan.values()):
+            raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
+        schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
+        columns.append(pa.array(list(plan.values()), type=pa.int32()))
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+    def contains(self, partition: Tuple) -> bool:
+        return tuple(partition) in self._num_buckets
+
+    def num_buckets(self, partition: Tuple) -> int:
+        partition = tuple(partition)
+        if partition not in self._num_buckets:
+            raise ValueError("Missing bucket plan for partition {}".format(partition))
+        return self._num_buckets[partition]
+
+    def as_dict(self) -> Dict[Tuple, int]:
+        return dict(self._num_buckets)

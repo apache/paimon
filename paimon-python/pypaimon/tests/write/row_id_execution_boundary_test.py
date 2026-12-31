@@ -132,8 +132,7 @@ def test_direct_row_id_update_caches_executor_and_delegates_messages():
     table, execution = Mock(), Mock()
     data = pa.table({'_ROW_ID': [0], 'value': [10]})
     messages = execution.update_columns.return_value
-    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution',
-               return_value=execution) as prepare, \
+    with patch.object(table._write, 'create_row_id_update', return_value=execution) as prepare, \
             patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python initialized')):
         update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
         assert update.update_columns(data, ['value']) is messages
@@ -148,21 +147,19 @@ def test_direct_row_id_update_caches_executor_and_delegates_messages():
 
 
 def test_direct_row_id_execution_error_never_initializes_python():
-    execution = Mock()
+    table, execution = Mock(), Mock()
     execution.update_columns.side_effect = RuntimeError('already staged')
-    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution', return_value=execution), \
+    with patch.object(table._write, 'create_row_id_update', return_value=execution), \
             patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python fallback')):
-        update = TableUpdateByRowId(Mock(), 'user', BATCH_COMMIT_IDENTIFIER)
+        update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
         with pytest.raises(RuntimeError, match='already staged'):
             update.update_columns(pa.table({'_ROW_ID': [0], 'value': [10]}), ['value'])
 
 
 def test_direct_delete_caches_executor_and_preserves_execution_error():
-    execution = Mock()
-    prepare_delete = 'pypaimon.write.table_delete.create_row_id_delete_execution'
-    with patch(prepare_delete, return_value=execution.delete) as prepare, \
+    table, execution = Mock(), Mock()
+    with patch.object(table._write, 'create_row_id_delete', return_value=execution.delete) as prepare, \
             patch.object(PythonTableDeleteByRowId, '__init__', side_effect=AssertionError('Python initialized')):
-        table = Mock()
         delete = TableDeleteByRowId(table)
         assert delete.delete([1, 1]) is execution.delete.return_value
         execution.delete.side_effect = RuntimeError('already staged')
@@ -175,10 +172,10 @@ def test_direct_delete_caches_executor_and_preserves_execution_error():
 
 def test_selected_python_row_id_coordinator_reuses_captured_index():
     info = RowIdFileIndex(snapshot_id=7, first_row_ids=[100])
-    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution',
-               side_effect=AssertionError('backend selected again')), \
+    table = Mock()
+    with patch.object(table._write, 'create_row_id_update', side_effect=AssertionError('backend selected again')), \
             patch.object(RowIdFileIndex, 'from_table', side_effect=AssertionError('snapshot replanned')):
-        update = PythonTableUpdateByRowId(Mock(), 'user', BATCH_COMMIT_IDENTIFIER, info)
+        update = PythonTableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER, info)
         assert update.snapshot_id == 7
         assert update.first_row_ids == [100]
         assert update._first_row_id_index is info.first_row_id_index

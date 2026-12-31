@@ -41,7 +41,6 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_write_collect_msgs,
 )
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
-from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,
@@ -162,7 +161,7 @@ def _prepare(
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
-    check_update_access(table)
+    table._write.check_update_access(table)
     transforms = table._write.merge_transforms()
     target_on_cols, source_on_cols = transforms.normalize_on(on)
     if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
@@ -206,7 +205,7 @@ def _prepare(
     if not is_self_merge:
         if isinstance(source, str):
             source_table = catalog.get_table(source)
-            check_update_access(source_table)
+            source_table._write.check_update_access(source_table)
             source_names = list(source_table.field_names)
         else:
             source_ds = _normalize_source(source, catalog_options)

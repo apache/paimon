@@ -28,7 +28,7 @@ from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 
 pytestmark = pytest.mark.execution_defaults

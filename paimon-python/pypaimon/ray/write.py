@@ -22,18 +22,23 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.config_option import ConfigOption
+from pypaimon.execution.common.row_input import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
     from pypaimon.write.ray_datasink import PaimonWriteResult
+
+POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
+    "postpone.batch-write-fixed-bucket", bool, default_value=True,
+    description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
 
 def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
                hash_fixed_precluster='auto', static_partition=None):
     """Share Ray coordination without constructing another local data writer."""
-    from pypaimon.write.ray_datasink import write_paimon_dataset
-
     overwrite_partition = writer.static_partition if static_partition is None else static_partition
     return write_paimon_dataset(
         dataset, writer.table, overwrite=overwrite, static_partition=overwrite_partition,
@@ -44,11 +49,9 @@ def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_ar
 
 def postpone_distributed_write_options(table, bucket_plan, overwrite):
     """Build a distributed bucket plan before worker writers receive data."""
-    from pypaimon.write.input_adapter import create_postpone_bucket_planner
-
     if bucket_plan is None and overwrite:
         bucket_plan = {}
-    return {'postpone_bucket_planner': create_postpone_bucket_planner(table, bucket_plan)}
+    return {'postpone_bucket_planner': table._write.create_postpone_bucket_planner(table, bucket_plan)}
 
 
 def write_paimon_dataset(
@@ -70,7 +73,7 @@ def write_paimon_dataset(
         maybe_apply_repartition,
     )
     from pypaimon.table.bucket_mode import BucketMode
-    from pypaimon.write.ray_datasink import PaimonDatasink, POSTPONE_BATCH_WRITE_FIXED_BUCKET
+    from pypaimon.write.ray_datasink import PaimonDatasink
 
     validate_precluster_mode(hash_fixed_precluster)
     mode = BucketMode.from_table(table)
@@ -83,17 +86,15 @@ def write_paimon_dataset(
     if postpone or group_keys:
         options = {}
         if postpone:
-            from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
-
             planner = postpone_bucket_planner
             if planner is None:
                 known = {} if overwrite or static_partition is not None else None
-                planner = create_postpone_bucket_planner(table, known_num_buckets=known)
+                planner = table._write.create_postpone_bucket_planner(table, known_num_buckets=known)
             plan = planner.current_plan()
             if table.partition_keys or not plan.contains(()):
                 dataset, stats = _collect_partition_stats(dataset, planner, table)
                 plan = planner.plan(stats)
-            options = dict(bucket_router=create_input_router(table, plan), postpone_bucket_plan=plan)
+            options = dict(bucket_router=table._write.create_input_router(table, plan), postpone_bucket_plan=plan)
         return _write_primary_key_groups(
             dataset, table, overwrite=overwrite, static_partition=static_partition,
             concurrency=concurrency, ray_remote_args=ray_remote_args, **options)
@@ -104,12 +105,12 @@ def write_paimon_dataset(
         overwrite=overwrite,
         static_partition=static_partition,
     )
-    if datasink._is_overwrite():
+    if table._table_type_name == Table.FORMAT_TABLE and datasink._is_overwrite():
         # Ray may go directly to on_write_complete([]) for a filtered dataset.
         # Use its known schema without executing a lazy source a second time.
         schema = dataset.schema(fetch_if_missing=False)
         if schema is not None and isinstance(schema.names, (list, tuple)):
-            table.new_batch_write_builder().validate_input_columns(schema.names)
+            require_format_columns(table, schema.names)
     dataset.write_datasink(
         datasink,
         concurrency=concurrency,

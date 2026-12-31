@@ -27,6 +27,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
@@ -1079,8 +1080,6 @@ class TableWriteTest(unittest.TestCase):
         )
 
     def test_postpone_size_inference_matches_java_binary_row(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             pa.field('key', pa.string(), nullable=False),
@@ -1101,15 +1100,13 @@ class TableWriteTest(unittest.TestCase):
             'value': ['v'] * 1000,
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = table._write.create_postpone_bucket_planner(
             table, known_num_buckets={})
         stats = planner.input_partition_stats(data)
         self.assertEqual((1000, 32000), stats[()])
         self.assertEqual(2, planner.plan(stats).num_buckets(()))
 
     def test_postpone_stats_skip_known_partitions(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         table = self._create_postpone_table(
             'default.test_postpone_skip_known_stats',
             pa_schema=self.postpone_pa_schema,
@@ -1121,7 +1118,7 @@ class TableWriteTest(unittest.TestCase):
             'dt': ['known', 'new'],
             'value': ['x', 'y'],
         }, schema=self.postpone_pa_schema)
-        planner = PostponeBucketPlanner(
+        planner = table._write.create_postpone_bucket_planner(
             table,
             known_num_buckets={('known',): 2}
         )
@@ -1131,7 +1128,6 @@ class TableWriteTest(unittest.TestCase):
 
     def test_postpone_size_inference_supports_java_type_surface(self):
         from pypaimon.data.generic_variant import GenericVariant
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
 
         variant = GenericVariant.from_python(None)
         variant_type = pa.struct([
@@ -1164,13 +1160,11 @@ class TableWriteTest(unittest.TestCase):
             )],
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = table._write.create_postpone_bucket_planner(
             table, known_num_buckets={})
         self.assertEqual((1, 176), planner.input_partition_stats(data)[()])
 
     def test_postpone_size_inference_supports_nested_vector(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('embeddings', pa.list_(pa.list_(pa.float32(), 2))),
@@ -1185,12 +1179,11 @@ class TableWriteTest(unittest.TestCase):
             'embeddings': [[[1.0, 2.0], [3.0, 4.0]]],
         }, schema=pa_schema)
 
-        planner = PostponeBucketPlanner(
+        planner = table._write.create_postpone_bucket_planner(
             table, known_num_buckets={})
         self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
 
     def test_postpone_default_bucket_function_matches_java(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
         from pypaimon.execution.python.write.row_key_extractor import (
             PostponeFixedBucketRowKeyExtractor,
         )
@@ -1405,10 +1398,6 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(16, self._read_sorted(table, 'id').num_rows)
 
     def test_postpone_target_row_num_uses_only_new_input(self):
-        from pypaimon.write.postpone_bucket import (
-            PostponeBucketPlanner,
-        )
-
         table = self._create_postpone_table(
             'default.test_postpone_existing_row_count',
             partition_keys=['dt'],
@@ -1424,11 +1413,11 @@ class TableWriteTest(unittest.TestCase):
             pa.array(['p'] * self.pk_expected.num_rows))
         pending = self._commit_arrow(table, staged)
         self.assertEqual({-2}, {message.bucket for message in python_messages(pending)})
-        append_planner = PostponeBucketPlanner(table)
+        append_planner = table._write.create_postpone_bucket_planner(table)
         append_plan = append_planner.plan({('p',): (1, 10)})
         self.assertEqual(1, append_plan.num_buckets(('p',)))
 
-        overwrite_planner = PostponeBucketPlanner(
+        overwrite_planner = table._write.create_postpone_bucket_planner(
             table,
             known_num_buckets={}
         )
@@ -1515,8 +1504,6 @@ class TableWriteTest(unittest.TestCase):
             commit.close()
 
     def test_postpone_overwrite_allows_bucket_rescale(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_rescale',
             pa_schema=self.postpone_pa_schema,
@@ -1574,9 +1561,7 @@ class TableWriteTest(unittest.TestCase):
         copied_table = table.copy({
             'postpone.batch-write-fixed-bucket.max-parallelism': 3,
         })
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
-        planner = PostponeBucketPlanner(copied_table)
+        planner = copied_table._write.create_postpone_bucket_planner(copied_table)
         plan = planner.plan({('p2',): (1, 10)})
         copied_write = (
             copied_table.new_postpone_fixed_bucket_write_builder()

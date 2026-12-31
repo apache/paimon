@@ -22,6 +22,7 @@ from typing import Any
 
 from ray.data.block import BlockAccessor
 
+from pypaimon.execution.common.row_input import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.table import Table
@@ -44,7 +45,9 @@ class DatasinkTasks:
     def on_write_start(self, schema=None) -> None:
         logger.info(f"Starting write job for table {self._table_name}")
 
-        self._writer_builder = self._new_builder(schema=schema)
+        if schema is not None and self.table._table_type_name == Table.FORMAT_TABLE:
+            require_format_columns(self.table, schema.names)
+        self._writer_builder = self._new_builder()
 
     def write(self, blocks, ctx):
         builder = self._writer_builder
@@ -81,14 +84,12 @@ class DatasinkTasks:
         if not hasattr(self, '_postpone_bucket_plan'):
             self._postpone_bucket_plan = None
 
-    def _new_builder(self, schema=None, bucket_plan=None):
+    def _new_builder(self, bucket_plan=None):
         if bucket_plan is None:
             builder = self.table.new_batch_write_builder()
         else:
             builder = self.table.new_postpone_fixed_bucket_write_builder()
             builder.with_bucket_plan(bucket_plan)
-        if schema is not None:
-            builder.validate_input_columns(schema.names)
         return builder.overwrite(self.static_partition) if self._is_overwrite() else builder
 
     @staticmethod
@@ -126,8 +127,8 @@ def write_blocks(table, builder, blocks):
             if data.num_rows:
                 writer.write_arrow(_cast_to_table_schema(data, schema))
                 row_count += data.num_rows
-            elif data.num_columns:
-                builder.validate_input_columns(data.column_names)
+            elif data.num_columns and table._table_type_name == Table.FORMAT_TABLE:
+                require_format_columns(table, data.column_names)
         messages = _TaskCommitMessages(writer.prepare_commit(), row_count)
         writer.close()
         return messages

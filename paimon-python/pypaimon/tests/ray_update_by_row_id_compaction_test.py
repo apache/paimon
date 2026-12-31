@@ -40,7 +40,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 from pypaimon.table.source.split import split_files, split_partition
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages

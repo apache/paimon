@@ -20,9 +20,8 @@
 
 from typing import Any, List, Sequence
 
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table.sink import BatchCommitMessage
-from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched, lit, source_col, target_col
 
 __all__ = [

@@ -24,7 +24,7 @@ from pypaimon.schema.data_types import DataField, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobView
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.vector import Vector
-from pypaimon.write.row_input import RowIdInput
+from pypaimon.write.table_delete import RowIdInput
 
 
 def batch_callback(writer, default):
@@ -49,6 +49,13 @@ def row_to_named_values(row: InternalRow, table_fields: List[DataField], selecte
             raise ValueError(f"duplicate row field: {field.name}")
         values[field.name] = row.get_field(i)
     return values
+
+
+def require_format_columns(table, names):
+    """Format writes require each declared column once, in any order."""
+    expected = table.field_names
+    if len(names) != len(expected) or set(names) != set(expected):
+        raise ValueError(f"Format table write schema mismatch: expected {expected}, got {names}")
 
 
 def require_columns(
@@ -104,6 +111,13 @@ def _contains_blob_value(value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         return any(_contains_blob_value(item) for item in value)
     return False
+
+
+def prepare_delete_row_ids(row_ids: RowIdInput):
+    """Coerce Python sequences once and let the backend consume Arrow chunks directly."""
+    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+        return row_ids
+    return normalize_row_ids(row_ids)
 
 
 def normalize_row_ids(row_ids: RowIdInput):

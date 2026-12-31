@@ -20,7 +20,6 @@
 import json
 import os
 from contextlib import ExitStack, nullcontext
-from types import ModuleType
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -36,7 +35,7 @@ from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('value', pa.string())])
@@ -168,15 +167,13 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     if staged:
         writer.write_arrow_batch(pa.RecordBatch.from_pylist(
             [{'id': 1, 'pt': 'a', 'value': 'local'}], schema=SCHEMA))
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
     dataset = object()
-    with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
+    with patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset, \
             patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
                                 static_partition=partition) is None
-    module.write_paimon_dataset.assert_called_once_with(
+    write_dataset.assert_called_once_with(
         dataset, table, overwrite=True, concurrency=3, ray_remote_args={'num_cpus': 2},
         hash_fixed_precluster='map_groups', static_partition={'pt': 'builder'} if partition is None else partition)
     assert writer._native_writer is not None
@@ -188,11 +185,9 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
 def test_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
     table = _writer_table(tmp_path, 'postpone')
     writer = NativePostponeFixedBucketTableWrite(table, 'job', {} if overwrite else None, plan, Mock())
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
-    with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
+    with patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
         writer.write_ray(object(), hash_fixed_precluster='off')
-    options = module.write_paimon_dataset.call_args[1]
+    options = write_dataset.call_args[1]
     planner = options['postpone_bucket_planner']
     assert planner.current_plan().as_dict() == ({} if plan is None else {('a',): 4})
     assert options['static_partition'] == ({} if overwrite else None)
@@ -209,10 +204,8 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_pla
     planner = NativePostponeBucketPlanner if isinstance(table, RustTable) else PythonPostponeBucketPlanner
     plan = PostponeBucketPlan({('a',): 8}) if explicit_plan else None
     partition = {} if mode == 'builder-overwrite' else None
-    module = ModuleType('pypaimon.write.ray_datasink')
-    module.write_paimon_dataset = Mock()
     with patch.object(planner, '_load_bucket_metadata', return_value={('a',): 4}), \
-            patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
+            patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
         builder = table.new_postpone_fixed_bucket_write_builder()
         if partition is not None:
             builder.overwrite(partition)
@@ -224,7 +217,7 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_pla
                 {'pt': 'a'} if mode == 'call-partition' else {} if mode == 'call-empty' else None))
         finally:
             writer.close()
-    actual = module.write_paimon_dataset.call_args[1]['postpone_bucket_planner'].current_plan().as_dict()
+    actual = write_dataset.call_args[1]['postpone_bucket_planner'].current_plan().as_dict()
     assert actual == ({('a',): 8} if explicit_plan else {('a',): 4} if mode == 'append' else {})
 
 

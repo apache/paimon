@@ -205,7 +205,7 @@ def test_hybrid_route_bound_execution_hook_keeps_its_own_builder(search_table):
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 

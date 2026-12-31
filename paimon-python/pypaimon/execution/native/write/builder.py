@@ -113,8 +113,7 @@ class NativeStreamWriteBuilder(_NativeWriteBuilder, StreamWriteBuilder):
 
 
 class NativeBatchWriteBuilder(_NativeWriteBuilder, BatchWriteBuilder):
-    def validate_input_columns(self, names):
-        self.table.validate_write_columns(names)
+    pass
 
 
 class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, PostponeFixedBucketWriteBuilder):

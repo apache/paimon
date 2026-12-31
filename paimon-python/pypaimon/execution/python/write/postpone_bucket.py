@@ -18,6 +18,7 @@
 from typing import Dict, Tuple
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -28,7 +29,6 @@ from pypaimon.schema.data_types import (
     VectorType,
 )
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.write.bucket_plan import PostponeBucketPlan
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 

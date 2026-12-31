@@ -27,9 +27,10 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 from pypaimon.table.source.plan import is_native_plan, plan_snapshot_id
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
 from pypaimon.table.sink import BatchCommitMessage
 
 logger = logging.getLogger(__name__)

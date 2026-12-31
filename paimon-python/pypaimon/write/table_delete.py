@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List
+from typing import List, Sequence, Union
 
-from pypaimon.execution.common.row_id import create_row_id_delete_execution
+import pyarrow as pa
+
 from pypaimon.table.sink import BatchCommitMessage
-from pypaimon.write.row_input import RowIdInput, prepare_delete_row_ids
+
+RowIdInput = Union[Sequence[int], pa.Array, pa.ChunkedArray]
 
 
 class TableDeleteByRowId:
@@ -27,8 +29,9 @@ class TableDeleteByRowId:
 
     def __init__(self, table, _precomputed_anchor_ranges=None):
         self.table = table
-        self._delete = create_row_id_delete_execution(table, _precomputed_anchor_ranges)
+        self._delete = table._write.create_row_id_delete(table, _precomputed_anchor_ranges)
 
     def delete(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow IDs; duplicate IDs are idempotent."""
+        from pypaimon.execution.common.row_input import prepare_delete_row_ids
         return self._delete(prepare_delete_row_ids(row_ids))

@@ -49,7 +49,9 @@ for name in (
     'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
-    'pypaimon.write.merge_transform', 'pypaimon.write.row_utils',
+    'pypaimon.ray.compute_columns', 'pypaimon.execution.common.merge_arrow', 'pypaimon.execution.common.row_input',
+    'pypaimon.write.write_builder', 'pypaimon.write.table_upsert_by_key', 'pypaimon.write.row_id_conflict',
+    'pypaimon.write.postpone_batch_table_write', 'pypaimon.write.commit_message_serializer',
 ):
     importlib.import_module(name)
 assert not {'pypaimon.torch.dataset', 'pypaimon.ray.datasource'}.intersection(sys.modules)
@@ -66,6 +68,11 @@ assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(p
 from pypaimon.ray import lit, source_col, target_col
 from pypaimon.write import merge_types
 assert (lit, source_col, target_col) == (merge_types.lit, merge_types.source_col, merge_types.target_col)
+from types import SimpleNamespace
+from pypaimon.utils.range import Range
+from pypaimon.write.table_update import ShardTableUpdator
+files = [SimpleNamespace(row_id_range=lambda r=r: r) for r in (Range(3, 4), Range(0, 1), Range(1, 2))]
+assert ShardTableUpdator.compute_from_files(files) == [Range(0, 2), Range(3, 4)]
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''

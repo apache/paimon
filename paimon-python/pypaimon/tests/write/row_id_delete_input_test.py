@@ -26,8 +26,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.row_id_conflict import message_snapshot
-from pypaimon.write.row_id_plan import capture_row_id_plan
-from pypaimon.write.row_input import normalize_row_ids
+from pypaimon.execution.common.row_id import capture_row_id_plan
+from pypaimon.execution.common.row_input import normalize_row_ids
 from pypaimon.write.table_delete import TableDeleteByRowId
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])

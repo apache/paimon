@@ -32,7 +32,7 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -4800,7 +4800,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         )
 
     def test_restore_coalesced_keys_without_rewriting_sql(self):
-        from pypaimon.write.merge_transform import restore_join_keys
+        from pypaimon.execution.common.merge_arrow import restore_join_keys
 
         rows = pa.table({'t.id': [2, 3], 's.note': ['"s.uid"', 's.id']})
         restored = restore_join_keys(rows, [('uid', 'id')])

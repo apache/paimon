@@ -98,7 +98,7 @@ def _must_not_fallback(commit, method='commit'):
 @requires_native
 def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
-    from pypaimon.write.table_commit import messages_for_commit
+    from pypaimon.execution.common.commit import messages_for_commit
 
     table = _table(tmp_path)
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])

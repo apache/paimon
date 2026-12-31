@@ -453,7 +453,7 @@ class RaySinkTest(unittest.TestCase):
             writer.abort.assert_called_once()
 
     def test_postpone_worker_uses_driver_bucket_plan_without_manifest_scan(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
+        from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),

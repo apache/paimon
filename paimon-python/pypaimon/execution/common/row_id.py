@@ -28,6 +28,12 @@ def capture_row_id_plan(table, plan=None):
     return table._write.create_row_id_plan(table, plan)
 
 
+def compute_from_files(files):
+    """Merge overlapping ranges without joining adjacent file groups."""
+    from pypaimon.utils.range import Range
+    return Range.sort_and_merge_overlap([file.row_id_range() for file in files], merge=True, adjacent=False)
+
+
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
                                   stream=False, plan=None, owner=None):
     """Validate builder, direct and worker requests before capturing files."""
@@ -37,11 +43,6 @@ def create_shard_update_execution(table, projection, columns, commit_user, shard
         raise ValueError('Shard update columns must not be empty')
     return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
                                      stream=stream, plan=plan, owner=owner)
-
-
-def create_row_id_delete_execution(table, precomputed=None):
-    """Select one deleter, reusing captured metadata when supplied."""
-    return table._write.create_row_id_delete(table, precomputed)
 
 
 def conflict_message(file_name, first_row_id, row_count, bucket, current_first_row_id, current_row_count):

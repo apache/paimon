@@ -168,7 +168,6 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.write.update_validation import check_update_access
 
 table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
 scan = ReadBuilder(table).new_scan()
@@ -181,8 +180,12 @@ except ValueError:
 else:
     raise AssertionError('Invalid shard request was accepted')
 assert scan._request == request
-table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
-assert check_update_access(table) is table
+from pypaimon.multimodal.columns import _validate_update
+checked = []
+table = SimpleNamespace(options=dict, is_snapshot_pinned=lambda: False,
+                        _write=SimpleNamespace(check_update_access=checked.append))
+_validate_update(table)
+assert checked == [table]
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)

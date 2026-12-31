@@ -170,19 +170,17 @@ Choose a [bucket mode](../primary-key-table/data-distribution) before writing.
 
 To assign buckets during a batch write, use
 `new_postpone_fixed_bucket_write_builder()` with `bucket-function.type=default`.
-Set `postpone.default-bucket-num` or supply a plan covering every input
-partition. This example assigns a different bucket count to each date.
+Set `postpone.default-bucket-num` to choose an exact bucket count for new
+partitions. Appends reuse each existing partition's bucket count. Overwrites
+apply the configured count to the partitions being replaced.
 
 ```python
-from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
-plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
-builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+builder = table.new_postpone_fixed_bucket_write_builder()
+writer = builder.new_write()
 ```
 
-Share the plan across workers and assign each partition and bucket pair
-to a single writer. Native writes with this builder do not support BLOB
-columns or deletion vectors.
+Assign each partition and bucket pair to a single writer. Native writes
+with this builder do not support BLOB columns or deletion vectors.
 
 ### Sparse Updates on Primary-key Tables
 

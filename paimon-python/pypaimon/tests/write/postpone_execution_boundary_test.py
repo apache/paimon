@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-from pypaimon.write.bucket_plan import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 
 
 def _table(tmp_path, partition_name='p'):
@@ -141,7 +141,6 @@ def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execut
 
 @pytest.mark.usefixtures("native_input_sdk")
 def test_metadata_preparation_failure_propagates_before_input(tmp_path):
-    from pypaimon.write.input_adapter import create_postpone_bucket_planner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
     table = _table(tmp_path)
@@ -152,7 +151,7 @@ def test_metadata_preparation_failure_propagates_before_input(tmp_path):
             patch('pypaimon.execution.python.write.postpone_bucket.PythonPostponeBucketPlanner',
                   wraps=PythonPostponeBucketPlanner) as pure:
         with pytest.raises(RuntimeError, match='native metadata unavailable'):
-            create_postpone_bucket_planner(table)
+            table._write.create_postpone_bucket_planner(table)
         pure.assert_not_called()
         load.assert_not_called()
 
@@ -178,11 +177,9 @@ def test_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_
     writer.close()
 
 
-def test_direct_public_bucket_planner_uses_native_execution(tmp_path, forbid_python_execution):
-    from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
+def test_bucket_planner_uses_native_execution(tmp_path, forbid_python_execution):
     table = _table(tmp_path)
-    planner = PostponeBucketPlanner(table, known_num_buckets={('existing',): 3})
+    planner = table._write.create_postpone_bucket_planner(table, known_num_buckets={('existing',): 3})
     batch = pa.record_batch([pa.array(range(4), pa.int32()), ['existing'] + ['new'] * 3,
                              pa.array(range(4), pa.int64())], names=['id', 'p', 'value'])
     stats = planner.input_partition_stats(batch)

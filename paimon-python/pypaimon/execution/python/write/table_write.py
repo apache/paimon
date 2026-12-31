@@ -33,7 +33,7 @@ from pypaimon.execution.common.row_input import (
 )
 from pypaimon.execution.python.write.row_utils import validate_write_columns
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
 from pypaimon.execution.python.write.pandas_input import pandas_write_batch

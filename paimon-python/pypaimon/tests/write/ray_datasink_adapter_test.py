@@ -119,28 +119,54 @@ def test_format_ray_attempts_publish_only_selected_files(tmp_path):
     assert sorted(rows["id"].to_pylist()) == [1, 2]
 
 
-def test_format_ray_empty_overwrite_validates_available_columns(tmp_path):
-    from pypaimon.tests.format_write_execution_test import _table
+def test_file_store_ray_overwrite_does_not_request_schema_for_format_checks(tmp_path):
+    from pypaimon import CatalogFactory
     from pypaimon.write.ray_datasink import write_paimon_dataset
 
-    table = _table(tmp_path, schema=Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())])))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    dataset = Mock()
+    write_paimon_dataset(dataset, table, overwrite=True)
+    dataset.schema.assert_not_called()
+    dataset.write_datasink.assert_called_once()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+def test_format_ray_empty_overwrite_validates_available_columns(tmp_path, native):
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.write.ray_datasink import write_paimon_dataset
+
+    schema = pa.schema([("id", pa.int32())])
+    if native:
+        pytest.importorskip("pypaimon_rust")
+        from pypaimon.tests.catalog.file_table_test import _format_table
+        table = _format_table(tmp_path, schema)
+    else:
+        from pypaimon.tests.format_write_execution_test import _table
+        table = _table(tmp_path, schema=Schema.from_pyarrow_schema(schema))
+    assert is_rust_table(table) == native
     sink = PaimonDatasink(table)
-    sink.on_write_complete([sink.write([pa.table({"id": [1]})], None)])
+    sink.on_write_start(schema)
+    sink.on_write_complete([sink.write([pa.table({"id": [1]}, schema=schema)], None)])
     dataset = Mock()
     dataset.write_datasink.side_effect = lambda sink, **kwargs: sink.on_write_complete([])
     invalid = pa.table({"typo": pa.array([], pa.int32())})
     dataset.schema.return_value = invalid.schema
-    with pytest.raises(ValueError, match="typo"):
-        write_paimon_dataset(dataset, table, overwrite=True)
+    with patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('created a builder')):
+        with pytest.raises(ValueError, match="typo"):
+            write_paimon_dataset(dataset, table, overwrite=True)
+        with pytest.raises(ValueError, match="typo"):
+            PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
     dataset.schema.assert_called_once_with(fetch_if_missing=False)
     dataset.write_datasink.assert_not_called()
-    with pytest.raises(ValueError, match="typo"):
-        PaimonDatasink(table, overwrite=True).on_write_start(invalid.schema)
     with pytest.raises(ValueError, match="typo"):
         PaimonDatasink(table, overwrite=True).write([invalid], None)
     reader = table.new_read_builder()
     assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pydict() == {"id": [1]}
-    dataset.schema.return_value = pa.schema([("id", pa.int32())])
+    dataset.schema.return_value = schema
     write_paimon_dataset(dataset, table, overwrite=True)
     assert not reader.new_scan().plan().splits()
 

@@ -19,7 +19,7 @@ from typing import List, Optional
 
 from pypaimon.table.table import Table
 from pypaimon.table.sink import BatchCommitMessage
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 
 class TableUpsertByKey:

@@ -23,7 +23,7 @@ import pyarrow as pa
 
 from pypaimon.table import sink
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
-from pypaimon.write.commit_identifier import validate_commit_identifier
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.common.row_input import batch_callback, row_to_named_values
 

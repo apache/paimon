@@ -29,7 +29,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.bucket_plan import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
@@ -289,8 +289,8 @@ def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overw
         writer = _construct(PostponeFixedBucketBatchTableWrite, table)
         try:
             planner = writer._execution._planner
-            with patch('pypaimon.write.input_adapter.create_postpone_bucket_planner',
-                       side_effect=AssertionError('distributed write selected a second planner')):
+            with patch.object(table._write, 'create_postpone_bucket_planner',
+                              side_effect=AssertionError('distributed write selected a second planner')):
                 options = writer._distributed_write_options(overwrite=overwrite)
             assert options['postpone_bucket_planner'] is planner
         finally:
@@ -347,7 +347,7 @@ sys.meta_path.insert(0, BlockPythonExecution())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.bucket_plan import PostponeBucketPlan
+from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 

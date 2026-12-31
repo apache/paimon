@@ -36,8 +36,8 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
-from pypaimon.write.row_id_conflict import (
-    RowIdRewriteGroup, RowIdRewritePlan, check_row_id_conflicts)
+from pypaimon.execution.common.row_id import check_row_id_conflicts
+from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
 
 
 @dataclass(frozen=True)

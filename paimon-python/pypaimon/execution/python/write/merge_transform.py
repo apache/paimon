@@ -35,7 +35,8 @@ from pypaimon.execution.python.write.merge_inputs import (  # noqa: F401
     _normalize_on as normalize_on, _validate_source_columns as validate_source_columns,
 )
 from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
-from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
+from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
 
 
 def _condition_columns(clauses, source_names, target_names=None):
