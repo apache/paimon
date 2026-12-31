@@ -24,11 +24,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from ray.data.block import BlockAccessor
 from ray.data.datasource.datasink import Datasink
 
+from pypaimon.execution.common.commit import _SnapshotIdRecorder
+from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
 from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.table import Table
-from pypaimon.execution.common.commit import _SnapshotIdRecorder, messages_for_commit
 
 logger = logging.getLogger(__name__)
 
@@ -162,9 +163,16 @@ def write_blocks(table, builder, blocks):
 
 def commit_results(sink, result):
     returns = sink._extract_write_returns(result)
-    messages = messages_for_commit(sink.table, (message for batch in returns for message in batch))
-    if not messages and not sink._is_overwrite():
-        return
+    messages = [message for batch in returns for message in batch]
+    if not sink._is_overwrite():
+        if not messages:
+            return
+        # Ray skips empty appends even on tables configured to publish them.
+        # Otherwise the committer filters the full batch in its own backend.
+        if (sink.table._table_type_name != Table.FORMAT_TABLE
+                and not sink.table.options.get(SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+                and all(message.is_empty() for message in messages)):
+            return
 
     # Ray may skip on_write_start for an empty overwrite.
     if sink._writer_builder is None:

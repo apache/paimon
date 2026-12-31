@@ -25,7 +25,7 @@ from pypaimon.table.source.split import split_files
 from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 
 @pytest.fixture
@@ -1293,7 +1293,7 @@ def test_update_columns_by_row_id_rejects_ids_in_an_empty_source_snapshot(tmp_pa
 
 def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(frames):
     from pypaimon.multimodal.columns import _ColumnUpdate
-    from pypaimon.write.table_update import BatchTableUpdate
+    BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot = _snapshot(frames)
     enter, update = _ColumnUpdate.__enter__, BatchTableUpdate.update_by_arrow_with_row_id
@@ -1382,7 +1382,7 @@ def test_update_columns_by_row_id_uses_native_update(frames):
 @pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
     from pypaimon.read.table_read import TableRead
-    from pypaimon.write.table_update import BatchTableUpdate
+    BatchTableUpdate = type(frames.raw_table.new_batch_write_builder().new_update())
 
     snapshot, files = _snapshot(frames), set(_files(frames))
     read_error = OSError("validation read failed")
@@ -1433,7 +1433,7 @@ def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames
     backend = Mock()
     backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.execution.native.write.native_update.create_native_update", return_value=backend) as create:
+    with patch("pypaimon.execution.native.write.native_update._with_snapshot", return_value=backend) as create:
         with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:

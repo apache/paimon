@@ -17,27 +17,25 @@
 
 """Update commit identifiers use Java long and Rust i64 before execution."""
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.data_evolution_merge_into import merge_into
-from pypaimon.write.table_update import StreamTableUpdate
+from pypaimon.execution.python.write.table_update import PythonStreamTableUpdate
 
 pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
-    ('new_update_by_row_id', 'row_id_update', 1),
-    ('update_by_arrow_with_row_id', 'row_update', 1),
-    ('upsert_by_arrow_with_key', 'upsert', 3),
-    ('upsert_by_key', 'upsert', 3),
-    ('update_by_predicate', 'predicate_update', 3),
-    ('delete_by_predicate', 'predicate_delete', 2),
-    ('delete_by_row_id', 'delete_by_row_id', 2),
-    ('merge_into', 'merge_into', 5),
+    'new_update_by_row_id',
+    'update_by_arrow_with_row_id',
+    'upsert_by_arrow_with_key',
+    'upsert_by_key',
+    'update_by_predicate',
+    'delete_by_predicate',
+    'delete_by_row_id',
+    'merge_into',
 ]
 _INVALID_IDENTIFIERS = [(1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError),
                         (1.5, TypeError), ('7', TypeError)]
@@ -69,43 +67,48 @@ def _invoke(update, method, identifier):
     return update.merge_into(object(), on=['id'], commit_identifier=identifier)
 
 
+@pytest.fixture
+def stream_update(monkeypatch):
+    from pypaimon.execution.python.write import builder, table_update
+    update = PythonStreamTableUpdate(object(), 'writer')
+    calls = Mock()
+    monkeypatch.setattr(builder, 'create_row_id_update', calls.new_row_id)
+    monkeypatch.setattr(table_update, 'PythonTableUpdate', calls.operation)
+    monkeypatch.setattr(table_update, 'PythonTableDeleteByRowId', calls.delete_rows)
+    monkeypatch.setattr(update, '_upsert', calls.upsert)
+    monkeypatch.setattr(update, '_update_by_predicate', calls.predicate)
+    monkeypatch.setattr(update, '_merge', calls.merge)
+    return update, calls
+
+
 @pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
-@pytest.mark.parametrize('method, hook, position', _OPERATIONS)
-def test_stream_update_rejects_invalid_identifiers_before_delegation(identifier, error, method, hook, position):
-    execution = Mock()
-    update = StreamTableUpdate(SimpleNamespace(_write=execution), 'writer')
+@pytest.mark.parametrize('method', _OPERATIONS)
+def test_stream_update_rejects_invalid_identifiers_before_delegation(stream_update, identifier, error, method):
+    update, calls = stream_update
     with pytest.raises(error):
         _invoke(update, method, identifier)
-    assert not execution.mock_calls
+    assert not calls.mock_calls
 
 
 @pytest.mark.parametrize('identifier', [-(1 << 63), (1 << 63) - 1, _IndexValue(37)])
-@pytest.mark.parametrize('method, hook, position', _OPERATIONS)
-def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identifier, method, hook, position):
-    execution = Mock()
-    update = StreamTableUpdate(SimpleNamespace(_write=execution), 'writer')
+@pytest.mark.parametrize('method', _OPERATIONS)
+def test_stream_update_preserves_long_bounds_and_normalizes_index_values(stream_update, identifier, method):
+    update, calls = stream_update
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
-    execute = getattr(execution, hook)
-    if hook == 'row_update':
-        execute = getattr(execute.return_value, method)
-    execute.return_value = ['prepared']
-    assert _invoke(update, method, identifier) == ['prepared']
-    args, kwargs = execute.call_args
-    forwarded = args[position] if position is not None else kwargs['commit_identifier']
-    assert type(forwarded) is int
-    assert forwarded == expected
-
-
-@pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
-@pytest.mark.parametrize('operation', ['row-id', 'upsert', 'merge'])
-def test_standalone_update_entries_reject_invalid_identifiers_before_loading_execution(identifier, error, operation):
-    with pytest.raises(error):
-        if operation == 'row-id':
-            StreamTableUpdate(object(), 'writer').new_update_by_row_id(identifier)
-        elif operation == 'upsert':
-            StreamTableUpdate(object(), 'writer').upsert_by_key([], ['id'], identifier)
-        else:
-            merge_into(object(), object(), on=['id'], commit_user='writer', commit_identifier=identifier)
+    _invoke(update, method, identifier)
+    if method == 'delete_by_row_id':
+        # Only the stream committer needs the identifier for deletion vectors.
+        calls.delete_rows.return_value.delete.assert_called_once_with([0])
+        return
+    if method == 'update_by_arrow_with_row_id':
+        actual = calls.operation.return_value.update_by_arrow_with_row_id.call_args[0][1]
+    elif method == 'delete_by_predicate':
+        actual = calls.operation.call_args[0][1]
+    elif method == 'update_by_predicate':
+        actual = calls.predicate.call_args[0][2]
+    else:
+        actual = calls.mock_calls[0][1][-1]
+    assert type(actual) is int and actual == expected
 
 
 def test_invalid_identifier_leaves_input_callbacks_files_and_snapshot_untouched(tmp_path):

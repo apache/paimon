@@ -48,7 +48,6 @@ _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for 
 ])
 @pytest.mark.execution_defaults
 def test_update_delegates_vector_formats_to_native_writer(tmp_path, vector, format_):
-    from pypaimon.execution.native.write.native_update import create_native_update
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = (_SCHEMA.append(pa.field('embedding', pa.list_(pa.float32(), 2))) if vector else _SCHEMA)
@@ -57,7 +56,7 @@ def test_update_delegates_vector_formats_to_native_writer(tmp_path, vector, form
         'file.format': 'parquet', 'vector.file.format': format_,
     }), False)
     request = catalog.get_table('default.t').new_batch_write_builder().with_commit_user('user').new_update()
-    assert create_native_update(request, ['value']) is not None
+    assert request.with_update_type(['value']) is not None
 
 
 def _write(table, rows):
@@ -154,7 +153,7 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, s
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
                      if isinstance(table, RustTable) else
-                     'pypaimon.execution.native.write.builder.publish')
+                     'pypaimon.execution.native.write.native_commit.create_native_commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
         assert is_native_commit(commit._execution) == isinstance(table, RustTable)

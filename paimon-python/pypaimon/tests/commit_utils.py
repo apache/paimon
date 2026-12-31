@@ -19,8 +19,7 @@
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
     from pypaimon.execution.python.write.table_commit import PythonTableCommit
-    from pypaimon.execution.common.commit import initialize_commit
-    commit = initialize_commit(owner)
+    commit = owner.publisher()
     assert isinstance(commit, PythonTableCommit)
     return commit
 

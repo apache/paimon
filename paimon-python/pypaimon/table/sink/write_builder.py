@@ -21,7 +21,12 @@ from abc import ABC, abstractmethod
 from typing import List, NamedTuple, Optional, Sequence, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from pypaimon.write.table_update import BatchTableUpdate
+    from typing import Union
+
+    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate
+
+    BatchUpdate = Union[NativeBatchTableUpdate, PythonBatchTableUpdate]
 
 
 class WrittenFile(NamedTuple):
@@ -103,7 +108,7 @@ class BatchWriteBuilder(ABC):
     def new_write(self) -> BatchTableWrite:
         """Create a writer with the current settings."""
 
-    def new_update(self) -> "BatchTableUpdate":
+    def new_update(self) -> "BatchUpdate":
         """Create an updater when the table supports row-level updates."""
         raise NotImplementedError("%s does not support updates." % type(self).__name__)
 

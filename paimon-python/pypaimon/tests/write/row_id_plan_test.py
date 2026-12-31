@@ -21,7 +21,6 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -300,7 +299,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
 def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
-    from pypaimon.execution.common.merge_inputs import _NormalizedClause
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
     from pypaimon.table.data_evolution_merge_into import TargetColumnRef
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
@@ -391,13 +390,13 @@ def test_captured_plan_does_not_construct_python_index(table):
 
 @pytest.mark.execution_defaults
 def test_planned_native_factory_applies_plan_before_creating_writer(table):
-    from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     _append(table, [1])
     captured = capture_row_id_plan(table)
     core = Mock()
-    update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
-    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core):
-        operation = create_native_update_by_row_id(BatchTableUpdate(table, 'user'), (1 << 63) - 1, captured)
+    update = core.new_batch_write_builder.return_value.new_update.return_value
+    update.with_plan.return_value = update
+    with patch('pypaimon.execution.native.table._native_table', return_value=core):
+        operation = table._write.create_row_id_update(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once()
     wire, = update.with_plan.call_args.args
     assert wire is captured
@@ -411,7 +410,7 @@ def test_planned_native_authorization_error_is_not_replayed(table):
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+    with patch('pypaimon.execution.native.write.native_update.worker_update',
                side_effect=failure), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId',
                   side_effect=AssertionError('Python replay')):

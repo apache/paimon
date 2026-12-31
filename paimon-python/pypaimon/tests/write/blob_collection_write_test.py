@@ -214,8 +214,7 @@ def test_collection_commit_exception_preserves_files(
         files = _physical_files(tmp_path)
         assert {path.suffix for path in files} >= {'.parquet', '.blob'}
         if isinstance(table, RustTable):
-            from pypaimon.execution.common.commit import initialize_commit
-            native = initialize_commit(commit)
+            native = commit.publisher()
             proxy = Mock(wraps=native)
             publish = native.commit
         else:

@@ -25,7 +25,7 @@ import pytest
 from pypaimon.execution.python.write.merge_transform import for_inserts
 from pypaimon.execution.python.write.merge_transform import build_delete_schema
 from pypaimon.execution.common.merge_arrow import build_update_schema
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
 from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.python_only
@@ -106,10 +106,10 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     commit = builder.new_commit()
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
-    with patch('pypaimon.execution.native.write.native_update.create_native_merge_into') as select, \
+    with patch('pypaimon.execution.native.write.native_update._NativeUpdate._merge') as select, \
             patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
-            patch('pypaimon.execution.native.write.native_update.create_native_update',
+            patch('pypaimon.execution.native.write.native_update._NativeUpdate.__init__',
                   side_effect=AssertionError('Python MERGE tried to create a Rust updater')) as create_update, \
             patch('pypaimon.execution.native.write.builder.create_native_write',
                   side_effect=AssertionError('Python MERGE tried to select Native insert')) as select_insert:

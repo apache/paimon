@@ -129,10 +129,10 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
 @pytest.mark.parametrize('row_ids', [pa.array([], type=pa.int32()), pa.chunked_array([], type=pa.int64()), []])
 @pytest.mark.execution_defaults
 def test_empty_delete_keeps_native_execution_selected(table, row_ids):
-    from pypaimon.execution.native.write.native_update import create_native_update
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               wraps=create_native_update) as select, \
+    update = table.new_batch_write_builder().new_update()
+    with patch('pypaimon_rust.BatchTableUpdate.delete_by_row_id',
+               wraps=update._update.delete_by_row_id) as select, \
             patch('pypaimon.execution.python.write.table_update.PythonTableUpdate',
                   side_effect=AssertionError('Python loaded')):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
@@ -156,8 +156,9 @@ def test_native_delete_preserves_arrow_chunks_and_buffer_ownership(table, dtype)
             visited.append(commit_identifier)
             return []
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               return_value=ArrowOnlyDelete()):
+    with patch('pypaimon.execution.native.write.native_update.worker_update', return_value=ArrowOnlyDelete()), \
+            patch('pypaimon_rust.BatchTableUpdate.delete_by_row_id', ArrowOnlyDelete().delete_by_row_id), \
+            patch('pypaimon_rust.StreamTableUpdate.delete_by_row_id', ArrowOnlyDelete().delete_by_row_id):
         assert table._write.delete_planned_rows(table, object(), original) == []
         assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
         assert table.new_stream_write_builder().new_update().delete_by_row_id(original, 7) == []

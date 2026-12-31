@@ -326,8 +326,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
         assert isinstance(writer, NativeTableWrite)
         writer.write_arrow_batch(_batch([1, 2], ['a', 'b']))
         messages = writer.prepare_commit()
-        from pypaimon.execution.common.commit import initialize_commit
-        native = initialize_commit(commit)
+        native = commit.publisher()
         proxy = Mock(wraps=native)
 
         def publish(*args, **kwargs):

@@ -28,7 +28,6 @@ from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 from urllib.parse import urlparse
 
-from pypaimon.write.table_update import StreamTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -301,11 +300,10 @@ def test_inline_blob_updates_preserve_references(
 def test_raw_blob_incremental_updater_keeps_one_implementation(tmp_path):
     # One snapshot/index covers scalar and raw Blob columns chosen per call.
     table, _ = _table(tmp_path)
-    from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     row_ids = {row['id']: row['_ROW_ID']
                for row in _read(table, projection=['id', '_ROW_ID'])}
     with _native_only():
-        updater = create_native_update_by_row_id(StreamTableUpdate(table, 'test'), 7)
+        updater = table.new_stream_write_builder().with_commit_user('test').new_update().new_update_by_row_id(7)
         assert isinstance(updater, RustTableUpdateByRowId)
         updater.update_columns(pa.table({
             '_ROW_ID': [row_ids[1]], 'value': pa.array([111], type=pa.int32()),

@@ -40,19 +40,15 @@ def capture_row_id_plan(table, plan=None):
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
     """Restore a distributed batch request with the coordinator's projection."""
-    from pypaimon.write.table_update import BatchTableUpdate
-    request = BatchTableUpdate(table, commit_user)
-    request.projection = projection
-    request.update_cols = columns
-    return shard_update(request, shard, shard_count, plan)
+    validate_shard(shard, shard_count, columns)
+    return table._write.create_shard_update(table, projection, columns, commit_user, shard, shard_count, plan)
 
 
-def shard_update(request, shard, shard_count, plan=None):
+def validate_shard(shard, shard_count, columns):
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
-    if request.update_cols == []:
+    if columns == []:
         raise ValueError('Shard update columns must not be empty')
-    return request.table._write.shard_update(request, shard, shard_count, plan)
 
 
 class RowIdExistenceConflict(RuntimeError):

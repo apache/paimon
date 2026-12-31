@@ -96,3 +96,33 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
     def overwrite(self, static_partition: Optional[dict] = None):
         self.static_partition = static_partition if static_partition is not None else {}
         return self
+
+
+class TableUpdate:
+    """Configuration common to the two execution backends."""
+
+    def __init__(self, table, commit_user):
+        self.table = table
+        self.commit_user = commit_user
+        self.projection = None
+
+    def with_read_projection(self, projection):
+        self.projection = projection
+
+    def new_predicate_builder(self):
+        return self.table.new_read_builder().new_predicate_builder()
+
+    def new_shard_updator(self, shard_num, total_shard_count):
+        from pypaimon.execution.common.row_id import validate_shard
+        validate_shard(shard_num, total_shard_count, self.update_cols)
+        return self._shard(shard_num, total_shard_count)
+
+
+class BatchUpdate(TableUpdate):
+    def upsert_by_arrow_with_key(self, table, upsert_keys):
+        return self.upsert_by_key(table, upsert_keys)
+
+
+class StreamUpdate(TableUpdate):
+    def upsert_by_arrow_with_key(self, table, upsert_keys, commit_identifier):
+        return self.upsert_by_key(table, upsert_keys, commit_identifier)

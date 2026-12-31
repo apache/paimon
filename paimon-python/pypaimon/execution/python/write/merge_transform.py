@@ -35,7 +35,7 @@ from pypaimon.execution.python.write.merge_inputs import (  # noqa: F401
     _normalize_on as normalize_on, _validate_source_columns as validate_source_columns,
 )
 from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
 from pypaimon.table.data_evolution_merge_into import SourceColumnRef, TargetColumnRef
 
 
@@ -81,9 +81,48 @@ class _MergePlan:
     matched_conditions: List[Optional[str]]
 
 
+def distributed_keys(table, on, same_table, has_delete):
+    from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon.table.special_fields import SpecialFields
+    target = table.identifier
+    target_keys, source_keys = normalize_on(on)
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+        raise ValueError(
+            f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
+        )
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
+        raise ValueError(
+            f"merge_into requires 'row-tracking.enabled' = 'true' on '{target}'."
+        )
+    if has_delete and not (
+        table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
+    ):
+        raise ValueError(
+            f"merge_into DELETE requires 'deletion-vectors.enabled' = "
+            f"'true' on '{target}'."
+        )
+
+    row_id = SpecialFields.ROW_ID.name
+    return target_keys, source_keys, same_table and target_keys == source_keys == [row_id]
+
+
 def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge, read_columns=()):
     from pypaimon.execution.python.write.merge_inputs import _prepare_clauses, required_source_columns
     updates, appends = _prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge)
+    has_callable = any(
+        callable(value) and not isinstance(value, type)
+        for clause in matched if not clause.delete and clause.update != '*'
+        for value in clause.update.values()
+    )
+    if read_columns and not has_callable:
+        raise ValueError("read_columns requires a callable SET value.")
+    if has_callable:
+        for col in read_columns:
+            if col not in table.field_names:
+                raise ValueError(
+                    f"Read column {col!r} is not in target '{table.identifier}'."
+                )
+
     return updates, appends, required_source_columns(updates, appends)
 
 

@@ -22,7 +22,6 @@ import os
 from contextlib import ExitStack, nullcontext
 from unittest.mock import Mock, patch
 
-from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -326,13 +325,13 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
 
 @pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
-    from pypaimon.execution.native.write.native_update import create_native_update
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
-        create_native_update(BatchTableUpdate(table, 'test'), ['value'])
-    create.assert_called_once_with(table)
+    with patch('pypaimon.execution.native.table._native_table') as create:
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+    create.assert_called_with(table)
+    update._update.with_update_type.assert_called_once_with(['value'])
 
 
 def _rows(table):

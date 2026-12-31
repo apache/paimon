@@ -23,14 +23,12 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
 
-from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.execution.native.write.native_update import create_native_update
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
@@ -164,7 +162,8 @@ def test_batch_row_id_update_uses_rust_and_python_commit(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_update(BatchTableUpdate(pinned, builder.commit_user), ['name']) is not None
+    pinned_builder = pinned.new_batch_write_builder().with_commit_user(builder.commit_user)
+    assert pinned_builder.new_update().with_update_type(['name']) is not None
 
     update_builder = table.new_batch_write_builder()
     update = update_builder.new_update().with_update_type(['name', 'age'])
@@ -216,7 +215,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_update(BatchTableUpdate(pinned, builder.commit_user)) is not None
+    assert pinned.new_batch_write_builder().with_commit_user(builder.commit_user).new_update() is not None
 
     with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete was selected')):
@@ -488,9 +487,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.upsert_by_key', side_effect=NotImplementedError), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update',
-                  side_effect=NotImplementedError):
+    with patch('pypaimon_rust.BatchTableUpdate.upsert_by_key', side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             builder.new_update().upsert_by_key(more_updates, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot.id
@@ -507,12 +504,12 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
 
     before = set(tmp_path.rglob('*.parquet'))
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
-    with patch('pypaimon.execution.native.write.native_update.create_native_update') as create, \
+    with patch('pypaimon_rust.BatchTableUpdate.upsert_by_key') as execute, \
             patch.object(PythonTableUpsert, '_upsert_partition',
                          side_effect=AssertionError('retried as Python Arrow upsert')), \
             patch.object(PythonTableUpsert, '_upsert_row_partition',
                          side_effect=AssertionError('retried as Python row upsert')):
-        create.return_value.upsert_by_key.side_effect = RuntimeError('core upsert failed')
+        execute.side_effect = RuntimeError('core upsert failed')
         with pytest.raises(RuntimeError, match='core upsert failed'):
             builder.new_update().upsert_by_key(more_updates, ['id'])
         with pytest.raises(RuntimeError, match='core upsert failed'):

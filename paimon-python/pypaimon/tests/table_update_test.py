@@ -31,7 +31,7 @@ import pytest
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write import builder as python_write
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
-from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonTableUpdate
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.tests.data_evolution_test_helpers import (
@@ -39,7 +39,6 @@ from pypaimon.tests.data_evolution_test_helpers import (
     DataEvolutionTestBase,
     StreamModeMixin,
 )
-from pypaimon.write.table_update import BatchTableUpdate
 from pypaimon.execution.python.write.builder import (
     PythonBatchWriteBuilder as BatchWriteBuilder, PythonStreamWriteBuilder as StreamWriteBuilder)
 
@@ -83,7 +82,7 @@ def test_python_row_id_delete_reports_unsupported_table_capabilities(option):
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     table.options.to_map()[option] = 'false'
     with pytest.raises(NotImplementedError, match=option):
-        BatchTableUpdate(table, 'user').delete_by_row_id([])
+        BatchWriteBuilder(table).with_commit_user('user').new_update().delete_by_row_id([])
     table.snapshot_manager.assert_not_called()
 
 
@@ -95,7 +94,7 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
     table.options = CoreOptions.from_dict({
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     with pytest.raises(ValueError, match='_ROW_ID value must not be null'):
-        BatchTableUpdate(table, 'user').delete_by_row_id([None])
+        BatchWriteBuilder(table).with_commit_user('user').new_update().delete_by_row_id([None])
     table.snapshot_manager.assert_not_called()
 
 
@@ -120,7 +119,7 @@ def test_batch_row_id_update_batches_reuse_file_index():
 
         updater.update_columns.side_effect = update_columns
         messages = (
-            BatchTableUpdate(table, "user")
+            PythonBatchTableUpdate(table, "user")
             .with_update_type(["value"])
             .update_by_arrow_batches_with_row_id(iter(batches))
         )
@@ -2009,7 +2008,7 @@ class TableUpdateStreamTest(_StreamModeMixin, _TableUpdateTestBase, unittest.Tes
 
     def test_stream_commit_instance_accepts_messages_from_different_updates(self):
         """``StreamTableCommit`` may be committed many times, and each
-        commit may carry messages from a *different* ``StreamTableUpdate``
+        commit may carry messages from a *different* ``PythonStreamTableUpdate``
         instance (different ``update_cols``). The one-shot restriction
         that applies to :class:`BatchTableCommit` does not apply here.
         """

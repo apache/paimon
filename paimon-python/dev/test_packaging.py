@@ -355,6 +355,8 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/write/postpone_batch_table_write.py",
             "pypaimon/write/ray_datasink.py",
             "pypaimon/write/table_delete.py",
+            "pypaimon/write/table_update.py",
+            "pypaimon/write/table_commit.py",
             "pypaimon/write/table_update_by_row_id.py",
             "pypaimon/write/table_upsert_by_key.py",
             "pypaimon/ray/write_task.py",

@@ -20,7 +20,15 @@
 
 from collections.abc import Mapping
 
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+
+@dataclass
+class _NormalizedClause:
+    spec: Dict[str, Any]
+    condition: Optional[str] = None
+    delete: bool = False
 
 
 def _validate_clauses(when_matched, when_not_matched, is_self_merge):

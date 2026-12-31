@@ -21,17 +21,19 @@ from unittest.mock import Mock
 
 import pytest
 
-from pypaimon.execution.native.write.builder import publish
+from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.commit_message import CommitMessage
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
+from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit, NativeStreamTableCommit
 
 
 def _publish(backend, core, overwrite, messages, identifier, properties=None):
     if backend == 'native':
-        owner = Mock(spec=BatchTableCommit if overwrite is not None else StreamTableCommit)
-        return publish(owner, core, messages, identifier, properties)
+        owner = (NativeBatchTableCommit(Mock(), 'user', overwrite) if overwrite is not None
+                 else NativeStreamTableCommit(Mock(), 'user'))
+        owner._execution = core
+        return owner._publish(messages, identifier, properties)
     return PythonTableCommit(core, overwrite_partition=overwrite).commit(messages, identifier, properties)
 
 
@@ -99,20 +101,15 @@ def test_public_commit_calls_one_executor_protocol_without_replay(monkeypatch, b
     options = Mock()
     options.get.return_value = False
     table = Mock(options=options, identifier='default.test')
-    owner = BatchTableCommit(table, 'user', None)
+    cls = NativeBatchTableCommit if backend == 'native' else PythonBatchTableCommit
+    owner = cls(table, 'user', None)
     executor = Mock()
     message = CommitMessage((), 0, [], deleted_files=[Mock()])
     messages = [message]
     prepared = messages if backend == 'python' else ['wire-message']
-    from pypaimon.execution.native.write import builder as native_builder
-    from pypaimon.execution.python.write import builder as python_builder
-    table._write = native_builder if backend == "native" else python_builder
-    if backend == 'python':
-        owner._execution = executor
-    else:
-        owner._execution = executor
-        owner._callbacks_registered = False
-        monkeypatch.setattr(native_builder, "prepare_commit", lambda owner, messages: (executor, prepared))
+    owner._execution = executor
+    if backend == 'native':
+        monkeypatch.setattr(owner, '_messages', lambda messages: prepared)
     if failure:
         executor.commit.side_effect = TimeoutError('outcome unknown')
         with pytest.raises(TimeoutError, match='outcome unknown'):

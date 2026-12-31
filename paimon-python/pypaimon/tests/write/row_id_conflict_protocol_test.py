@@ -77,12 +77,12 @@ def test_commit_translates_only_typed_row_id_conflicts(batch):
     native = _native_conflict(module)
     core = Mock()
     core.commit.side_effect = native
-    from pypaimon.execution.native.write.builder import publish
-    from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
-    owner = Mock(spec=BatchTableCommit if batch else StreamTableCommit)
+    from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit, NativeStreamTableCommit
+    owner = (NativeBatchTableCommit if batch else NativeStreamTableCommit)(Mock(), 'user')
+    owner._execution = core
     with patch.dict(sys.modules, {'pypaimon_rust': module}):
         with pytest.raises(RowIdExistenceConflict) as raised:
-            publish(owner, core, [], 7, None)
+            owner._publish([], 7, None)
     error = raised.value
     assert error.__cause__ is native
     assert error.entry is None
@@ -106,9 +106,10 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
     core.commit.side_effect = failure
     with patch.dict(sys.modules, {'pypaimon_rust': module if native_available else None}):
         with pytest.raises(ValueError) as raised:
-            from pypaimon.execution.native.write.builder import publish
-            from pypaimon.write.table_commit import BatchTableCommit
-            publish(Mock(spec=BatchTableCommit), core, [], 7, None)
+            from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit
+            owner = NativeBatchTableCommit(Mock(), 'user')
+            owner._execution = core
+            owner._publish([], 7, None)
     assert raised.value is failure
     assert _find_row_id_conflict(failure) is None
     core.abort.assert_not_called()

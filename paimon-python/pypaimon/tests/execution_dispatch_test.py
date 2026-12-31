@@ -82,18 +82,17 @@ def test_write_error_cannot_trigger_python_replay():
 
 
 def test_row_id_updater_returns_the_selected_executor():
-    from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import StreamTableUpdate
+    from pypaimon.execution.native.write.native_update import NativeStreamTableUpdate
 
-    table = SimpleNamespace(_write=builder)
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id') as create:
-        result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
+    builder = Mock()
+    result = NativeStreamTableUpdate(SimpleNamespace(), 'writer', builder).new_update_by_row_id(1)
+    create = builder.new_update.return_value.new_update_by_row_id
+    create.assert_called_once_with(1)
     assert result is create.return_value
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
 def test_merge_failure_never_replays_python(phase):
-    from pypaimon.table.data_evolution_merge_into import merge_into
 
     failure = RuntimeError('source input may already have been consumed')
     from pypaimon.execution.native.write import builder
@@ -101,13 +100,16 @@ def test_merge_failure_never_replays_python(phase):
     import pyarrow as pa
 
     table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
-    native = SimpleNamespace(merge_prepared=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               side_effect=failure if phase == 'prepare' else None, return_value=native), \
-            patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
+    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    sdk_builder = Mock()
+    if phase == 'prepare':
+        sdk_builder.new_update.side_effect = failure
+    else:
+        sdk_builder.new_update.return_value.merge_from.side_effect = failure
+    with patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:
-            merge_into(table, pa.table({'id': [1]}), on=['id'], commit_user='writer',
-                       when_matched=[WhenMatched.update('*')])
+            update = NativeBatchTableUpdate(table, 'writer', sdk_builder)
+            update.merge_into(pa.table({'id': [1]}), on=['id'], when_matched=[WhenMatched.update('*')])
     assert caught.value is failure
     python_merge.assert_not_called()
 
@@ -147,8 +149,8 @@ sys.meta_path.insert(0, BlockNativeExtension())
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
-from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
+from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonStreamTableUpdate
 from pypaimon.execution.native.read import native_search_plan
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

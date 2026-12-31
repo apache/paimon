@@ -127,13 +127,13 @@ def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream, row_
 
 
 def test_builder_returns_backend_row_id_operation_without_wrapping():
-    from pypaimon.write.table_update import BatchTableUpdate
-    table = Mock()
-    update = BatchTableUpdate(table, 'user')
+    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    builder = Mock()
+    update = NativeBatchTableUpdate(Mock(), 'user', builder)
     with patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python initialized')):
         worker = update.new_update_by_row_id()
-        assert worker is table._write.row_id_update.return_value
-        table._write.row_id_update.assert_called_once_with(update, BATCH_COMMIT_IDENTIFIER)
+        assert worker is builder.new_update.return_value.new_update_by_row_id.return_value
+        builder.new_update.return_value.new_update_by_row_id.assert_called_once_with()
 
 
 def test_selected_python_row_id_coordinator_reuses_captured_index():
@@ -161,15 +161,13 @@ def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
 
 
 def test_builder_row_id_rejects_unsupported_native_update():
-    from pypaimon.write.table_update import BatchTableUpdate
 
-    from pypaimon.execution.native.write import builder
-    table = Mock(_write=builder)
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-               side_effect=NotImplementedError) as prepare, \
+    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    update = NativeBatchTableUpdate(Mock(), 'user', Mock())
+    with patch.object(update._update, 'new_update_by_row_id', side_effect=NotImplementedError) as prepare, \
             patch.object(RowIdFileIndex, 'from_table') as python_index:
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            BatchTableUpdate(table, 'user').new_update_by_row_id()
+            update.new_update_by_row_id()
     prepare.assert_called_once()
     python_index.assert_not_called()
 
@@ -200,13 +198,15 @@ class Execution:
         assert coerce_sequence and row_ids == [3]
         return self.commit_messages
 
-def create_update(request, identifier, plan):
-    assert request.table is table and request.commit_user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
-    assert plan is None and not request._stream
+    def new_update_by_row_id(self):
+        return self
+
+def create_update(target, user, plan, *, stream=False):
+    assert target is table and not stream
+    assert (user == 'user' and plan is None) if sys.argv[1] == 'update' else (user is None and plan is not None)
     return Execution()
 
-native_update.create_native_update_by_row_id = create_update
-native_update.create_native_update = lambda request, plan: Execution()
+native_update.worker_update = create_update
 from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, options={}, identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))

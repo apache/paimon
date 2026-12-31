@@ -23,7 +23,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 from unittest.mock import Mock, patch
 
-from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -36,7 +35,6 @@ from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import create_native_update
 from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 
 
@@ -292,9 +290,9 @@ def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy):
 
 
 @pytest.mark.parametrize('entrypoint,native_factory', [
-    ('batch', 'create_native_shard_updator'), ('stream', 'create_native_shard_updator'),
-    ('direct-shard', 'create_native_shard_updator'), ('direct-update', 'create_native_update_by_row_id'),
-    ('direct-delete', 'create_native_update')])
+    ('batch', 'shard_updator'), ('stream', 'shard_updator'),
+    ('direct-shard', 'shard_updator'), ('direct-update', 'worker_update'),
+    ('direct-delete', 'delete_by_row_id')])
 @pytest.mark.execution_defaults
 def test_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, entrypoint, native_factory):
     catalog, server = rest_catalog
@@ -305,7 +303,8 @@ def test_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, e
         authorize = stack.enter_context(patch.object(
             server, '_table_query_auth_handle', wraps=server._table_query_auth_handle))
         native = stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_update.' + native_factory, side_effect=failure))
+            ('pypaimon_rust.BatchTableUpdate.' if entrypoint == 'direct-delete' else
+             'pypaimon.execution.native.write.native_update.') + native_factory, side_effect=failure))
         python = [stack.enter_context(patch(
             'pypaimon.execution.python.write.' + name,
             side_effect=AssertionError('Permission refusal selected Python')))
@@ -359,9 +358,10 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operati
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
-        create_native_update(BatchTableUpdate(table, 'test'), ['value'])
-    create.assert_called_once_with(table)
+    with patch('pypaimon.execution.native.table._native_table') as create:
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+    create.assert_called_with(table)
+    update._update.with_update_type.assert_called_once_with(['value'])
 
 
 @pytest.mark.parametrize('policy', ['whole', 'denied', 'filter', 'mask'])
@@ -417,8 +417,8 @@ def test_native_update_uses_only_rust_authorization(rest_catalog):
     with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
                side_effect=AssertionError('Python authorization')):
         from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
-        update = create_native_update(BatchTableUpdate(table, 'test'), ['value'])
-        assert isinstance(update, RustBatchTableUpdate)
+        update = table.new_batch_write_builder().with_commit_user('test').new_update().with_update_type(['value'])
+        assert isinstance(update._update, RustBatchTableUpdate)
         assert update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]}))
 
 

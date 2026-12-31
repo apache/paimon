@@ -56,12 +56,13 @@ def _operation(tmp_path, operation):
             committer = table.new_batch_write_builder().new_commit()
             context.callback(committer.close)
             context.enter_context(patch('pypaimon.execution.python.write.table_commit.create_python_commit', pure))
+            context.enter_context(patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
+                                        return_value=[Mock()]))
             message = Mock()
-            message.is_empty.return_value = False
             factory, module = 'create_native_commit', 'pypaimon.execution.native.write.native_commit.'
             invoke = lambda: committer.commit([message])
         else:
-            module = 'pypaimon.execution.native.write.native_update.'
+            module = 'pypaimon_rust.BatchTableUpdate.'
             if operation == 'upsert':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
@@ -71,14 +72,18 @@ def _operation(tmp_path, operation):
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId', pure))
-                factory = 'create_native_update_by_row_id'
+                if operation == 'direct-row-id-updater':
+                    module = 'pypaimon.execution.native.write.native_update.'
+                    factory = 'worker_update'
+                else:
+                    factory = 'new_update_by_row_id'
                 invoke = (updater.new_update_by_row_id if operation == 'row-id-updater' else
                           lambda: table._write.create_row_id_update(table, 'test', 7, None))
             elif operation == 'direct-row-id-delete':
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId', pure))
-                factory = 'create_native_update'
+                factory = 'delete_by_row_id'
                 invoke = lambda: updater.delete_by_row_id([1])
             elif operation in ('update', 'batch-update'):
                 data = data.append_column('_ROW_ID', pa.array([0], pa.int64()))
@@ -88,21 +93,22 @@ def _operation(tmp_path, operation):
                     invoke = lambda: updater.update_by_arrow_with_row_id(data)
                 else:
                     invoke = lambda: updater.update_by_arrow_batches_with_row_id([data])
-                factory = 'create_native_update'
+                factory = ('update_by_arrow_with_row_id' if operation == 'update'
+                           else 'update_by_arrow_batches_with_row_id')
             elif operation == 'predicate-update':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_predicate_update'
+                factory = 'update_by_predicate'
                 invoke = lambda: updater.update_by_predicate(None, {'value': 'new'})
             elif operation == 'delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_update'
+                factory = 'delete_by_row_id'
                 invoke = lambda: updater.delete_by_row_id([0])
             elif operation == 'predicate-delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_predicate_update'
+                factory = 'delete_by_predicate'
                 invoke = lambda: updater.delete_by_predicate(None)
         yield invoke, module + factory, pure
 
@@ -160,23 +166,17 @@ def test_preparation_failures_never_retry_in_python(tmp_path, operation, missing
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
 def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
-    from pypaimon.table.data_evolution_merge_into import merge_into
 
     table = _writer_table(tmp_path, mode='data-evolution')
     failure = _ForkSafetyError('Jindo SDK cannot be reused after process fork')
-    native = Mock()
-    native.merge_prepared.side_effect = failure
     from pypaimon.table.data_evolution_merge_into import WhenMatched
-    with patch('pypaimon.execution.native.write.native_update.create_native_update',
-               side_effect=failure if phase == 'prepare' else None, return_value=native), patch(
+    method = 'BatchWriteBuilder.new_update' if phase == 'prepare' else 'BatchTableUpdate.merge_from'
+    with patch('pypaimon_rust.' + method, side_effect=failure) as native, patch(
             'pypaimon.execution.python.write.merge_into.PythonTableMergeInto',
             side_effect=_PythonFallbackEntered) as pure:
         with pytest.raises(_ForkSafetyError) as raised:
-            merge_into(table, pa.table({'id': [1]}), on='id', commit_user='job',
-                       when_matched=[WhenMatched.update({'value': 's.value'})])
+            table.new_batch_write_builder().new_update().merge_into(
+                pa.table({'id': [1]}), on=['id'], when_matched=[WhenMatched.update({'value': 's.value'})])
         assert raised.value is failure
         pure.assert_not_called()
-        if phase == 'prepare':
-            native.merge_prepared.assert_not_called()
-        else:
-            native.merge_prepared.assert_called_once()
+        native.assert_called_once()

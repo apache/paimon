@@ -29,7 +29,7 @@ import pytest
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.merge_sdk_test_support import MergeAssignment, WhenMatched, WhenNotMatched, merge_sdk_module
 from pypaimon.execution.native.write import merge_transform as transforms
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
 from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
 
@@ -45,10 +45,9 @@ def native_protocol(monkeypatch, request):
             return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
         @classmethod
-        def for_deletes(cls, input_schema, when_matched, *, on_pairs):
+        def for_deletes(cls, input_schema, when_matched, *, output_schema, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
-            schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-            return cls((input_schema, schema, when_matched, 'delete'), on_pairs)
+            return cls((input_schema, output_schema, when_matched, 'delete'), on_pairs)
 
         @classmethod
         def for_inserts(cls, input_schema, output_schema, when_not_matched):
@@ -95,9 +94,9 @@ def _update_schema():
 
 
 def _native_update(clauses, callable_input_columns=None):
-    return transforms.for_updates(
-        clauses, [('source_id', 'id')], _update_schema(), callable_input_columns=callable_input_columns,
-    )
+    typed = [WhenMatched.update(transforms._adapt_spec(c.spec, callable_input_columns), c.condition)
+             for c in clauses]
+    return transforms.for_updates(typed, [('source_id', 'id')], _update_schema())
 
 
 def test_update_restores_callable_aliases_and_preserves_result_chunks(native_protocol):
@@ -173,19 +172,19 @@ def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, oper
     if operation == 'update':
         schema = schema.append(pa.field('value', pa.int32()))
         transform = transforms.for_updates(
-            [_NormalizedClause({'value': values}, '"t.custom_id" > 0')], [], schema,
+            [WhenMatched.update(transforms._adapt_spec({'value': values}), '"t.custom_id" > 0')], [], schema,
         )
     else:
         transform = transforms.for_deletes(
-            [_NormalizedClause({}, '"t.custom_id" > 0', delete=True)], [], schema,
+            [WhenMatched.delete('"t.custom_id" > 0')], [], schema,
         )
     batch = pa.table({'t.custom_id': pa.array([7, 8], pa.int64()), 't.value': pa.array([10, 20], pa.int32())})
 
     def execute(rows, compiled):
-        assert rows['t._ROW_ID'].equals(batch['t.custom_id'])
+        assert 't._ROW_ID' not in rows.column_names
         assert compiled[2][0].condition == '"t.custom_id" > 0'
-        assert compiled[1].names[0] == '_ROW_ID'
-        columns = [rows['t._ROW_ID']]
+        assert compiled[1].names[0] == 'custom_id'
+        columns = [rows['t.custom_id']]
         if operation == 'update':
             columns.append(compiled[2][0].assignments['value'].value(rows))
         return pa.Table.from_arrays(columns, schema=compiled[1])
@@ -214,8 +213,8 @@ def test_transports_coalesced_and_missing_column_assignments(native_protocol):
         'key': MergeAssignment.source_column('source_id'),
         'source': MergeAssignment.source_column('value'),
         'target': MergeAssignment.target_column('value'),
-        'missing_source': MergeAssignment.literal(None),
-        'missing_target': MergeAssignment.literal(None),
+        'missing_source': MergeAssignment.source_column('absent'),
+        'missing_target': MergeAssignment.target_column('absent'),
         'constant': MergeAssignment.literal(9),
     }
 
@@ -240,11 +239,11 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                native_table.new_batch_write_builder.return_value)
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
-    writer.merge_prepared.return_value = []
+    writer.merge_from.return_value = []
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
     public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with patch('pypaimon.execution.native.write.native_update._native_table',
+    with patch('pypaimon.execution.native.table._native_table',
                return_value=native_table):
         assert public_builder.new_update().merge_into(
             source, on={'id': 'source_id'}, when_matched=[
@@ -255,27 +254,27 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                 {'id': source_col('source_id'), 'value': lit(5)}, 's.value > 0')],
             **({'commit_identifier': 31} if stream else {})) == []
     callback.assert_not_called()
-    args, kwargs = writer.merge_prepared.call_args
+    args, kwargs = writer.merge_from.call_args
     assert args[0] is source
-    assert args[1].on == [('id', 'source_id')]
-    if stream:
-        assert kwargs['commit_identifier'] == 31
-    else:
-        assert 'commit_identifier' not in kwargs
-    matched = args[1].matched
+    assert kwargs['on'] == {'id': 'source_id'}
+    assert 'commit_identifier' not in kwargs
+    from pypaimon.tests.merge_sdk_test_support import MergePlan
+    plan = MergePlan.prepare(table.field_names, kwargs['on'], kwargs['when_matched'], kwargs['when_not_matched'],
+                             partition_keys=[], source_columns=None, same_view=kwargs['same_view'])
+    matched = plan.matched
     assert all(isinstance(clause, WhenMatched) for clause in matched)
     assert [clause.action for clause in matched] == ['delete', 'update', 'update']
     assert [clause.condition for clause in matched] == ['s.value < 0', 's.source_id > 0', None]
     assert matched[2].assignments == {
         'value': MergeAssignment.source_column('value'), 'other': MergeAssignment.target_column('value'),
     }
-    inserted = args[1].inserts
+    inserted = plan.inserts
     assert all(isinstance(clause, WhenNotMatched) for clause in inserted)
     assert inserted[0].condition == 's.value > 0'
     assert inserted[0].assignments == {
         'id': MergeAssignment.source_column('source_id'), 'value': MergeAssignment.literal(5),
     }
-    joined = pa.table({'t.id': [1], 't.value': [3], 't.other': [4], 's.value': [11]})
+    joined = pa.table({'t.id': [1], 't.value': [3], 't.other': [4], 's.source_id': [1], 's.value': [11]})
     assert matched[1].assignments['value'].value(joined).to_pylist() == [11]
     assert callback.call_args[0][0].column_names == ['s.source_id', 's.value', 't.id', 't.other', 't.value']
 
@@ -283,7 +282,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
 def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
-    transform = transforms.for_deletes([_NormalizedClause({}, delete=True)], [], schema)
+    transform = transforms.for_deletes([WhenMatched.delete()], [], schema)
     native_protocol.execute.side_effect = lambda batch, compiled: pa.Table.from_arrays(
         [batch['t._ROW_ID']], schema=compiled[1])
     result = transform(_joined_batch())
@@ -304,7 +303,7 @@ def test_insert_callback_retains_source_aliases_and_dictionary_types(native_prot
         return view['s.value']
 
     schema = pa.schema([('value', pa.int32())])
-    transform = transforms.for_inserts([_NormalizedClause({'value': values})], schema)
+    transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec({'value': values}))], schema)
 
     def execute(rows, compiled):
         assert compiled[3] == 'insert'
@@ -324,10 +323,10 @@ def test_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, 
         transform = _native_update(clauses)
     elif operation == 'delete':
         schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-        transform = transforms.for_deletes(clauses, [('source_id', 'id')], schema)
+        transform = transforms.for_deletes([WhenMatched.delete()], [('source_id', 'id')], schema)
     else:
         schema = pa.schema([pa.field('value', pa.int32())])
-        transform = transforms.for_inserts(clauses, schema)
+        transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec(clauses[0].spec))], schema)
     batch = _joined_batch()
     empty = transform(batch.slice(0, 0))
     assert empty.schema == schema
@@ -527,12 +526,14 @@ if native:
     sys.modules['pypaimon_rust.datafusion'] = module
 if native:
     from pypaimon.execution.native.write.merge_transform import for_updates
+    clauses = [module.WhenMatched.update({'value': module.MergeAssignment.literal(5)})]
 else:
     from pypaimon.execution.python.write.merge_transform import for_updates
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.table.data_evolution_merge_into import LiteralValue
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
+    from pypaimon.table.data_evolution_merge_into import LiteralValue
+    clauses = [_NormalizedClause({'value': LiteralValue(5)})]
 schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), pa.field('value', pa.int32())])
-transform = for_updates([_NormalizedClause({'value': LiteralValue(5)})], [], schema)
+transform = for_updates(clauses, [], schema)
 result = transform(pa.table({'t._ROW_ID': pa.array([7], pa.int64()), 't.value': pa.array([10], pa.int32())}))
 assert result.schema == schema
 assert result.num_rows == (0 if native else 1)

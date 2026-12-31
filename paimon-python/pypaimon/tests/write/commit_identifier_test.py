@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.execution.common.commit_message import CommitMessage
-from pypaimon.write.table_commit import StreamTableCommit
+from pypaimon.execution.python.write.table_commit import PythonStreamTableCommit
 from pypaimon.execution.python.write.table_write import PythonStreamTableWrite
 from pypaimon.execution.native.write.builder import NativeBatchTableWrite, NativeStreamTableWrite
 
@@ -82,7 +82,7 @@ def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value
 def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(value, error):
     table = Mock()
     table.options.get.return_value = False
-    commit = StreamTableCommit(table, 'user')
+    commit = PythonStreamTableCommit(table, 'user')
     table._write.prepare_commit = Mock(side_effect=AssertionError('Native preparation started'))
     messages = [CommitMessage((), 0, [], deleted_files=[Mock()])]
     with pytest.raises(error):

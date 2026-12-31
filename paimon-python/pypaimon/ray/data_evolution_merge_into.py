@@ -25,7 +25,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pyarrow as pa
 
 from pypaimon.common.options.config_option import ConfigOption
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
@@ -163,42 +162,12 @@ def _prepare(
     table = catalog.get_table(target)
     table._write.check_update_access(table)
     transforms = table._write.merge_transforms()
-    target_on_cols, source_on_cols = transforms.normalize_on(on)
-    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-        raise ValueError(
-            f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
-        )
-    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-        raise ValueError(
-            f"merge_into requires 'row-tracking.enabled' = 'true' on '{target}'."
-        )
-    if any(c.delete for c in when_matched) and not (
-        table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
-    ):
-        raise ValueError(
-            f"merge_into DELETE requires 'deletion-vectors.enabled' = "
-            f"'true' on '{target}'."
-        )
-
-    full_target_field_names = list(table.field_names)
-    is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
+    target_on_cols, source_on_cols, is_self_merge = transforms.distributed_keys(
+        table, on, isinstance(source, str) and source == target, any(c.delete for c in when_matched))
     read_columns = tuple(dict.fromkeys(read_columns or ()))
     matched_specs, not_matched_specs, required = transforms.prepare_clauses(
         table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge, read_columns,
     )
-    has_callable = any(
-        callable(value) and not isinstance(value, type)
-        for clause in when_matched if not clause.delete and clause.update != '*'
-        for value in clause.update.values()
-    )
-    if read_columns and not has_callable:
-        raise ValueError("read_columns requires a callable SET value.")
-    if has_callable:
-        for col in read_columns:
-            if col not in full_target_field_names:
-                raise ValueError(
-                    f"Read column {col!r} is not in target '{target}'."
-                )
 
     # Ray may execute the source pipeline to discover its schema.
     source_ds = source_table = source_names = None
@@ -238,15 +207,6 @@ def _prepare(
         read_columns=read_columns,
     )
     return table, source_ds, matched_specs, not_matched_specs, ctx
-
-
-def _is_self_merge(target, source, target_on_cols, source_on_cols) -> bool:
-    from pypaimon.table.special_fields import SpecialFields
-    row_id_name = SpecialFields.ROW_ID.name
-    return (isinstance(source, str)
-            and source == target
-            and target_on_cols == [row_id_name]
-            and source_on_cols == [row_id_name])
 
 
 def _build_datasets(

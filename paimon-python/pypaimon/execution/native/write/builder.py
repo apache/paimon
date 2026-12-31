@@ -17,7 +17,6 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from copy import copy
 from functools import cached_property
 from typing import List
 
@@ -37,8 +36,6 @@ class _WriteContext:
         self.fixed_bucket = fixed_bucket
         self.overwrite = None if overwrite is None else dict(overwrite)
         self.restore = restore
-        self._update = None
-        self._projected = None
         self.user = user
         if user is None:
             self.user = self.builder.commit_user()
@@ -60,21 +57,6 @@ class _WriteContext:
         if self.restore is not None:
             builder.with_restore_snapshot(self.restore)
         return builder
-
-    def update(self, columns=None):
-        # Only unbound templates may be shared. Keep the last validated
-        # projection as well as the default used by predicates and MERGE.
-        if self._update is None:
-            self._update = self.builder.new_update()
-        if columns is None:
-            return self._update
-        projected = self._projected
-        if projected is not None and projected[0] == columns:
-            return projected[1]
-        update = copy(self._update)
-        update.with_update_type(columns)
-        self._projected = (update.update_columns, update)
-        return update
 
     def __reduce__(self):
         return type(None), ()
@@ -110,22 +92,17 @@ class _NativeWriteBuilder:
         return prepare_native(create_native_write, self.table, context, self._bucket_plan)
 
     def new_update(self):
-        from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+        from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate, NativeStreamTableUpdate
         context = prepare_native(self._configured_builder)
-        update_type = StreamTableUpdate if context.stream else BatchTableUpdate
-        update = update_type(self.table, context.user)
-        # Let the SDK validate the builder (including overwrite) at creation.
-        prepare_native(context.update)
-        update._write_context = context
-        return update
+        update = NativeStreamTableUpdate if context.stream else NativeBatchTableUpdate
+        return prepare_native(update, self.table, context.user, context.builder)
 
     def new_commit(self):
+        from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit, NativeStreamTableCommit
         context = prepare_native(self._configured_builder)
-        from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
-        commit = (StreamTableCommit(self.table, context.user) if context.stream else
-                  BatchTableCommit(self.table, context.user, context.overwrite))
-        commit._write_context = context
-        return commit
+        if context.stream:
+            return NativeStreamTableCommit(self.table, context.user, context=context)
+        return NativeBatchTableCommit(self.table, context.user, context.overwrite, context=context)
 
 
 class NativeStreamWriteBuilder(_NativeWriteBuilder, WriteBuilder):
@@ -170,25 +147,6 @@ def prepare_native(factory, *args, **kwargs):
         raise
 
 
-def prepare_commit(owner, messages):
-    from pypaimon.execution.native.write.native_commit import prepare_native_commit
-    return prepare_native(prepare_native_commit, owner, messages)
-
-
-def publish(owner, execution, messages, identifier, snapshot_properties):
-    from pypaimon.table.sink import BatchTableCommit
-    args = (messages,) if isinstance(owner, BatchTableCommit) else (identifier, messages)
-    with commit_errors():
-        if snapshot_properties is None:
-            return execution.commit(*args)
-        return execution.commit(*args, snapshot_properties=snapshot_properties)
-
-
-def configure_update(owner, columns):
-    from pypaimon.execution.native.write.native_update import update_template
-    return prepare_native(update_template, owner, list(columns)).update_columns
-
-
 def validate_restore_snapshot(owner, snapshot_id):
     if isinstance(owner, _NativeWriteBuilder) and not owner._fixed_bucket:
         context = owner._configured_builder()
@@ -197,36 +155,6 @@ def validate_restore_snapshot(owner, snapshot_id):
     else:
         from pypaimon.execution.native.table import _native_table
         _native_table(owner.table).new_stream_write_builder().with_restore_snapshot(snapshot_id)
-
-
-def row_update(update):
-    from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, update, update.update_cols)
-
-
-def _predicate_writer(request, predicate):
-    from pypaimon.execution.native.write.native_update import create_native_predicate_update
-    return prepare_native(create_native_predicate_update, request, predicate)
-
-
-def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
-    writer, predicate = _predicate_writer(request, predicate)
-    columns = list(read_columns or ())
-    if request._stream:
-        return writer.update_by_predicate(predicate, dict(assignments), commit_identifier, read_columns=columns)
-    return writer.update_by_predicate(predicate, dict(assignments), read_columns=columns)
-
-
-def predicate_delete(request, predicate, commit_identifier):
-    writer, predicate = _predicate_writer(request, predicate)
-    if request._stream:
-        return writer.delete_by_predicate(predicate, commit_identifier)
-    return writer.delete_by_predicate(predicate)
-
-
-def shard_update(request, shard, count, plan):
-    from pypaimon.execution.native.write.native_update import create_native_shard_updator
-    return prepare_native(create_native_shard_updator, request, shard, count, plan)
 
 
 def update_columns_by_row_id(operation, table, source, columns):
@@ -243,36 +171,24 @@ def update_columns_by_row_id(operation, table, source, columns):
         raise
 
 
-def row_id_update(request, commit_identifier, plan=None):
-    from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
-    return prepare_native(create_native_update_by_row_id, request, commit_identifier, plan)
-
-
 def create_row_id_update(table, commit_user, commit_identifier, precomputed=None):
+    from pypaimon.execution.native.write.native_update import worker_update
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
-    update = BatchTableUpdate if commit_identifier == BATCH_COMMIT_IDENTIFIER else StreamTableUpdate
-    return row_id_update(update(table, commit_user), commit_identifier, precomputed)
+    stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
+    update = prepare_native(worker_update, table, commit_user, precomputed, stream=stream)
+    return update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
+
+
+def create_shard_update(table, projection, columns, commit_user, shard, count, plan):
+    from pypaimon.execution.native.write.native_update import shard_updator, worker_update
+    update = prepare_native(worker_update, table, commit_user, plan, columns=columns)
+    return prepare_native(shard_updator, table, update, projection, shard, count)
 
 
 def delete_planned_rows(table, plan, row_ids):
-    from pypaimon.execution.native.write.native_update import create_native_update
-    from pypaimon.write.table_update import BatchTableUpdate
-    update = prepare_native(create_native_update, BatchTableUpdate(table, None), plan=plan)
+    from pypaimon.execution.native.write.native_update import worker_update
+    update = prepare_native(worker_update, table, None, plan)
     return update.delete_by_row_id(row_ids, coerce_sequence=True)
-
-
-def delete_by_row_id(owner, row_ids, commit_identifier=None):
-    update = row_update(owner)
-    if owner._stream:
-        return update.delete_by_row_id(row_ids, commit_identifier, coerce_sequence=True)
-    return update.delete_by_row_id(row_ids, coerce_sequence=True)
-
-
-def upsert(request, data, upsert_keys, commit_identifier):
-    from pypaimon.execution.native.write.native_update import upsert_by_key
-    # As for MERGE, the stream committer attaches the validated identifier.
-    return prepare_native(upsert_by_key, request, data, upsert_keys)
 
 
 def create_postpone_bucket_planner(table, bucket_plan=None, *, overwrite=False):
@@ -356,11 +272,6 @@ def build_global_index(request, partition_filter, **kwargs):
 def build_global_index_drop(request, partition_filter, **kwargs):
     from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
     return prepare_native(build_native_global_index_drop, request, partition_filter, **kwargs)
-
-
-def merge_into(request, source, on, when_matched, when_not_matched, commit_identifier):
-    from pypaimon.execution.native.write.native_update import create_native_merge_into
-    return create_native_merge_into(request, source, on, when_matched, when_not_matched, commit_identifier)
 
 
 def merge_transforms():

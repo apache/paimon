@@ -31,7 +31,7 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as indexes
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.common.commit import BatchCommit as BatchTableCommit
 
 native_drop = pytest.mark.skipif(
     not native_runtime_available(),

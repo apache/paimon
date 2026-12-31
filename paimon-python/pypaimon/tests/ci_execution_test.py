@@ -25,7 +25,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from pypaimon.write.table_commit import BatchTableCommit
+from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit
 
 
 @pytest.fixture
@@ -70,25 +70,22 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
 ])
 def test_row_update_tracking_counts_only_nonempty_native_results(
         monkeypatch, instrumentation, stream, method, operation):
-    from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+    from pypaimon_rust import BatchTableUpdate, StreamTableUpdate
 
     cls = StreamTableUpdate if stream else BatchTableUpdate
     args = (7,) if stream else ()
     monkeypatch.setattr(cls, method, lambda self, messages, *args: messages)
     instrumentation._track_operations()
     update = getattr(cls, method)
-    owner = SimpleNamespace(table=SimpleNamespace(_write=builder))
+    owner = object()
     messages = [object()]
     assert update(owner, messages, *args) is messages
     assert update(owner, [], *args) == []
-    owner.table._write = object()
-    assert update(owner, messages, *args) is messages
     assert instrumentation._counts == {operation: 1}
 
 
 def test_merge_tracking_forwards_request(monkeypatch, instrumentation):
-    from pypaimon.execution.native.write import native_update
+    from pypaimon_rust import BatchTableUpdate
 
     request = object()
     messages = [object()]
@@ -97,9 +94,9 @@ def test_merge_tracking_forwards_request(monkeypatch, instrumentation):
         assert owner is request
         return messages
 
-    monkeypatch.setattr(native_update, 'create_native_merge_into', merge)
+    monkeypatch.setattr(BatchTableUpdate, 'merge_from', merge)
     instrumentation._track_operations()
-    assert native_update.create_native_merge_into(request) is messages
+    assert BatchTableUpdate.merge_from(request) is messages
     assert instrumentation._counts == {'update.merge': 1}
 
 
@@ -131,18 +128,13 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
     backend = Mock()
     calls = []
 
-    def prepare(owner, messages):
+    def prepare(owner):
         calls.append(owner)
-        return backend, messages
+        return backend
 
-    from pypaimon.execution.native.write import builder
-    monkeypatch.setattr(builder, 'prepare_commit', prepare)
+    monkeypatch.setattr(NativeBatchTableCommit, 'publisher', prepare)
     instrumentation._track_operations()
-    commit = object.__new__(BatchTableCommit)
-    commit.table = SimpleNamespace(_write=builder)
-    commit._batch_committed = False
-    commit.overwrite_partition = None
-    commit._execution = None
+    commit = NativeBatchTableCommit(Mock(), 'user')
     error = RuntimeError('snapshot may already have published')
     if fail:
         getattr(backend, operation).side_effect = error
@@ -152,5 +144,5 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
     else:
         getattr(commit, operation)(*args)
     assert calls == [commit]
-    assert instrumentation._counts['commit'] == 1
+    assert not instrumentation._counts.get('commit')  # No SDK commit() on truncate.
     getattr(backend, operation).assert_called_once_with(*args)

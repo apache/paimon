@@ -18,7 +18,8 @@
 """Commit identity, coordinator notifications and shared message contracts."""
 
 from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
-from pypaimon.snapshot.snapshot import validate_commit_identifier
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
+from pypaimon.table import sink
 from pypaimon.write.commit_callback import CommitCallback
 
 
@@ -43,14 +44,6 @@ def conflict_baseline(message):
     return value
 
 
-class _NonEmptyIncrements(list):
-    """File-store increments already filtered by a coordinator such as Ray."""
-
-
-class NativeIncrements(_NonEmptyIncrements):
-    """SDK messages already filtered and type-checked together by Rust."""
-
-
 def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
     if not messages:
         return 0
@@ -62,44 +55,6 @@ def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
         finally:
             commit.close()
     return count
-
-
-def messages_for_commit(table, messages):
-    # Format committers validate every message before an overwrite can clear a partition.
-    from pypaimon.table.table import Table
-    if table._table_type_name == Table.FORMAT_TABLE:
-        return list(messages)
-    if isinstance(messages, _NonEmptyIncrements):
-        return messages
-    if not isinstance(messages, (list, tuple)):
-        messages = list(messages)
-    if messages:
-        bulk = getattr(type(messages[0]), 'non_empty', None)
-        if bulk is not None:
-            retained = bulk(messages)
-            if retained is not None:
-                return NativeIncrements(retained)
-    return _NonEmptyIncrements(message for message in messages if not message.is_empty())
-
-
-def prepare_publication(owner, messages):
-    """Skip empty batch appends before constructing a committer.
-
-    A static overwrite can remove files without adding any. Stream commits
-    can advance a checkpoint even if the writer emitted no data.
-    """
-    from pypaimon.table.sink import BatchTableCommit
-    messages = messages_for_commit(owner.table, messages)
-    if (not messages and isinstance(owner, BatchTableCommit) and owner.overwrite_partition is None
-            and owner.table.options.get(SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
-        return None
-    return messages
-
-
-def initialize_commit(owner):
-    """Prepare a publisher before truncation or a coordinated multi-table write."""
-    execution, _ = owner.table._write.prepare_commit(owner, [])
-    return execution
 
 
 class Commit:
@@ -117,18 +72,9 @@ class Commit:
         """Register a callback to be invoked after each successful commit."""
         self._commit_callbacks.append(callback)
 
-    def _publish(self, messages, identifier, snapshot_properties):
-        identifier = validate_commit_identifier(identifier)
-        messages = prepare_publication(self, messages)
-        if messages is not None:
-            # A failed response can follow publication. Never abort here.
-            execution, prepared = self.table._write.prepare_commit(self, messages)
-            self.table._write.publish(self, execution, prepared, identifier, snapshot_properties)
-
     def abort(self, commit_messages):
         """Delete only explicitly abandoned files known to be uncommitted."""
-        execution, prepared = self.table._write.prepare_commit(self, commit_messages)
-        return execution.abort(prepared)
+        return self.publisher().abort(self._messages(commit_messages, abort=True))
 
     def close(self):
         if self._closed:
@@ -145,7 +91,7 @@ class Commit:
                     pass
 
 
-class BatchCommit(Commit):
+class BatchCommit(Commit, sink.BatchTableCommit):
     _batch_committed = False
 
     def _claim_batch(self):
@@ -153,3 +99,27 @@ class BatchCommit(Commit):
         if self._batch_committed:
             raise RuntimeError("BatchTableCommit only supports one-time committing.")
         self._batch_committed = True
+
+    def commit(self, commit_messages, snapshot_properties=None):
+        self._claim_batch()
+        messages = self._messages(commit_messages)
+        if (not messages and self.overwrite_partition is None
+                and self.table.options.get(SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
+            return
+        self._publish(messages, BATCH_COMMIT_IDENTIFIER, snapshot_properties)
+
+    def truncate_table(self):
+        self._claim_batch()
+        return self.publisher().truncate_table()
+
+    def truncate_partitions(self, partitions):
+        return self.publisher().truncate_partitions(partitions)
+
+
+class StreamCommit(Commit):
+    def __init__(self, table, commit_user):
+        super().__init__(table, commit_user)
+
+    def commit(self, commit_messages, commit_identifier, snapshot_properties=None):
+        identifier = validate_commit_identifier(commit_identifier)
+        self._publish(self._messages(commit_messages), identifier, snapshot_properties)

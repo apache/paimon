@@ -24,10 +24,20 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.native.write import merge_transform as transforms
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
+from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
 from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.execution_defaults
+
+
+def _update(spec, condition=None, columns=None):
+    from pypaimon_rust.datafusion import WhenMatched
+    return WhenMatched.update(transforms._adapt_spec(spec, columns), condition)
+
+
+def _insert(spec, condition=None):
+    from pypaimon_rust.datafusion import WhenNotMatched
+    return WhenNotMatched(transforms._adapt_spec(spec), condition)
 
 
 def _project_value(rows):
@@ -67,6 +77,7 @@ def test_worker_uses_prepared_projection_for_identity_assignment():
 
 
 def test_matched_actions_preserve_clause_order_and_callable_view():
+    from pypaimon_rust.datafusion import WhenMatched
     batch = pa.table({
         't._ROW_ID': pa.chunked_array([[0, 1], [2, 3]], type=pa.int64()),
         't.id': [10, 11, 12, 13],
@@ -82,9 +93,9 @@ def test_matched_actions_preserve_clause_order_and_callable_view():
         return pa.chunked_array([[str(value)] for value in rows.column('s.key').to_pylist()])
 
     clauses = [
-        _NormalizedClause({}, condition='s.value > 20', delete=True),
-        _NormalizedClause({'value': SourceColumnRef('value')}, condition='s.value > 10'),
-        _NormalizedClause({'other': fallback}),
+        WhenMatched.delete('s.value > 20'),
+        _update({'value': SourceColumnRef('value')}, condition='s.value > 10'),
+        _update({'other': fallback}),
     ]
     # Output order can differ from the first appearance of fields in clauses.
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False),
@@ -108,9 +119,9 @@ def test_matched_actions_preserve_clause_order_and_callable_view():
 def test_insert_actions_fill_typed_nulls_and_keep_chunk_order():
     schema = pa.schema([('value', pa.int32()), ('optional', pa.string())])
     clauses = [
-        _NormalizedClause({'value': LiteralValue(20)}, condition='s.value >= (SELECT 20)'),
-        _NormalizedClause({'value': LiteralValue(10)}, condition='s.value >= 10'),
-        _NormalizedClause({'value': SourceColumnRef('value')}),
+        _insert({'value': LiteralValue(20)}, condition='s.value >= (SELECT 20)'),
+        _insert({'value': LiteralValue(10)}, condition='s.value >= 10'),
+        _insert({'value': SourceColumnRef('value')}),
     ]
     batch = pa.table({'s.value': pa.chunked_array([
         pa.array([None, 5], type=pa.int32()), pa.array([15, 25], type=pa.int32()),
@@ -153,7 +164,7 @@ def test_worker_transform_is_serializable_after_compilation():
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
     transform = transforms.for_updates(
-        [_NormalizedClause({'value': SourceColumnRef('key')})], [('key', 'id')], schema,
+        [_update({'value': SourceColumnRef('key')})], [('key', 'id')], schema,
     )
     batch = pa.table({'t._ROW_ID': [7], 't.id': pa.array([42], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
@@ -170,13 +181,13 @@ def test_self_update_callable_keeps_explicit_unqualified_projection():
         return rows.column('value')
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    clauses = [_NormalizedClause({'value': assignment}, condition='s.id > 1')]
+    clauses = [_update({'value': assignment}, condition='s.id > 1', columns=['value', 'id'])]
     target = pa.schema([('id', pa.int64()), ('value', pa.int32())])
     plan = transforms.plan_merge(target, ['id'], {'id': 'id'}, clauses, [])
     assert plan.updates.source_columns == ['id']
     assert not calls
     transform = transforms.for_updates(
-        clauses, [('id', 'id')], schema, callable_input_columns=['value', 'id'],
+        clauses, [('id', 'id')], schema,
     )
     batch = pa.table({'t._ROW_ID': [0, 1], 't.id': [1, 2],
                       't.value': pa.array([3, 4], type=pa.int32())})
@@ -200,10 +211,12 @@ def test_coalesced_key_preserves_subquery_scope(backend, condition, expected):
         from pypaimon.execution.python.write import merge_transform as execution
     else:
         execution = transforms
-    clauses = [_NormalizedClause({}, condition=condition, delete=True)]
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+    clauses, _, _ = execution.prepare_clauses(
+        SimpleNamespace(field_names=['key'], partition_keys=[]), [WhenMatched.delete(condition)], [],
+        ['key'], ['id'], False)
     plan = execution.plan_merge(pa.schema([('key', pa.int64())]), ['id'], {'key': 'id'}, clauses, [])
     assert plan.deletes.target_columns == ['_ROW_ID', 'key']
-    assert clauses[0].condition == condition
     delete = execution.for_deletes(clauses, [('id', 'key')], plan.deletes.output_schema)
     batch = pa.table({'t._ROW_ID': [19, 23], 't.key': [1, 2]})
     assert delete(batch)['_ROW_ID'].to_pylist() == expected
@@ -211,7 +224,7 @@ def test_coalesced_key_preserves_subquery_scope(backend, condition, expected):
 
 @pytest.mark.parametrize('backend', ['native', 'python'])
 def test_identity_update_consumes_rows_without_planning_column_files(backend):
-    from pypaimon.execution.python.write.merge_inputs import _normalize_set_spec
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     if backend == 'python':
         pytest.importorskip('datafusion')
@@ -219,8 +232,10 @@ def test_identity_update_consumes_rows_without_planning_column_files(backend):
     else:
         execution = transforms
     schema = pa.schema([('value', pa.int64())])
-    unchanged = _normalize_set_spec({'value': 't.value'}, schema.names)
-    clauses = [_NormalizedClause(unchanged, 't.value = 1'), _NormalizedClause({}, delete=True)]
+    clauses, _, _ = execution.prepare_clauses(
+        SimpleNamespace(field_names=schema.names, partition_keys=[]),
+        [WhenMatched.update({'value': 't.value'}, 't.value = 1'), WhenMatched.delete()], [],
+        ['_ROW_ID'], ['id'], False)
     plan = execution.plan_merge(schema, ['id'], {'_ROW_ID': 'id'}, clauses, [])
     assert plan.updates is None
     assert plan.deletes.target_columns == ['_ROW_ID', 'value']

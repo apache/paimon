@@ -38,6 +38,52 @@ def _table(tmp_path, options=None, *, native=False, partition_keys=None):
 
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
+def test_documented_update_and_commit_api(tmp_path, native, stream):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
+    from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=native)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    builder.with_commit_user('writer')
+    snapshots = []
+
+    class Recorder(CommitCallback):
+        def call(self, context):
+            assert isinstance(context, CommitCallbackContext)
+            assert context.commit_entries
+            if stream:
+                assert context.identifier == len(snapshots) + 1
+            snapshots.append(context.snapshot.id)
+
+    keys = pa.array([1], pa.int32())
+    update = builder.new_update().with_update_type(update_cols=['value'])
+    commit = builder.new_commit()
+    commit.add_commit_callback(Recorder())
+    try:
+        checkpoint = {'commit_identifier': 1} if stream else {}
+        messages = update.upsert_by_arrow_with_key(
+            table=pa.table({'id': keys, 'value': ['first']}), upsert_keys=['id'], **checkpoint)
+        commit.commit(commit_messages=messages, snapshot_properties={'round': '1'}, **checkpoint)
+
+        if not stream:
+            commit.close()
+            commit = builder.new_commit()
+            commit.add_commit_callback(Recorder())
+        checkpoint = {'commit_identifier': 2} if stream else {}
+        messages = update.merge_into(
+            source=pa.table({'id': keys, 'replacement': ['second']}), on=['id'],
+            when_matched=[WhenMatched.update({'value': source_col('replacement')})], **checkpoint)
+        commit.commit(commit_messages=messages, snapshot_properties={'round': '2'}, **checkpoint)
+    finally:
+        commit.close()
+
+    assert snapshots == [1, 2]
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == [{'id': 1, 'value': 'second'}]
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
 def test_explicit_none_cannot_replace_the_builder_identity(tmp_path, native, stream):
     table = _table(tmp_path, native=native)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -106,11 +152,10 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
         assert list(data) == batches
         return []
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_update') as create:
-        create.return_value.upsert_by_key.side_effect = receive
+    with patch('pypaimon_rust.BatchTableUpdate.upsert_by_key', side_effect=receive) as execute:
         operation = table.new_batch_write_builder().with_commit_user('user').new_update()
         assert operation.upsert_by_key(source() if as_iterator else batches, ['id']) == []
-        create.return_value.upsert_by_key.assert_called_once()
+        execute.assert_called_once()
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -130,39 +175,24 @@ def test_update_selection_is_validated_before_modifying_configuration(tmp_path, 
 def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, stream):
     import pickle
     from pypaimon_rust import BatchTableUpdate, StreamTableUpdate
-    from pypaimon.execution.native.write import builder as native_builder
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     expected = StreamTableUpdate if stream else BatchTableUpdate
     sdk_builder = builder._context.builder
     with patch.object(type(sdk_builder), 'new_update', wraps=sdk_builder.new_update) as construct:
-        with patch('pypaimon.execution.native.write.native_update._with_snapshot',
-                   side_effect=AssertionError('projection bound a snapshot')):
-            update = builder.new_update().with_update_type(['value'])
-        assert isinstance(table._write.row_update(update), expected)
-        assert table._write.row_update(builder.new_update()).update_columns is None
-        construct.assert_called_once_with()
-    with patch.object(native_builder, '_WriteContext', wraps=native_builder._WriteContext) as create:
         update = builder.new_update().with_update_type(['value', 'value'])
-        with patch.object(expected, 'with_update_type', side_effect=AssertionError('revalidated projection')):
-            first = table._write.row_update(update)
-            second = table._write.row_update(update)
-        assert isinstance(first, expected) and isinstance(second, expected)
-        assert first is not second
-        assert first.update_columns == second.update_columns == ['value']
-        assert update._write_context is builder._context
-        create.assert_not_called()
-        update.update_cols.append('id')
-        assert table._write.row_update(update).update_columns is None
-        assert first.update_columns == ['value']
-        update.update_cols.pop()
-        restored = pickle.loads(pickle.dumps(update))
-        worker = restored.table._write.row_update(restored)
-        assert isinstance(worker, expected)
-        assert worker.update_columns == ['value']
-        assert restored._write_context is not update._write_context
-        assert restored._write_context.update().update_columns is None
+        first = update._update
+        assert isinstance(first, expected) and first.update_columns == ['value']
+        update.with_update_type(['id'])
+        assert update._update is first and first.update_columns == ['id']
+        construct.assert_called_once_with()
+    assert builder.new_update().update_cols is None
+    restored = pickle.loads(pickle.dumps(update))
+    assert isinstance(restored._update, expected) and restored._update is not first
+    assert restored.update_cols == ['id']
+    restored.with_update_type(['value'])
+    assert update.update_cols == ['id']
 
 
 def test_python_writer_reuses_only_the_current_row_projection(tmp_path):

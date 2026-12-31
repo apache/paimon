@@ -25,7 +25,7 @@ from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.commit_message import CommitMessage
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
+from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
 
 
 class TestTableCommit(unittest.TestCase):
@@ -164,7 +164,7 @@ class TestTableCommit(unittest.TestCase):
     ])
     def test_overwrite_forwards_filtered_messages(self, name, msg_flags):
         """Overwrite mode should always call overwrite(), filtering out empty messages."""
-        commit, mock_fsc = self._create_commit(BatchTableCommit, overwrite_partition={'f0': 1})
+        commit, mock_fsc = self._create_commit(PythonBatchTableCommit, overwrite_partition={'f0': 1})
 
         messages = [
             CommitMessage(partition=(1,), bucket=0, new_files=[Mock()] if has_files else [])
@@ -187,7 +187,7 @@ class TestTableCommit(unittest.TestCase):
     ])
     def test_append_forwards_non_empty_messages(self, name, msg_flags):
         """Append mode should only call commit() when there are non-empty messages."""
-        commit, mock_fsc = self._create_commit(BatchTableCommit, overwrite_partition=None)
+        commit, mock_fsc = self._create_commit(PythonBatchTableCommit, overwrite_partition=None)
 
         messages = [
             CommitMessage(partition=(), bucket=0, new_files=[Mock()] if has_files else [])
@@ -206,7 +206,7 @@ class TestTableCommit(unittest.TestCase):
 
     def test_batch_commit_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            BatchTableCommit, overwrite_partition=None)
+            PythonBatchTableCommit, overwrite_partition=None)
         message = CommitMessage(
             partition=(), bucket=0, new_files=[Mock()])
 
@@ -220,7 +220,7 @@ class TestTableCommit(unittest.TestCase):
 
     def test_overwrite_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            BatchTableCommit, overwrite_partition={"dt": "2024-01-15"})
+            PythonBatchTableCommit, overwrite_partition={"dt": "2024-01-15"})
         message = CommitMessage(
             partition=("2024-01-15",), bucket=0, new_files=[Mock()])
 
@@ -235,11 +235,11 @@ class TestTableCommit(unittest.TestCase):
 
     def test_stream_commit_does_not_accept_overwrite_configuration(self):
         with self.assertRaises(TypeError):
-            StreamTableCommit(Mock(), 'job', {'dt': '2024-01-15'})
+            PythonStreamTableCommit(Mock(), 'job', {'dt': '2024-01-15'})
 
     def test_stream_commit_forwards_snapshot_properties(self):
         commit, mock_fsc = self._create_commit(
-            StreamTableCommit, overwrite_partition=None)
+            PythonStreamTableCommit, overwrite_partition=None)
         message = CommitMessage(
             partition=(), bucket=0, new_files=[Mock()])
 

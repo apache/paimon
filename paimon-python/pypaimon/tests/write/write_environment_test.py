@@ -70,7 +70,7 @@ def test_truncate_publication_error_never_retries_or_aborts(tmp_path, operation,
     cause = RuntimeError('snapshot may have published before response failed')
     getattr(native_commit, operation).side_effect = cause
     try:
-        with patch.object(table._write, 'prepare_commit', return_value=(native_commit, [])), \
+        with patch.object(commit, 'publisher', return_value=native_commit), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.truncate_table') as truncate, \
                 patch('pypaimon.execution.python.write.file_store_commit.'
@@ -108,7 +108,7 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
         batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._write_context)
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._context)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])
@@ -223,10 +223,11 @@ def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, source_
                                's.' + source_key, 's.delta', 's.label'])
 
 
-def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path):
+@pytest.mark.parametrize('error_type', [RuntimeError, NotImplementedError])
+def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, error_type):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
     table = _merge_table(tmp_path)
-    cause = RuntimeError('callable failure')
+    cause = error_type('callable failure')
     calls = []
 
     def fail(batch):
@@ -238,7 +239,7 @@ def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path):
     assert update.merge_into(pa.table({'id': pa.array([99], pa.int32())}), on=['id'],
                              when_matched=clause, when_not_matched=[]) == []
     assert calls == []
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(error_type) as error:
         update.merge_into(pa.table({'id': pa.array([1], pa.int32())}), on=['id'],
                           when_matched=clause, when_not_matched=[])
     assert error.value is cause
@@ -289,7 +290,7 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     from pypaimon.execution.python.write.merge_transform import plan_merge
-    from pypaimon.execution.common.merge_inputs import _NormalizedClause
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])

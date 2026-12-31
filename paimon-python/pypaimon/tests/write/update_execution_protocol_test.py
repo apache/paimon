@@ -26,7 +26,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.table_update import BatchTableUpdate
 
 pytestmark = pytest.mark.python_only
 
@@ -72,7 +71,7 @@ def test_bound_update_uses_live_configuration_and_callable_assignments(table):
         built.append(matched.to_pydict())
         return pa.compute.add(matched['value'], 1)
 
-    update = BatchTableUpdate(table, 'public-update')
+    update = table.new_batch_write_builder().with_commit_user('public-update').new_update()
     update.with_update_type(['value'])
     _commit(table, update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]})))
     update.with_update_type(['id'])

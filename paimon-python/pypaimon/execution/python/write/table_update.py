@@ -48,7 +48,8 @@ from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.common.predicate import predicate_fields
@@ -115,6 +116,97 @@ def _divide_ranges(
         start_idx = (remainder * (base_ranges_per_task + 1) + (sub_task_id - remainder) * base_ranges_per_task)
     end_idx = start_idx + num_ranges_for_task - 1
     return sorted_ranges[start_idx], sorted_ranges[end_idx]
+
+
+class _PythonUpdate:
+    update_cols = None
+
+    def with_update_type(self, update_cols):
+        names = list(dict.fromkeys(update_cols))
+        for name in names:
+            if name not in self.table.field_dict:
+                raise ValueError(f"Column {name} is not in table schema.")
+        self.update_cols = None if len(names) == len(self.table.field_names) else names
+        return self
+
+    def _shard(self, shard, count):
+        from pypaimon.execution.python.write.builder import create_shard_update
+        return create_shard_update(self.table, self.projection, self.update_cols, self.commit_user,
+                                   shard, count, None)
+
+    def _upsert(self, rows, keys, identifier):
+        from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+        return PythonTableUpsert(self.table, self.commit_user, identifier).upsert(rows, keys, self.update_cols)
+
+    def _update_by_predicate(self, predicate, assignments, identifier, read_columns):
+        from pypaimon.execution.python.write.update_validation import _validate_predicate_update
+        has_callable = any(callable(value) for value in assignments.values())
+        has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
+        _validate_predicate_update(self, assignments, read_columns, has_callable, has_array)
+        operation = PythonTableUpdate(self, identifier, predicate, has_callable=has_callable, has_array=has_array)
+        return operation.update(assignments, read_columns)
+
+    def _merge(self, source, on, matched, inserts, identifier):
+        from pypaimon.execution.common.merge_inputs import check_merge_backend
+        from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
+        check_merge_backend(self.table, source)
+        return PythonTableMergeInto(
+            self.table, source, on=on, when_matched=matched, when_not_matched=inserts,
+            commit_user=self.commit_user, commit_identifier=identifier).prepare_commit()
+
+
+class PythonBatchTableUpdate(_PythonUpdate, BatchUpdate):
+    def new_update_by_row_id(self):
+        from pypaimon.execution.python.write.builder import create_row_id_update
+        return create_row_id_update(self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER)
+
+    def update_by_arrow_with_row_id(self, table):
+        return PythonTableUpdate(self).update_by_arrow_with_row_id(table)
+
+    def update_by_arrow_batches_with_row_id(self, tables):
+        return PythonTableUpdate(self).update_by_arrow_batches_with_row_id(tables)
+
+    def upsert_by_key(self, rows, upsert_keys):
+        return self._upsert(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
+
+    def update_by_predicate(self, predicate, assignments, read_columns=None):
+        return self._update_by_predicate(predicate, assignments, BATCH_COMMIT_IDENTIFIER, read_columns)
+
+    def delete_by_predicate(self, predicate):
+        return PythonTableUpdate(self, BATCH_COMMIT_IDENTIFIER, predicate).delete()
+
+    def delete_by_row_id(self, row_ids):
+        return PythonTableDeleteByRowId(self.table).delete(row_ids)
+
+    def merge_into(self, source, *, on, when_matched=(), when_not_matched=()):
+        return self._merge(source, on, when_matched, when_not_matched, BATCH_COMMIT_IDENTIFIER)
+
+
+class PythonStreamTableUpdate(_PythonUpdate, StreamUpdate):
+    def new_update_by_row_id(self, commit_identifier):
+        from pypaimon.execution.python.write.builder import create_row_id_update
+        return create_row_id_update(self.table, self.commit_user, validate_commit_identifier(commit_identifier))
+
+    def update_by_arrow_with_row_id(self, table, commit_identifier):
+        identifier = validate_commit_identifier(commit_identifier)
+        return PythonTableUpdate(self).update_by_arrow_with_row_id(table, identifier)
+
+    def upsert_by_key(self, rows, upsert_keys, commit_identifier):
+        return self._upsert(rows, upsert_keys, validate_commit_identifier(commit_identifier))
+
+    def update_by_predicate(self, predicate, assignments, commit_identifier, read_columns=None):
+        return self._update_by_predicate(predicate, assignments, validate_commit_identifier(commit_identifier),
+                                         read_columns)
+
+    def delete_by_predicate(self, predicate, commit_identifier):
+        return PythonTableUpdate(self, validate_commit_identifier(commit_identifier), predicate).delete()
+
+    def delete_by_row_id(self, row_ids, commit_identifier):
+        validate_commit_identifier(commit_identifier)
+        return PythonTableDeleteByRowId(self.table).delete(row_ids)
+
+    def merge_into(self, source, *, on, when_matched=(), when_not_matched=(), commit_identifier):
+        return self._merge(source, on, when_matched, when_not_matched, validate_commit_identifier(commit_identifier))
 
 
 class PythonTableUpdate:

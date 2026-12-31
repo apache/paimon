@@ -16,7 +16,29 @@
 # under the License.
 
 
+from pypaimon.execution.common.commit import BatchCommit, StreamCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+
+
+class _PythonCommit:
+    def publisher(self):
+        if self._execution is None:
+            self._execution = create_python_commit(self)
+        return self._execution
+
+    def _messages(self, messages, *, abort=False):
+        return messages if abort else [m for m in messages if not m.is_empty()]
+
+    def _publish(self, messages, identifier, snapshot_properties):
+        self.publisher().commit(messages, identifier, snapshot_properties=snapshot_properties)
+
+
+class PythonBatchTableCommit(_PythonCommit, BatchCommit):
+    pass
+
+
+class PythonStreamTableCommit(_PythonCommit, StreamCommit):
+    pass
 
 
 class PythonTableCommit:

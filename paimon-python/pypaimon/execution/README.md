@@ -64,8 +64,8 @@ pypaimon/
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
     scan_request.py             Batch scan request shared by both backends
-  write/                        Public updates, commits and commit callbacks
-  table/data_evolution_merge_into.py  MERGE clauses, column references and entry point
+  write/                        Public commit callback and context
+  table/data_evolution_merge_into.py  MERGE clauses and column references
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
@@ -96,7 +96,7 @@ pypaimon/
       stream_cursor.py          Polling, restore and progress for both streaming backends
       vindex_input.py           Vector index input callbacks and stream ownership
       vindex_reader.py          Lazy initialization and close for standalone vector readers
-      commit.py                 Publication, callbacks and file increment filtering
+      commit.py                 Batch and stream lifecycle and callbacks
       commit_message.py         Mutable file increments for Python writers and native imports
       commit_options.py         Commit settings and retry limits shared with Ray
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
@@ -291,8 +291,8 @@ Python execution evaluates standalone Arrow assignments and SQL conditions.
 Native MERGE passes a table source's read builder directly to Rust, which resolves
 its schema and metadata columns on the selected snapshot. Rust normalizes
 the join keys, resolves clauses and validates source columns through `MergePlan`.
-The SDK passes the typed `PreparedMerge` to the updater without reconstructing
-clauses in Python.
+The updater prepares and executes the typed actions in Rust. Local and
+distributed callbacks see the same coalesced key aliases.
 The Python backend handles those steps in `execution/python/write/merge_inputs.py`.
 Both backends use `execution/common/merge_inputs.py` to identify self-merges and
 `execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
@@ -583,6 +583,8 @@ bucket assignment and dedicated column writers. Python row conversion lives in
 Incremental row-ID updates share the same captured file groups and overlap
 checks across Arrow and row inputs. Row updates read only the selected values.
 Python upserts reuse named values for both updates and appends.
+Rust processes input rows in chunks and discards superseded live BLOB references
+when it compacts duplicate keys. Only winning rows open streams.
 Python execution expands and sorts the target IDs and separates live BLOB
 values. Native passes dictionaries or positional rows and their ID groups
 to Rust. Rust reads only selected columns, encodes live BLOBs as needed and orders
@@ -603,15 +605,12 @@ executor owns the reader, writer, pending batches and read/update cycle state. T
 returns a PyArrow reader and applies the read builder's output mapping for
 nested paths, aliases and repeated fields.
 
-Python executors retain the public context and its instance hooks.
-For Arrow row-ID updates and deletes, Native uses the Rust SDK's
-`BatchTableUpdate` or `StreamTableUpdate` directly. The public update type
-selects the mode even when a worker restores the request without a cached
-column projection. Stream calls pass the commit identifier at execution time.
-Each backend converts Python sequences for row-ID deletes. Native passes the
-original iterable or Arrow chunks to Rust. The SDK validates update columns
-before binding a snapshot or a row-ID plan to an individual operation.
-Predicate operations return commit messages directly from the selected backend.
+The builder returns a commit or update from its own backend. Native updates
+own their SDK handle and hold the selected columns there. Each call resolves
+the current view unless the table explicitly pins a snapshot. Workers restore
+the projection on their own handle. A distributed row-ID plan supplies its
+own snapshot. Python updates and commits live under `execution/python/write`.
+Both paths validate stream identifiers before consuming input.
 The Rust routers carry their schema and routing settings through pickle,
 including the bucket plan for postponed assignment.
 

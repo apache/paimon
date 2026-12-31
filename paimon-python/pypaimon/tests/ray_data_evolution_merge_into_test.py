@@ -2792,7 +2792,6 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_rebases_again_after_second_compaction(self):
         from pypaimon.ray import data_evolution_merge_into as merge_module
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -2800,6 +2799,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         table = self.catalog.get_table(target)
         real_apply = merge_module.distributed_self_merge_update_apply
         real_rewrite = rewriter_module._rewrite_updates
+        BatchWriteBuilder = type(table.new_batch_write_builder())
         real_new_commit = BatchWriteBuilder.new_commit
         coordinator_commit_users = []
 
@@ -2881,13 +2881,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_uncertain_commit_then_compaction_is_duplicate(self):
         self._use_python_commit_hooks()
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
         self._write(target, self._source(ids=(3, 4)))
         table = self.catalog.get_table(target)
         base_snapshot_id = self._snapshot_id(target)
+        BatchWriteBuilder = type(table.new_batch_write_builder())
         real_new_commit = BatchWriteBuilder.new_commit
         coordinator_commit_users = []
         duplicate_results = []
@@ -4556,7 +4556,7 @@ class TargetProjectionTest(unittest.TestCase):
         return pa.schema([(name, pa.int64()) for name in fields])
 
     def _clause(self, spec, condition=None):
-        from pypaimon.execution.common.merge_inputs import _NormalizedClause
+        from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
         return _NormalizedClause(spec=spec, condition=condition)
 
     def test_unconditional_set_excludes_target_update_col(self):
