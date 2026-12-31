@@ -52,6 +52,7 @@ import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.StreamTableScan;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.system.AuditLogTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -63,6 +64,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -82,6 +84,7 @@ import static org.apache.paimon.CoreOptions.DELETION_VECTORS_MERGE_ON_READ;
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.LOCAL_KV_DB_BLOCK_SIZE;
 import static org.apache.paimon.CoreOptions.MERGE_ENGINE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
@@ -90,6 +93,7 @@ import static org.apache.paimon.CoreOptions.PK_CLUSTERING_OVERRIDE;
 import static org.apache.paimon.CoreOptions.PRIMARY_KEY_NULLABLE;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_BUFFER_SIZE;
 import static org.apache.paimon.CoreOptions.SORT_SPILL_THRESHOLD;
+import static org.apache.paimon.CoreOptions.WRITE_BUFFER_SPILLABLE;
 import static org.apache.paimon.CoreOptions.WRITE_ONLY;
 import static org.apache.paimon.table.BucketMode.POSTPONE_BUCKET;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -303,7 +307,7 @@ class ClusteringTableTest {
 
         writeRows(
                 target.copy(singletonMap(WRITE_ONLY.key(), "true")),
-                Arrays.asList(GenericRow.of(2, 40), GenericRow.of(4, 5)));
+                Arrays.asList(GenericRow.of(2, 40), GenericRow.of(3, 10), GenericRow.of(4, 5)));
 
         if (mergeEngine == DEDUPLICATE) {
             assertThat(incrementalDiff(target, before))
@@ -311,6 +315,55 @@ class ClusteringTableTest {
         } else {
             assertThat(incrementalDiff(target, before)).containsExactly("+I[4, 5]");
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testFirstRowDiffSkipsPendingFiles(boolean deletionVectors) throws Exception {
+        Table target = deletionVectors ? createFirstRowTable() : createFirstRowTableWithoutDv();
+        writeRows(target, singletonList(GenericRow.of(2, 20)));
+        long before = target.latestSnapshot().get().id();
+
+        writeRows(
+                target.copy(singletonMap(WRITE_ONLY.key(), "true")),
+                Arrays.asList(GenericRow.of(2, 40), GenericRow.of(4, 5)));
+
+        // Batch snapshots hide both pending rows until compaction.
+        assertThat(readRows(target)).containsExactly(GenericRow.of(2, 20));
+        assertThat(incrementalDiff(target, before)).isEmpty();
+
+        long pending = target.latestSnapshot().get().id();
+        compact(target);
+        assertThat(incrementalDiff(target, pending)).containsExactly("+I[4, 5]");
+    }
+
+    @Test
+    public void testFirstRowDiffFromBeforeFirstSnapshot() throws Exception {
+        Table target = createFirstRowTableWithoutDv();
+        writeRows(
+                target.copy(singletonMap(WRITE_ONLY.key(), "true")),
+                singletonList(GenericRow.of(1, 10)));
+
+        Map<String, String> options = new HashMap<>();
+        long end = target.latestSnapshot().get().timeMillis();
+        options.put(INCREMENTAL_BETWEEN_TIMESTAMP.key(), "0," + end);
+        options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
+        assertThat(readRows(target.copy(options))).isEmpty();
+    }
+
+    @Test
+    public void testIncrementalDiffWithEmptyBeforeAndSmallBuffer() throws Exception {
+        Table target = createMergeOnReadTable(DEDUPLICATE);
+        writeRows(target, singletonList(GenericRow.of(1, 10)));
+        Table writeOnly = target.copy(singletonMap(WRITE_ONLY.key(), "true"));
+        writeRows(writeOnly, singletonList(GenericRow.ofKind(RowKind.DELETE, 1, 10)));
+        long before = target.latestSnapshot().get().id();
+        writeRows(writeOnly, singletonList(GenericRow.of(1, 20)));
+
+        Map<String, String> options = new HashMap<>();
+        options.put(SORT_SPILL_BUFFER_SIZE.key(), "128 kb");
+        options.put(PAGE_SIZE.key(), "32 kb");
+        assertThat(incrementalDiff(target.copy(options), before)).containsExactly("+I[1, 20]");
     }
 
     @Test
@@ -328,6 +381,11 @@ class ClusteringTableTest {
         Map<String, String> options = new HashMap<>();
         options.put(SORT_SPILL_BUFFER_SIZE.key(), "256 kb");
         options.put(PAGE_SIZE.key(), "32 kb");
+        assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
+        assertThat(incrementalDiff(table.copy(options), before, false))
+                .containsExactly("+I[100, -1]");
+
+        options.put(WRITE_BUFFER_SPILLABLE.key(), "false");
         assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
     }
 
@@ -1771,10 +1829,11 @@ class ClusteringTableTest {
     }
 
     private void compact(Table targetTable) throws Exception {
+        int buckets = ((FileStoreTable) targetTable).coreOptions().bucket();
         BatchWriteBuilder writeBuilder = targetTable.newBatchWriteBuilder();
         try (BatchTableWrite write = writeBuilder.newWrite().withIOManager(ioManager);
                 BatchTableCommit commit = writeBuilder.newCommit()) {
-            for (int bucket = 0; bucket < 2; bucket++) {
+            for (int bucket = 0; bucket < buckets; bucket++) {
                 write.compact(BinaryRow.EMPTY_ROW, bucket, true);
             }
             commit.commit(write.prepareCommit());
@@ -1782,6 +1841,11 @@ class ClusteringTableTest {
     }
 
     private List<String> incrementalDiff(Table targetTable, long startSnapshot) throws Exception {
+        return incrementalDiff(targetTable, startSnapshot, true);
+    }
+
+    private List<String> incrementalDiff(
+            Table targetTable, long startSnapshot, boolean withIOManager) throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put(
                 INCREMENTAL_BETWEEN.key(),
@@ -1789,10 +1853,11 @@ class ClusteringTableTest {
         options.put(INCREMENTAL_BETWEEN_SCAN_MODE.key(), "diff");
         ReadBuilder readBuilder = targetTable.copy(options).newReadBuilder();
         List<String> rows = new ArrayList<>();
-        readBuilder
-                .newRead()
-                .withIOManager(ioManager)
-                .createReader(readBuilder.newScan().plan())
+        TableRead read = readBuilder.newRead();
+        if (withIOManager) {
+            read.withIOManager(ioManager);
+        }
+        read.createReader(readBuilder.newScan().plan())
                 .forEachRemaining(
                         row ->
                                 rows.add(
