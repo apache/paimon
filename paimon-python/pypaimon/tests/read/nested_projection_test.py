@@ -55,7 +55,7 @@ def test_native_multiset_schema_and_round_trip(tmp_path):
     write = table.new_batch_write_builder()
     writer, commit = write.new_write(), write.new_commit()
     try:
-        assert writer._schema.equals(declared, check_metadata=True)
+        assert writer._execution.input_schema().field('bag').type == bag.type
         writer.write_arrow(pa.table({'id': [1], 'bag': [[('orange', 2)]]}, schema=declared))
         commit.commit(writer.prepare_commit())
     finally:

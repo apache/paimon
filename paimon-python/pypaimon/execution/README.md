@@ -244,10 +244,11 @@ query can read authorized splits but cannot list raw file metadata or run
 listings and `plan_all()` include level-zero files even when a normal batch
 read skips them. Statistics belong to one plan.
 
-Postpone bucket metadata is writer state. Native obtains it from the Core write
-builder, preserving per-file layout validation and write authorization without
-adding SELECT requirements. Shared input statistics stay outside either backend.
-Each backend owns its bucket arithmetic.
+Postpone bucket metadata is writer state. Native resolves it through the Rust
+write builder and uses the SDK's `PostponeBucketPlanner` directly. Ray transports
+worker statistics with positional column names so partition names can coincide
+with statistics fields. Each backend combines the workers' batches and computes
+bucket counts. A native plan stays in Arrow through routing and serialization.
 
 Manifest-source and follow-up-scanner callbacks belong to Python execution
 internals. The Python planner selects the snapshot, delta or changelog strategy.
@@ -432,8 +433,8 @@ types at that boundary.
 | Batch scan | `PythonTableScan` | `NativeTableScan` / `TableScan` |
 | Split read | `PythonTableRead` | `NativeTableRead` / `TableRead` |
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
-| Write | `PythonTableWrite` | `NativeTableWrite` / `TableWrite` |
-| Commit | `PythonTableCommit` | `NativeTableCommit` / `TableCommit` |
+| Write | `PythonTableWrite` | `BatchTableWrite` / `StreamTableWrite` |
+| Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
 | Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
 | Shard update | `ShardTableUpdator` | `ShardTableUpdator` / `ShardTableUpdater` |
@@ -441,13 +442,11 @@ types at that boundary.
 | Dynamic bucket assignment | `PythonDynamicBucketAssigner` | `DynamicBucketAssigner` |
 | Index build, drop and search | Python index/search executors | Native index/search adapters / Core index builders and readers |
 
-Both commit adapters expose `commit(messages, commit_identifier,
-snapshot_properties=None)`, `abort(messages)`,
-`truncate_table(commit_identifier)`,
-`truncate_partitions(partitions, commit_identifier)` and `close()`.
-Message conversion happens during preparation; publication uses the selected
-executor's prepared messages. Batch/stream binding details stay in the Native
-adapter, and overwrite details stay in each backend.
+Public write builders share one SDK builder per configuration. The public
+writer and committer hold the SDK objects directly. Native publication converts
+messages once, registers callbacks on the chosen committer and passes the
+checkpoint identifier only for streams. Batch truncation uses the identifier
+owned by the committer.
 Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.
@@ -461,10 +460,8 @@ and checkpoint acknowledgement. Each cursor owns its generation
 and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
 late restore cannot reopen a closed cursor.
 
-Writer executors take an explicit identifier in `prepare_commit(identifier)`.
-The public batch facade exposes only `prepare_commit()`, with a one-time guard;
-the public stream facade requires `prepare_commit(identifier)`. These signatures
-also apply to Native facades.
+Batch writers expose a one-time `prepare_commit()`. Stream writers require
+`prepare_commit(identifier)` for each checkpoint.
 Invalid call arguments fail before either executor prepares files.
 Public stream write, update and commit entry points normalize integer-like
 commit identifiers to Java `long` / Rust `i64` before execution starts.
@@ -477,8 +474,11 @@ projected to the selected columns by name. Selected Arrow inputs may also carry
 routing/event fields while retaining the selected column order. Named-row
 conversion encodes selected ordinary and inline reference fields before capturing
 a bucket writer; encoding failures leave the configuration open. Dedicated live
-Blob payloads are consumed only during execution, and unused payloads remain
-untouched.
+Blob payloads are consumed only during execution. The Rust SDK accepts
+position-based rows and dictionaries directly for writes and upserts. It
+registers live BLOBs only after validation and opens their streams when
+copying selected values. Row-ID updates share this path. No Python writer
+or updater keeps a registry of pending sources.
 Blob consumers are captured per partition/bucket; changes apply to newly created
 writers, and active writers retain their consumer across prepares. Idle writers
 retire at the Java commit boundary, so reopening uses the current consumer.
@@ -495,7 +495,7 @@ yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
 Row and Pandas inputs use the selected writer's routing columns and required
-fields. Native obtains this layout once from the Rust table. Projected rows
+fields. Rust selects the current input projection for each row. Projected rows
 read only selected and routing values. Python passes the same values through
 bucket assignment and dedicated column writers. Shared adapters in
 `execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.

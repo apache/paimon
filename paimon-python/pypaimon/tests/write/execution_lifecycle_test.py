@@ -24,7 +24,6 @@ import pytest
 
 from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
@@ -96,7 +95,7 @@ def test_unsupported_messages_do_not_switch_committers(native_bridge):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 commit.commit([_message()], 2)
         commit.commit([_message()], 3)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert commit._execution is native_bridge
         assert native_bridge.commit.call_count == 2
         create.assert_not_called()
         table.new_snapshot_commit.assert_not_called()
@@ -235,7 +234,8 @@ def test_native_pandas_follows_reconfigured_writer_schema(tmp_path):
     try:
         for name in ('id', 'value'):
             writer.with_write_type([name])
-            writer.write_pandas(frame, write_batch=batches.append)
+            writer.write_arrow_batch = batches.append
+            writer.write_pandas(frame)
     finally:
         writer.close()
     assert [batch.to_pydict() for batch in batches] == [{'id': [1]}, {'value': [10]}]
@@ -251,9 +251,9 @@ def test_native_arrow_projection_defers_python_schema(tmp_path):
         try:
             writer.with_write_type(['value'])
             writer.write_arrow(pa.table({'value': [10]}))
+            assert writer._execution.input_schema().names == ['value']
         finally:
             writer.close()
-    assert writer._schema.names == ['value']
 
 
 def _core_builder():
@@ -284,7 +284,7 @@ def test_invalid_commit_configuration_fails_before_publishing(tmp_path, native, 
 def test_writer_does_not_construct_python_writer_or_file_index(
         tmp_path):
     import pyarrow as pa
-    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+    from pypaimon.write.table_write import BatchTableWrite
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
@@ -297,11 +297,11 @@ def test_writer_does_not_construct_python_writer_or_file_index(
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
                   side_effect=AssertionError('Python file index was built')):
         writer = table.new_batch_write_builder().new_write()
-        assert isinstance(writer, NativeBatchTableWrite)
+        assert isinstance(writer, BatchTableWrite)
         writer.write_arrow_batch(pa.record_batch([[1], [10]], names=['id', 'value']))
         assert writer.prepare_commit() is expected
         writer.close()
-    builder.new_write.return_value.write_arrow.assert_called_once()
+    builder.new_write.return_value.write_arrow_batch.assert_called_once()
     builder.new_write.return_value.close.assert_called_once_with()
 
 
@@ -344,7 +344,7 @@ def test_stream_mutations_keep_stream_builder_without_an_update_projection(tmp_p
         update.update_by_arrow_with_row_id(batch, identifier)
         writer.update_by_arrow_with_row_id.assert_called_once_with(batch, identifier)
         update.new_update_by_row_id(identifier)
-        writer.new_update_by_row_id.assert_called_once_with(identifier, blob_row_encoder=None)
+        writer.new_update_by_row_id.assert_called_once_with(identifier)
         update.update_by_predicate(None, {'value': 12}, identifier)
         writer.update_by_predicate.assert_called_once_with(None, {'value': 12}, identifier, read_columns=[])
         update.delete_by_predicate(None, identifier)
@@ -504,13 +504,12 @@ def test_callback_error_keeps_publication_outside_fallback_and_closes_once(nativ
 @pytest.mark.parametrize('written', [False, True])
 def test_writer_attribute_queries_never_select_python(tmp_path, stream, written):
     import pyarrow as pa
-    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
+    from pypaimon.tests.commit_utils import writer_with_core
     from pypaimon.write.table_write import TableWrite
 
     table = _data_evolution_table(tmp_path)
     core = Mock()
-    writer_type = NativeStreamTableWrite if stream else NativeBatchTableWrite
-    writer = writer_type(table, 'user', None, core)
+    writer = writer_with_core(table, core, stream=stream)
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('attribute query constructed Python writer')):
         if written:
@@ -520,11 +519,10 @@ def test_writer_attribute_queries_never_select_python(tmp_path, stream, written)
             assert not hasattr(writer, name)
             with pytest.raises(AttributeError):
                 getattr(writer, name)
-        # Every declared TableWrite method is explicit on the Native adapter.
         for name in dir(TableWrite):
             if not name.startswith('_') and callable(getattr(TableWrite, name)):
                 assert callable(getattr(writer, name))
-        assert writer._native_writer is not None
+        assert writer._execution is core
         core.close.assert_not_called()
         writer.close()
     core.close.assert_called_once_with()
@@ -532,14 +530,14 @@ def test_writer_attribute_queries_never_select_python(tmp_path, stream, written)
 
 @pytest.mark.parametrize('failed', [False, True])
 def test_preparation_is_one_attempt_without_exposing_executor_state(tmp_path, failed):
-    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+    from pypaimon.write.table_write import BatchTableWrite
 
     writer = _data_evolution_table(tmp_path).new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeBatchTableWrite)
+    assert isinstance(writer, BatchTableWrite)
     try:
         if failed:
             # A closed SDK writer fails inside prepare, after consuming the attempt.
-            writer._native_writer.close()
+            writer._execution.close()
             with pytest.raises(RuntimeError, match='closed'):
                 writer.prepare_commit()
         else:
@@ -563,7 +561,7 @@ def test_importing_native_write_does_not_initialize_python_group_by_kernels():
 from unittest.mock import patch
 import pyarrow as pa
 with patch.object(pa, 'table', wraps=pa.table) as arrow_table:
-    import pypaimon.execution.native.write.native_write
+    import pypaimon.execution.native.write.builder
     import pypaimon.execution.python.write.row_key_extractor as pure
     assert pure._ARROW_GROUP_BY_SUPPORTED is None
     arrow_table.assert_not_called()

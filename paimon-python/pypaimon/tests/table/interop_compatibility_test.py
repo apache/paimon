@@ -25,13 +25,12 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.tests.split_utils import mock_native_split
-from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -139,7 +138,7 @@ def test_default_bucketed_append_restores_advancing_sequence_ranges(rest_client,
         builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
             writer.write_arrow(pa.Table.from_pydict({'id': [1], 'seq': [seq]}, schema=schema))
             messages = writer.prepare_commit(seq) if stream else writer.prepare_commit()
             ranges.extend((f.min_sequence_number, f.max_sequence_number)
