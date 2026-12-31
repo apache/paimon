@@ -107,15 +107,6 @@ class Table(ABC):
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
 
-    @staticmethod
-    def _path_identifier(table_path: str) -> "Identifier":
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
-        parent, _, name = table_path.rpartition("/")
-        directory = parent.rsplit("/", 1)[-1]
-        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
-        # A directory component is a literal table name, even if it contains '$branch_'.
-        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
-
     def current_branch(self) -> str:
         """Get the current branch name from the identifier."""
         return self.identifier.get_branch_name_or_default()

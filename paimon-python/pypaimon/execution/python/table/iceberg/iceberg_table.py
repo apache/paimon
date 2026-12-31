@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.simple_table import SimpleTable
+from pypaimon.execution.python.table.simple_table import SimpleTable
 
 
 class IcebergTable(SimpleTable):

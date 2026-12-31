@@ -38,7 +38,7 @@ from pypaimon.execution.python.variant_path import (
     _root_insert_splice_layout,
     _validate_value_field_ids,
 )
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.variant_shredding import (
     _build_array_value,
     _build_object_value,
     _encode_scalar_to_value_bytes,

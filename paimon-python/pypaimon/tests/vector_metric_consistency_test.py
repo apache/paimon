@@ -30,7 +30,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     DataEvolutionVectorRead,
     _raw_search_metric,
 )
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.tests.vector_search_filter_test import (
     _StubTable, _entry, _field, _install_raw_vector_read_builder)
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit

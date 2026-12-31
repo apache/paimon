@@ -26,7 +26,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.schema.schema_change import SchemaChange
 
 

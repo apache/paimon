@@ -189,8 +189,11 @@ class ContiguousWindowPlanTest(unittest.TestCase):
             native_plans.append(plan)
             return plan
 
-        with patch.object(NativeTableScan, "_plan", record_native_plan):
+        from pypaimon.multimodal import window_dataset
+        with patch.object(NativeTableScan, "_plan", record_native_plan), \
+                patch.object(window_dataset, "row_id_input", wraps=window_dataset.row_id_input) as prepare:
             dataset = self._windows(ScanQuery(raw))
+            prepare.assert_called_once()
             samples = dataset.__getitems__([2, 0, 1])
 
         self.assertEqual([[300, 400], [100, 200], [200, 300]], [

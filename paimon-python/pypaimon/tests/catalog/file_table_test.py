@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
@@ -31,6 +31,14 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 
 pytestmark = pytest.mark.execution_defaults
+
+
+def test_python_simple_table_import_and_serialized_options():
+    from pypaimon.table.simple_table import SimpleTable, _SimpleTableOptions
+    assert issubclass(FormatTable, SimpleTable)
+    assert _SimpleTableOptions.__module__ == 'pypaimon.table.simple_table'
+    options = _SimpleTableOptions({'file.format': 'parquet'})
+    assert pickle.loads(pickle.dumps(options))() == options()
 
 
 def _format_table(tmp_path, schema, partition_keys=None, **options):

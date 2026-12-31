@@ -213,8 +213,8 @@ def _prepare(
             source_names = list(_source_schema_or_raise(source_ds).names)
     transforms.validate_source_columns(table, source_names, source_on_cols, required)
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-    full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    from pypaimon.common.read_projection import table_arrow_schema
+    full_pa_schema = table_arrow_schema(table)
     plan = transforms.plan_merge(
         full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
         matched_specs, not_matched_specs, read_columns,

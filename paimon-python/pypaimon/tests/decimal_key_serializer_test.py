@@ -25,7 +25,7 @@ import unittest
 
 from parameterized import parameterized
 
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
 from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTreeIndexReader

@@ -23,7 +23,7 @@ from typing import Any
 from ray.data.block import BlockAccessor
 
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.table import Table
 from pypaimon.execution.common.commit import _SnapshotIdRecorder, messages_for_commit
 
@@ -119,7 +119,7 @@ def write_blocks(table, builder, blocks):
     writer = builder.new_write()
     try:
         writer.prepare_for_task()
-        schema = read_arrow_schema(table.fields)
+        schema = table_arrow_schema(table, runtime=True)
         row_count = 0
         for block in blocks:
             data = BlockAccessor.for_block(block).to_arrow()

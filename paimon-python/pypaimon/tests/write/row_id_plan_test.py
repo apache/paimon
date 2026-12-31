@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_rows
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 pytestmark = pytest.mark.python_only
 

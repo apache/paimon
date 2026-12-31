@@ -29,7 +29,6 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update import BatchTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 pytestmark = pytest.mark.python_only
 
@@ -107,27 +106,15 @@ def test_bound_delete_owns_anchor_routing_and_committable_result(table):
 
 
 @pytest.mark.parametrize('rows', [False, True])
-def test_prepared_python_upsert_keeps_public_input_methods(table, rows):
-    visited = []
-
-    class PublicUpsert(TableUpsertByKey):
-        def upsert(self, data, keys, update_cols=None):
-            visited.append(('arrow', data.num_rows))
-            return super().upsert(data, keys, update_cols)
-
-        def upsert_rows(self, row_items, keys, update_cols=None):
-            visited.append(('rows', len(row_items)))
-            return super().upsert_rows(row_items, keys, update_cols)
-
-    update = PublicUpsert(table, 'upsert', BATCH_COMMIT_IDENTIFIER)
+def test_prepared_python_upsert_accepts_rows_and_arrow(table, rows):
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
     data = [{'id': 1, 'value': 12}, {'id': 3, 'value': 30}]
     if rows:
-        messages = update.upsert_rows(
-            [GenericRow([row['id'], row['value']], table.fields) for row in data], ['id'], ['value'])
+        messages = update.upsert_by_key(
+            [GenericRow([row['id'], row['value']], table.fields) for row in data], ['id'])
     else:
         arrow_data = pa.Table.from_pylist(data, schema=pa.schema([('id', pa.int32()), ('value', pa.int32())]))
-        messages = update.upsert(arrow_data, ['id'], ['value'])
-    assert visited == [('rows' if rows else 'arrow', 2)]
+        messages = update.upsert_by_arrow_with_key(arrow_data, ['id'])
     _commit(table, messages)
     assert _values(table) == {'id': [1, 2, 3], 'value': [12, 20, 30]}
 

@@ -40,16 +40,15 @@ sys.meta_path.insert(0, RejectExecutors())
 for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
-    'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
+    'pypaimon.catalog.table_query_auth',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
-    'pypaimon.data.map_shared_shredding', 'pypaimon.data.variant_shredding',
+    'pypaimon.data.map_shared_shredding', 'pypaimon.ray.compute_columns',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',
     'pypaimon.globalindex.vindex_options', 'pypaimon.globalindex.full_text_options',
     'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
-    'pypaimon.write.merge_transform', 'pypaimon.write.row_utils',
 ):
     importlib.import_module(name)
 assert not {'pypaimon.torch.dataset', 'pypaimon.ray.datasource'}.intersection(sys.modules)
@@ -157,20 +156,15 @@ assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
         server.shutdown()
 
 
-@pytest.mark.parametrize('module, name', [
-    ('local_file_io', 'LocalFileIO'),
-    ('local_file_io', 'FuseLocalFileIO'),
+@pytest.mark.parametrize('module', [
+    'filesystem.local_file_io', 'globalindex.vindex_reader', 'globalindex.vindex_input',
+    'data.variant_shredding', 'globalindex.batch_vector_search',
+    'write.merge_inputs', 'write.merge_transform', 'write.row_utils',
+    'write.row_id_plan', 'write.table_upsert_by_key',
 ])
-def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, name):
-    import importlib
-    import pickle
-
-    old_module = 'pypaimon.filesystem.' + module
-    implementation = importlib.import_module('pypaimon.execution.python.filesystem.' + module)
-    expected = getattr(implementation, name)
-    assert getattr(importlib.import_module(old_module), name) is expected
-    # Protocol 0 GLOBAL from workers that serialized the previous qualified name.
-    assert pickle.loads(f'c{old_module}\n{name}\n.'.encode('ascii')) is expected
+def test_execution_helpers_have_no_legacy_forwarders(module):
+    from importlib.util import find_spec
+    assert find_spec('pypaimon.' + module) is None
 
 
 def test_schema_cast_support():

@@ -77,8 +77,8 @@ def write_context(owner, *, update=False):
                             owner.restore_snapshot_id, fixed_bucket=owner._fixed_bucket)
         owner._context = ctx
     if update:
-        # Validate the selected configuration before constructing an update.
-        prepare_native(ctx.builder.new_update)
+        from pypaimon.execution.native.write.native_update import _UpdateContext
+        return prepare_native(_UpdateContext, owner.table, ctx)
     return ctx
 
 
@@ -165,9 +165,7 @@ def publish(owner, execution, messages, identifier, snapshot_properties):
 
 
 def configure_update(owner, columns):
-    from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, owner.table, owner.commit_user, list(columns), owner=owner,
-                          stream=owner._stream).update_columns
+    return prepare_native(row_update(owner).with_update_type, list(columns)).update_columns
 
 
 def validate_restore_snapshot(owner, snapshot_id):

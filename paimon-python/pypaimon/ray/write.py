@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import pyarrow as pa
 
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.read_projection import table_arrow_schema
 
 if TYPE_CHECKING:
     from pypaimon.write.ray_datasink import PaimonWriteResult
@@ -189,7 +189,7 @@ def _combine_statistics(table, batches):
 
 def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
-    schema = read_arrow_schema(table.fields)
+    schema = table_arrow_schema(table, runtime=True)
     partials = materialized.map_batches(
         lambda batch: _partition_statistics(planner, _cast_to_table_schema(batch, schema)),
         batch_format="pyarrow", zero_copy_batch=True)

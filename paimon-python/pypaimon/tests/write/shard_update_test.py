@@ -61,7 +61,7 @@ def _updater(table, index=0, count=1, projection=('id',), columns=('value',), st
     if projection is not None:
         update.with_read_projection(projection if isinstance(projection, dict) else list(projection))
     update.with_update_type(list(columns))
-    with patch('pypaimon.write.table_update.ShardTableUpdator',
+    with patch('pypaimon.execution.python.write.table_update.ShardTableUpdator',
                side_effect=AssertionError('Python shard mapping was used')):
         return update.new_shard_updator(index, count)
 
@@ -75,7 +75,7 @@ def _rows(table):
 def test_direct_public_mutation_constructors_select_native(rest_client, operation):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
     from pypaimon.write.table_delete import TableDeleteByRowId
-    from pypaimon.write.table_update import ShardTableUpdator
+    from pypaimon.execution.common.row_id import create_shard_update_execution
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     table, _ = _table(rest_client, [
@@ -96,7 +96,7 @@ def test_direct_public_mutation_constructors_select_native(rest_client, operatio
     else:
         with patch('pypaimon.execution.python.write.table_update.ShardTableUpdator.__init__',
                    side_effect=AssertionError('Direct shard initialized Python')):
-            update = ShardTableUpdator(table, ['id'], ['value'], builder.commit_user, 0, 1)
+            update = create_shard_update_execution(table, ['id'], ['value'], builder.commit_user, 0, 1)
             try:
                 with update.arrow_reader() as reader:
                     for batch in reader:

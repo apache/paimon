@@ -23,8 +23,8 @@ from pypaimon.execution.python.index.pk.primary_key_index_source_meta import Pri
 from pypaimon.execution.python.read.search.full_text_read import (
     DataEvolutionFullTextRead, _search_raw_full_text)
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScanPlan
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     _active_file_names, _allowed, _deleted_positions, _live_positions,
     _localize, _position_allowed)

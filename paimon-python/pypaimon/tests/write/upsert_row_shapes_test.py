@@ -212,17 +212,15 @@ def test_reused_dict_keeps_each_upsert_key_and_value(table_factory):
 
 
 def test_direct_arrow_upsert_deduplicates_update_projection(table_factory):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
     table, schema = table_factory()
     _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
     builder = table.new_batch_write_builder()
-    upsert = TableUpsertByKey(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
+    upsert = builder.new_update().with_update_type(['value', 'value'])
     data = pa.table({'id': [1], 'value': [33]}, schema=pa.schema(list(schema)[:2]))
     commit = builder.new_commit()
     try:
-        commit.commit(upsert.upsert(data, ['id'], ['value', 'value']))
+        commit.commit(upsert.upsert_by_key(data, ['id']))
     finally:
         commit.close()
     assert _rows(table) == [{'id': 1, 'value': 33, 'score': 100}]

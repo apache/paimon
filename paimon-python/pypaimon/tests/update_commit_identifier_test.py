@@ -27,7 +27,6 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into
 from pypaimon.write.table_update import StreamTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 pytestmark = pytest.mark.python_only
 
@@ -99,13 +98,11 @@ def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identif
 
 
 @pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
-@pytest.mark.parametrize('operation', ['row-id', 'upsert', 'merge'])
+@pytest.mark.parametrize('operation', ['row-id', 'merge'])
 def test_standalone_update_entries_reject_invalid_identifiers_before_loading_execution(identifier, error, operation):
     with pytest.raises(error):
         if operation == 'row-id':
             TableUpdateByRowId(object(), 'writer', identifier)
-        elif operation == 'upsert':
-            TableUpsertByKey(object(), 'writer', identifier)
         else:
             merge_into(object(), object(), on=['id'], commit_user='writer', commit_identifier=identifier)
 

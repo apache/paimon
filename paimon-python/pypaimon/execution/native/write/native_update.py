@@ -17,26 +17,45 @@
 
 """Native row-ID updates for data-evolution tables."""
 
-import json
-
 from pypaimon.execution.native.read.builder import _with_snapshot
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import AtomicType, RowType
+from pypaimon.execution.native.schema import read_type_json
+from pypaimon.schema.data_types import AtomicType
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 
 
+class _UpdateContext:
+    """One mutable SDK update per request. Workers rebuild it from the public configuration."""
+
+    def __init__(self, table, context, columns=None):
+        self.context = context
+        self.update = _with_snapshot(table, context.builder.new_update(update_cols=columns))
+
+    def __reduce__(self):
+        return type(None), ()
+
+
 def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
-    """Derive each operation from the original SDK builder, or restore it after transport."""
     from pypaimon.execution.native.write.builder import _WriteContext
     native = _native_table(table)
-    context = getattr(owner, '_write_context', None)
+    current = getattr(owner, '_write_context', None)
+    context = current.context if current is not None else None
     if (context is None or context.native is not native or context.user != commit_user
             or context.stream != stream):
         context = _WriteContext(native, stream, commit_user)
-    update = context.builder.new_update(update_cols=columns)
+        current = None
     if plan is None:
-        return _with_snapshot(table, update)
+        if current is not None and current.update.update_columns == columns:
+            return current.update
+        # MERGE and predicate operations have their own assignments. Do not replace
+        # the caller's configured column selection when executing those operations.
+        request = _UpdateContext(table, context, columns)
+        if owner is not None and current is None:
+            owner._write_context = request
+        return request.update
+
+    # with_plan mutates its receiver. A worker plan must stay local to this shard.
+    update = context.builder.new_update(update_cols=columns)
     from pypaimon_rust import Plan, RowIdPlan
     if not isinstance(plan, (Plan, RowIdPlan)):
         raise ValueError('Row-ID plan and table must use the same execution backend')
@@ -75,9 +94,8 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
         read_builder.with_projection(projection)
     from pypaimon.execution.native.read.table_read import output_projection
     output = output_projection(read_builder.new_read())
-    read_type = runtime_read_type(RowType(True, read_builder.read_type()))
     return update.new_shard_updator(
-        shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
+        shard, shard_count, read_type=read_type_json(read_builder.read_type())).with_pyarrow_reader(output)
 
 
 def upsert_by_key(table, commit_user, data, keys, columns, *, owner=None, stream=False):

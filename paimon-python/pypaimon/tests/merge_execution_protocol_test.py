@@ -46,10 +46,9 @@ def native_protocol(monkeypatch, request):
             return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
         @classmethod
-        def for_deletes(cls, input_schema, when_matched, *, on_pairs):
+        def for_deletes(cls, input_schema, when_matched, *, output_schema, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
-            schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-            return cls((input_schema, schema, when_matched, 'delete'), on_pairs)
+            return cls((input_schema, output_schema, when_matched, 'delete'), on_pairs)
 
         @classmethod
         def for_inserts(cls, input_schema, output_schema, when_not_matched):
@@ -183,10 +182,10 @@ def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, oper
     batch = pa.table({'t.custom_id': pa.array([7, 8], pa.int64()), 't.value': pa.array([10, 20], pa.int32())})
 
     def execute(rows, compiled):
-        assert rows['t._ROW_ID'].equals(batch['t.custom_id'])
+        assert 't._ROW_ID' not in rows.column_names
         assert compiled[2][0].condition == '"t.custom_id" > 0'
-        assert compiled[1].names[0] == '_ROW_ID'
-        columns = [rows['t._ROW_ID']]
+        assert compiled[1].names[0] == 'custom_id'
+        columns = [rows['t.custom_id']]
         if operation == 'update':
             columns.append(compiled[2][0].assignments['value'].value(rows))
         return pa.Table.from_arrays(columns, schema=compiled[1])
@@ -444,7 +443,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
     assert ctx.is_self_merge is self_merge
     if self_merge:
         predicate = ctx.self_merge_scan_predicate
-        assert (predicate.method, predicate.field, predicate.literals) == ('greaterThan', 'value', [0])
+        assert (predicate['method'], predicate['field'], predicate['literals']) == ('greaterThan', 'value', [0])
+        builder = table.new_read_builder().for_update().with_filter(predicate)
+        with patch('pypaimon.execution.native.read.builder._predicate_to_native',
+                   side_effect=AssertionError("rebuilt an SDK filter")):
+            plan = builder.new_scan().plan()
+            assert builder.new_read().to_arrow(plan).num_rows == 0
     else:
         assert ctx.self_merge_scan_predicate is None
     if operation == 'update':

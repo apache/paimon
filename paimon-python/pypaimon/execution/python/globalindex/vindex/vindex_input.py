@@ -35,7 +35,6 @@ class PaimonVindexInput:
         if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
             raise ValueError("Vector index read parallelism must be a positive integer")
         self._stream = stream
-        self._callback = threading.local()
         self._parallelism = parallelism
         self._read_slots = threading.BoundedSemaphore(parallelism)
         self._supports_pread = supports_pread(stream)
@@ -78,17 +77,10 @@ class PaimonVindexInput:
             return self._read_range(offset, length)
 
     def _read_range(self, offset, length):
-        self._callback.active = True
-        try:
-            if self._supports_pread:
-                return pread(self._stream, length, offset)
-            self._stream.seek(offset)
-            return self._stream.read(length)
-        finally:
-            self._callback.active = False
-
-    def in_read_callback(self):
-        return getattr(self._callback, 'active', False)
+        if self._supports_pread:
+            return pread(self._stream, length, offset)
+        self._stream.seek(offset)
+        return self._stream.read(length)
 
     def close(self):
         """Release workers; the owner remains responsible for closing the stream."""
@@ -135,10 +127,6 @@ class VindexReaderResources:
             except BaseException as error:
                 self._release(reader, error)
                 raise
-
-    def _in_read_callback(self):
-        source = self._index_input
-        return source is not None and source.in_read_callback()
 
     def _create_reader(self, index_input, file_path):
         raise NotImplementedError

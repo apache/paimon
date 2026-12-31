@@ -26,12 +26,14 @@ from unittest import mock
 from pytest import MonkeyPatch
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.execution.common.vindex_input import (
+from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
     _read_parallelism,
 )
-from pypaimon.globalindex.vindex_reader import (
-    VindexVectorGlobalIndexReader,
+
+
+from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+    PythonVindexVectorGlobalIndexReader,
 )
 
 
@@ -230,7 +232,7 @@ class VindexInputTest(unittest.TestCase):
         module.VectorIndexReader.side_effect = open_reader
         with MonkeyPatch.context() as monkeypatch:
             monkeypatch.setitem(sys.modules, "paimon_vindex", module)
-            reader = VindexVectorGlobalIndexReader(
+            reader = PythonVindexVectorGlobalIndexReader(
                 io_, "s3://bucket", [GlobalIndexIOMeta(file_name="index", file_size=2)],
                 options={"native.enabled": False})
             if phase in ("constructor", "initialize", "cancel"):

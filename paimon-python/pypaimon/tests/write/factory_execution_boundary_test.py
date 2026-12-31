@@ -25,9 +25,9 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update import ShardTableUpdator
+from pypaimon.execution.common.row_id import create_shard_update_execution
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
 pytestmark = pytest.mark.python_only
@@ -74,7 +74,7 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
             assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 2, 'value': 20}]
         else:
-            shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 1)
+            shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 1)
             try:
                 reader = shard.arrow_reader()
                 for batch in reader:

@@ -25,6 +25,7 @@ from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.read.split_adapter import read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
+from pypaimon.execution.native.schema import arrow_schema
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
@@ -33,10 +34,14 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(splits)
+    schema_for_fields = staticmethod(arrow_schema)
+
+    def with_filter(self, predicate):
+        # A self-MERGE plan already carries the SDK filter, including on Ray workers.
+        if self._update_read and isinstance(predicate, dict):
+            self._predicate = predicate
+            return self
+        return super().with_filter(predicate)
 
     @staticmethod
     def take_indices(found, requested):
@@ -79,7 +84,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read, splits[0]) if splits else read._empty_table()
+        return read_system_table(read, splits)
 
     @staticmethod
     def window_index(row_ids, group_starts):
@@ -233,7 +238,8 @@ class RustTable(Table):
     _read_builder_type = NativeReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(read_splits(self, splits))
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType

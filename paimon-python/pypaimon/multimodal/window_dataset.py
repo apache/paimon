@@ -176,11 +176,9 @@ class ContiguousWindowDataset(Dataset):
             raise ValueError(
                 "ContiguousWindowDataset requires row-tracking.enabled=true.")
 
-        index, plan = _read_window_index(
+        index, self.snapshot_id, self._splits = _read_window_index(
             query, self.group_key, self.order_key, self.columns)
-        self.snapshot_id = plan_snapshot_id(plan)
         self._table = _pin_table(query._table, self.snapshot_id)
-        self._splits = row_id_input(plan, self._table)
         self._build_index(index, anchor_row_ids)
         self._reset_read_state()
 
@@ -705,9 +703,10 @@ def _read_window_index(query, group_key, order_key, columns):
         _reject_masked_row_ids(splits)
         _reject_masked_index_keys(splits, group_key, order_key)
     index = read_builder.with_projection(index_columns).new_read().to_arrow(splits)
-    if index.num_rows and plan_snapshot_id(plan) is None:
+    snapshot_id = plan_snapshot_id(plan)
+    if index.num_rows and snapshot_id is None:
         raise RuntimeError("Cannot pin the snapshot used to build the window index.")
-    return index, plan
+    return index, snapshot_id, splits
 
 
 def _pin_table(table, snapshot_id):

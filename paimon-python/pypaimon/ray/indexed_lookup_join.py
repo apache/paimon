@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.common.read_projection import table_arrow_schema
 
 
 def _prepare_lookup(table, key):
@@ -40,7 +40,7 @@ def _contains_null_type(dtype):
 def _output_schema(source_schema, table, source_on, lookup_on, projection):
     if len(set(source_schema.names)) != len(source_schema.names):
         raise ValueError("Source column names must be unique")
-    lookup_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    lookup_schema = table_arrow_schema(table)
     if source_on not in source_schema.names:
         raise ValueError("Source key {!r} is not a column".format(source_on))
     if source_schema.field(source_on).type != lookup_schema.field(lookup_on).type:

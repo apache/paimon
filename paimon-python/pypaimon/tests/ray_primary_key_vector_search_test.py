@@ -799,7 +799,8 @@ def test_batch_refinement_reads_candidate_union_once(table):
 
 
 def test_batch_keeps_each_query_global_refinement_budget(table):
-    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition, _partition_bytes
+    from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
 
     plan = two_bucket_plan(table)
     reader = batch_builder(table, queries=QUERIES[:2], limit=1,
@@ -994,7 +995,7 @@ def test_ray_dataset_matches_arrow_lookup(table, ray_cluster, execution, batch, 
 
 def test_ray_dataset_defers_pk_lookup_to_workers(table, ray_cluster, tmp_path):
     pytest.importorskip("paimon_vindex")
-    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
     marker = tmp_path / "lookup-pids"
 
