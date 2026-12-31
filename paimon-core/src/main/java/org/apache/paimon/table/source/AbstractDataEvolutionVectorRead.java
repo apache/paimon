@@ -206,8 +206,9 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         IndexFileMeta firstFile = firstVectorIndexFile(splits);
         GlobalIndexMeta firstMeta = checkNotNull(firstFile.globalIndexMeta());
         GlobalIndexer indexer = createGlobalIndexer(firstFile.indexType(), firstMeta);
-        if (CentroidIndexMeta.isWrapped(firstMeta.indexMeta())
-                && indexer instanceof VectorGlobalIndexer) {
+        // The coordinator may score raw rows or refine candidates without opening an index
+        // reader. Bind the group's metric from a representative split before dispatching tasks.
+        if (indexer instanceof VectorGlobalIndexer) {
             return ((VectorGlobalIndexer) indexer)
                     .forRead(
                             file -> table.fileIO().newInputStream(file.filePath()),
