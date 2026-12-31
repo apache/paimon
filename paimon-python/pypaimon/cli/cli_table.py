@@ -320,8 +320,9 @@ def cmd_table_full_text_search(args):
         print(f"Error: Full-text search failed: {e}", file=sys.stderr)
         sys.exit(1)
 
+    output_format = getattr(args, 'format', 'table')
     if result.is_empty():
-        print("No matching rows found.")
+        print("[]" if output_format == 'json' else "No matching rows found.")
         return
 
     # Read matching rows using global index result
@@ -340,14 +341,14 @@ def cmd_table_full_text_search(args):
 
     scan = read_builder.new_scan().with_global_index_result(result)
     plan = scan.plan()
-    df = read_builder.new_read().to_pandas(plan)
+    reader = read_builder.new_read()
 
-    output_format = getattr(args, 'format', 'table')
     if output_format == 'json':
-        import json
-        print(json.dumps(df.to_dict(orient='records'), ensure_ascii=False))
+        # Pandas can coerce nullable BIGINT columns to floats and round row values.
+        rows = reader.to_arrow(plan).to_pylist()
+        print(json.dumps(_manifest_json_value(rows), ensure_ascii=False, allow_nan=False))
     else:
-        print(df.to_string(index=False))
+        print(reader.to_pandas(plan).to_string(index=False))
 
 
 def cmd_table_get(args):
