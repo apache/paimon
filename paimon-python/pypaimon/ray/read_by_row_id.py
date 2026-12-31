@@ -136,7 +136,7 @@ def read_by_row_id(
         raise ValueError(
             "read_by_row_id does not accept a table-name source; pass a ray.data."
             "Dataset / pyarrow.Table / pandas.DataFrame carrying the target row ids.")
-    source_ds = _normalize_source(row_ids, catalog_options)
+    source_ds = _normalize_source(row_ids)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None
