@@ -166,7 +166,7 @@ def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path)
     table = _write_table(tmp_path, pa.table({"pt": [2, 2], "id": [7, 9], "v": ["x", "y"]}),
                          partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
     plan = table.new_read_builder().new_scan().plan()
-    with patch.object(type(table), '__getstate__', side_effect=AssertionError("serialized split table")):
+    with patch.object(type(table), '__reduce_ex__', side_effect=AssertionError("serialized split table")):
         split, = pickle.loads(pickle.dumps(plan)).splits()
     wire = split.serialize()
     restored = Split.deserialize(wire, schema=table._native_table().schema())
@@ -381,7 +381,7 @@ def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
             patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=read_batches) as read:
         assert [row['id'] for row in dataset] == expected
         read.assert_called_once()
-        assert read.call_args[1] == {'parallelism': 3, 'ordered': True}
+        assert read.call_args[1] == {'parallelism': 3, 'ordered': True, 'internal_rows': True}
 
 
 def test_unsorted_and_overlapping_row_ranges_are_frozen_at_selection(tmp_path):

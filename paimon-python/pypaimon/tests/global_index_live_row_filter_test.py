@@ -18,6 +18,7 @@
 from unittest.mock import patch
 
 import pyarrow as pa
+import pytest
 
 import pypaimon.multimodal as pm
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
@@ -25,6 +26,7 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import l
 from pypaimon.utils.range import Range
 
 
+@pytest.mark.python_only
 def test_scoped_live_rows_only_load_relevant_deletions(tmp_path):
     table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
         "rows", schema=pa.schema([("id", pa.int64())]), options={
