@@ -392,8 +392,8 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     encoded_clause = object()
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                return_value=builder.new_update.return_value), \
-            patch('pypaimon.execution.native.write.native_merge_into.prepare_clauses',
-                  return_value=([encoded_clause], [], set())), \
+            patch('pypaimon_rust.datafusion.MergePlan.prepare',
+                  return_value=([('id', 'id')], [encoded_clause], [], False)), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',

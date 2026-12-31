@@ -135,7 +135,8 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             native_writer.assert_called_once()
             native_plan.assert_not_called()
             return
-        assert isinstance(writer._execution, PythonTableWrite)
+        assert isinstance(writer, PythonTableWrite)
+        assert not hasattr(writer, '_execution')
         assert not is_rust_table(table)
         try:
             # Restoring the existing key must use the historical HASH index;

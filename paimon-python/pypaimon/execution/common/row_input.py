@@ -24,7 +24,6 @@ from pypaimon.schema.data_types import DataField, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobView
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.vector import Vector
-from pypaimon.write.table_delete import RowIdInput
 
 
 def batch_callback(writer, default):
@@ -113,29 +112,10 @@ def _contains_blob_value(value: Any) -> bool:
     return False
 
 
-def prepare_delete_row_ids(row_ids: RowIdInput):
-    """Coerce Python sequences once and let the backend consume Arrow chunks directly."""
-    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-        return row_ids
-    return normalize_row_ids(row_ids)
-
-
-def normalize_row_ids(row_ids: RowIdInput):
-    """Validate IDs without turning Arrow buffers into Python objects.
-
-    Keep chunk boundaries for Arrow consumers. Only integer Arrow layouts
-    have a row-ID identity; floating, Boolean and untyped NULL arrays must not
-    be silently converted. Existing sequence callers retain integer coercion.
-    """
-    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-        if not pa.types.is_integer(row_ids.type):
-            raise TypeError('_ROW_ID input must be an integer Arrow array')
-        if row_ids.null_count:
-            raise ValueError('_ROW_ID value must not be null.')
-        return row_ids.cast(pa.int64(), safe=True)
-    values = []
-    for row_id in row_ids:
-        if row_id is None:
-            raise ValueError('_ROW_ID value must not be null.')
-        values.append(int(row_id))
-    return values
+def normalize_arrow_row_ids(row_ids):
+    """Validate identity before casting Arrow chunks for distributed readers and writers."""
+    if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)) or not pa.types.is_integer(row_ids.type):
+        raise TypeError('_ROW_ID input must be an integer Arrow array')
+    if row_ids.null_count:
+        raise ValueError('_ROW_ID value must not be null.')
+    return row_ids.cast(pa.int64(), safe=True)

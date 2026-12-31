@@ -30,7 +30,7 @@ def scan_global_index_entries(table, snapshot):
 
 def build_index_delete_msgs(entries) -> list:
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     by_partition = {}
     for e in entries:

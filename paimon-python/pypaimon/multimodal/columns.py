@@ -285,8 +285,8 @@ def update_columns_by_row_id(owner, data, *, columns):
     for name in columns:
         if data.column_names.count(name) != 1:
             raise ValueError("Input must contain exactly one %s column." % name)
-    from pypaimon.execution.common.row_input import normalize_row_ids
-    row_ids = normalize_row_ids(data[row_id])
+    from pypaimon.execution.common.row_input import normalize_arrow_row_ids
+    row_ids = normalize_arrow_row_ids(data[row_id])
     target_schema = _target_schema(raw)
     schema = pa.schema([target_schema.field(name) for name in columns])
     source = _normalize_output(data.select(columns), schema).append_column(row_id, row_ids)

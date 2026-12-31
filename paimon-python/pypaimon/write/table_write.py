@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
+from pypaimon.snapshot.snapshot import validate_commit_identifier
 
 if TYPE_CHECKING:
     from ray.data import Dataset
@@ -34,7 +34,7 @@ class TableWrite:
         self._initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
     def _initialize(self, table, commit_user, static_partition=None, **options):
-        self._execution = table._write.create_write_execution(table, commit_user, static_partition, **options)
+        self._execution = table._write.new_writer(table, commit_user, static_partition, **options)
         self.table = self._execution.table
         self.commit_user = self._execution.commit_user
         self.static_partition = self._execution.static_partition
@@ -113,13 +113,10 @@ class TableWrite:
     def _distributed_write_options(self, *, overwrite=False):
         return {}
 
-    def _prepare_commit(self, commit_identifier):
-        return self._execution._prepare_commit(commit_identifier)
-
 
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
-        return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
+        return self._execution.prepare_commit()
 
 
 class StreamTableWrite(TableWrite):
@@ -128,4 +125,5 @@ class StreamTableWrite(TableWrite):
         self._initialize(table, commit_user, stream=True, restore_snapshot_id=restore_snapshot_id)
 
     def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
-        return self._prepare_commit(validate_commit_identifier(commit_identifier))
+        commit_identifier = validate_commit_identifier(commit_identifier)
+        return self._execution.prepare_commit(commit_identifier)

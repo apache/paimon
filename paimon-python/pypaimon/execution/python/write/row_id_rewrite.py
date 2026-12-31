@@ -21,7 +21,7 @@
 
 from bisect import bisect_left
 from dataclasses import dataclass, replace
-from typing import Dict, List, Tuple
+from typing import Dict, List, NamedTuple, Tuple
 
 from pypaimon.execution.python.schema.data_file import partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
@@ -34,10 +34,21 @@ from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
 from pypaimon.execution.common.row_id import check_row_id_conflicts
-from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
+
+
+class RowIdRewriteGroup(NamedTuple):
+    columns: List[str]
+    staged: Plan
+    current: Plan
+
+
+class RowIdRewritePlan(NamedTuple):
+    remaining_messages: List[CommitMessage]
+    rewritten_file_count: int
+    groups: List[RowIdRewriteGroup]
 
 
 @dataclass(frozen=True)

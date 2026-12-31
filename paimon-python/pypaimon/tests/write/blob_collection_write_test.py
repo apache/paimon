@@ -308,7 +308,7 @@ def test_collection_partial_partition_prepare_keeps_cleanup_ownership(tmp_path):
     try:
         data, _ = _data(table, tmp_path, False, 1)
         writer.write_arrow(data)
-        partitions = list(writer._execution.file_store_write.data_writers.values())
+        partitions = list(writer.file_store_write.data_writers.values())
         assert len(partitions) == 3 and all(isinstance(partition, CompositeDataWriter) for partition in partitions)
         with patch.object(partitions[1], 'prepare_commit', side_effect=RuntimeError('Second partition failed')):
             with pytest.raises(RuntimeError, match='Second partition failed'):

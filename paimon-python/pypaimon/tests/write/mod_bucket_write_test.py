@@ -135,7 +135,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
                                           side_effect=AssertionError('Python commit fallback')))
             else:
                 guard.enter_context(patch.object(
-                    writer._execution.row_key_extractor, '_extract_buckets_batch',
+                    writer.row_key_extractor, '_extract_buckets_batch',
                     side_effect=AssertionError('automatic routing')))
             writer.write_arrow(pa.table({'id': pa.array([17], pa.int32()), 'value': ['explicit']}), bucket=3)
             messages = writer.prepare_commit()

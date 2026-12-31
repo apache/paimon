@@ -17,7 +17,8 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from functools import cached_property
+from copy import copy
+from functools import cached_property, partial
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
 from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketWriteBuilder
@@ -33,6 +34,8 @@ class _WriteContext:
         self.fixed_bucket = fixed_bucket
         self.overwrite = None if overwrite is None else dict(overwrite)
         self.restore = restore
+        self._update = None
+        self._projected = None
         self.user = user
         if user is None:
             self.user = self.builder.commit_user()
@@ -54,6 +57,21 @@ class _WriteContext:
         if self.restore is not None:
             builder.with_restore_snapshot(self.restore)
         return builder
+
+    def update(self, columns=None):
+        # Only unbound templates may be shared. Keep the last validated
+        # projection as well as the default used by predicates and MERGE.
+        if self._update is None:
+            self._update = self.builder.new_update()
+        if columns is None:
+            return self._update
+        projected = self._projected
+        if projected is not None and projected[0] == columns:
+            return projected[1]
+        update = copy(self._update)
+        update.with_update_type(columns)
+        self._projected = (update.update_columns, update)
+        return update
 
     def __reduce__(self):
         return type(None), ()
@@ -96,7 +114,7 @@ class _NativeWriteBuilder:
         update_type = StreamTableUpdate if context.stream else BatchTableUpdate
         update = update_type(self.table, context.user)
         # Let the SDK validate the builder (including overwrite) at creation.
-        prepare_native(context.builder.new_update)
+        prepare_native(context.update)
         update._write_context = context
         return update
 
@@ -148,11 +166,6 @@ def new_writer(table, commit_user, static_partition=None, stream=False, *,
     from pypaimon.execution.native.write.native_write import create_native_write
     return prepare_native(create_native_write, table, commit_user, static_partition, stream,
                           restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
-
-
-# Builder calls can return the Rust adapter directly. Direct Python
-# constructors bind the same adapter behind their overridable methods.
-create_write_execution = new_writer
 
 
 def prepare_commit(owner, messages):
@@ -231,7 +244,15 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, 
 
 def create_row_id_delete(table, precomputed):
     from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, table, None, plan=precomputed).delete_by_row_id
+    update = prepare_native(create_native_update, table, None, plan=precomputed)
+    return partial(update.delete_by_row_id, coerce_sequence=True)
+
+
+def delete_by_row_id(owner, row_ids, commit_identifier=None):
+    update = row_update(owner)
+    if owner._stream:
+        return update.delete_by_row_id(row_ids, commit_identifier, coerce_sequence=True)
+    return update.delete_by_row_id(row_ids, coerce_sequence=True)
 
 
 def upsert(request, data, upsert_keys, update_cols, *, commit_identifier):
@@ -281,15 +302,10 @@ def plan_row_id_rewrite(table, messages, snapshot):
     from contextlib import closing
     from pypaimon.execution.native.metadata import _native_snapshot
     from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
-    from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
 
     commit, converted = prepare_native_row_id_conflict_check(table, messages)
     with closing(commit):
-        plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
-    if plan is None:
-        return None
-    groups = [RowIdRewriteGroup(group.columns, group.staged, group.current) for group in plan.groups]
-    return RowIdRewritePlan(plan.remaining_messages, plan.rewritten_file_count, groups)
+        return commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):

@@ -36,9 +36,9 @@ from pypaimon.execution.python.write.merge_transform import (
 )
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.common.merge_arrow import _normalize_memory_source
-from pypaimon.execution.python.write.builder import create_write_execution
+from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.execution.common.merge_inputs import (
     _is_self_merge,
@@ -241,10 +241,10 @@ def _prepare_commit_messages(
         all_msgs.extend(delete_msgs)
 
     if insert_table is not None and insert_table.num_rows > 0:
-        writer = create_write_execution(table, commit_user, stream=commit_identifier != BATCH_COMMIT_IDENTIFIER)
+        writer = PythonTableWrite(table, commit_user)
         try:
             writer.write_arrow(insert_table)
-            all_msgs.extend(writer.prepare_commit(commit_identifier))
+            all_msgs.extend(writer._prepare_commit(commit_identifier))
         finally:
             writer.close()
 

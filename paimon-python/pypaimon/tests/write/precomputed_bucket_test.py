@@ -216,7 +216,7 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
         second.close()
         # The already-selected Python writer keeps its original restore point
         # even when the source table's default execution is Native.
-        assert writer._execution.row_key_extractor.base_snapshot_id == pinned_id
+        assert writer.row_key_extractor.base_snapshot_id == pinned_id
         writer.write_arrow(_batch([1], ['restored']), bucket=0)
         messages = writer.prepare_commit()
         assert message_files(messages[0])[0].min_sequence_number == 1

@@ -72,10 +72,10 @@ _INVALID = [
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value, error):
     writer = object.__new__(StreamTableWrite)
-    writer._prepare_commit = Mock(side_effect=AssertionError('files were prepared'))
+    writer._execution = Mock()
     with pytest.raises(error):
         writer.prepare_commit(value)
-    writer._prepare_commit.assert_not_called()
+    writer._execution.prepare_commit.assert_not_called()
 
 
 @pytest.mark.parametrize('value, error', _INVALID)

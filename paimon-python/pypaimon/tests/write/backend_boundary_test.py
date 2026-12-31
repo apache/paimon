@@ -101,10 +101,9 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
             consumed.append(batch)
             yield batch
 
-    def receive(data, keys, *, row_adapter):
+    def receive(data, keys):
         if as_iterator:
             assert consumed == []
-            assert callable(row_adapter)
         else:
             assert data is batches
         assert list(data) == batches
@@ -139,11 +138,17 @@ def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, str
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     expected = StreamTableUpdate if stream else BatchTableUpdate
-    assert isinstance(table._write.row_update(builder.new_update()), expected)
+    sdk_builder = builder._context.builder
+    with patch.object(type(sdk_builder), 'new_update', wraps=sdk_builder.new_update) as construct:
+        update = builder.new_update().with_update_type(['value'])
+        assert isinstance(table._write.row_update(update), expected)
+        assert table._write.row_update(builder.new_update()).update_columns is None
+        construct.assert_called_once_with()
     with patch.object(native_builder, '_WriteContext', wraps=native_builder._WriteContext) as create:
         update = builder.new_update().with_update_type(['value', 'value'])
-        first = table._write.row_update(update)
-        second = table._write.row_update(update)
+        with patch.object(expected, 'with_update_type', side_effect=AssertionError('revalidated projection')):
+            first = table._write.row_update(update)
+            second = table._write.row_update(update)
         assert isinstance(first, expected) and isinstance(second, expected)
         assert first is not second
         assert first.update_columns == second.update_columns == ['value']
@@ -157,6 +162,8 @@ def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, str
         worker = restored.table._write.row_update(restored)
         assert isinstance(worker, expected)
         assert worker.update_columns == ['value']
+        assert restored._write_context is not update._write_context
+        assert restored._write_context.update().update_columns is None
 
 
 def test_python_writer_reuses_only_the_current_row_projection(tmp_path):
@@ -169,13 +176,12 @@ def test_python_writer_reuses_only_the_current_row_projection(tmp_path):
         writer = builder.new_write()
         try:
             writer.with_write_type(['value'])
-            execution = writer._execution
-            with patch.object(execution, '_write_routing_columns', wraps=execution._write_routing_columns) as routing:
-                assert execution._row_input_values(row) == {'value': 'saved'}
-                assert execution._row_input_values(row) == {'value': 'saved'}
+            with patch.object(writer, '_write_routing_columns', wraps=writer._write_routing_columns) as routing:
+                assert writer._row_input_values(row) == {'value': 'saved'}
+                assert writer._row_input_values(row) == {'value': 'saved'}
                 routing.assert_called_once()
             writer.with_write_type(['id'])
-            assert execution._row_input_values(row) == {'id': 7}
+            assert writer._row_input_values(row) == {'id': 7}
         finally:
             writer.close()
 
@@ -340,12 +346,12 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
             writer.with_blob_consumer(42)
         with pytest.raises(TypeError, match='factory must provide callable create'):
             writer.with_blob_uri_reader_factory(42)
-        assert writer._execution.file_store_write.blob_consumer is consumer
-        assert writer._execution.file_store_write.blob_uri_reader_factory is factory
+        assert writer.file_store_write.blob_consumer is consumer
+        assert writer.file_store_write.blob_uri_reader_factory is factory
         assert writer.with_blob_consumer(None) is writer
         assert writer.with_blob_uri_reader_factory(None) is writer
-        assert writer._execution.file_store_write.blob_consumer is None
-        assert writer._execution.file_store_write.blob_uri_reader_factory is None
+        assert writer.file_store_write.blob_consumer is None
+        assert writer.file_store_write.blob_uri_reader_factory is None
     finally:
         writer.close()
 

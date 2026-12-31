@@ -190,9 +190,6 @@ class NativeTableWrite:
 
 
 class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
-    def _prepare_commit(self, commit_identifier):
-        return self.prepare_commit()
-
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
         try:
             messages = self._native_writer.prepare_commit()
@@ -207,9 +204,6 @@ class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
 
 
 class NativeStreamTableWrite(NativeTableWrite):
-    def _prepare_commit(self, commit_identifier):
-        return self.prepare_commit(commit_identifier)
-
     def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
         return self._native_writer.prepare_commit(True, validate_commit_identifier(commit_identifier))
 

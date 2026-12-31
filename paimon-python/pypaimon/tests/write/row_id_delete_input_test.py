@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.common.row_id import capture_row_id_plan
-from pypaimon.execution.common.row_input import normalize_row_ids
+from pypaimon.execution.python.write.table_delete import normalize_row_ids
 from pypaimon.write.table_delete import TableDeleteByRowId
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])
@@ -147,7 +147,8 @@ def test_native_delete_preserves_arrow_chunks_and_buffer_ownership(table, dtype)
     visited = []
 
     class ArrowOnlyDelete:
-        def delete_by_row_id(self, ids, commit_identifier=None):
+        def delete_by_row_id(self, ids, commit_identifier=None, *, coerce_sequence):
+            assert coerce_sequence
             assert isinstance(ids, pa.ChunkedArray)
             assert ids.num_chunks == 2 and ids.chunk(0).offset == 1
             assert [chunk.buffers()[1].address for chunk in ids.chunks] == [

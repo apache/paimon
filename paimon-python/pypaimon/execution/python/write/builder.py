@@ -32,27 +32,12 @@ def new_commit_user(table):
 
 def new_writer(table, commit_user, static_partition=None, stream=False,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
-    from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
     if fixed_bucket:
-        from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        return PostponeFixedBucketBatchTableWrite(table, commit_user, static_partition, bucket_plan)
-    if stream:
-        return StreamTableWrite(table, commit_user, restore_snapshot_id=restore_snapshot_id)
-    return BatchTableWrite(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
-
-
-def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
-                           restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
-    if fixed_bucket:
-        from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
-        execution = PythonPostponeFixedBucketWrite()
-        execution.initialize(table, commit_user, static_partition, bucket_plan)
-    else:
-        from pypaimon.execution.python.write.table_write import PythonTableWrite
-        execution = PythonTableWrite()
-        execution.initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
-    execution.stream = stream
-    return execution
+        from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
+        return PythonPostponeFixedBucketWrite(table, commit_user, static_partition, bucket_plan)
+    from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite
+    writer = PythonStreamTableWrite if stream else PythonBatchTableWrite
+    return writer(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
 
 def prepare_commit(owner, messages):
@@ -140,6 +125,10 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, 
         _check_row_id_plan(table, precomputed)
         precomputed = RowIdFileIndex.from_captured_plan(precomputed)
     return PythonTableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
+
+
+def delete_by_row_id(owner, row_ids, commit_identifier=None):
+    return row_update(owner).delete_by_row_id(row_ids)
 
 
 def create_row_id_delete(table, precomputed):

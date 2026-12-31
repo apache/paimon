@@ -25,7 +25,6 @@ from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
-from pypaimon.write.commit_message_serializer import VERSION, serialize_commit_message
 
 
 def _check_compaction(message):
@@ -79,6 +78,8 @@ def to_native_commit_messages(table, messages, *, conflict_check=False):
         if conflict_check:
             conflict_baseline(message)
         validate_file_store_messages(table, [message])
+        from pypaimon.execution.common.commit_message import VERSION
+        from pypaimon.execution.common.commit_rows import serialize_commit_message
         payload = serialize_commit_message(message, table.partition_keys_fields)
         return NativeCommitMessage.deserialize(payload, version=VERSION)
 

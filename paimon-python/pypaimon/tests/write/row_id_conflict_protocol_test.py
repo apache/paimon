@@ -265,6 +265,21 @@ def test_conflict_type_remains_available_from_previous_module():
     assert error.current_row_count is None
 
 
+def test_native_rewrite_returns_the_sdk_plan_without_materializing_groups():
+    from pypaimon.execution.native.write.builder import plan_row_id_rewrite
+
+    committer = Mock()
+    sdk_plan = object()
+    committer.plan_row_id_rewrite.return_value = sdk_plan
+    messages, snapshot = [object()], object()
+    with patch('pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
+               return_value=(committer, messages)), \
+            patch('pypaimon.execution.native.metadata._native_snapshot', return_value=snapshot):
+        assert plan_row_id_rewrite(object(), [], object()) is sdk_plan
+    committer.plan_row_id_rewrite.assert_called_once_with(messages, snapshot)
+    committer.close.assert_called_once_with()
+
+
 def test_ray_conflict_module_does_not_import_python_execution():
     # A fresh process catches imports hidden by the module cache of this test run.
     import subprocess

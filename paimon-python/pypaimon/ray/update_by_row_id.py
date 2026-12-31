@@ -42,7 +42,7 @@ from pypaimon.ray.partitioning import (
 )
 from pypaimon.schema.data_types import is_blob_file_field
 from pypaimon.table.table import Table
-from pypaimon.execution.common.row_input import normalize_row_ids
+from pypaimon.execution.common.row_input import normalize_arrow_row_ids
 
 __all__ = ["update_by_row_id"]
 
@@ -136,7 +136,7 @@ def update_by_row_id(
         if not batch.num_rows:
             return update_schema.empty_table()
         # Validate identity before casting the payload. Arrow accepts "1" and True as 1.
-        ids = normalize_row_ids(batch.column(rid))
+        ids = normalize_arrow_row_ids(batch.column(rid))
         projected = batch.select([rid] + update_cols).set_column(0, update_schema.field(0), ids)
         return cast_arrow(projected, update_schema)
 

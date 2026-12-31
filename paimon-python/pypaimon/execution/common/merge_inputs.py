@@ -42,14 +42,13 @@ def prepare_merge(table, source, on, matched, inserts, user, identifier, *, stre
 
 def _is_self_merge(target_table, source, target_on, source_on) -> bool:
     row_id_name = SpecialFields.ROW_ID.name
-    return (
-        _is_table_like(source)
-        and _same_table(target_table, source)
-        and (source is target_table or not (
-            _has_selected_read_view(target_table) or _has_selected_read_view(source)))
-        and target_on == [row_id_name]
-        and source_on == [row_id_name]
-    )
+    return target_on == [row_id_name] and source_on == [row_id_name] and _same_read_view(target_table, source)
+
+
+def _same_read_view(target_table, source):
+    return (_is_table_like(source) and _same_table(target_table, source)
+            and (source is target_table or not (
+                _has_selected_read_view(target_table) or _has_selected_read_view(source))))
 
 
 def _has_selected_read_view(table):

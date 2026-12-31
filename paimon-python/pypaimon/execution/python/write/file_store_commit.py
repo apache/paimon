@@ -51,7 +51,7 @@ from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import (
 from pypaimon.execution.python.write.commit.overwrite_changes_provider import OverwriteChanges, OverwriteChangesProvider
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
 from pypaimon.execution.python.partition_spec import partition_spec_filter
 

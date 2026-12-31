@@ -32,8 +32,10 @@ from pypaimon.execution.common.row_input import (
     row_to_named_values,
 )
 from pypaimon.execution.python.write.row_utils import validate_write_columns
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.snapshot.snapshot import validate_commit_identifier
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
+from pypaimon.table import sink
+from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
 from pypaimon.execution.python.write.pandas_input import pandas_write_batch
@@ -43,8 +45,8 @@ from pypaimon.execution.python.write.row_kind import pandas_required_fields, wri
 class PythonTableWrite:
     """Bound Python writer implementing the common write execution protocol."""
 
-    def initialize(self, table, commit_user, static_partition: Optional[dict] = None,
-                   *, restore_snapshot_id=None):
+    def __init__(self, table, commit_user, static_partition: Optional[dict] = None,
+                 *, restore_snapshot_id=None):
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
@@ -287,16 +289,7 @@ class PythonTableWrite:
             if abort is not None:
                 abort()
 
-    _batch_committed = False
-
-    def _prepare_commit(self, commit_identifier):
-        if not self.stream:
-            if self._batch_committed:
-                raise RuntimeError('BatchTableWrite only supports one-time committing.')
-            self._batch_committed = True
-        return self.prepare_commit(commit_identifier)
-
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+    def _prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         commit_identifier = validate_commit_identifier(commit_identifier)
         commit_messages = self.file_store_write._prepare_commit_messages(commit_identifier)
         prepare_indexes = getattr(self.row_key_extractor, "prepare_commit", None)
@@ -450,3 +443,18 @@ class PythonTableWrite:
                          f"Input schema is: {data_schema} "
                          f"Table schema is: {self.table_pyarrow_schema} "
                          f"Write cols is: {self.file_store_write.write_cols}")
+
+
+class PythonBatchTableWrite(PythonTableWrite, BatchTableWrite):
+    _batch_committed = False
+
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
+        if self._batch_committed:
+            raise RuntimeError('BatchTableWrite only supports one-time committing.')
+        self._batch_committed = True
+        return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
+
+
+class PythonStreamTableWrite(PythonTableWrite, StreamTableWrite):
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
+        return self._prepare_commit(commit_identifier)

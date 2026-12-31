@@ -50,7 +50,7 @@ from pypaimon.execution.python.write.writer.append_only_data_writer import Appen
 class TableWriteTest(unittest.TestCase):
     def test_large_string_compatibility_rejects_other_type_changes(self):
         writer = object.__new__(TableWrite)
-        writer._execution = PythonTableWrite()
+        writer._execution = object.__new__(PythonTableWrite)
         writer._execution.file_store_write = Mock(write_cols=None)
         writer._execution.table_pyarrow_schema = pa.schema([
             ('id', pa.int32()),
@@ -239,7 +239,7 @@ class TableWriteTest(unittest.TestCase):
     @staticmethod
     def _mock_table_write(partitions, buckets, schema):
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite()
+        table_write._execution = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(schema).fields)
@@ -317,7 +317,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite()
+        table_write._execution = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -345,7 +345,7 @@ class TableWriteTest(unittest.TestCase):
             'payload': [b'a', b'b', b'c', b'd'],
         })
         table_write = object.__new__(TableWrite)
-        table_write._execution = PythonTableWrite()
+        table_write._execution = object.__new__(PythonTableWrite)
         table_write.table = Mock(
             is_primary_key_table=False, options=CoreOptions(Options({})),
             fields=Schema.from_pyarrow_schema(data.schema).fields)
@@ -761,7 +761,7 @@ class TableWriteTest(unittest.TestCase):
         table_commit.commit(cm, 2)
         table_write.close()
         table_commit.close()
-        self.assertEqual(2, table_write._execution.file_store_write.commit_identifier)
+        self.assertEqual(2, table_write.file_store_write.commit_identifier)
 
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
@@ -887,7 +887,7 @@ class TableWriteTest(unittest.TestCase):
         table_commit.commit(cm, 2)
         table_write.close()
         table_commit.close()
-        self.assertEqual(2, table_write._execution.file_store_write.commit_identifier)
+        self.assertEqual(2, table_write.file_store_write.commit_identifier)
 
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
@@ -1568,8 +1568,8 @@ class TableWriteTest(unittest.TestCase):
             .with_bucket_plan(plan)
             .new_write()
         )
-        self.assertEqual(2, copied_write._execution.row_key_extractor.num_buckets(('p1',)))
-        self.assertEqual(3, copied_write._execution.row_key_extractor.num_buckets(('p2',)))
+        self.assertEqual(2, copied_write.row_key_extractor.num_buckets(('p1',)))
+        self.assertEqual(3, copied_write.row_key_extractor.num_buckets(('p2',)))
         copied_write.close()
 
     def test_postpone_reuses_bucket_num_for_int_date_partition(self):
@@ -2143,13 +2143,13 @@ class TableWriteTest(unittest.TestCase):
 
         write_builder = table.new_batch_write_builder()
         table_write = write_builder.new_write()
-        table_write._execution._validate_pyarrow_schema(pa.schema([
+        table_write._validate_pyarrow_schema(pa.schema([
             ('id', pa.int32()),
             ('payload', pa.binary(4)),
         ]))
 
         table_write.with_write_type(['payload'])
-        table_write._execution._validate_pyarrow_schema(pa.schema([
+        table_write._validate_pyarrow_schema(pa.schema([
             ('payload', pa.binary(4)),
         ]))
 

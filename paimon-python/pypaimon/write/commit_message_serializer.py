@@ -25,12 +25,11 @@ kept separate on the wire even when only the data increment is populated.
 from typing import List, Optional
 
 from pypaimon.schema.data_types import DataField
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
+from pypaimon.execution.common.commit_message import VERSION, CommitMessage
 
-VERSION = 14
 
-
-def serialize_commit_message(message: CommitMessage,
+def serialize_commit_message(message: BatchCommitMessage,
                              partition_fields: List[DataField]) -> bytes:
     """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
     if not isinstance(message, CommitMessage):

@@ -19,19 +19,20 @@ from typing import Any, Dict, List, Optional
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
-from pypaimon.execution.python.write.table_write import PythonTableWrite
+from pypaimon.execution.python.write.table_write import PythonBatchTableWrite
+from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
 
 
-class PythonPostponeFixedBucketWrite(PythonTableWrite):
+class PythonPostponeFixedBucketWrite(PythonBatchTableWrite, PostponeFixedBucketBatchTableWrite):
     """Batch writer which plans postpone rows before routing new partitions."""
 
-    def initialize(
+    def __init__(
         self,
         table,
         commit_user,
@@ -52,7 +53,7 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         )
         self._plan_provided = bucket_plan is not None
         self._pending_inputs = []
-        super().initialize(table, commit_user, static_partition)
+        super().__init__(table, commit_user, static_partition)
 
     def _create_file_store_write(self, commit_user):
         return PostponeFixedBucketFileStoreWrite(self.table, commit_user)
@@ -171,9 +172,9 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         finally:
             self.file_store_write.write_cols = write_cols
 
-    def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+    def _prepare_commit(self, commit_identifier) -> List[CommitMessage]:
         self._flush_pending_inputs()
-        return super().prepare_commit(commit_identifier)
+        return super()._prepare_commit(commit_identifier)
 
     def _distributed_write_options(self, *, overwrite=False) -> Dict[str, Any]:
         if overwrite and not self._plan_provided:

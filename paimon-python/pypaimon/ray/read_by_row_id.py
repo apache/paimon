@@ -37,7 +37,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_read_by_row_id,
 )
 from pypaimon.table.table import Table
-from pypaimon.execution.common.row_input import normalize_row_ids
+from pypaimon.execution.common.row_input import normalize_arrow_row_ids
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
@@ -152,7 +152,7 @@ def read_by_row_id(
     def _project_rid(batch: pa.Table) -> pa.Table:
         if src_rid_col not in batch.column_names:
             raise ValueError(f"row_ids source is missing the {src_rid_col!r} column.")
-        ids = normalize_row_ids(batch.column(src_rid_col)) if batch.num_rows else pa.array([], type=pa.int64())
+        ids = normalize_arrow_row_ids(batch.column(src_rid_col)) if batch.num_rows else pa.array([], type=pa.int64())
         return pa.table({rid: ids})
 
     rid_ds = source_ds.map_batches(_project_rid, batch_format="pyarrow")

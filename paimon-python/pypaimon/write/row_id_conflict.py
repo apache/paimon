@@ -17,7 +17,7 @@
 
 """Structured row-ID conflicts shared by both backends."""
 
-from typing import TYPE_CHECKING, List, NamedTuple
+from typing import TYPE_CHECKING
 
 from pypaimon.execution.common.row_id import (
     _restore_row_id_conflict, check_row_id_conflicts, conflict_message, message_snapshot,
@@ -28,20 +28,15 @@ __all__ = ['RowIdRewriteGroup', 'RowIdRewritePlan', 'RowIdExistenceConflict',
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.source.plan import ScanPlan
-    from pypaimon.table.sink import BatchCommitMessage
+    from pypaimon.execution.python.write.row_id_rewrite import RowIdRewriteGroup, RowIdRewritePlan
 
 
-class RowIdRewriteGroup(NamedTuple):
-    columns: List[str]
-    staged: 'ScanPlan'
-    current: 'ScanPlan'
-
-
-class RowIdRewritePlan(NamedTuple):
-    remaining_messages: List['BatchCommitMessage']
-    rewritten_file_count: int
-    groups: List[RowIdRewriteGroup]
+def __getattr__(name):
+    # Resolve legacy imports and pickles without loading Python execution on native workers.
+    if name in ('RowIdRewriteGroup', 'RowIdRewritePlan'):
+        from pypaimon.execution.python.write import row_id_rewrite
+        return getattr(row_id_rewrite, name)
+    raise AttributeError(name)
 
 
 class RowIdExistenceConflict(RuntimeError):

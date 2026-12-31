@@ -28,7 +28,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
@@ -63,7 +62,7 @@ def _prepare(writer):
         return writer.prepare_commit(7)
     if isinstance(writer, BatchTableWrite):
         return writer.prepare_commit()
-    return writer._prepare_commit(BATCH_COMMIT_IDENTIFIER)
+    return writer._execution.prepare_commit()
 
 
 @contextmanager
@@ -83,7 +82,7 @@ def _native_backend(forbid_python=True):
             'pypaimon.execution.native.write.native_write._native_table', return_value=native_table))
         if forbid_python:
             stack.enter_context(patch(
-                'pypaimon.execution.python.write.table_write.PythonTableWrite.initialize',
+                'pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                 side_effect=AssertionError('Native initialized Python execution')))
         yield core, create
 
@@ -346,7 +345,6 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonExecution())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
@@ -377,7 +375,7 @@ with patch('pypaimon.execution.native.write.native_write._native_table', return_
         if writer_class is StreamTableWrite:
             assert writer.prepare_commit(7) == []
         elif writer_class is TableWrite:
-            assert writer._prepare_commit(BATCH_COMMIT_IDENTIFIER) == []
+            assert writer._execution.prepare_commit() == []
         else:
             assert writer.prepare_commit() == []
     finally:

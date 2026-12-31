@@ -15,57 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
-from typing import List, Tuple, Optional, TYPE_CHECKING
+"""Compatibility import for callers constructing mutable commit messages."""
 
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.table.sink import BatchCommitMessage, WrittenFile
+from pypaimon.execution.common.commit_message import CommitMessage
 
-if TYPE_CHECKING:
-    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-
-
-@dataclass
-class CommitMessage(BatchCommitMessage):
-    partition: Tuple
-    bucket: int
-    new_files: List[DataFileMeta]
-    check_from_snapshot: Optional[int] = None
-    deleted_files: List[DataFileMeta] = field(default_factory=list)
-    index_adds: List['IndexManifestEntry'] = field(default_factory=list)
-    index_deletes: List['IndexManifestEntry'] = field(default_factory=list)
-    changelog_files: List[DataFileMeta] = field(default_factory=list)
-    total_buckets: Optional[int] = None
-    # Java CommitMessageImpl keeps compaction changes separate from data changes.
-    compact_before: List[DataFileMeta] = field(default_factory=list)
-    compact_after: List[DataFileMeta] = field(default_factory=list)
-    compact_changelog_files: List[DataFileMeta] = field(default_factory=list)
-    compact_index_adds: List['IndexManifestEntry'] = field(default_factory=list)
-    compact_index_deletes: List['IndexManifestEntry'] = field(default_factory=list)
-
-    def added_index_count(self):
-        return len(self.index_adds)
-
-    def deleted_index_count(self):
-        return len(self.index_deletes)
-
-    def new_files_row_count(self):
-        from pypaimon.execution.common.commit import new_files_row_count
-        return new_files_row_count(self)
-
-    def written_files(self) -> List[WrittenFile]:
-        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self.new_files]
-
-    def is_empty(self):
-        return (
-            not self.new_files
-            and not self.deleted_files
-            and not self.index_adds
-            and not self.index_deletes
-            and not self.changelog_files
-            and not self.compact_before
-            and not self.compact_after
-            and not self.compact_changelog_files
-            and not self.compact_index_adds
-            and not self.compact_index_deletes
-        )
+__all__ = ['CommitMessage']

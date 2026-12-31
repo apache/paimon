@@ -34,12 +34,6 @@ class _SnapshotIdRecorder(CommitCallback):
             self.snapshot_id = context.snapshot.id
 
 
-def new_files_row_count(message):
-    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    return sum(file.row_count for file in message.written_files()
-               if not DataFileMeta.is_blob_file(file.file_name) and not DataFileMeta.is_vector_file(file.file_name))
-
-
 def conflict_baseline(message):
     # Java v14 stores a nullable long. Reject values a Python encoder could
     # silently coerce, including bool, before a publisher or reader is opened.

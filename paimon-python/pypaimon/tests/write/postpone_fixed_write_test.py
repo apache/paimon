@@ -273,7 +273,7 @@ def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, cl
         if clear_factory:
             writer.with_blob_uri_reader_factory(None)
         writer.write_row(GenericRow([1, 'a', 10], table.fields))
-        assert writer._execution.file_store_write.blob_uri_reader_factory is (
+        assert writer.file_store_write.blob_uri_reader_factory is (
             None if clear_factory else factory)
         messages = writer.prepare_commit()
         assert {message.total_buckets for message in messages} == {7}

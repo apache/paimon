@@ -122,8 +122,7 @@ class BatchTableUpdate(TableUpdate):
 
     def delete_by_row_id(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow ``_ROW_ID`` values using deletion vectors."""
-        from pypaimon.execution.common.row_input import prepare_delete_row_ids
-        return self.table._write.row_update(self).delete_by_row_id(prepare_delete_row_ids(row_ids))
+        return self.table._write.delete_by_row_id(self, row_ids)
 
     def merge_into(
             self,
@@ -208,8 +207,7 @@ class StreamTableUpdate(TableUpdate):
         """Delete rows by ``_ROW_ID`` using deletion vectors,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.execution.common.row_input import prepare_delete_row_ids
-        return self.table._write.row_update(self).delete_by_row_id(prepare_delete_row_ids(row_ids), commit_identifier)
+        return self.table._write.delete_by_row_id(self, row_ids, commit_identifier)
 
     def merge_into(
             self,

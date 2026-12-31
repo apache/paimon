@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.common.row_input import normalize_arrow_row_ids
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
@@ -37,7 +38,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 _ADD = 0
@@ -51,6 +52,18 @@ class _AnchorRange:
     partition: GenericRow
     bucket: int
     anchor_file: DataFileMeta
+
+
+def normalize_row_ids(row_ids):
+    """Keep historical integer coercion for plain Python sequences."""
+    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+        return normalize_arrow_row_ids(row_ids).to_pylist()
+    values = []
+    for row_id in row_ids:
+        if row_id is None:
+            raise ValueError('_ROW_ID value must not be null.')
+        values.append(int(row_id))
+    return values
 
 
 class PythonTableDeleteByRowId:
@@ -104,10 +117,7 @@ class PythonTableDeleteByRowId:
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
-        if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            from pypaimon.execution.common.row_input import normalize_row_ids
-            row_ids = normalize_row_ids(row_ids).to_pylist()
-        return list(dict.fromkeys(row_ids))
+        return list(dict.fromkeys(normalize_row_ids(row_ids)))
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         if self._plan is None:
