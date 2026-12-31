@@ -29,6 +29,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Supplier;
 
 /** A special {@link FileFormat} which flushes for every added element. */
 public class FlushingFileFormat extends FileFormat {
@@ -42,10 +43,10 @@ public class FlushingFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return format.createReaderFactory(dataSchemaRowType, projectedRowType, filters);
+        return format.createReaderFactory(dataSchemaSupplier, projectedRowType, filters);
     }
 
     @Override

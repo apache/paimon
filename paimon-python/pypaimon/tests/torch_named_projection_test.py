@@ -50,6 +50,10 @@ def _check_reader(table):
         yield table
 
 
+def _uses_row_ids(table, mode):
+    return mode == 'data_evolution' or (mode == 'row_tracking' and isinstance(table, RustTable))
+
+
 @pytest.fixture(params=['append', 'pk', 'row_tracking', 'data_evolution'])
 def projected_table(tmp_path, request):
     table = _create_projected_table(tmp_path, request.param)
@@ -111,7 +115,7 @@ def test_map_style_named_columns(projected_table, projection):
 
     dataset = read.to_torch(splits, streaming=False, batch_format='row')
 
-    assert (dataset._data is None) == (mode == 'data_evolution')
+    assert (dataset._data is None) == _uses_row_ids(table, mode)
     assert len(dataset) == len(expected) == 6
     assert dataset[0] == expected[0]
     assert dataset[-1] == expected[-1]
@@ -173,7 +177,7 @@ def test_named_columns_filter_and_limit(projected_table, projection, limit, plan
 
     dataset = read.to_torch(splits, streaming=False)
 
-    assert (dataset._data is None) == (mode == 'data_evolution')
+    assert (dataset._data is None) == _uses_row_ids(table, mode)
     count = 4 if mode == 'pk' else 3
     assert len(dataset) == (count if limit is None else min(count, limit))
     assert dataset.__getitems__(range(len(dataset))) == expected
@@ -196,7 +200,7 @@ def test_named_columns_limit_without_filter(projected_table, limit, plan_before_
 
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         dataset = read.to_torch(splits, streaming=False)
-    if mode == 'data_evolution':
+    if _uses_row_ids(table, mode):
         fetch.assert_not_called()
         assert dataset._data is None
     else:

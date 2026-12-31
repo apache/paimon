@@ -161,7 +161,7 @@ public class IndexManifestFileHandlerTest {
         RowType legacySchema =
                 ManifestSchemaUtils.withFormatIdentifier(new RowType(false, legacyEntryFields));
         FormatReaderFactory legacyReaderFactory =
-                fileFormat.createReaderFactory(legacySchema, legacySchema, new ArrayList<>());
+                fileFormat.createReaderFactory(() -> legacySchema, legacySchema, new ArrayList<>());
         Path path = fileStore.pathFactory().indexManifestFileFactory().toPath(manifestFile);
 
         try (CloseableIterator<InternalRow> iterator =

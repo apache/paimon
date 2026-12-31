@@ -28,7 +28,6 @@ from pypaimon.schema.data_types import AtomicType, DataField
 
 
 __all__ = ['planner', 'reader', 'schema_for_fields', 'torch']
-supports_prefetch = True
 captures_scan_request = True
 
 
@@ -101,10 +100,16 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
     return builder
 
 
-def take_indices(found, requested):
-    from pypaimon_rust import RowIdReadIndex
-    from pypaimon.utils.arrow_utils import as_array
-    return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
+def plan_windows(index, bounds, **kwargs):
+    from pypaimon_rust.data import WindowIndex
+    return WindowIndex.plan(index, bounds, **kwargs)
+
+
+def raw_file_reader(table, columns):
+    builder = _native_read_builder(table)
+    if columns is not None:
+        builder.with_projection(columns)
+    return builder.new_read().raw_files
 
 
 def selected_row_count(table, split):
@@ -143,12 +148,6 @@ def system_table_type(table):
 def read_system_table(read, splits):
     from pypaimon.execution.native.read.system_table import read_system_table
     return read_system_table(read, splits)
-
-
-def window_index(row_ids, group_starts):
-    import pyarrow as pa
-    from pypaimon_rust.data import WindowIndex
-    return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
 
 
 def frame_reader(table, snapshot, columns):
@@ -193,12 +192,17 @@ def prepare_read(read):
     # Missing columns and casts can produce NULL even for required fields.
     # Nested fields also need the runtime projection to widen their children.
     read_type = read.read_type
-    if objects or (read_type is read.table.fields and
-                   all(isinstance(f.type, AtomicType) and f.type.nullable for f in read_type)):
-        read_type = None
+    projection = None
+    if objects or all(isinstance(f.type, AtomicType) and f.type.nullable
+                      and (read_type is read.table.fields or read.table.field_dict.get(f.name) == f)
+                      for f in read_type):
+        names = [f.name for f in read_type]
+        if objects or (names and len(set(names)) == len(names)):
+            projection = names if objects or read_type is not read.table.fields else None
+            read_type = None
     return _configure_native_read_builder(
         _native_read_builder(read.table, update_read=read.update_read), read.predicate, read.limit,
-        [field.name for field in read.read_type] if objects else None,
+        projection,
         read_type=read_type,
         include_row_kind=read.include_row_kind).new_read()
 

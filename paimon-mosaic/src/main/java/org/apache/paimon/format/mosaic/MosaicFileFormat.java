@@ -58,6 +58,7 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Mosaic {@link FileFormat}. */
 public class MosaicFileFormat extends FileFormat {
@@ -111,11 +112,11 @@ public class MosaicFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> predicates) {
         return new MosaicReaderFactory(
-                dataSchemaRowType,
+                dataSchemaSupplier.get(),
                 projectedRowType,
                 predicates,
                 formatContext.options().get(READ_PREFETCH_ROW_GROUPS),

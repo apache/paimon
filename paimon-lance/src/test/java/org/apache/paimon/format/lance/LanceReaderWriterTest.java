@@ -198,7 +198,8 @@ public class LanceReaderWriterTest {
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -250,7 +251,8 @@ public class LanceReaderWriterTest {
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
         // Read data and check
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(
@@ -302,7 +304,8 @@ public class LanceReaderWriterTest {
         }
 
         InternalRowSerializer internalRowSerializer = new InternalRowSerializer(rowType);
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         try (RecordReader<InternalRow> reader =
                         readerFactory.createReader(
                                 new FormatReaderContext(

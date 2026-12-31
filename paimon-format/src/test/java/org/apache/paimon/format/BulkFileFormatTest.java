@@ -25,11 +25,14 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -40,6 +43,25 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** test bulk based format. */
 public class BulkFileFormatTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro", "json", "text", "blob", "video"})
+    public void testReaderFactorySkipsFullSchema(String identifier) {
+        FileFormat format = FileFormat.fromIdentifier(identifier, new Options());
+        RowType projected =
+                RowType.of(
+                        "blob".equals(identifier) || "video".equals(identifier)
+                                ? DataTypes.BLOB()
+                                : DataTypes.STRING());
+        FormatReaderFactory factory =
+                format.createReaderFactory(
+                        () -> {
+                            throw new AssertionError("Unexpected full schema lookup");
+                        },
+                        projected,
+                        null);
+        assertThat(factory).isNotNull();
+    }
 
     @Test
     public void testAvro(@TempDir java.nio.file.Path tempDir) throws IOException {
@@ -81,7 +103,7 @@ public class BulkFileFormatTest {
         // read
         RecordReader<InternalRow> reader =
                 fileFormat
-                        .createReaderFactory(rowType, rowType, new ArrayList<>())
+                        .createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         new LocalFileIO(),

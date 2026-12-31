@@ -410,7 +410,9 @@ results = builder.new_batch_vector_search_read().read_batch_plan(selected)
 
 The reader searches only the supplied splits. An empty selection returns
 no results. Plans, scans and readers can be pickled for transport to workers.
-The plan retains its snapshot even if the table advances. Native Data Evolution
+The plan retains its snapshot even if the table advances. Pass the captured
+plan to `read_plan()` or `read_batch_plan()` for primary-key vector searches.
+Primary-key full-text splits must share the same snapshot. Native Data Evolution
 results expose scores by row ID through `row_ids()`. Primary-key results expose
 physical positions through `positions()` and typed splits through `data_splits()`.
 
