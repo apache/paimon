@@ -269,9 +269,9 @@ copy starts with the same request and binds its own executor.
 
 Python uses one request for authorization and file planning. A restricted
 query can read authorized splits but cannot list raw file metadata or run
-`plan_all()`. Scan partition listings follow batch visibility. Catalog
-listings and `plan_all()` include level-zero files even when a normal batch
-read skips them. Statistics belong to one plan.
+`plan(all_files=True)`. Scan partition listings follow batch visibility. Catalog
+listings and `plan(all_files=True)` include level-zero files even when a
+normal batch read skips them. Statistics belong to one plan.
 
 Postpone bucket metadata is writer state. Native resolves it through the Rust
 write builder and uses the SDK's `PostponeBucketPlanner` directly. Ray transports
@@ -610,8 +610,8 @@ Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.
 
-The public batch scan delegates `plan()` and `plan_all()` to the same execution
-method. `plan_all()` passes `all_files=True` for that call only.
+The batch scan forwards `plan(all_files=True)` to the selected backend for
+that call only. Ordinary reads on the same scan keep their projection.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same

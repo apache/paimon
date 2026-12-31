@@ -243,7 +243,7 @@ def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy)
             denied = server._mock_response(ErrorResponse('TABLE', 'files', 'permission denied', 403), 403)
             stack.enter_context(patch.object(server, '_table_query_auth_handle', return_value=denied))
         scan = table.new_read_builder().with_projection(['id']).new_scan()
-        for read in (scan.plan_all, scan.list_partition_entries):
+        for read in (lambda: scan.plan(all_files=True), scan.list_partition_entries):
             if policy == 'unrestricted':
                 result = read()
                 assert len(result if isinstance(result, list) else result.splits()) == 1

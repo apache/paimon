@@ -4200,7 +4200,7 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        files = {file.file_name for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
+        files = {file.file_name for split in users.raw_table.new_read_builder().new_scan().plan(all_files=True).splits()
                  for file in split_files(split)}
         with patch.object(users.raw_table.file_io, "read_ranges_coalesced",
                           side_effect=AssertionError("must not fetch media")):
@@ -4211,7 +4211,7 @@ class MultimodalTableTest(unittest.TestCase):
             {row["_ROW_ID"]: row["label"]
              for row in users.scan().select(["label"]).with_row_id().to_list()})
         current_files = {file.file_name: file
-                         for split in users.raw_table.new_read_builder().new_scan().plan_all().splits()
+                         for split in users.raw_table.new_read_builder().new_scan().plan(all_files=True).splits()
                          for file in split_files(split)}
         self.assertTrue(files.issubset(current_files))
         self.assertTrue(all(file.write_cols == ["label"] for name, file in current_files.items() if name not in files))

@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -244,9 +245,9 @@ def test_combined_timestamp_events_apply_auth_and_masked_filter_before_limit(sou
             assert reader.to_arrow(plan.splits()).to_pylist() == [{'id': 5}]
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 @pytest.mark.parametrize('window', ['equal', 'future'])
-def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, window):
+def test_empty_timestamp_windows_cannot_bypass_authorization(source, plan_scan, window):
     _, table, server, _ = source
     timestamp = table.snapshot_manager().get_latest_snapshot().time_millis
     bounds = (timestamp, timestamp) if window == 'equal' else (timestamp + 1000, timestamp + 2000)
@@ -259,7 +260,7 @@ def test_empty_timestamp_windows_cannot_bypass_authorization(source, method, win
         with patch('pypaimon.execution.python.read.table_scan.FileScanner',
                    side_effect=AssertionError('Python scanner ran')):
             with pytest.raises(Exception, match='403|permission|denied'):
-                getattr(scan, method)()
+                plan_scan(scan)
 
 
 @pytest.mark.parametrize('custom_policy', ['subclass', 'instance'])

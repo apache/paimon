@@ -341,7 +341,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         table.create_global_index('id', index_type='btree')
         snapshot = table.snapshot_manager().get_latest_snapshot()
         table = table._copy_with_snapshot(snapshot)
-        split = table.new_read_builder().new_scan().plan_all().splits()[0]
+        split = table.new_read_builder().new_scan().plan(all_files=True).splits()[0]
         original_file = split.files[0]
         # Model a compaction which rewrote the full schema after a payload
         # update. Its overall sequence is new, but the key sequence is old.
@@ -354,13 +354,13 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                     file = replace(original_file, max_sequence_number=snapshot.id,
                                    write_cols=write_cols, write_cols_sequences=sequences)
                     plan = Plan([DataSplit([file], split.partition, split.bucket)], snapshot.id)
-                    with mock.patch.object(TableScan, 'plan_all', return_value=plan):
+                    with mock.patch.object(TableScan, 'plan', return_value=plan):
                         self.assertEqual(key_indexes_are_fresh(
                             table, snapshot, ['id'], None), expected)
         # Updates outside this index's row range cannot stale its key values.
         disjoint = replace(original_file, first_row_id=3, max_sequence_number=snapshot.id)
         plan = Plan([DataSplit([disjoint], split.partition, split.bucket)], snapshot.id)
-        with mock.patch.object(TableScan, 'plan_all', return_value=plan):
+        with mock.patch.object(TableScan, 'plan', return_value=plan):
             self.assertTrue(key_indexes_are_fresh(table, snapshot, ['id'], None))
 
     def _freshness_metadata(self):
@@ -373,7 +373,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         table.create_global_index('id', index_type='btree')
         snapshot = table.snapshot_manager().get_latest_snapshot()
         table = table._copy_with_snapshot(snapshot)
-        split = table.new_read_builder().new_scan().plan_all().splits()[0]
+        split = table.new_read_builder().new_scan().plan(all_files=True).splits()[0]
         index = IndexManifestFile(table).read_snapshot(snapshot)[0]
         return table, snapshot, split, index
 
@@ -399,7 +399,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             return original_row_range(file)
 
         with mock.patch.object(IndexManifestFile, 'read_snapshot', return_value=indexes), \
-                mock.patch.object(TableScan, 'plan_all', return_value=plan), \
+                mock.patch.object(TableScan, 'plan', return_value=plan), \
                 mock.patch.object(DataFileMeta, 'row_id_range', counted_row_range):
             self.assertTrue(key_indexes_are_fresh(table, snapshot, ['id'], None))
         self.assertEqual(calls, size)
@@ -417,7 +417,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             with self.subTest(key=historical_key), \
                     mock.patch.object(table, 'table_schema', current_schema), \
                     mock.patch.object(table.schema_manager, 'get_schema', return_value=historical_schema), \
-                    mock.patch.object(TableScan, 'plan_all', return_value=plan), \
+                    mock.patch.object(TableScan, 'plan', return_value=plan), \
                     mock.patch.object(IndexManifestFile, 'read_snapshot', return_value=[original_index]):
                 self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 
@@ -445,7 +445,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                         original_index.index_file.global_index_meta,
                         index_field_id=table.field_dict['payload'].id)))
                 with mock.patch.object(IndexManifestFile, 'read', return_value=[index]), \
-                        mock.patch.object(TableScan, 'plan_all', return_value=plan):
+                        mock.patch.object(TableScan, 'plan', return_value=plan):
                     self.assertEqual(key_indexes_are_fresh(
                         table, snapshot, ['payload'], None),
                         index_type != 'bitmap')
@@ -476,7 +476,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                 plan = Plan([DataSplit(disjoint + [outer], split.partition, split.bucket),
                              DataSplit([file], split.partition, bucket)], snapshot.id)
                 with mock.patch.object(IndexManifestFile, 'read_snapshot', return_value=[index]), \
-                        mock.patch.object(TableScan, 'plan_all', return_value=plan):
+                        mock.patch.object(TableScan, 'plan', return_value=plan):
                     self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 
     def test_ignore_index_rebuild_restores_key_pruning(self):

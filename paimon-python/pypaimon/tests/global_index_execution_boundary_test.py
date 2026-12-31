@@ -142,7 +142,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.execution.python.write import builder as python_write
 
 read_builder = Mock()
-read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
+read_builder.new_scan.return_value.plan.return_value.splits.return_value = []
 table = SimpleNamespace(
     is_snapshot_pinned=lambda: False,
     _write=python_write, options=CoreOptions(Options({

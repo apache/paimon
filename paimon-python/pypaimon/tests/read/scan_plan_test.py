@@ -104,9 +104,11 @@ class PlanTest(unittest.TestCase):
         scan = _scan()
         with patch('pypaimon.execution.native.read.plan.create_scan') as plan:
             self.assertIs(scan.plan(), plan.return_value.plan.return_value)
-            plan.return_value.plan.assert_called_once_with()
-            self.assertIs(scan.plan_all(), plan.return_value.plan.return_value)
+            plan.return_value.plan.assert_called_once_with(all_files=False)
+            self.assertIs(scan.plan(all_files=True), plan.return_value.plan.return_value)
             plan.return_value.plan.assert_called_with(all_files=True)
+            with self.assertRaises(TypeError):
+                scan.plan(True)
             plan.return_value.plan.return_value.stats.assert_not_called()
             plan.return_value.plan.return_value.splits.assert_not_called()
 

@@ -177,7 +177,7 @@ def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_pa
     data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})
     table = _write_table(tmp_path, data, partition_keys=["dt", "pt"],
                          options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     split, = plan.splits()
     with pytest.raises(AttributeError):
         split.total_buckets = 17

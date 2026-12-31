@@ -91,8 +91,8 @@ def _branch(catalog, table, from_tag=True, name='dev'):
 def _rows(table):
     builder = table.new_read_builder()
     scan = builder.new_scan()
-    splits = (scan.plan_all() if table.is_primary_key_table
-              and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW else scan.plan()).splits()
+    all_files = table.is_primary_key_table and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.FIRST_ROW
+    splits = scan.plan(all_files=all_files).splits()
     reader = builder.new_read()
     if isinstance(table, RustTable):
         with patch(

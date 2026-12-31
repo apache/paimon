@@ -181,7 +181,7 @@ class PythonTableUpdate:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
         scan = read_builder.new_scan()
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         matched = read_builder.new_read().to_arrow(splits)
         if matched.num_rows == 0:
             return []
@@ -426,7 +426,7 @@ class PythonTableUpdate:
         else:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
-        plan = read_builder.new_scan().plan_all()
+        plan = read_builder.new_scan().plan(all_files=True)
         splits = plan.splits()
         snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
         files_info = RowIdFileIndex.from_splits(
@@ -525,7 +525,7 @@ class ShardTableUpdator:
         self.total_shard_count = total_shard_count
         self.shard_num = shard_num
         if splits is None:
-            plan = self.table.new_read_builder().new_scan().plan_all()
+            plan = self.table.new_read_builder().new_scan().plan(all_files=True)
             self.snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
             splits = _filter_by_whole_file_shard(plan.splits(), shard_num, total_shard_count)
         else:

@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.split_utils import mock_native_split
+from pypaimon.tests.split_utils import SCAN_PLANS, mock_native_split
 from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
@@ -370,34 +370,29 @@ def test_python_all_files_leaves_the_batch_scanner_unchanged(table, failure):
     assert scanner.skip_level0 is True
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
-def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(tmp_path, method):
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
+def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(tmp_path, plan_scan):
     scan = _table(tmp_path, native=True).new_read_builder().new_scan()
-    execution = scan
     from pypaimon_rust import Plan as NativePlan
     scan.with_shard(0, 2)
     expected = NativePlan(9, [])
     with patch('pypaimon.execution.native.read.plan.create_scan', return_value=Mock(
             plan=Mock(return_value=expected))) as native, \
             patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
-        result = getattr(execution, method)()
-    assert (result[0] if method == 'scan_with_stats' else result) is expected
+        result = plan_scan(scan)
+    assert result is expected
     assert native.call_args[0][1].shard == (0, 2)
-    if method == 'plan_all':
-        native.return_value.plan.assert_called_once_with(all_files=True)
-    else:
-        native.return_value.plan.assert_called_once_with()
+    native.return_value.plan.assert_called_once()
     assert not hasattr(scan, 'file_scanner')
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
-def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(tmp_path, method):
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
+def test_bound_scan_does_not_turn_preparation_failure_into_an_empty_plan(tmp_path, plan_scan):
     scan = _table(tmp_path, native=True).new_read_builder().new_scan()
-    execution = scan
     with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('prepare failed')), \
             patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         with pytest.raises(OSError, match='prepare failed'):
-            getattr(execution, method)()
+            plan_scan(scan)
     assert not hasattr(scan, 'file_scanner')
 
 

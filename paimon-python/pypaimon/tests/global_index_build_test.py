@@ -126,12 +126,13 @@ def test_python_shards_use_the_same_plan_after_an_append(tmp_path, monkeypatch, 
     table = indexes._create(catalog, schema=schema)
     rows = [dict(id=i, value=[float(i), 1.]) for i in range(4)]
     indexes._append(table, rows, schema)
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     indexes._append(table, rows, schema)
     options = {'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'global-index.row-count-per-shard': '2',
                'global-index.build.parallelism': '2'}
-    with patch.object(TableScan, 'plan_all', return_value=plan):
+    with patch.object(TableScan, 'plan', return_value=plan) as plan_scan:
         messages = GlobalIndexBuilder(table, 'value', 'ivf-flat', options=options).build(execution=execution)
+    plan_scan.assert_called_once_with(all_files=True)
     files = indexes._message_files(messages)
     indexes._assert_index_source(files, plan.snapshot_id, table.table_schema.id)
     assert [(f.global_index_meta.row_range_start, f.global_index_meta.row_range_end)
@@ -173,12 +174,12 @@ def test_python_build_requires_the_planned_snapshot_for_nonempty_splits(tmp_path
     catalog.create_database('default', True)
     table = indexes._create(catalog)
     indexes._append(table, indexes.ROWS)
-    splits = table.new_read_builder().new_scan().plan_all().splits()
+    splits = table.new_read_builder().new_scan().plan(all_files=True).splits()
     builder = GlobalIndexBuilder(table, 'name', 'bitmap')
-    with patch.object(TableScan, 'plan_all', return_value=SplitPlan([])):
+    with patch.object(TableScan, 'plan', return_value=SplitPlan([])):
         assert builder.build() == []
     for snapshot_id in (None, 999):
-        with patch.object(TableScan, 'plan_all', return_value=SplitPlan(splits, snapshot_id)):
+        with patch.object(TableScan, 'plan', return_value=SplitPlan(splits, snapshot_id)):
             with pytest.raises(RuntimeError, match='snapshot'):
                 builder.build()
     assert not indexes._files(table)

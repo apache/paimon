@@ -212,7 +212,7 @@ def test_write_plan_preserves_custom_authorization(guarded_table):
                                    rest_table_response=environment.rest_table_response)
     python.catalog_environment = custom
     with pytest.raises(TableNoPermissionException):
-        python.new_read_builder().new_scan().plan_all()
+        python.new_read_builder().new_scan().plan(all_files=True)
     assert not hasattr(table, 'catalog_environment')
 
 

@@ -143,7 +143,7 @@ class PythonRowIdPlan:
     @classmethod
     def capture(cls, table, plan):
         if plan is None:
-            plan = table.new_read_builder().new_scan().plan_all()
+            plan = table.new_read_builder().new_scan().plan(all_files=True)
         return cls(_mutation_plan(plan), source=_table_identity(table))
 
     def check_table(self, table):

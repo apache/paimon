@@ -194,7 +194,7 @@ def __try_parse_partition_predicate(table, json_str, partition_keys, partition_i
 
 
 def _authorize_update(table):
-    """Require the same whole-table grant as plan_all for fast paths."""
+    """Require the same whole-table grant as plan(all_files=True) for fast paths."""
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     query_auth = table_query_auth(table)

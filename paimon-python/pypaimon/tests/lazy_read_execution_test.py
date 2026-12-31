@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.split_utils import mock_native_split
+from pypaimon.tests.split_utils import SCAN_PLANS, mock_native_split
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
@@ -50,9 +50,9 @@ def table(tmp_path):
     return catalog.get_table('default.lazy_execution')
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 @pytest.mark.parametrize('unrestricted_auth', [False, True])
-def test_scan_does_not_construct_python_executors(table, method, unrestricted_auth):
+def test_scan_does_not_construct_python_executors(table, plan_scan, unrestricted_auth):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.table_scan.FileScanner',
@@ -66,8 +66,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
             scan._query_auth_fn = object()
             stack.enter_context(patch('pypaimon.execution.python.read.table_scan.authorize', return_value=None))
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
-        result = getattr(scan, method)()
-    plan = result[0] if method == 'scan_with_stats' else result
+        plan = plan_scan(scan)
     assert plan is native.return_value.plan.return_value
     assert plan.snapshot_id() == 7
     assert native.call_args[0][1].row_ranges == ((1, 4), (3, 8))
@@ -88,9 +87,9 @@ def test_preparation_failure_does_not_construct_python_scanner(table):
         assert request.row_ranges == ((1, 4),)
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 @pytest.mark.parametrize('window', ['100,100', '100,200'])
-def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, method, window):
+def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, plan_scan, window):
     table = table.copy({'incremental-between-timestamp': window, 'query-auth.enabled': 'true'})
     with ExitStack() as stack:
         stack.enter_context(patch.object(
@@ -101,8 +100,7 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.create_scan', return_value=_empty_scan()))
         scan = table.new_read_builder().new_scan()
-        result = getattr(scan, method)()
-    plan = result[0] if method == 'scan_with_stats' else result
+        plan = plan_scan(scan)
     assert plan is native.return_value.plan.return_value
     assert plan.snapshot_id() == 7
     native.assert_called_once()

@@ -154,7 +154,7 @@ def test_limit_is_applied_after_masked_filter(table):
     assert read(table, predicate, projection=['id'], limit=1) == [{'id': 2}]
 
 
-def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
+def test_all_files_requires_authorization_for_every_column(table):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     selected = []
 
@@ -168,7 +168,7 @@ def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     assert scan.plan().splits()
     with pytest.raises(TableNoPermissionException):
-        scan.plan_all()
+        scan.plan(all_files=True)
     assert selected == [['id'], None]
 
 
@@ -348,7 +348,7 @@ def test_write_scan_restores_filter_after_rules_are_removed(table):
     assert scanner.predicate is None
     assert scanner.auth_has_non_partition_filter
     state[0] = None
-    splits = scan.plan_all().splits()
+    splits = scan.plan(all_files=True).splits()
     scanner = scan._execution._file_scanner()
     assert scanner.predicate == predicate
     assert not scanner.auth_has_non_partition_filter

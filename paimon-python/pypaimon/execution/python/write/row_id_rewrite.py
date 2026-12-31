@@ -63,7 +63,7 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot):
     })
     scan_plan = (scan_table.new_read_builder()
                  .with_partition_filter(_update_partition_filter(table, update_messages))
-                 .new_scan().plan_all())
+                 .new_scan().plan(all_files=True))
     if scan_plan.snapshot_id != latest_snapshot.id:
         return None
     current_splits = scan_plan.splits()

@@ -140,7 +140,7 @@ def update_columns_by_row_id(operation, table, source, columns):
     row_ids = source[row_id]
     _validate_row_ids(row_ids)
     read = table.new_read_builder().with_projection([row_id])
-    plan = read.new_scan().with_row_ranges(row_ids).plan_all()
+    plan = read.new_scan().with_row_ranges(row_ids).plan(all_files=True)
     visible = read.new_read().to_arrow(plan)[row_id]
     missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
     if pc.any(missing).as_py():

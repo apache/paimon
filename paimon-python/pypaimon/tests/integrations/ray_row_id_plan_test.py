@@ -83,7 +83,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     worker_table = table
     captured = capture_row_id_plan(worker_table)
     _append(table, [3])
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         worker = TableUpdateByRowId(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
         assert isinstance(worker._execution, RustTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
@@ -135,7 +135,7 @@ def _run_transported(function, data):
     """Execute a serialized Ray callback in-process with the registered SDK."""
     cloudpickle = pytest.importorskip('cloudpickle')
     restored = cloudpickle.loads(cloudpickle.dumps(function))
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         return restored(data)
 
 

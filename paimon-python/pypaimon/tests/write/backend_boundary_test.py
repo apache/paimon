@@ -218,7 +218,7 @@ def test_projected_row_does_not_fetch_unused_values(tmp_path, native, evolution)
     finally:
         writer.close()
     read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan_all().splits()).to_pylist() == [
+    assert read.new_read().to_arrow(read.new_scan().plan(all_files=True).splits()).to_pylist() == [
         {'id': None, 'value': 'saved'}]
 
 

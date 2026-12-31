@@ -99,8 +99,8 @@ class TableScan(source.TableScan):
             raise ValueError("chunk_shuffle chunk_size must be a positive int")
         return self._configure(chunk_shuffle=(seed, chunk_size))
 
-    def plan(self) -> ScanPlan:
-        return self._execution.plan()
+    def plan(self, *, all_files: bool = False) -> ScanPlan:
+        return self._execution.plan(all_files=all_files)
 
     def list_partition_entries(self, *, include_level0=False):
         backend = self.table._read
@@ -110,14 +110,6 @@ class TableScan(source.TableScan):
         """List overlapping row-ID ranges before projection, row selection and LIMIT."""
         backend = self.table._read
         return backend.planner.file_group_ranges(backend.metadata_scan(self))
-
-    def plan_all(self) -> ScanPlan:
-        """Plan splits including L0 and all matching data-evolution column files.
-
-        Existing filters and limits still apply. Query authorization must be
-        unrestricted, as required by writer restore, overwrite and indexing.
-        """
-        return self._execution.plan(all_files=True)
 
     def group_by_bucket(self):
         """Group unrestricted splits by their physical bucket for a bucket join."""

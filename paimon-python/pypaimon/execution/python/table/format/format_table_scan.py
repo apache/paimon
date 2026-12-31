@@ -39,6 +39,6 @@ class FormatTableScan(TableScan):
         from pypaimon.execution.python.read.format_table_scan import list_partition_entries
         return list_partition_entries(self)
 
-    def plan(self) -> Plan:
+    def plan(self, *, all_files: bool = False) -> Plan:
         from pypaimon.execution.python.read.format_table_scan import plan
         return plan(self)

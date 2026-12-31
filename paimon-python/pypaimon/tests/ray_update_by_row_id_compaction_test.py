@@ -107,7 +107,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         table = python_compaction_table(table)
         read = table.new_read_builder().with_projection(list(table.field_names) + ['_ROW_ID'])
         read.with_partition_filter(partition_filter)
-        plan = read.new_scan().plan_all()
+        plan = read.new_scan().plan(all_files=True)
         old_files = [file for split in plan.splits() for file in split.files]
         current = read.new_read().to_arrow(plan.splits()).sort_by('_ROW_ID')
         first_row_id = current['_ROW_ID'][0].as_py()
@@ -326,15 +326,16 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self._write(target, pa.Table.from_pydict({
             'id': [4], 'name': ['b'], 'age': [40],
         }, schema=self.pa_schema))
-        original = TableScan.plan_all
+        original = TableScan.plan
         planned = []
 
-        def track(scan):
-            plan = original(scan)
-            planned.append({tuple(split.partition.values) for split in plan.splits()})
+        def track(scan, *, all_files=False):
+            plan = original(scan, all_files=all_files)
+            if all_files:
+                planned.append({tuple(split.partition.values) for split in plan.splits()})
             return plan
 
-        with patch.object(TableScan, 'plan_all', new=track), patch(
+        with patch.object(TableScan, 'plan', new=track), patch(
             'pypaimon.ray.row_id_conflict_rewriter._rewrite_group',
         ) as rewrite:
             _commit_update_messages(table, messages)
@@ -374,7 +375,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             commit.commit(concurrent)
         finally:
             commit.close()
-        plan = table.new_read_builder().new_scan().plan_all()
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
         if is_native_plan(plan):
             from pypaimon_rust import RowIdPlan
         else:
@@ -511,7 +512,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 for path, contents in pending.items():
                     path.write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
                     file.write_cols == ['nest.a'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
@@ -558,7 +559,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 for name, contents in pending.items():
                     (directory / name).write_bytes(contents)
                 current = catalog.get_table('default.nested')
-                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
+                history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan(all_files=True)
                 self.assertTrue(any(
                     file.write_cols == ['nest.b'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:

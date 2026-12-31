@@ -76,7 +76,10 @@ class RESTFormatTableTest(RESTBaseTest):
         table_commit.close()
 
         read_builder = table.new_read_builder()
-        splits = read_builder.new_scan().plan().splits()
+        scan = read_builder.new_scan()
+        splits = scan.plan().splits()
+        if isinstance(table, FormatTable):
+            self.assertEqual(scan.plan(all_files=True).splits(), splits)
         table_read = read_builder.new_read()
         actual = table_read.to_pandas(splits).sort_values(by="b").reset_index(drop=True)
         expected = pa.Table.from_pydict(

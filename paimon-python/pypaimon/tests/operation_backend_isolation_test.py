@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import SCAN_PLANS
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
@@ -220,21 +221,24 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
         assert isinstance(updater._execution, PythonTableUpdateByRowId)
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'list_partition_entries',
-                                    'file_group_ranges'])
-def test_unauthorized_scan_never_opens_manifests(search_table, method):
+@pytest.mark.parametrize('operation', [
+    *SCAN_PLANS,
+    pytest.param(lambda scan: scan.list_partition_entries(), id='list_partition_entries'),
+    pytest.param(lambda scan: scan.file_group_ranges(), id='file_group_ranges'),
+])
+def test_unauthorized_scan_never_opens_manifests(search_table, operation):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     scan = search_table.new_read_builder().new_scan()
     scan._execution._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
     with patch.object(scan._execution, '_file_scanner', side_effect=AssertionError('Unauthorized file access')), \
             pytest.raises(TableNoPermissionException):
-        getattr(scan, method)()
+        operation(scan)
 
 
-@pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
+@pytest.mark.parametrize('plan_scan', SCAN_PLANS)
 @pytest.mark.parametrize('mutation', ['endpoint', 'append', 'clear'])
-def test_python_plan_captures_reconfigured_ranges_without_selecting_native(search_table, method, mutation):
+def test_python_plan_captures_reconfigured_ranges_without_selecting_native(search_table, plan_scan, mutation):
     from pypaimon.utils.range import Range
 
     table = search_table.copy_without_time_travel({})
@@ -242,11 +246,7 @@ def test_python_plan_captures_reconfigured_ranges_without_selecting_native(searc
     ranges = [Range(0, 0 if mutation == 'append' else 1)]
     scan = builder.new_scan().with_row_ranges(ranges)
 
-    def plan():
-        result = getattr(scan, method)()
-        return result[0] if method == 'scan_with_stats' else result
-
-    before = plan()
+    before = plan_scan(scan)
     assert builder.new_read().to_arrow(before.splits())['id'].to_pylist() == (
         [1] if mutation == 'append' else [1, 2])
     execution = scan._execution
@@ -260,9 +260,10 @@ def test_python_plan_captures_reconfigured_ranges_without_selecting_native(searc
         ranges.clear()
         expected = []
     with _forbid_native():
-        assert builder.new_read().to_arrow(plan().splits()).equals(builder.new_read().to_arrow(before.splits()))
+        reader = builder.new_read()
+        assert reader.to_arrow(plan_scan(scan).splits()).equals(reader.to_arrow(before.splits()))
         scan.with_row_ranges(ranges)
-        after = plan()
+        after = plan_scan(scan)
         actual = builder.new_read().to_arrow(after.splits())
     assert actual['id'].to_pylist() == expected
     assert scan._execution is execution
