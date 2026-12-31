@@ -67,20 +67,33 @@ Paimon Hive catalog in Flink relies on Flink Hive connector bundled jar. You sho
 | 2.3.0 - 3.1.3     | Flink Bundle  | [Download](https://nightlies.apache.org/flink/flink-docs-stable/docs/connectors/table/hive/overview/#using-bundled-hive-jar) |
 | 1.2.0 - x.x.x     | Presto Bundle | [Download](https://repo.maven.apache.org/maven2/com/facebook/presto/hive/hive-apache/1.2.2-2/hive-apache-1.2.2-2.jar) |
 
-The following Flink SQL registers and uses a Paimon Hive catalog named `my_hive`. Metadata and table files are stored under `hdfs:///path/to/warehouse`. In addition, metadata is also stored in Hive metastore.
+The following example uses the metastore URI (`hive.metastore.uris`) and warehouse
+(`hive.metastore.warehouse.dir`) from the Hive configuration.
 
-If your Hive requires security authentication such as Kerberos, LDAP, Ranger or you want the paimon table to be managed
-by Apache Atlas(Setting 'hive.metastore.event.listeners' in hive-site.xml). You can specify the hive-conf-dir and
-hadoop-conf-dir parameter to the hive-site.xml file path.
+```sql
+CREATE CATALOG my_hive WITH (
+    'type' = 'paimon',
+    'metastore' = 'hive'
+);
+
+USE CATALOG my_hive;
+```
+
+To override those settings, use the following definition instead. Replace the URI
+and paths with values for your cluster. Set `hive-conf-dir` to the directory
+containing `hive-site.xml` and `hadoop-conf-dir` to the local directory containing
+Hadoop configuration files such as `core-site.xml` and `hdfs-site.xml`. These
+directories let the client load settings for authentication or metastore event
+listeners such as Apache Atlas.
 
 ```sql
 CREATE CATALOG my_hive WITH (
     'type' = 'paimon',
     'metastore' = 'hive',
-    -- 'uri' = 'thrift://<hive-metastore-host-name>:<port>', default use 'hive.metastore.uris' in HiveConf
-    -- 'hive-conf-dir' = '...', this is recommended in the kerberos environment
-    -- 'hadoop-conf-dir' = '...', this is recommended in the kerberos environment
-    -- 'warehouse' = 'hdfs:///path/to/warehouse', default use 'hive.metastore.warehouse.dir' in HiveConf
+    'uri' = 'thrift://hive-metastore:9083',
+    'hive-conf-dir' = '/etc/hive/conf',
+    'hadoop-conf-dir' = '/etc/hadoop/conf',
+    'warehouse' = 'hdfs:///path/to/warehouse'
 );
 
 USE CATALOG my_hive;
