@@ -130,7 +130,7 @@ public abstract class SyncTableActionBase extends SynchronizationActionBase {
                                 metadataConverters,
                                 caseSensitive);
                 Schema paimonSchema = buildPaimonSchema(retrievedSchema);
-                assertSchemaCompatible(fileStoreTable.schema(), paimonSchema.fields());
+                assertSchemaCompatible(fileStoreTable.schema(), paimonSchema.fields(), typeMapping);
             } catch (SchemaRetrievalException e) {
                 LOG.info(
                         "Failed to retrieve schema from record data but there exists specified Paimon table. "
