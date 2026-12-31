@@ -223,7 +223,7 @@ public class BlockPrefetcherTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -297,7 +297,7 @@ public class BlockPrefetcherTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -351,7 +351,7 @@ public class BlockPrefetcherTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -423,7 +423,7 @@ public class BlockPrefetcherTest {
 
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(
@@ -453,7 +453,7 @@ public class BlockPrefetcherTest {
             throws IOException {
         LocalFileIO fileIO = new LocalFileIO();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderContext(

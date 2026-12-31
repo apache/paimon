@@ -368,7 +368,14 @@ class PreResolvedSplitProvider(SplitProvider):
         return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
-        return self._splits
+        # Explicit lists belong to the caller and can change before task creation.
+        splits = self._splits
+        if isinstance(splits, (list, tuple)) and splits and all(map(is_native_split, splits)):
+            from pypaimon_rust import Plan
+            snapshot = splits[0].snapshot_id()
+            if all(split.snapshot_id() == snapshot for split in splits):
+                return Plan(snapshot, splits)
+        return splits
 
     def read_type(self):
         return self._read_type

@@ -27,10 +27,11 @@ daft = pytest.importorskip("daft")
 
 from pypaimon.daft.daft_datasource import (
     PaimonDataSource,
-    _native_read_fields_compatible,
-    _native_read_types_compatible,
     _promote_time32_batch_for_daft,
     _promote_time32_schema_for_daft,
+)
+from pypaimon.execution.python.read.raw_files import (
+    _has_incompatible_file_schema, _native_read_fields_compatible, _native_read_types_compatible,
 )
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -432,13 +433,13 @@ def test_schema_compatibility_uses_task_columns_for_mixed_schema_split():
         _SchemaManager([old_schema, current_schema]),
     )
 
-    assert not PaimonDataSource._has_incompatible_file_schema(
+    assert not _has_incompatible_file_schema(
         table,
         [current_schema.id, old_schema.id],
         ["id"],
         {},
     )
-    assert PaimonDataSource._has_incompatible_file_schema(
+    assert _has_incompatible_file_schema(
         table,
         [current_schema.id, old_schema.id],
         ["renamed"],

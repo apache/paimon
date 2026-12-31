@@ -15,13 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-class SearchSplit:
-    """Load optional transport fields on first access, preserving mutable dataclass values."""
+"""Format full-text option values for both execution backends."""
 
-    def __getattr__(self, name):
-        source = vars(self).get('_fields')
-        if source is None or name not in self.__dataclass_fields__:
-            raise AttributeError(name)
-        value = source(name)
-        vars(self)[name] = value
-        return value
+
+def full_text_option_value(value) -> str:
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, list):
+        return ";".join(str(item) for item in value)
+    return str(value)

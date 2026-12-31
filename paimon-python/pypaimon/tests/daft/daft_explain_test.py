@@ -92,7 +92,9 @@ def _single_split_explain(
     has_deletion_vectors: bool,
     has_auth: bool = False,
     data_evolution_enabled: bool = False,
-) -> ExplainResult:
+):
+    from pypaimon.table.source.split import DataSplit
+
     split = ExplainSplitInfo(
         partition={},
         bucket=0,
@@ -132,7 +134,7 @@ def _single_split_explain(
         split_size_p95=split.file_size,
         has_auth=has_auth,
         splits=[split],
-    )
+    ), [DataSplit([], None, 0, raw_convertible, [object()] if has_deletion_vectors else None)]
 
 
 def test_explain_paimon_scan_reports_native_parquet_routing(catalog_options):
@@ -462,20 +464,14 @@ def test_explain_scan_reports_data_evolution_fallback(catalog_options, monkeypat
         },
     )
 
-    class FakeReadBuilder:
-        def explain(self, verbose: bool = False) -> ExplainResult:
-            assert verbose is True
-            return _single_split_explain(
-                table_identifier="test_db.explain_data_evolution_fallback",
-                raw_convertible=False,
-                has_deletion_vectors=False,
-                data_evolution_enabled=True,
-            )
-
-    def fake_scan_read_builder(self, table, read_pushdowns):
-        return FakeReadBuilder()
-
-    monkeypatch.setattr(PaimonDataSource, "_scan_read_builder", fake_scan_read_builder)
+    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
+                        lambda builder: _single_split_explain(
+                            table_identifier="test_db.explain_data_evolution_fallback",
+                            raw_convertible=False,
+                            has_deletion_vectors=False,
+                            data_evolution_enabled=True,
+                        ))
 
     result = _explain_table(table, catalog_options=catalog_options, verbose=True)
 
@@ -620,19 +616,13 @@ def test_explain_scan_reports_deletion_vector_fallback(catalog_options, monkeypa
         options={"bucket": "-1", "file.format": "parquet"},
     )
 
-    class FakeReadBuilder:
-        def explain(self, verbose: bool = False) -> ExplainResult:
-            assert verbose is True
-            return _single_split_explain(
-                table_identifier="test_db.explain_deletion_vector_fallback",
-                raw_convertible=True,
-                has_deletion_vectors=True,
-            )
-
-    def fake_scan_read_builder(self, table, read_pushdowns):
-        return FakeReadBuilder()
-
-    monkeypatch.setattr(PaimonDataSource, "_scan_read_builder", fake_scan_read_builder)
+    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
+                        lambda builder: _single_split_explain(
+                            table_identifier="test_db.explain_deletion_vector_fallback",
+                            raw_convertible=True,
+                            has_deletion_vectors=True,
+                        ))
 
     result = _explain_table(table, catalog_options=catalog_options, verbose=True)
 
@@ -657,20 +647,14 @@ def test_explain_scan_reports_auth_fallback(catalog_options, monkeypatch):
         options={"bucket": "-1", "file.format": "parquet"},
     )
 
-    class FakeReadBuilder:
-        def explain(self, verbose: bool = False) -> ExplainResult:
-            assert verbose is True
-            return _single_split_explain(
-                table_identifier="test_db.explain_auth_fallback",
-                raw_convertible=True,
-                has_deletion_vectors=False,
-                has_auth=True,
-            )
-
-    def fake_scan_read_builder(self, table, read_pushdowns):
-        return FakeReadBuilder()
-
-    monkeypatch.setattr(PaimonDataSource, "_scan_read_builder", fake_scan_read_builder)
+    monkeypatch.setattr(table._read, "raw_file_reader", lambda *args: lambda split: None)
+    monkeypatch.setattr("pypaimon.diagnostics.read_explain.explain_with_splits",
+                        lambda builder: _single_split_explain(
+                            table_identifier="test_db.explain_auth_fallback",
+                            raw_convertible=True,
+                            has_deletion_vectors=False,
+                            has_auth=True,
+                        ))
 
     result = _explain_table(table, catalog_options=catalog_options, verbose=True)
 
@@ -681,3 +665,23 @@ def test_explain_scan_reports_auth_fallback(catalog_options, monkeypatch):
     assert len(result.splits) == 1
     assert result.splits[0].reader_mode == READER_MODE_PYPAIMON_FALLBACK
     assert result.splits[0].fallback_reason == "query auth active"
+
+
+def test_mixed_formats_use_physical_files_for_explain_and_execution(catalog_options):
+    from pypaimon.daft.daft_paimon import _read_table
+
+    schema = pa.schema([("id", pa.int32())])
+    _, table = _create_table(catalog_options, "mixed_files", schema,
+                             options={"file.format": "orc", "write-only": "true"})
+    _write_arrow(table, pa.table({"id": [1, 2]}, schema=schema))
+    table = table.copy({"file.format": "parquet"})
+    _write_arrow(table, pa.table({"id": [3, 4]}, schema=schema))
+    from daft import context
+    from daft.daft import StorageConfig
+    from daft.io.pushdowns import Pushdowns
+    config = StorageConfig(True, context.get_context().daft_planning_config.default_io_config)
+    source = PaimonDataSource(table, storage_config=config, catalog_options=catalog_options)
+    result = source.explain_scan(Pushdowns(columns=["id"]), verbose=True)
+    assert result.fallback_reasons.get("non-parquet format", 0) > 0
+    data = _read_table(table, catalog_options=catalog_options).select("id").to_pydict()
+    assert sorted(data["id"]) == [1, 2, 3, 4]

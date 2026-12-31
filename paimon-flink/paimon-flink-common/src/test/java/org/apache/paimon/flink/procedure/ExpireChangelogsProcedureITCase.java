@@ -267,7 +267,8 @@ public class ExpireChangelogsProcedureITCase extends CatalogITCaseBase {
         ChangelogManager cm = prepareRetainedChangelogs();
         sql(
                 "ALTER TABLE word_count SET ('changelog.num-retained.min'='4', "
-                        + "'changelog.num-retained.max'='8')");
+                        + "'changelog.num-retained.max'='8', 'snapshot.expire.limit'='1', "
+                        + "'changelog.expire.limit'='3')");
         if (action) {
             createAction(
                             ExpireChangelogsAction.class,
@@ -427,6 +428,7 @@ public class ExpireChangelogsProcedureITCase extends CatalogITCaseBase {
     @ValueSource(booleans = {false, true})
     public void testExpireChangelogsDeleteAllFlag(boolean action) throws Exception {
         ChangelogManager cm = prepareRetainedChangelogs();
+        sql("ALTER TABLE word_count SET ('changelog.expire.limit'='2')");
         // Explicit false still applies retention and the deletion limit.
         expireChangelogs(
                 action,
@@ -443,7 +445,8 @@ public class ExpireChangelogsProcedureITCase extends CatalogITCaseBase {
         assertThat(cm.safelyGetAllChangelogs()).hasSize(5);
         assertThat(paimonTable("word_count").options())
                 .containsEntry("changelog.num-retained.min", "10")
-                .containsEntry("changelog.num-retained.max", "10");
+                .containsEntry("changelog.num-retained.max", "10")
+                .containsEntry("changelog.expire.limit", "2");
         checkSnapshots(paimonTable("word_count").snapshotManager(), 7, 10);
         checkBatchRead(10);
 

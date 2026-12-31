@@ -181,8 +181,8 @@ def test_torch_prefetch_cancellation_closes_all_retained_sources():
             return sources[splits[0]]
 
     dataset = TorchIterDataset(Reader(), [0, 1], prefetch_concurrency=2)
-    with patch('pypaimon.torch.dataset.queue.Queue', TrackingQueue), \
-            patch('pypaimon.torch.dataset.threading.Thread', producer_thread):
+    with patch('pypaimon.execution.python.read.torch_prefetch.queue.Queue', TrackingQueue), \
+            patch('pypaimon.execution.python.read.torch_prefetch.threading.Thread', producer_thread):
         rows = iter(dataset)
         try:
             assert next(rows) == {'id': 7}
@@ -251,7 +251,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                 include_row_kind = False
                 nested_name_paths = None
                 table = SimpleNamespace(options=SimpleNamespace(get=lambda key: False),
-                                        _read=SimpleNamespace(batches=lambda: Reader.batches, supports_prefetch=False))
+                                        _read=SimpleNamespace(batches=lambda: Reader.batches))
                 def _output_arrow_schema(self):
                     return pa.schema([pa.field('id', pa.int64())])
                 def to_arrow(self, splits):

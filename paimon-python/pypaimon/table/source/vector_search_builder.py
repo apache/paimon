@@ -76,13 +76,11 @@ class VectorSearchBuilder(ABC):
 
     @abstractmethod
     def new_vector_search_scan(self):
-        # type: () -> VectorSearchScan
         """Create vector search scan to scan index files."""
         pass
 
     @abstractmethod
     def new_vector_search_read(self):
-        # type: () -> VectorSearchRead
         """Create vector search read to read index files."""
         pass
 
@@ -131,7 +129,6 @@ class AbstractVectorSearchBuilderImpl(SearchFilters):
         return self
 
     def new_vector_search_scan(self):
-        # type: () -> VectorSearchScan
         search = self._table._search
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")
@@ -169,7 +166,6 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
         return self._table._search.execute_vector(self)
 
     def new_vector_search_read(self):
-        # type: () -> VectorSearchRead
         search = self._table._search
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")

@@ -739,7 +739,7 @@ def test_callbacks_added_after_construction_use_native(
     callback.call.assert_called_once()
     context = callback.call.call_args[0][0]
     assert context.identifier == 7
-    assert context.snapshot.id == (2 if warmup else 1)
+    assert context.snapshot_id == (2 if warmup else 1)
     assert sum(entry.file.row_count for entry in context.commit_entries) == 1
     commit.close()
     callback.close.assert_called_once()
@@ -882,11 +882,10 @@ def test_close_releases_callbacks_once_even_if_executor_close_fails(tmp_path):
 @requires_native
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_callbacks_keep_python_context_and_allow_native_read(
+def test_callbacks_receive_sdk_context_and_allow_native_read(
         tmp_path, rest_client, mode, overwrite):
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-    from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+    from pypaimon_rust import CommitCallbackContext, ManifestEntry
+    from pypaimon.write.commit_callback import CommitCallback
 
     table = _table(tmp_path, mode, catalog=rest_client)
     table = table.copy({
@@ -901,7 +900,7 @@ def test_callbacks_keep_python_context_and_allow_native_read(
         def call(self, context):
             assert isinstance(context, CommitCallbackContext)
             assert all(isinstance(entry, ManifestEntry) for entry in context.commit_entries)
-            assert all(isinstance(entry.partition, GenericRow) for entry in context.commit_entries)
+            assert all(isinstance(entry.partition, bytes) for entry in context.commit_entries)
             # Re-enter Rust's runtime from the Python callback after publication.
             with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -924,24 +923,27 @@ def test_callbacks_keep_python_context_and_allow_native_read(
         context, actual_rows = calls[0]
         assert actual_rows == rows
         assert context.identifier == BATCH_COMMIT_IDENTIFIER
-        assert context.snapshot.properties == {'source': 'callback-test'}
-        assert context.snapshot == table.snapshot_manager().get_latest_snapshot()
+        assert context.snapshot.properties() == {'source': 'callback-test'}
+        assert context.snapshot.id() == table.snapshot_manager().get_latest_snapshot().id
         adds = [entry for entry in context.commit_entries if entry.kind == 0]
         assert [entry.file.file_path for entry in adds] == paths
         assert all(table.file_io.exists(file_path) for file_path in paths)
         if mode == 'pk':
             file, = [entry.file for entry in adds]
+            from pypaimon.execution.native.file_metadata import data_file
+            file = data_file(file)
             assert file.min_key.values == file.max_key.values == [9]
             assert [field.name for field in file.key_stats.min_values.fields] == ['id']
         if mode == 'de':
             assert all(entry.file.first_row_id is not None for entry in adds)
-            assert all(entry.file.min_sequence_number == context.snapshot.id for entry in adds)
+            assert all(entry.file.min_sequence_number == context.snapshot_id for entry in adds)
         if overwrite:
             deletes = [entry for entry in context.commit_entries if entry.kind == 1]
             assert deletes
             assert all(entry.file.file_path for entry in deletes)
             if mode == 'pk':
-                assert [(e.file.min_key.values, e.file.max_key.values) for e in deletes] == [([1], [3])]
+                files = [data_file(e.file) for e in deletes]
+                assert [(file.min_key.values, file.max_key.values) for file in files] == [([1], [3])]
         follower.call.assert_called_once_with(context)
     finally:
         commit.close()
@@ -990,11 +992,11 @@ def test_callback_recovery_and_error_preserve_files(
                 commit.commit(messages)
         assert attempts == [200], 'notification failure must not republish the snapshot'
         context = callback.call.call_args[0][0]
-        assert context.snapshot.id == 1
-        assert context.snapshot.next_row_id == 1
+        assert context.snapshot_id == 1
+        assert context.snapshot.next_row_id() == 1
         assert context.commit_entries[0].file.first_row_id == 0
         assert context.commit_entries[0].file.file_path == paths[0]
-        assert tuple(context.commit_entries[0].partition.values) == ('a/b%',)
+        assert context.commit_entries[0].partition_spec == {'pt': 'a/b%'}
         assert _rows(table) == [{'id': 1, 'pt': 'a/b%'}]
         assert all(table.file_io.exists(file_path) for file_path in paths)
         callback.call.assert_called_once()
@@ -1019,7 +1021,7 @@ def test_callback_empty_commit_and_prepublication_failure(tmp_path, rest_client)
         with _must_not_fallback(commit):
             commit.commit([], 1)
         context = callback.call.call_args[0][0]
-        assert context.snapshot.id == 1
+        assert context.snapshot_id == 1
         assert context.identifier == 1
         assert context.commit_entries == []
         bad = _prepare(builder, [{'id': 1, 'pt': None}], 2)

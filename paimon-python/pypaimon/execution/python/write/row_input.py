@@ -18,19 +18,10 @@
 from collections.abc import Mapping
 from typing import Any, Dict, Iterable, List
 
-import pyarrow as pa
-
 from pypaimon.schema.data_types import DataField, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobView
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.vector import Vector
-from pypaimon.write.row_input import RowIdInput
-
-
-def batch_callback(writer, default):
-    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
-    callback = writer.write_arrow_batch
-    return None if getattr(callback, '__func__', None) is default else callback
 
 
 def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
@@ -104,24 +95,3 @@ def _contains_blob_value(value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         return any(_contains_blob_value(item) for item in value)
     return False
-
-
-def normalize_row_ids(row_ids: RowIdInput):
-    """Validate IDs without turning Arrow buffers into Python objects.
-
-    Keep chunk boundaries for Arrow consumers. Only integer Arrow layouts
-    have a row-ID identity; floating, Boolean and untyped NULL arrays must not
-    be silently converted. Existing sequence callers retain integer coercion.
-    """
-    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-        if not pa.types.is_integer(row_ids.type):
-            raise TypeError('_ROW_ID input must be an integer Arrow array')
-        if row_ids.null_count:
-            raise ValueError('_ROW_ID value must not be null.')
-        return row_ids.cast(pa.int64(), safe=True)
-    values = []
-    for row_id in row_ids:
-        if row_id is None:
-            raise ValueError('_ROW_ID value must not be null.')
-        values.append(int(row_id))
-    return values

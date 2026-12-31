@@ -66,6 +66,11 @@ def assignment_fields(cls, data):
         resource = permission_resource_from_dict(PermissionResource, resource)
     columns = data.get(cls.FIELD_COLUMNS)
     if columns is not None:
+        if not isinstance(columns, dict):
+            raise TypeError("columns must be a JSON object.")
+        for key in (PermissionColumns.FIELD_COLUMN_NAMES, PermissionColumns.FIELD_EXCLUDED_COLUMN_NAMES):
+            if columns.get(key) is not None and not isinstance(columns[key], list):
+                raise TypeError("{} must be a JSON array.".format(key))
         columns = PermissionColumns(columns.get(PermissionColumns.FIELD_COLUMN_NAMES),
                                     columns.get(PermissionColumns.FIELD_EXCLUDED_COLUMN_NAMES))
     return (resource, data.get(cls.FIELD_ACCESS), data.get(cls.FIELD_PRINCIPAL),

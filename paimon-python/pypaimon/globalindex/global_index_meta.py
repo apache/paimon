@@ -86,11 +86,3 @@ class GlobalIndexIOMeta:
 def _is_centroid_index(metadata: Optional[bytes]) -> bool:
     # Paimon Core prefixes routed manifest metadata with this layout marker.
     return metadata is not None and metadata.startswith(CENTROID_INDEX_MAGIC)
-
-
-def range_vector_index_file(io_metas: List[GlobalIndexIOMeta]) -> GlobalIndexIOMeta:
-    if any(_is_centroid_index(meta.metadata) for meta in io_metas):
-        raise NotImplementedError("Centroid-sharded vector indexes require table-level search with pypaimon-rust.")
-    if len(io_metas) != 1:
-        raise ValueError("Expected exactly one index file per shard, got %d" % len(io_metas))
-    return io_metas[0]

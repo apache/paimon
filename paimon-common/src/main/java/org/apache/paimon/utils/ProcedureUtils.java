@@ -150,7 +150,7 @@ public class ProcedureUtils {
                 .changelogRetainMin(
                         Optional.ofNullable(retainMin).orElse(tableOptions.changelogNumRetainMin()))
                 .changelogMaxDeletes(
-                        Optional.ofNullable(maxDeletes).orElse(tableOptions.snapshotExpireLimit()))
+                        Optional.ofNullable(maxDeletes).orElse(tableOptions.changelogExpireLimit()))
                 .changelogTimeRetain(tableOptions.changelogTimeRetain());
         if (!StringUtils.isNullOrWhitespaceOnly(olderThanStr)) {
             long olderThanMills =

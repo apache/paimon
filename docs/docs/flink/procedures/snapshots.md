@@ -105,8 +105,8 @@ To expire changelogs. Argument:
 For Flink 1.19 and later, explicit arguments override table retention options for this invocation
 without changing the stored table options. Omitted arguments use the table options:
 `retain_max` uses `changelog.num-retained.max`, `retain_min` uses `changelog.num-retained.min`,
-`older_than` uses `changelog.time-retained`, and `max_deletes` uses `snapshot.expire.limit`.
-Unset changelog retention options follow the corresponding snapshot retention options.
+`older_than` uses `changelog.time-retained`, and `max_deletes` uses `changelog.expire.limit`.
+Unset changelog options follow the corresponding snapshot options, including `snapshot.expire.limit`.
 This also applies to the `expire_changelogs` Flink action. Calling with only a table identifier
 therefore expires changelogs according to the table's retention policy. An explicitly supplied
 `older_than` must not be empty or whitespace-only.
@@ -288,21 +288,31 @@ CALL sys.rollback_to_as_latest(`table` => 'default.T', snapshot_id => 10);
 
 ## rollback_to_timestamp
 
-To rollback to the snapshot which earlier or equal than timestamp. Argument:
+Select a retained snapshot by **commit time**. Pass `timestamp` as a `BIGINT`
+in milliseconds since the Unix epoch. For example, `10` means ten milliseconds
+after the epoch. To select snapshot ID 10, use [`rollback_to`](#rollback_to).
 
-- `table`: the target table identifier. Cannot be empty.
+Before choosing a target, inspect the retained snapshots and distinguish commit
+time from the event-time watermark.
 
-- timestamp (Long): Roll back to the snapshot which earlier or equal than timestamp.
+```sql
+SELECT snapshot_id, commit_time, `watermark`
+FROM `default`.`T$snapshots`
+ORDER BY snapshot_id DESC;
+```
+
+The call fails if no retained snapshot was committed at or before the requested
+time. Both time-based procedures use the same rollback operation as
+[`rollback_to`](#rollback_to). To preserve later snapshots and tags, select an
+ID and use [`rollback_to_as_latest`](#rollback_to_as_latest) instead.
 
 **Syntax**
 
 ```sql
 -- for Flink 1.18
--- rollback to the snapshot which earlier or equal than timestamp.
 CALL [catalog.]sys.rollback_to_timestamp('identifier', timestamp);
 
 -- for Flink 1.19 and later
--- rollback to the snapshot which earlier or equal than timestamp.
 CALL [catalog.]sys.rollback_to_timestamp(`table` => 'default.T', `timestamp` => timestamp);
 ```
 
@@ -310,29 +320,27 @@ CALL [catalog.]sys.rollback_to_timestamp(`table` => 'default.T', `timestamp` => 
 
 ```sql
 -- for Flink 1.18
-CALL sys.rollback_to_timestamp('default.T', 10);
+CALL sys.rollback_to_timestamp('default.T', 1730292023000);
 
 -- for Flink 1.19 and later
-CALL sys.rollback_to_timestamp(`table` => 'default.T', timestamp => 1730292023000);
+CALL sys.rollback_to_timestamp(`table` => 'default.T', `timestamp` => 1730292023000);
 ```
 
 ## rollback_to_watermark
 
-To rollback to the snapshot which earlier or equal than watermark. Argument:
-
-- `table`: the target table identifier. Cannot be empty.
-
-- watermark (Long): Roll back to the snapshot which earlier or equal than watermark.
+Select the latest retained snapshot with a recorded watermark less than or
+equal to the requested `BIGINT` value. Use the `watermark` column from the
+[inspection query](#rollback_to_timestamp). Snapshots without a watermark
+are skipped. If several snapshots share the requested watermark, the last
+one with that watermark wins. The call fails if no snapshot qualifies.
 
 **Syntax**
 
 ```sql
 -- for Flink 1.18
--- rollback to the snapshot which earlier or equal than watermark.
 CALL [catalog.]sys.rollback_to_watermark('identifier', watermark);
 
 -- for Flink 1.19 and later
--- rollback to the snapshot which earlier or equal than watermark.
 CALL [catalog.]sys.rollback_to_watermark(`table` => 'default.T', `watermark` => watermark);
 ```
 
@@ -343,7 +351,7 @@ CALL [catalog.]sys.rollback_to_watermark(`table` => 'default.T', `watermark` => 
 CALL sys.rollback_to_watermark('default.T', 1730292023000);
 
 -- for Flink 1.19 and later
-CALL sys.rollback_to_watermark(`table` => 'default.T', watermark => 1730292023000);
+CALL sys.rollback_to_watermark(`table` => 'default.T', `watermark` => 1730292023000);
 ```
 
 ## purge_files

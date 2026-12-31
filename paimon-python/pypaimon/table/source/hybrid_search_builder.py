@@ -284,7 +284,7 @@ class HybridSearchBuilderImpl(SearchFilters, HybridSearchBuilder):
             result: GlobalIndexResult) -> HybridSearchRouteResult:
         # This is public result-type validation, independent of execution. Keep
         # scored objects intact, including custom score getters and metadata.
-        if isinstance(result, ScoredGlobalIndexResult):
+        if result.is_scored():
             scored = result
         elif result.results().is_empty():
             scored = ScoredGlobalIndexResult.create_empty()

@@ -57,7 +57,7 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
     family = 'full_text' if kind == 'full-text' else 'vector'
     python_name = ('new_batch_vector_read' if kind == 'batch-vector' and phase == 'read'
                    else 'new_' + family + '_' + phase)
-    native_name = 'native_' + family + '_' + phase
+    native_name = python_name
     from copy import copy
     from pypaimon.execution.python.read.search import factories
     copies = []
@@ -145,7 +145,7 @@ expected = object()
 for name in ['scan', 'read_plan', 'read_batch_plan']:
     getattr(native, name).return_value = expected
 constructors = {name: Mock(return_value=native) for name in [
-    'native_vector_scan', 'native_vector_read', 'native_full_text_scan', 'native_full_text_read']}
+    'new_vector_scan', 'new_vector_read', 'new_batch_vector_read', 'new_full_text_scan', 'new_full_text_read']}
 with patch.multiple(native_search_plan, **constructors):
     operations = [
         lambda: vector.new_vector_search_scan().scan(),

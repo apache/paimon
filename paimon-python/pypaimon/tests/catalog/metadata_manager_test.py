@@ -90,41 +90,29 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
 
 def test_native_prefilters_follow_raw_splits_after_edits(table):
     from pypaimon_rust import RawVectorSearchSplit, VectorScanPlan
-    from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
-    from pypaimon.table.source.vector_search_split import RawVectorSearchSplit as RawSplit
-    from pypaimon.utils.range import Range
+    import pickle
 
     native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
                             scalar_prefilter_ranges=[(2, 7)])
-    plan = _plan_from_native(native, full_text=False, primary_key=False)
-    with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')), \
-            patch.object(Range, 'exclude', side_effect=AssertionError('Python range subtraction')):
-        raw, = plan.splits()
-        assert 'row_ranges' not in vars(raw)
-        raw.row_ranges[:] = [Range(3, 9)]
-        plan.splits().insert(0, RawSplit([Range(5, 6)]))
-        rebuilt = _plan_to_native(plan, full_text=False)
+    raw, = native.splits()
+    selected = RawVectorSearchSplit([(3, 9)], scalar_only_ranges=raw.scalar_only_ranges())
+    rebuilt = VectorScanPlan([RawVectorSearchSplit([(5, 6)]), selected], native.snapshot())
     assert rebuilt.scalar_prefilter_ranges() == [(3, 4), (7, 7)]
     assert native.scalar_prefilter_ranges() == [(2, 7)]
-
-    # Removing the overlapping scoring split must restore the original filtering work.
-    import pickle
-    from dataclasses import replace
-    copied = _plan_from_native(pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
-    edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
-    copied.splits()[:] = [edited]
-    assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
+    copied = pickle.loads(pickle.dumps(rebuilt))
+    edited = RawVectorSearchSplit([(4, 9)], scalar_only_ranges=copied.splits()[1].scalar_only_ranges())
+    assert VectorScanPlan([edited], copied.snapshot()).scalar_prefilter_ranges() == [(4, 7)]
 
 
 def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.execution.native.read import builder
-    with patch.object(builder, "runtime_read_type", wraps=builder.runtime_read_type) as convert:
+    with patch.object(builder, "read_type_json", wraps=builder.read_type_json) as convert:
         read = table.new_read_builder()
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
         convert.assert_not_called()
         read.with_read_type(list(table.fields))
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
-        convert.assert_called_once()
+        convert.assert_not_called()
 
 
 def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
@@ -367,7 +355,7 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
 def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     pytest.importorskip('torch')
     from pypaimon.execution.native.read import table_read as native_read_api
-    from pypaimon.torch.dataset import TorchIterDataset
+    from pypaimon.execution.python.read import torch_prefetch
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
                          partition_keys=["pt"])
@@ -377,7 +365,7 @@ def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     reader = builder.with_limit(2).new_read()
     dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
     read_batches = native_read_api.read_batches
-    with patch.object(TorchIterDataset, '_iter_rows', side_effect=AssertionError("Python prefetch")), \
+    with patch.object(torch_prefetch, 'prefetch_rows', side_effect=AssertionError("Python prefetch")), \
             patch.object(native_read_api, 'read_batches', autospec=True, side_effect=read_batches) as read:
         assert [row['id'] for row in dataset] == expected
         read.assert_called_once()
@@ -431,7 +419,8 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
         indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
-        data = indexed_read._read_row_ids(index, index.row_ids_at([0]))
+        ids = index.row_ids_at([0])
+        data = indexed_read._read_row_ids(index.select(ids), ids)
         assert data.to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 

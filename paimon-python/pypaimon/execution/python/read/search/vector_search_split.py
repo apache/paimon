@@ -20,12 +20,11 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.utils.range import Range
 
 
-class VectorSearchSplit(SearchSplit):
+class VectorSearchSplit:
     """Base split of vector search.
 
     The constructor keeps the historical ``VectorSearchSplit(...)`` shape as
@@ -57,3 +56,5 @@ class RawVectorSearchSplit(VectorSearchSplit):
     scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
     index_type: Optional[str] = field(default_factory=lambda: None)
     _scalar_prefilter_ranges: List[Range] = field(default_factory=list, repr=False)
+    # Metadata only. Partition pruning can leave a raw split without an ANN split.
+    _metric_source: Optional[IndexVectorSearchSplit] = field(default=None, repr=False, compare=False)

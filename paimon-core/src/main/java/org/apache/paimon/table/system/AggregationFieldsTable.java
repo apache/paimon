@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -25,6 +26,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
@@ -53,11 +56,14 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
@@ -78,6 +84,23 @@ public class AggregationFieldsTable implements ReadonlyTable {
                             new DataField(
                                     3, "function_options", SerializationUtils.newStringType(true)),
                             new DataField(4, "comment", SerializationUtils.newStringType(true))));
+
+    private static final List<String> NON_AGGREGATION_OPTIONS =
+            Arrays.asList(
+                    CoreOptions.STATS_MODE_SUFFIX,
+                    CoreOptions.MAP_STORAGE_LAYOUT,
+                    CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS,
+                    CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY,
+                    "index-options",
+                    // Legacy field overrides read by CoreOptions and VectorIndexOptions.
+                    "pk-btree.index.options",
+                    "pk-bitmap.index.options",
+                    "pk-multivalue.index.options",
+                    "pk-fm.index.options",
+                    "pk-full-text.index.options",
+                    "pk-vector.index.options",
+                    "pk-vector.index.type",
+                    "pk-vector.distance.metric");
 
     private final FileIO fileIO;
     private final Path location;
@@ -239,10 +262,26 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
 
         private Iterator<InternalRow> createInternalRowIterator(TableSchema schema) {
-            Multimap<String, String> function =
-                    extractFieldMultimap(schema.options(), Map.Entry::getValue);
+            Map<String, String> options = new LinkedHashMap<>(schema.options());
+            Set<String> vectorColumns =
+                    new HashSet<>(VectorIndexOptions.columns(Options.fromMap(schema.options())));
+            // Match complete keys because both column names and custom options can contain dots.
+            for (DataField field : schema.fields()) {
+                String prefix = CoreOptions.FIELDS_PREFIX + "." + field.name() + ".";
+                for (String option : NON_AGGREGATION_OPTIONS) {
+                    options.remove(prefix + option);
+                }
+                // Flat vector options can also be custom aggregate parameters on other fields.
+                if (vectorColumns.contains(field.name())) {
+                    options.remove(prefix + "distance.metric");
+                    options.remove(prefix + "metric");
+                    options.remove(prefix + "nlist");
+                }
+            }
+
+            Multimap<String, String> function = extractFieldMultimap(options, Map.Entry::getValue);
             Multimap<String, String> functionOptions =
-                    extractFieldMultimap(schema.options(), Map.Entry::getKey);
+                    extractFieldMultimap(options, Map.Entry::getKey);
             List<InternalRow> internalRows = new ArrayList<>();
 
             GenericRow genericRow;

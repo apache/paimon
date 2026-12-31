@@ -227,7 +227,9 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
 
     table = Mock()
     table.identifier.get_full_name.return_value = 'default.data'
-    table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
+    schema = pa.schema([('id', pa.int64())])
+    table.fields = Schema.from_pyarrow_schema(schema).fields
+    table._read.schema_for_fields.return_value = schema
     builder = table.new_batch_write_builder.return_value
     builder.overwrite.return_value = builder
     writer = builder.new_write.return_value
@@ -306,7 +308,7 @@ def test_ray_commit_retains_public_hooks_and_reports_committed_snapshot():
 
     def publish(messages):
         for callback in callbacks:
-            callback.call(SimpleNamespace(snapshot=SimpleNamespace(id=7)))
+            callback.call(SimpleNamespace(snapshot_id=7))
 
     commit.commit.side_effect = publish
     message = Mock()
@@ -341,7 +343,9 @@ from pypaimon.write.ray_datasink import PaimonDatasink, PaimonWriteResult
 
 table = Mock()
 table.identifier.get_full_name.return_value = 'default.data'
-table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
+schema = pa.schema([('id', pa.int64())])
+table.fields = Schema.from_pyarrow_schema(schema).fields
+table._read.schema_for_fields.return_value = schema
 builder = table.new_batch_write_builder.return_value
 writer = builder.new_write.return_value
 message = Mock()
@@ -352,7 +356,7 @@ callbacks = []
 commit.add_commit_callback.side_effect = callbacks.append
 def publish(messages):
     for callback in callbacks:
-        callback.call(SimpleNamespace(snapshot=SimpleNamespace(id=19)))
+        callback.call(SimpleNamespace(snapshot_id=19))
 commit.commit.side_effect = publish
 
 sink = PaimonDatasink(table)

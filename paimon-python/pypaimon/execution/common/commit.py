@@ -22,16 +22,14 @@ import sys
 from pypaimon.write.commit_callback import CommitCallback
 
 
-class _SnapshotIdRecorder(CommitCallback):
+class SnapshotIdRecorder(CommitCallback):
     """Coordinator result for the exact snapshot acknowledged by the publisher."""
 
     def __init__(self):
         self.snapshot_id = None
 
     def call(self, context):
-        self.snapshot_id = getattr(context, 'snapshot_id', None)
-        if self.snapshot_id is None:
-            self.snapshot_id = context.snapshot.id
+        self.snapshot_id = context.snapshot_id
 
 
 def new_files_row_count(message):

@@ -348,7 +348,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.snapshot_id(), 9)
 
     def test_plan_rejects_unknown_index_result_at_conversion(self):
-        from pypaimon.execution.native.read.native_search_plan import to_native_index_result
+        from pypaimon.execution.native.read.search_result import to_native_index_result
         with self.assertRaisesRegex(TypeError, "global-index result"):
             to_native_index_result(Mock(), object())
 

@@ -30,8 +30,12 @@ def test_index_metadata_does_not_load_array_libraries_or_execution():
 import sys
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC, GlobalIndexMeta
-from pypaimon.globalindex import index_request
+from pypaimon.globalindex import global_index_meta, global_index_reader, index_request, index_types
 
+assert index_types.FULL_TEXT_IDENTIFIER == 'full-text'
+assert 'ivf-flat' in index_types.VINDEX_IDENTIFIERS
+assert not hasattr(global_index_meta, 'range_vector_index_file')
+assert not hasattr(global_index_reader, '_BatchVectorReader')
 assert not hasattr(index_request, 'IndexRequest')
 
 meta = GlobalIndexMeta(0, 1, 2, [3], CENTROID_INDEX_MAGIC + b"\x01R")
@@ -66,7 +70,7 @@ from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.execution.native.write import builder as native_write, native_index_build, native_index_drop
 
@@ -132,7 +136,7 @@ sys.meta_path.insert(0, RejectRay())
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
 from pypaimon.execution.python.write import builder as python_write

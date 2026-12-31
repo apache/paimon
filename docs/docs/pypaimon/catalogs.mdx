@@ -154,6 +154,12 @@ original constructor values. Both backends resolve the resource and validate
 the access filter before listing. Custom JSON field names on a
 `PermissionResource` subclass leave REST query parameter names unchanged.
 
+When sending permission JSON, use an array of column names for
+`columnNames` or `excludedColumnNames`, for example
+`{"columns": {"columnNames": ["id", "region"]}}`. Python now rejects
+objects and strings in these fields. The Python `PermissionColumns`
+constructor still accepts iterables of names.
+
 If you called `to_dict()` or `from_dict()` directly on `PermissionColumns`,
 `RowFilter`, or `ColumnMask`, switch to the enclosing `PermissionAssignment`
 or `DataPolicy`. For example,
@@ -308,3 +314,7 @@ catalog.alter_table(
 ```
 
 Other supported changes: `SchemaChange.rename_column`, `update_column_type`, `update_column_comment`, `set_option`, `remove_option`, `update_comment`.
+
+For a map column `m`, use `["m", "value"]` to change the value type. The filesystem catalog
+with `native.enabled=false` rejects changes to `["m", "key"]` without committing a new schema.
+If the value is a row with a field named `key`, use `["m", "value", "key"]` to change that field.

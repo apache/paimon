@@ -110,7 +110,8 @@ class OrcNestedSelectionTest {
         }
         List<BinaryRow> actual = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, Collections.singletonList(filter))
+                format.createReaderFactory(
+                                () -> rowType, rowType, Collections.singletonList(filter))
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

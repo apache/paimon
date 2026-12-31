@@ -102,17 +102,15 @@ public abstract class FormatReadWriteTest {
     }
 
     protected void testSimpleTypesUtil(FileFormat format, Path file) throws IOException {
-        RowType rowType = DataTypes.ROW(DataTypes.INT().notNull(), DataTypes.BIGINT());
-
-        if (ThreadLocalRandom.current().nextBoolean()) {
-            rowType = rowType.notNull();
-        }
+        RowType rowType =
+                DataTypes.ROW(DataTypes.INT().notNull(), DataTypes.BIGINT())
+                        .copy(ThreadLocalRandom.current().nextBoolean());
 
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
         FormatWriterFactory factory = format.createWriterFactory(rowType);
         write(factory, file, GenericRow.of(1, 1L), GenericRow.of(2, 2L), GenericRow.of(3, null));
         RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null));
@@ -148,7 +146,7 @@ public abstract class FormatReadWriteTest {
                                 })));
 
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -204,7 +202,7 @@ public abstract class FormatReadWriteTest {
 
         List<String> actual = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -235,7 +233,7 @@ public abstract class FormatReadWriteTest {
         for (int i = 0; i < 2; i++) {
             write(factory, file, toWrite);
             RecordReader<InternalRow> reader =
-                    format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                    format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                             .createReader(
                                     new FormatReaderContext(
                                             fileIO, file, fileIO.getFileSize(file), null, null));
@@ -290,7 +288,7 @@ public abstract class FormatReadWriteTest {
 
         List<InternalRow> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(readType, readType, new ArrayList<>())
+                format.createReaderFactory(() -> readType, readType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -317,7 +315,7 @@ public abstract class FormatReadWriteTest {
         write(factory, file, GenericRow.of(new BufferOnlyVariant(expected)));
         List<InternalRow> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(writeType, writeType, new ArrayList<>())
+                format.createReaderFactory(() -> writeType, writeType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -349,7 +347,7 @@ public abstract class FormatReadWriteTest {
 
         List<InternalRow> result = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(writeType, writeType, new ArrayList<>())
+                format.createReaderFactory(() -> writeType, writeType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -536,7 +534,8 @@ public abstract class FormatReadWriteTest {
         }
 
         // Read data
-        FormatReaderFactory readerFactory = jsonFormat.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                jsonFormat.createReaderFactory(() -> rowType, rowType, null);
         FileRecordReader<InternalRow> reader =
                 readerFactory.createReader(
                         new FormatReaderFactory.Context() {

@@ -251,7 +251,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
             assert _rows(table) == [dict(id=3, pt='b', region='eu'), dict(id=4, pt='b', region='eu'),
                                     dict(id=10, pt='a', region='us')]
             callback.call.assert_called_once()
-            assert all(tuple(entry.partition.values) == ('a', 'us')
+            assert all(entry.partition_spec == {'pt': 'a', 'region': 'us'}
                        for entry in callback.call.call_args[0][0].commit_entries)
             remaining = table.metadata_reader().index_entries(latest)
             if index_change == 'delete':
@@ -353,7 +353,8 @@ def test_global_index_delete_recovers_lost_response_before_rechecking_current_fi
         assert {entry.partition.values[0] for entry in table.metadata_reader().index_entries(latest)} == {'b'}
         callback.call.assert_called_once()
         context = callback.call.call_args[0][0]
-        assert context.snapshot == latest
+        from pypaimon.execution.native.metadata import _snapshot
+        assert _snapshot(context.snapshot) == latest
         assert context.commit_entries == []
         assert all(table.file_io.exists(path) for path in paths)
         assert _rows(table, before) == _rows(table) == _ROWS

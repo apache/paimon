@@ -53,7 +53,7 @@ from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeF
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTREE_IDENTIFIER
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
@@ -583,7 +583,7 @@ class GlobalIndexBuildTest(
     def test_full_text_build_and_raw_fallback_share_field_options(self):
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
         from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-        from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
+        from pypaimon.execution.python.read.search.full_text_search_split import RawFullTextSearchSplit
 
         schema = pa.schema([('id', pa.int32()), ('content', pa.string())])
         configurations = {

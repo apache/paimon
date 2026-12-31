@@ -15,17 +15,32 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Logical full-text index options shared by both backends."""
+"""Splits of full-text search."""
 
-FULL_TEXT_IDENTIFIER = "full-text"
+from dataclasses import dataclass, field
+from typing import List
+
+from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.utils.range import Range
 
 
-_FULL_TEXT_OPTION_PREFIX = "full-text."
+class FullTextSearchSplit:
+    """Base split of full-text search."""
 
 
-def _option_value(value) -> str:
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, list):
-        return ";".join(str(item) for item in value)
-    return str(value)
+@dataclass
+class IndexFullTextSearchSplit(FullTextSearchSplit):
+    """Split to read full-text index files."""
+
+    column_name: str
+    row_range_start: int
+    row_range_end: int
+    full_text_index_files: List[IndexFileMeta]
+    scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
+
+
+@dataclass
+class RawFullTextSearchSplit(FullTextSearchSplit):
+    """Split to scan raw rows for full-text search."""
+
+    row_ranges: List[Range]
