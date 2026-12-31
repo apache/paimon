@@ -151,6 +151,24 @@ def test_java_primary_key_vector_index(catalog, refine):
     assert filtered_rows.column("id").to_pylist() == [3]
 
 
+@pytest.mark.execution_defaults
+def test_primary_key_hybrid_phases_keep_physical_hits(tmp_path):
+    from pypaimon.multimodal import MultimodalTable
+    from pypaimon.multimodal.table import vector_route
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    name = "default.test_pk_vector_golden"
+    table = catalog.get_table(name)
+    query = [1., 0., 0., 0.]
+    search = table.new_hybrid_search_builder().with_limit(2).add_vector_route("embedding", query, 2)
+    route, = search.route_builders()
+    result = search.rank([search.to_route_result(route, route.execute_local())])
+    for found in (result, search.execute_local()):
+        assert sorted(_read_search_result(table, found)["id"].to_pylist()) == [1, 2]
+    rows = MultimodalTable(catalog, name, table).search_hybrid([vector_route("embedding", query)]).limit(2)
+    assert sorted(rows.to_arrow()["id"].to_pylist()) == [1, 2]
+
+
 @pytest.mark.parametrize("deleted,cardinality,ranges,expected,reads", [
     ([0, 1, 2, 3], 4, None, (), 0),
     ([1, 3], 2, None, (Range(0, 0), Range(2, 2)), 1),

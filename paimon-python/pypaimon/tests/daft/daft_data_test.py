@@ -873,6 +873,14 @@ def test_partition_filter_prunes_at_plan_level(append_only_table):
     assert 0 < len(pruned) < len(all_splits)
     assert all(split_partition(s).to_dict().get("dt") == "2024-01-02" for s in pruned)
 
+    async def tasks():
+        return [task async for task in source.get_tasks(pushdowns)]
+
+    from unittest.mock import patch
+    from pypaimon.execution.native import file_metadata
+    with patch.object(file_metadata, "partition_row", side_effect=AssertionError("decoded split in Python")):
+        assert len(asyncio.run(tasks())) == 1
+
 
 def test_row_and_partition_filters_both_reach_planning_predicate(append_only_table):
     """filters and partition_filters arrive on separate Daft channels; both must

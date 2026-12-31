@@ -60,7 +60,7 @@ def native_protocol(monkeypatch, request):
             calls.append(compiled)
 
         def __call__(self, batch):
-            from pypaimon.execution.common.merge_arrow import restore_join_keys
+            from pypaimon.execution.python.write.merge_assignment import restore_join_keys
             return execute(restore_join_keys(batch, self.on_pairs), self.compiled)
 
     datafusion = merge_sdk_module()

@@ -44,7 +44,7 @@ class FileSystemBranchManager(BranchManager):
         snapshot_manager: 'SnapshotManager',
         tag_manager: 'PythonTagManager',
         schema_manager: 'SchemaManager',
-        current_branch: str = "main"
+        current_branch: str = "main", *, historical=False
     ):
         """
         Initialize FileSystemBranchManager.
@@ -57,6 +57,7 @@ class FileSystemBranchManager(BranchManager):
             schema_manager: SchemaManager instance
             current_branch: Current branch name
         """
+        super().__init__(historical=historical)
         self.file_io = file_io
         self.table_path = table_path.rstrip('/')
         self.snapshot_manager = snapshot_manager
@@ -108,6 +109,8 @@ class FileSystemBranchManager(BranchManager):
             tag_name: Optional tag name to create branch from, None for current state
             ignore_if_exists: If true, do nothing when branch already exists
         """
+        if tag_name is None:
+            self._require_branch_head()
         if ignore_if_exists and self.branch_exists(branch_name):
             return
 
@@ -248,6 +251,7 @@ class FileSystemBranchManager(BranchManager):
             ValueError: If fast-forward parameters are invalid
             RuntimeError: If fast-forward operation fails
         """
+        self._require_branch_head()
         BranchManager.fast_forward_validate(branch_name, self.current_branch)
 
         if not self.branch_exists(branch_name):

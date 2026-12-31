@@ -40,6 +40,7 @@ from pypaimon.table.table import Table
 
 class PythonReadBuilder(ReadBuilder):
     from pypaimon.execution.python.read import table_read as reader
+    from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
     from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
 
@@ -80,10 +81,6 @@ class PythonReadBuilder(ReadBuilder):
             return batch.select(scalar), bodies
 
         return builder, materialize, None
-
-    def new_indexed_lookup(self, key):
-        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
-        return new_indexed_lookup(self.table, key)
 
     @staticmethod
     def system_table_type(table):
@@ -216,9 +213,11 @@ class FileStoreTable(Table):
         return IndexManifestFile(self)
 
     def branch_manager(self):
+        historical = self.is_snapshot_pinned() or any(
+            key in self.table_schema.options for key in time_travel_util.SCAN_KEYS)
         loader = self.catalog_environment.catalog_loader
         if loader is not None and self.catalog_environment.supports_version_management:
-            return CatalogBranchManager(loader, self.identifier)
+            return CatalogBranchManager(loader, self.identifier, historical=historical)
 
         from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
         return FileSystemBranchManager(
@@ -227,7 +226,7 @@ class FileStoreTable(Table):
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            self.current_branch()
+            self.current_branch(), historical=historical
         )
 
     def create_tag(

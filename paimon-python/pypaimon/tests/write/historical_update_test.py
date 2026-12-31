@@ -385,3 +385,30 @@ def test_row_id_merge_respects_independent_source_read_view(rest_client, source_
         _commit(latest, messages)
         expected['keep'] = expected_values + ([300] if len(expected_values) == 2 else [])
     assert _rows(latest) == expected
+
+
+def test_mixed_update_snapshots_cannot_overwrite_a_concurrent_update(tmp_path):
+    from pypaimon import CatalogFactory
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.int64())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'file.format': 'parquet', 'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true', 'write-only': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+
+    def update(row_id, value):
+        updater = table.new_batch_write_builder().new_update().with_update_type(['value'])
+        return updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [row_id], 'value': [value]}))
+
+    _append(table, pa.table({'id': [0], 'value': [10]}, schema=schema))
+    first = update(0, 11)
+    _append(table, pa.table({'id': [1], 'value': [20]}, schema=schema))
+    second = update(1, 21)
+    _commit(table, update(1, 99))
+    head = table.latest_snapshot().id
+    with pytest.raises(ValueError, match='different row-id check snapshots'):
+        _commit(table, first + second)
+    assert table.latest_snapshot().id == head
+    assert _rows(table) == {'id': [0, 1], 'value': [10, 99]}

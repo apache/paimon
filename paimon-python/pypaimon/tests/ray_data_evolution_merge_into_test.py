@@ -249,31 +249,25 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         target = self._create_table()
         source = self._create_table()
         self._write(source, self._source(ids=(1,)))
-        expected_snapshot_id = self._snapshot_id(source)
+        from pypaimon.schema.schema_change import SchemaChange
+        for name in (source, target):
+            self.catalog.alter_table(name, [SchemaChange.rename_column('name', 'renamed')])
 
-        fake_ds = Mock()
-        fake_ds.schema.return_value = pa.schema([
-            ('id', pa.int32()),
-            ('name', pa.string()),
-            ('age', pa.int32()),
-        ])
+        with patch('pypaimon.ray.datasource.create_ray_dataset') as create:
+            m._prepare(target, source, self.catalog_options, [WhenMatched.update('*')], [], ['id'])
+        provider = create.call_args.args[0]
+        rows = provider.reader_factory(None)().to_arrow(provider.read_input())
+        self.assertEqual(rows.to_pylist(), [{'id': 1, 'renamed': 'x', 'age': 10}])
 
-        with patch(
-                'pypaimon.ray.ray_paimon.read_paimon',
-                return_value=fake_ds,
-        ) as mock_read_paimon:
-            m._prepare(
-                target, source, self.catalog_options,
-                [WhenMatched.update('*')], [], ['id'],
-            )
-
-        mock_read_paimon.assert_called_once_with(
-            source,
-            self.catalog_options,
-            _for_merge=True,
-            snapshot_id=expected_snapshot_id,
-            projection=['id', 'name', 'age'],
-        )
+    def test_paimon_source_captures_empty_snapshot(self):
+        from pypaimon.ray import data_evolution_merge_into as m
+        target, source = self._create_table(), self._create_table()
+        with patch('pypaimon.ray.datasource.create_ray_dataset') as create:
+            m._prepare(target, source, self.catalog_options, [WhenMatched.update('*')], [], ['id'])
+        self._write(source, self._source())
+        provider = create.call_args.args[0]
+        self.assertIsNone(provider.table().resolve_snapshot())
+        self.assertEqual(provider.splits(), [])
 
     def test_paimon_source_does_not_use_compressed_size(self):
         from pypaimon.ray import data_evolution_merge_into as m
@@ -4773,7 +4767,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         )
 
     def test_restore_coalesced_keys_without_rewriting_sql(self):
-        from pypaimon.execution.common.merge_arrow import restore_join_keys
+        from pypaimon.execution.python.write.merge_assignment import restore_join_keys
 
         rows = pa.table({'t.id': [2, 3], 's.note': ['"s.uid"', 's.id']})
         restored = restore_join_keys(rows, [('uid', 'id')])

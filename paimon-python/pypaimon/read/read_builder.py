@@ -128,9 +128,6 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     def arrow_schema(self):
         return table_arrow_schema(self.table, self.read_type())
 
-    def new_indexed_lookup(self, key):
-        return self.table._read.new_indexed_lookup(self.table, key)
-
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.
 

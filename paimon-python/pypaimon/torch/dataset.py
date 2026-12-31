@@ -180,7 +180,6 @@ class TorchDataset(Dataset):
         self._io_session = None
         self._scalar_cache = None
         self.table_read = table_read
-        self.splits = splits
         self._data = None
         self._row_ids = None
         self._row_id_index = None
@@ -210,9 +209,9 @@ class TorchDataset(Dataset):
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(
                         self._row_ids):
-                    self._materialize()
+                    self._materialize(splits)
         else:
-            self._materialize()
+            self._materialize(splits)
 
     def share_memory_(self):
         """Share preloaded Arrow metadata with PyTorch workers before spawning them."""
@@ -263,11 +262,10 @@ class TorchDataset(Dataset):
             return read.to_arrow(splits)
         return read.to_arrow(splits, blob_parallelism=self._blob_parallelism)
 
-    def _materialize(self):
+    def _materialize(self, splits):
         self._row_ids = None
-        self._data = self._read_batch(self.table_read, self.splits)
+        self._data = self._read_batch(self.table_read, splits)
         self.table_read = None
-        self.splits = None
         self._row_id_index = None
 
     def __len__(self) -> int:

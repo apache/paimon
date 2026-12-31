@@ -25,13 +25,14 @@ import pyarrow as pa
 
 from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
+    restore_join_keys,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
 from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
 )
-from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema
 from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 from pypaimon.execution.python.write.merge_inputs import (
     _NormalizedClause, _normalize_on, _prepare_clauses,

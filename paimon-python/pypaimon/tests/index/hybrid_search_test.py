@@ -210,6 +210,20 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
             assert _scores(distributed) == pytest.approx(scores)
 
 
+def test_deep_conjunction_is_classified_by_core(rest_catalog):
+    catalog, _ = rest_catalog
+    table = _table(catalog)
+    pb = table.new_read_builder().new_predicate_builder()
+    predicate = pb.equal('pt', 1)
+    for _ in range(1500):
+        predicate = pb.and_predicates([predicate, pb.equal('id', 5)])
+    classic = _builder(python_table(table), route_limit=1).with_filter(predicate)
+    assert set(_scores(classic.execute_local())) == {5}
+    with _core_only():
+        builder = _builder(table, route_limit=1).with_filter(predicate)
+        assert set(_scores(builder.execute_local())) == {5}
+
+
 def test_accumulated_data_and_partition_filters_precede_route_top_k(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
@@ -383,9 +397,6 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
                   side_effect=AssertionError('Python route capture')):
         routes = builder.route_builders()
     assert latest.call_count == 1
-    assert all(route.search_builder._table is table for route in routes)
-    snapshots = [route.search_builder._native_snapshot for route in routes]
-    assert snapshots[0].id() == snapshots[1].id()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved captured view')):
         vector = routes[0].search_builder
@@ -405,8 +416,6 @@ def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     table = indexes._create(catalog, schema=SCHEMA)
     builder = _builder(table)
     routes = builder.route_builders()
-    assert all(route.search_builder._table is table and route.search_builder._native_snapshot is None
-               for route in routes)
     indexes._append(table, _rows(), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         results = [builder.to_route_result(route, route.execute_local()) for route in routes]

@@ -230,8 +230,8 @@ class ContiguousWindowDataset(Dataset):
             mask = pc.is_in(anchor_ids, value_set=selected).to_numpy(
                 zero_copy_only=False)
             dataset = copy.copy(context)
-            dataset._anchor_groups = context._anchor_groups[mask]
-            dataset._anchor_starts = context._anchor_starts[mask]
+            dataset._anchor_indices = np.flatnonzero(mask)
+            dataset._bind_anchors()
             for name in ("columns", "anchor_columns", "_video_columns"):
                 setattr(dataset, name, list(getattr(context, name)))
             for name in ("frame_offsets", "column_transforms", "pad_values"):
@@ -283,7 +283,8 @@ class ContiguousWindowDataset(Dataset):
     def __getstate__(self):
         # Reuse split metadata in workers, but rebuild process-local readers.
         local = ("_reads", "_row_id_index", "_read_groups", "_video_collators", "_checkpoint_identity",
-                 "_row_ids", "_group_starts", "_group_lengths", "_group_keys", "_group_first_orders")
+                 "_row_ids", "_group_starts", "_group_lengths", "_group_keys", "_group_first_orders",
+                 "_anchor_groups", "_anchor_starts")
         return {name: value for name, value in self.__dict__.items() if name not in local}
 
     def __setstate__(self, state):
@@ -466,11 +467,16 @@ class ContiguousWindowDataset(Dataset):
         self._window_index = self._table._read.plan_windows(
             index, (minimum, maximum), stride=self.stride, boundary=self.boundary,
             anchor_row_ids=None if anchor_row_ids is None else as_array(_anchor_ids(anchor_row_ids)))
+        self._anchor_indices = slice(None)
         self._bind_groups()
-        self._anchor_groups = self._window_index.anchors["group"].to_numpy()
-        self._anchor_starts = self._window_index.anchors["start"].to_numpy()
+
+    def _bind_anchors(self):
+        anchors = self._window_index.anchors
+        self._anchor_groups = anchors["group"].to_numpy()[self._anchor_indices]
+        self._anchor_starts = anchors["start"].to_numpy()[self._anchor_indices]
 
     def _bind_groups(self):
+        self._bind_anchors()
         groups = self._window_index.groups
         self._row_ids = self._window_index.row_ids.to_numpy()
         self._group_starts = groups["start"].to_numpy()
