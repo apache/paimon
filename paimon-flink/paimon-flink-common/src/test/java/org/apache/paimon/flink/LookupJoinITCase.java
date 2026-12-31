@@ -117,6 +117,37 @@ public class LookupJoinITCase extends CatalogITCaseBase {
         iterator.close();
     }
 
+    @Test
+    public void testLookupClusteringTable() throws Exception {
+        sql(
+                "CREATE TABLE CLUSTERING_DIM (i INT PRIMARY KEY NOT ENFORCED, j INT) WITH ("
+                        + "'bucket' = '1', "
+                        + "'deletion-vectors.enabled' = 'true', "
+                        + "'pk-clustering-override' = 'true', "
+                        + "'clustering.columns' = 'j', "
+                        + "'continuous.discovery-interval' = '1 ms')");
+        // the clustering order is the reverse of the primary key order
+        sql("INSERT INTO CLUSTERING_DIM VALUES (1, 30), (2, 20), (3, 10)");
+
+        String query =
+                "SELECT T.i, D.j FROM T LEFT JOIN CLUSTERING_DIM FOR SYSTEM_TIME AS OF T.proctime AS D "
+                        + "ON T.i = D.i";
+        BlockingIterator<Row, Row> iterator = BlockingIterator.of(sEnv.executeSql(query).collect());
+
+        sql("INSERT INTO T VALUES (1), (2), (3)");
+        assertThat(iterator.collect(3))
+                .containsExactlyInAnyOrder(Row.of(1, 30), Row.of(2, 20), Row.of(3, 10));
+
+        sql("INSERT INTO CLUSTERING_DIM VALUES (2, 5), (4, 40)");
+        sql("DELETE FROM CLUSTERING_DIM WHERE i = 3");
+        Thread.sleep(2000); // wait refresh
+        sql("INSERT INTO T VALUES (1), (2), (3), (4)");
+        assertThat(iterator.collect(4))
+                .containsExactlyInAnyOrder(
+                        Row.of(1, 30), Row.of(2, 5), Row.of(3, null), Row.of(4, 40));
+        iterator.close();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testLookupJoinDeletionPropagationAfterCompaction(boolean fullCompaction)

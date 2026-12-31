@@ -24,8 +24,9 @@ import pyarrow as pa
 
 from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.execution.python.read.search.primary_key_vector_read import (
-    PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
+from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
+from pypaimon.execution.python.read.search.primary_key_index_read import (
+    _indexed_payloads, _localized_candidates, _top_k,
 )
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,

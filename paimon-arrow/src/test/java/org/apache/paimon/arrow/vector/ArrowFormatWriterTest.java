@@ -173,6 +173,33 @@ public class ArrowFormatWriterTest {
     }
 
     @Test
+    public void testFlushAllocatesChildOffsetBuffersWithoutValues() {
+        RowType rowType =
+                RowType.of(
+                        DataTypes.ARRAY(DataTypes.STRING()),
+                        DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        try (ArrowFormatWriter writer = new ArrowFormatWriter(rowType, 16, true)) {
+            VectorSchemaRoot root = writer.getVectorSchemaRoot();
+            VarCharVector strings =
+                    (VarCharVector) ((ListVector) root.getVector(0)).getDataVector();
+            ListVector arrays = (ListVector) ((ListVector) root.getVector(1)).getDataVector();
+            for (int batch = 0; batch < 2; batch++) {
+                writer.write(
+                        GenericRow.of(
+                                new GenericArray(new Object[0]), new GenericArray(new Object[0])));
+                writer.write(GenericRow.of(null, null));
+                writer.flush();
+
+                assertThat(strings.getOffsetBuffer().capacity()).isPositive();
+                assertThat(arrays.getOffsetBuffer().capacity()).isPositive();
+
+                root.clear();
+                writer.reset();
+            }
+        }
+    }
+
+    @Test
     public void testDecimal256RoundTrip() {
         RowType rowType = RowType.of(DataTypes.DECIMAL(76, 38));
         BigDecimal value = BigDecimal.ONE.scaleByPowerOfTen(-38).subtract(BigDecimal.TEN.pow(38));

@@ -20,6 +20,7 @@
 from dataclasses import dataclass
 from functools import cmp_to_key
 import struct
+from contextlib import closing
 from typing import Dict, List
 
 from pypaimon.execution.python.globalindex.index_file_utils import (
@@ -27,10 +28,8 @@ from pypaimon.execution.python.globalindex.index_file_utils import (
     PositionOutput,
     new_global_index_file_name,
     var_len_int_size,
-    var_len_long_size,
     write_uncompressed_block,
     write_var_len_int,
-    write_var_len_long,
 )
 from pypaimon.execution.python.globalindex.result_entry import ResultEntry
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
@@ -58,7 +57,7 @@ class _DictionaryEntry:
         return (
             var_len_int_size(len(self.key))
             + len(self.key)
-            + var_len_long_size(self.bitmap_block.offset)
+            + var_len_int_size(self.bitmap_block.offset)
             + var_len_int_size(self.bitmap_block.length)
         )
 
@@ -140,6 +139,9 @@ class BitmapIndexWriter:
             self._bitmaps[serialized_key] = bitmap
         bitmap.add(row_id)
 
+    def close(self):
+        self._closed = True
+
     def finish(self) -> List[ResultEntry]:
         if self._closed:
             raise RuntimeError("BitmapIndexWriter is already closed.")
@@ -155,8 +157,8 @@ class BitmapIndexWriter:
         output = PositionOutput(
             self._file_io.new_output_stream(self._file_path()))
         try:
-            self._write(output, keys)
-            output.close()
+            with closing(output):
+                self._write(output, keys)
         except Exception:
             self._file_io.delete_quietly(self._file_path())
             raise
@@ -214,7 +216,7 @@ def _write_dictionary_block(
     for entry in block.entries:
         data.extend(write_var_len_int(len(entry.key)))
         data.extend(entry.key)
-        data.extend(write_var_len_long(entry.bitmap_block.offset))
+        data.extend(write_var_len_int(entry.bitmap_block.offset))
         data.extend(write_var_len_int(entry.bitmap_block.length))
     block_info = _write_compressible_block(output, bytes(data))
     return _DictionaryBlockMeta(
@@ -233,7 +235,7 @@ def _write_index_block(
     for block in blocks:
         data.extend(write_var_len_int(len(block.first_key)))
         data.extend(block.first_key)
-        data.extend(write_var_len_long(block.offset))
+        data.extend(write_var_len_int(block.offset))
         data.extend(write_var_len_int(block.length))
     return _write_compressible_block(output, bytes(data))
 

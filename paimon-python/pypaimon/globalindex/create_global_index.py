@@ -22,8 +22,7 @@ from typing import Dict, List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import _IndexRequest
-from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.globalindex.index_types import BTREE_IDENTIFIER, VINDEX_IDENTIFIERS
 from pypaimon.table.sink import BatchCommitMessage
 
 

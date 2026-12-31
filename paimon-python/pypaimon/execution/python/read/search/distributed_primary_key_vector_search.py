@@ -20,7 +20,8 @@
 from pypaimon.execution.python.read.search.distributed_search import closing_task_results
 from pypaimon.execution.python.read.search.distributed_vector_search import _load_distributed_index_metrics
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
-from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead, _top_k
+from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
+from pypaimon.execution.python.read.search.primary_key_index_read import _top_k
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.search_execution import SearchTask

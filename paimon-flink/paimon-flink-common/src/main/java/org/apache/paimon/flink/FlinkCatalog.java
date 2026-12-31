@@ -174,7 +174,6 @@ import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.SCHEMA;
 import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.compoundKey;
 import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.deserializeNonPhysicalColumn;
 import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.deserializeWatermarkSpec;
-import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.nonPhysicalColumnsCount;
 import static org.apache.paimon.flink.utils.FlinkCatalogPropertiesUtil.serializeNewWatermarkSpec;
 import static org.apache.paimon.flink.utils.FlinkDescriptorProperties.COMMENT;
 import static org.apache.paimon.flink.utils.FlinkDescriptorProperties.NAME;
@@ -1164,24 +1163,25 @@ public class FlinkCatalog extends AbstractCatalog {
 
         // add columns
         List<RowType.RowField> physicalRowFields = toLogicalType(table.rowType()).getFields();
-        List<String> physicalColumns = table.rowType().getFieldNames();
-        int columnCount =
-                physicalRowFields.size() + nonPhysicalColumnsCount(newOptions, physicalColumns);
+        List<Integer> nonPhysicalPositions =
+                FlinkCatalogPropertiesUtil.nonPhysicalColumnPositions(
+                        newOptions, table.rowType().getFieldNames());
         int physicalColumnIndex = 0;
-        for (int i = 0; i < columnCount; i++) {
-            String optionalName = newOptions.get(compoundKey(SCHEMA, i, NAME));
-            // to check old style physical column option
-            if (optionalName == null || physicalColumns.contains(optionalName)) {
-                // build physical column from table row field
+        int nonPhysicalColumnIndex = 0;
+        for (int i = 0; i < physicalRowFields.size() + nonPhysicalPositions.size(); i++) {
+            // A native DROP can leave a gap before a surviving Flink column's stored position.
+            if (physicalColumnIndex < physicalRowFields.size()
+                    && (nonPhysicalColumnIndex == nonPhysicalPositions.size()
+                            || i < nonPhysicalPositions.get(nonPhysicalColumnIndex))) {
                 RowType.RowField field = physicalRowFields.get(physicalColumnIndex++);
                 builder.column(field.getName(), fromLogicalToDataType(field.getType()));
             } else {
-                // build non-physical column from options
-                deserializeNonPhysicalColumn(newOptions, i, builder);
-                if (newOptions.containsKey(compoundKey(SCHEMA, i, COMMENT))) {
+                int storedPosition = nonPhysicalPositions.get(nonPhysicalColumnIndex++);
+                deserializeNonPhysicalColumn(newOptions, storedPosition, builder);
+                String comment = newOptions.get(compoundKey(SCHEMA, storedPosition, COMMENT));
+                if (comment != null) {
                     nonPhysicalColumnComments.put(
-                            optionalName, newOptions.get(compoundKey(SCHEMA, i, COMMENT)));
-                    newOptions.remove(compoundKey(SCHEMA, i, COMMENT));
+                            newOptions.get(compoundKey(SCHEMA, storedPosition, NAME)), comment);
                 }
             }
         }
@@ -1206,6 +1206,7 @@ public class FlinkCatalog extends AbstractCatalog {
 
         // remove schema from options
         FlinkDescriptorProperties.removeSchemaKeys(SCHEMA, schema, newOptions);
+        newOptions.keySet().removeIf(FlinkCatalogPropertiesUtil::isNonPhysicalColumnKey);
 
         Options options = Options.fromMap(newOptions);
         if (TableType.MATERIALIZED_TABLE == options.get(CoreOptions.TYPE)) {

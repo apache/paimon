@@ -27,7 +27,6 @@ from pypaimon.execution.python.globalindex.index_file_utils import (
     new_global_index_file_name,
     write_uncompressed_block,
     write_var_len_int,
-    write_var_len_long,
 )
 from pypaimon.execution.python.globalindex.btree.bloom_filter import (
     BloomFilter,
@@ -48,7 +47,7 @@ _BLOOM_FILTER_FPP = 0.05
 
 
 def _write_block_handle(offset: int, size: int) -> bytes:
-    return write_var_len_long(offset) + write_var_len_int(size)
+    return write_var_len_int(offset) + write_var_len_int(size)
 
 
 class _BlockWriter:
@@ -212,10 +211,14 @@ class BTreeIndexWriter:
         if self._first_key is None:
             self._first_key = key
 
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._output.close()
+
     def finish(self) -> List[ResultEntry]:
         if self._closed:
             raise RuntimeError("BTreeIndexWriter is already closed.")
-        self._closed = True
 
         try:
             self._flush()
@@ -226,7 +229,7 @@ class BTreeIndexWriter:
             self._sst.write_slice(
                 _write_footer(
                     bloom_filter_handle, index_block_handle, null_bitmap_handle))
-            self._output.close()
+            self.close()
         except Exception:
             self._file_io.delete_quietly(self._file_path())
             raise
@@ -250,7 +253,7 @@ class BTreeIndexWriter:
         value = bytearray()
         value.extend(write_var_len_int(len(self._current_row_ids)))
         for row_id in self._current_row_ids:
-            value.extend(write_var_len_long(row_id))
+            value.extend(write_var_len_int(row_id))
         self._current_row_ids = []
         self._sst.put(self._key_serializer.serialize(self._last_key), bytes(value))
 

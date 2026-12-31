@@ -199,6 +199,15 @@ def pk_vector_table(rest_catalog, golden_catalog):
     return table
 
 
+def test_python_pk_vector_rejects_splits_without_their_snapshot(pk_vector_table):
+    builder = _single(python_table(pk_vector_table), [1, 0, 0, 0], limit=2)
+    plan = builder.new_vector_search_scan().scan()
+    reader = builder.new_vector_search_read()
+    with pytest.raises(ValueError, match='read_plan'):
+        reader.read(plan.splits())
+    assert len(reader.read_plan(plan).positions) == 2
+
+
 @pytest.mark.parametrize('filtered', [False, True])
 @pytest.mark.parametrize('refine', [False, True])
 def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered, refine):
