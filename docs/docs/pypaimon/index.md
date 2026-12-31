@@ -54,7 +54,6 @@ with other table types or control scan and commit steps directly.
 | Task | Guides |
 | --- | --- |
 | Connect and define data | [Catalogs and tables](./catalogs), [data types](./data-types) |
-| Migrate code that uses lower-level Python APIs | [Python API migration](./api-migration) |
 | Read and write batches | [Batch writes](./writing), [batch reads](./reading) |
 | Follow new data | [Streaming reads and consumers](./streaming) |
 | Retain a dataset version | [Tags](./manage-tags), [branches and rollback](./branches) |

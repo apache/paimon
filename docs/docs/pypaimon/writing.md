@@ -271,8 +271,14 @@ unavailable.
 
 Binary partition keys use UTF-8 text and normal partition escaping in both
 `partition.legacy-name` modes, matching Java. Repeated writes of the same
-binary value use a stable directory. For path construction, see
-[File paths](./api-migration#file-paths).
+binary value use a stable directory.
+
+Use `paths = table.path_factory()` to locate existing files.
+`paths.bucket_path(partition, bucket)` and `paths.relative_bucket_path(partition, bucket)`
+format typed partition values and escape directory names. For unescaped values,
+use `table.metadata_reader().partition_spec(partition_row)`.
+`paths.index_file_path(index_file)` and `paths.bucket_index_path(partition, bucket, index_file)`
+honor explicit external locations.
 
 ### MAP columns with shared shredding
 

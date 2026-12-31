@@ -70,13 +70,18 @@ literals. For example, `partitions={"region": pa.scalar("us")}` selects the same
 rows as `partition_filter=builder.equal("region", "us")`.
 
 With native execution, both local operations run in Rust and return file
-counts. To commit separately, use `GlobalIndexBuilder.build()` or
-`GlobalIndexDropper.build()` to obtain commit messages. For builder imports,
-see [Index metadata and imports](./api-migration#index-metadata-and-imports).
+counts. To commit separately, import `GlobalIndexBuilder` or
+`GlobalIndexDropper` from `pypaimon.globalindex` and call `build()` to
+obtain commit messages.
 
 Index commits can retry after an unrelated append. They reject missing
 source rows, changed indexed columns in Data Evolution tables and stale file
 deletions. Set `commit.user-prefix` to label commits as `<prefix>_<uuid>`.
+
+To inspect the branch head, call `table.metadata_reader().index_entries()`.
+For a pinned view, pass `table.resolve_snapshot()` as the first argument
+and an optional entry filter as the second. Passing `None` explicitly returns
+an empty list, even if a writer has since committed to the branch.
 
 ### Centroid shards and Bitmap filters
 
