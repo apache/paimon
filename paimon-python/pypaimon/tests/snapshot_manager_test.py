@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 

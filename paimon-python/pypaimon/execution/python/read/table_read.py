@@ -158,10 +158,10 @@ class PythonTableRead:
         buffered = batch_utils._sized_record_batches(batches, buffer_size)
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
-    @staticmethod
-    def supports_row_id_projection(read):
-        projection = read.output_projection
-        return not read.include_row_kind and (projection is None or not projection.nested_name_paths())
+    @property
+    def can_project_row_id(self):
+        projection = self.request.output_projection
+        return not self.include_row_kind and not (projection and projection.nested_name_paths())
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):

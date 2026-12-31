@@ -66,9 +66,8 @@ pypaimon/
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
     scan_request.py             Batch scan request shared by both backends
-  write/                        Public write/update/commit APIs and compatibility imports
+  write/                        Public write, update and commit APIs
     input_adapter.py            Distributed bucket routing factories
-    merge_transform.py          Update schema and MERGE callback entry points
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
@@ -97,8 +96,6 @@ pypaimon/
     common/
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
-      vindex_input.py           Vector index input callbacks and stream ownership
-      vindex_reader.py          Lazy initialization and close for standalone vector readers
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -124,6 +121,7 @@ pypaimon/
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
+      variant_shredding.py      VARIANT value encoders shared by Python readers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
@@ -146,7 +144,9 @@ pypaimon/
         commit_message_serializer.py Java v14 commit message decoding
         merge_transform.py      Projection planning and first-match clause evaluation
         merge_assignment.py     Arrow assignment and callable evaluation
+        search/batch_vector_search.py Python batch query representation
       globalindex/              Index file codecs, option translation, readers and writers
+        vindex/vindex_input.py  Python callback streams and reader ownership
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
@@ -199,8 +199,10 @@ a file scanner. Native planning sends the request to Rust. Writer metadata
 restoration uses the selected executor's private scanner and retains its
 write authorization boundary.
 
-Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
+Direct `TableUpdateByRowId` and `TableDeleteByRowId`
 construction also selects one execution backend before loading target files.
+Use `new_shard_updator` and `upsert_by_key` on the selected table update.
+Ray workers use the same row-ID plan and shard factory in `execution/common/row_id.py`.
 Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
 use the same selection boundary as builders while retaining their public class
 and subclass hooks. Native builders return a single adapter around the Rust writer. Direct
@@ -221,8 +223,16 @@ rank fusion. Custom Python hooks require a Python table.
 Each scan, reader, writer and committer selects its implementation once from
 the table's execution mode. The public builders share this behavior with
 direct construction.
-LeRobot uses the same scan interface for indexed reads. A standalone Vindex
-reader uses native.enabled and requires the selected engine to be available.
+LeRobot uses the same scan interface for indexed reads. Vector index readers
+belong to the selected search implementation.
+
+A row-tracked scan can pass Arrow row IDs directly to the Rust read builder.
+The scan returns a set of visible rows. Ordered batch sampling applies the
+requested order and repetitions after the scan. A window dataset reuses the
+input checked when it built the window index. Torch calls `supports_lookup()`
+on the same row ID index used for range selection. It reads rows up front for scored
+splits, untracked files and any query authorization. Ordinary filters and
+deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
 Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
@@ -272,11 +282,9 @@ Each raw vector split carries its scalar-only ranges through edits, reordering
 and serialization. Rust recomputes the plan's filter from these ranges. Rows
 requested for scoring by any raw split still participate in the search.
 
-The Vindex adapter calls `search_scored` to keep shard-local hits in Rust as
-`ScoredRowIds`. The SDK's `search` method still returns dictionaries.
-`OffsetGlobalIndexReader` applies the shard offset once for single and batch
-queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
-including for a shard starting at zero. Emptiness checks, offsets and top-k
+Native vector search keeps shard-local hits and scoring in Rust. The Python
+reader applies shard offsets through `OffsetGlobalIndexReader` for single and
+batch queries, including for a shard starting at zero. Native emptiness checks, offsets and top-k
 selection stay in Rust and preserve the read snapshot. Once a caller obtains the
 mutable bitmap, future operations use its current contents. Python execution
 owns vector type checks, the paimon-vindex writer options and the full-text
@@ -430,11 +438,10 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
-* Replace internal imports of `pypaimon.globalindex.vindex_input` with
-  `pypaimon.execution.common.vindex_input`. The standalone reader import
-  in `pypaimon.globalindex.vindex_reader` is unchanged. Shared execution
-  now owns lazy initialization, cancellation and close. Python vector type
-  checks moved to `pypaimon.execution.python.globalindex.vindex_options`.
+* Use the table search builder for vector queries. The standalone
+  `pypaimon.globalindex.vindex_reader` facade has been removed. Python
+  callback streams live in `pypaimon.execution.python.globalindex.vindex.vindex_input`
+  and vector type checks in `pypaimon.execution.python.globalindex.vindex_options`.
 * Replace direct imports of `pypaimon.globalindex.index_request.IndexRequest`
   with `GlobalIndexBuilder` or `GlobalIndexDropper` from `pypaimon.globalindex`.
   Their shared request base is private.
@@ -635,10 +642,8 @@ explicit `TableCommit.abort` remains for known abandoned, uncommitted files.
 Close retained readers on completion, cancellation and failures. Cleanup errors
 must not replace a primary read/conversion failure. Ray adapters close their
 worker readers, and Torch prefetch producers observe cancellation while waiting
-on a full queue. Vindex initialization/close support callback reentry without
-publishing a candidate cancelled during initialization. When a parallel input
-callback closes its own reader, the loader drains the reads and releases the
-candidate. An independent caller waits for initialization to finish.
+on a full queue. Python Vindex readers own their callback streams and close
+them when initialization fails or the reader closes.
 
 Tests cover process-isolated backend imports, public hooks and serialization,
 empty results versus unsupported operations, source cleanup, fallback boundaries

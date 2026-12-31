@@ -22,11 +22,9 @@ from collections.abc import Mapping
 from functools import partial
 
 
-def _callable_assignment(function, on_pairs, callable_input_columns, hidden_columns, batch):
+def _callable_assignment(function, on_pairs, callable_input_columns, batch):
     from pypaimon.execution.common.merge_arrow import _merge_callable_input
 
-    if hidden_columns:
-        batch = batch.drop(hidden_columns)
     if callable_input_columns is None:
         return function(_merge_callable_input(batch, on_pairs))
 
@@ -38,7 +36,7 @@ def _callable_assignment(function, on_pairs, callable_input_columns, hidden_colu
     return function(view)
 
 
-def _adapt_spec(spec, on_pairs=(), callable_input_columns=None, hidden_columns=(), available=None):
+def _adapt_spec(spec, on_pairs=(), callable_input_columns=None, available=None):
     """Leave wildcard expansion, ordinary references and literals to the SDK."""
     from pypaimon_rust.datafusion import MergeAssignment
     from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, LiteralValue
@@ -58,7 +56,7 @@ def _adapt_spec(spec, on_pairs=(), callable_input_columns=None, hidden_columns=(
             value = MergeAssignment.literal(value.value)
         elif callable(value) and not isinstance(value, type):
             value = MergeAssignment.function(partial(
-                _callable_assignment, value, on_pairs, callable_input_columns, hidden_columns))
+                _callable_assignment, value, on_pairs, callable_input_columns))
         else:
             continue
         if values is spec:
@@ -102,14 +100,7 @@ def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns
 
 
 def scan_predicate(plan, fields):
-    from pypaimon.common.predicate import Predicate
-
-    def convert(node):
-        if 'children' in node:
-            return Predicate(node['method'], None, None, [convert(child) for child in node['children']])
-        return Predicate(node['method'], node['index'], node['field'], node['literals'] or None)
-
-    return convert(plan.scan_predicate) if plan.scan_predicate else None
+    return plan.scan_predicate
 
 
 def _actions(clauses, *, insert=False, **bindings):
@@ -143,7 +134,6 @@ class _NativeMergeTransform:
         self.mode = mode
         self.on_pairs = on_pairs
         self.callable_input_columns = callable_input_columns
-        self.row_id_name = output_schema.names[0] if mode != 'insert' else None
         self._execution = None
 
     def __getstate__(self):
@@ -155,13 +145,6 @@ class _NativeMergeTransform:
     def __call__(self, batch):
         if batch.num_rows == 0 and self.mode != 'matched':
             return self.output_schema.empty_table()
-        output_schema = self.output_schema
-        hidden_columns = ()
-        if self.mode != 'insert' and self.row_id_name != '_ROW_ID':
-            batch = batch.append_column('t._ROW_ID', batch.column('t.' + self.row_id_name))
-            hidden_columns = ('t._ROW_ID',)
-            index = output_schema.get_field_index(self.row_id_name)
-            output_schema = output_schema.set(index, output_schema.field(index).with_name('_ROW_ID'))
         if self._execution is None:
             from pypaimon_rust.datafusion import MergeBatchExecution
 
@@ -169,27 +152,17 @@ class _NativeMergeTransform:
             available.update('s.' + source for source, target in self.on_pairs if 't.' + target in available)
             clauses = _actions(
                 self.clauses, insert=self.mode == 'insert', available=available, on_pairs=self.on_pairs,
-                callable_input_columns=self.callable_input_columns, hidden_columns=hidden_columns)
+                callable_input_columns=self.callable_input_columns)
             if self.mode == 'insert':
-                self._execution = MergeBatchExecution.for_inserts(batch.schema, output_schema, clauses)
+                self._execution = MergeBatchExecution.for_inserts(batch.schema, self.output_schema, clauses)
             elif self.mode == 'delete':
-                self._execution = MergeBatchExecution.for_deletes(batch.schema, clauses, on_pairs=self.on_pairs)
+                self._execution = MergeBatchExecution.for_deletes(
+                    batch.schema, clauses, output_schema=self.output_schema, on_pairs=self.on_pairs)
             else:
                 factory = (MergeBatchExecution.for_matched if self.mode == 'matched'
                            else MergeBatchExecution.for_updates)
-                self._execution = factory(batch.schema, output_schema, clauses, on_pairs=self.on_pairs)
-        result = self._execution.execute(batch)
-        if self.mode == 'matched':
-            updates, deletes = result
-            if hidden_columns:
-                import pyarrow as pa
-                updates = pa.Table.from_arrays(updates.columns, schema=self.output_schema)
-            return updates, deletes
-        if hidden_columns or (self.mode == 'delete' and not result.schema.equals(
-                self.output_schema, check_metadata=True)):
-            import pyarrow as pa
-            result = pa.Table.from_arrays(result.columns, schema=self.output_schema)
-        return result
+                self._execution = factory(batch.schema, self.output_schema, clauses, on_pairs=self.on_pairs)
+        return self._execution.execute(batch)
 
 
 def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):

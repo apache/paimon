@@ -34,13 +34,10 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.source.indexed_split import IndexedSplit
-from pypaimon.table.source.plan import is_native_plan
-from pypaimon.table.source.query_auth_split import QueryAuthSplit, column_masking, split_auth
 from pypaimon.common.read_support import close_read_source
 from pypaimon.utils.sharding import shard_range
 from pypaimon.common.read_projection import OutputProjection
-from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
@@ -194,12 +191,20 @@ class TorchDataset(Dataset):
         self._data = None
         self._row_ids = None
         self._row_id_index = None
-        lazy = self._supports_lazy_row_id_read()
-        if cache_blob_descriptors and not lazy:
+        table = table_read.table
+        if (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+                and table_read._execution.can_project_row_id):
+            index = table._row_id_index(splits)
+            if index.supports_lookup():
+                self._row_id_index = index
+        if cache_blob_descriptors and self._row_id_index is None:
             raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
-        if lazy:
-            self._row_id_index = table_read.table._row_id_index(splits)
-            self._row_ids = self._compact_row_id_index()
+        if self._row_id_index is not None:
+            # An empty plan stays empty under any predicate. No system column read is needed.
+            count = self._row_id_index.position_count()
+            if count == 0 or (count is not None and table_read.predicate is None):
+                self._row_ids = self._row_id_index
             if cache_blob_descriptors:
                 if self._row_ids is None:
                     raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
@@ -236,44 +241,6 @@ class TorchDataset(Dataset):
 
     def __del__(self):
         self.close()
-
-    def _supports_lazy_row_id_read(self) -> bool:
-        if not self.table_read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-            return False
-        if not self.table_read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            return False
-        execution = getattr(self.table_read, "_execution", None)
-        if execution is None or not execution.supports_row_id_projection(self.table_read):
-            return False
-        return is_native_plan(self.splits) or all(
-            self._supports_indexed_split(split) for split in self.splits)
-
-    @staticmethod
-    def _supports_indexed_split(split) -> bool:
-        if SpecialFields.ROW_ID.name in column_masking(split):
-            return False
-        if isinstance(split, QueryAuthSplit):
-            split = split.split
-        if is_native_split(split) or isinstance(split, IndexedSplit):
-            return split.scores() is None
-        return isinstance(split, DataSplit)
-
-    def _compact_row_id_index(self):
-        if self.table_read.predicate is not None or self._row_id_index.position_count() is None:
-            return None
-        self._has_auth_splits = False
-        if is_native_plan(self.splits):
-            return self._row_id_index
-        for split in self.splits:
-            auth = split_auth(split)
-            if auth is not None:
-                self._has_auth_splits = True
-                if auth.filter:
-                    return None
-            deletion_files = (split.deletion_files() if is_native_split(split) else split.data_deletion_files) or []
-            if any(deletion is not None for deletion in deletion_files):
-                return None
-        return self._row_id_index
 
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
@@ -356,8 +323,7 @@ class TorchDataset(Dataset):
         """
         if (self._row_ids is None or isinstance(self._row_ids, pa.Array)
                 or self.table_read.limit is not None
-                or self.table_read.table.options.query_auth_enabled
-                or getattr(self, '_has_auth_splits', True)):
+                or self.table_read.table.options.query_auth_enabled):
             raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
         if isinstance(row_ids, (str, bytes, bytearray)):
             raise TypeError("Expected an iterable of integer row IDs")

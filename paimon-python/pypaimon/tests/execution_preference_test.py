@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 
 @pytest.mark.execution_defaults

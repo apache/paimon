@@ -1056,7 +1056,7 @@ class LeRobotValidationTest(unittest.TestCase):
             stream.seek.assert_called_once_with(0)
 
     def test_table_option_limits_video_decoders(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         info = {
             "codebase_version": "v3.0", "fps": 10,

@@ -30,7 +30,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _native_table
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.native.rust_table import RustTable

@@ -116,7 +116,7 @@ class FileSystemBranchManagerTest(unittest.TestCase):
         """Set up test environment."""
         self.temp_dir = tempfile.mkdtemp()
         self.table_path = os.path.join(self.temp_dir, "test_table")
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         self.file_io = LocalFileIO(self.table_path)
 
     def tearDown(self):

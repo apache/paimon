@@ -37,7 +37,6 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
 class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
@@ -51,8 +50,8 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
     }
 
     def _lookup(self, table, keys, key_set, partition=None):
-        return PythonTableUpsert(TableUpsertByKey(table, 'lookup', 1))._build_key_to_row_ids_map(
-            keys, partition or {}, key_set)
+        update = table.new_stream_write_builder().new_update()
+        return PythonTableUpsert(update, commit_identifier=1)._build_key_to_row_ids_map(keys, partition or {}, key_set)
 
     def _counted_lookup(self, table, keys, key_set):
         read_batches = TableRead.to_arrow_batch_reader

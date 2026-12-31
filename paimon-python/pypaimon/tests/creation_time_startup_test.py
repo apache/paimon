@@ -305,7 +305,7 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
 
 
 def test_creation_time_option_selects_a_new_read_view(catalog):
-    from pypaimon.write.merge_inputs import _has_selected_read_view
+    from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 
     table = catalog.get_table('default.t')
     table._read_snapshot = table.snapshot_manager().get_latest_snapshot()

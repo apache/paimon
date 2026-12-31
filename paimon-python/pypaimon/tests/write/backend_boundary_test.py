@@ -89,8 +89,6 @@ def test_empty_upsert_projection_rejected_before_consuming_any_input(tmp_path, n
 
 @pytest.mark.parametrize('as_iterator', [True, False])
 def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as_iterator):
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     batches = pa.table({'id': [1, 2], 'value': ['a', 'b']}).to_batches(max_chunksize=1)
@@ -111,8 +109,8 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
 
     with patch('pypaimon.execution.native.write.native_update.create_native_update') as create:
         create.return_value.upsert_by_key.side_effect = receive
-        operation = TableUpsertByKey(table, 'user', BATCH_COMMIT_IDENTIFIER)
-        assert operation.upsert(source() if as_iterator else batches, ['id']) == []
+        operation = table.new_batch_write_builder().new_update()
+        assert operation.upsert_by_key(source() if as_iterator else batches, ['id']) == []
         create.return_value.upsert_by_key.assert_called_once()
 
 
@@ -144,9 +142,9 @@ def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, str
         first = table._write.row_update(update)
         second = table._write.row_update(update)
         assert isinstance(first, expected) and isinstance(second, expected)
-        assert first is not second
+        assert first is second
         assert first.update_columns == second.update_columns == ['value']
-        assert update._write_context is builder._context
+        assert update._write_context.context is builder._context
         create.assert_not_called()
         update.update_cols.append('id')
         assert table._write.row_update(update).update_columns is None
@@ -408,3 +406,31 @@ def test_python_delete_matching_uses_python_reader(tmp_path):
     with patch('builtins.__import__', side_effect=no_native):
         from pypaimon.execution.python.write.table_update import PythonTableUpdate
         assert PythonTableUpdate(updater)._matched_delete_row_ids(predicate) == [1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_update_owns_one_sdk_request_and_restores_it_after_pickle(tmp_path, stream):
+    import pickle
+    from pypaimon.execution.native.write.builder import row_update
+
+    table = _table(tmp_path, {"row-tracking.enabled": "true", "data-evolution.enabled": "true"}, native=True)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    sdk = type(builder._context.builder)
+    new_update = sdk.new_update
+    created = []
+
+    def capture(*args, **kwargs):
+        created.append(new_update(*args, **kwargs))
+        return created[-1]
+
+    with patch.object(sdk, "new_update", capture):
+        update = builder.new_update().with_update_type(["value"])
+        assert row_update(update) is created[0]
+        assert len(created) == 1
+        other = builder.new_update()
+        assert row_update(other) is not row_update(update)
+        assert row_update(other).update_columns is None
+        restored = pickle.loads(pickle.dumps(update))
+        assert row_update(restored).update_columns == ["value"]
+        assert row_update(restored) is created[2]
+        assert len(created) == 3

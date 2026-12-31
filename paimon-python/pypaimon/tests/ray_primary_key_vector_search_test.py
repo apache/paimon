@@ -995,7 +995,7 @@ def test_ray_dataset_matches_arrow_lookup(table, ray_cluster, execution, batch, 
 
 def test_ray_dataset_defers_pk_lookup_to_workers(table, ray_cluster, tmp_path):
     pytest.importorskip("paimon_vindex")
-    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
     marker = tmp_path / "lookup-pids"
 

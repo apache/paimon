@@ -86,8 +86,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
     read_projection = list(dict.fromkeys(
         output_columns + dependencies))
     read_builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        read_builder = read_builder.with_filter(query._predicate)
+    query._apply_filters(read_builder)
     if query._limit is not None:
         read_builder = read_builder.with_limit(query._limit)
 
@@ -140,8 +139,7 @@ def payload_read(query, plan_builder, read_projection, new_read, schema, visible
     read_projection = list(dict.fromkeys(
         read_projection + dependencies + [_ROW_ID]))
     builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        builder = builder.with_filter(query._predicate)
+    query._apply_filters(builder)
     read = new_read(builder)
     physical_schema = PyarrowFieldParser.from_paimon_schema(
         read.read_type)

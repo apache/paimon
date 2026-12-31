@@ -36,7 +36,7 @@ from pypaimon import Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
-from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot import export as export_module
 from pypaimon.multimodal.lerobot.export import (

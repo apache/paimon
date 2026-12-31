@@ -36,10 +36,12 @@ from pypaimon.tag.tag import Tag
 class NativeReadBuilder(ReadBuilder):
     schema_for_fields = staticmethod(arrow_schema)
 
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(splits)
+    def with_filter(self, predicate):
+        # A self-MERGE plan already carries the SDK filter, including on Ray workers.
+        if self._update_read and isinstance(predicate, dict):
+            self._predicate = predicate
+            return self
+        return super().with_filter(predicate)
 
     @staticmethod
     def take_indices(found, requested):
@@ -236,7 +238,8 @@ class RustTable(Table):
     _read_builder_type = NativeReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(read_splits(self, splits))
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType

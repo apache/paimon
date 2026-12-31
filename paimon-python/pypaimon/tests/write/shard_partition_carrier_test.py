@@ -76,7 +76,7 @@ def test_shards_keep_unchanged_partition_carriers(
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
-            stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_update.ShardTableUpdator',
                                       side_effect=AssertionError('Python shard fallback')))
         update = builder.new_update()
         if partition_only:

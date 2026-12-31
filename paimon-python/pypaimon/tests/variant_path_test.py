@@ -36,7 +36,7 @@ from pypaimon.execution.python.variant_path import (
     _rebuilt_offsets,
     _vectorized_get_chunk,
 )
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.variant_shredding import (
     _build_object_value,
     _encode_scalar_to_value_bytes,
 )

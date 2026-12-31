@@ -115,9 +115,7 @@ class NativeTableRead:
         from pypaimon_rust.data import shuffle_rows
         return shuffle_rows(rows, buffer_size, seed)
 
-    @staticmethod
-    def supports_row_id_projection(read):
-        return True
+    can_project_row_id = True
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):

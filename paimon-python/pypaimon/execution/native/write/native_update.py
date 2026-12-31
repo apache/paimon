@@ -24,17 +24,38 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 
 
+class _UpdateContext:
+    """One mutable SDK update per request. Workers rebuild it from the public configuration."""
+
+    def __init__(self, table, context, columns=None):
+        self.context = context
+        self.update = _with_snapshot(table, context.builder.new_update(update_cols=columns))
+
+    def __reduce__(self):
+        return type(None), ()
+
+
 def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
-    """Derive each operation from the original SDK builder, or restore it after transport."""
     from pypaimon.execution.native.write.builder import _WriteContext
     native = _native_table(table)
-    context = getattr(owner, '_write_context', None)
+    current = getattr(owner, '_write_context', None)
+    context = current.context if current is not None else None
     if (context is None or context.native is not native or context.user != commit_user
             or context.stream != stream):
         context = _WriteContext(native, stream, commit_user)
-    update = context.builder.new_update(update_cols=columns)
+        current = None
     if plan is None:
-        return _with_snapshot(table, update)
+        if current is not None and current.update.update_columns == columns:
+            return current.update
+        # MERGE and predicate operations have their own assignments. Do not replace
+        # the caller's configured column selection when executing those operations.
+        request = _UpdateContext(table, context, columns)
+        if owner is not None and current is None:
+            owner._write_context = request
+        return request.update
+
+    # with_plan mutates its receiver. A worker plan must stay local to this shard.
+    update = context.builder.new_update(update_cols=columns)
     from pypaimon_rust import Plan, RowIdPlan
     if not isinstance(plan, (Plan, RowIdPlan)):
         raise ValueError('Row-ID plan and table must use the same execution backend')
