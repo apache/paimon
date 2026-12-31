@@ -35,7 +35,6 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.PartitionEntry;
-import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.partition.PartitionValuesTimeExpireStrategy;
 import org.apache.paimon.spark.SparkUtils;
@@ -46,15 +45,12 @@ import org.apache.paimon.spark.util.ScanPlanHelper$;
 import org.apache.paimon.spark.utils.SparkProcedureUtils;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.SpecialFields;
-import org.apache.paimon.table.sink.AppendCompactTaskSerializer;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
-import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
@@ -86,7 +82,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -108,8 +103,8 @@ import java.util.stream.Collectors;
 import scala.collection.JavaConverters;
 import scala.collection.Seq;
 
-import static org.apache.paimon.CoreOptions.createCommitUser;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.spark.procedure.CompactTaskUtils.deserializeCommitMessagesAndReleaseSerializedBytes;
 import static org.apache.paimon.spark.utils.SparkProcedureUtils.readParallelism;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -505,6 +500,26 @@ public class CompactProcedure extends BaseProcedure {
             @Nullable PartitionPredicate partitionPredicate,
             @Nullable Duration partitionIdleTime,
             JavaSparkContext javaSparkContext) {
+        CoreOptions options = table.coreOptions();
+        if (options.compactionMultiBatchEnabled()) {
+            if (table.catalogEnvironment().supportsVersionManagement()) {
+                // A version-managed catalog can acknowledge a snapshot before its file
+                // is readable, and can publish a batch's snapshot file after later ones.
+                // Deferred expiration skips unreadable snapshot ids and only guards the
+                // last retained one, so a gap in the middle would let EARLIEST move past
+                // it and strand the files deleted by the gap snapshot. Single-batch
+                // commits once, so its own snapshot is the latest and that guard applies.
+                LOG.warn(
+                        "Multi-batch compaction requires filesystem-managed snapshots. Falling "
+                                + "back to single-batch compaction for table {}.",
+                        table.fullName());
+            } else {
+                AppendCompactExecutor.executeInBatches(
+                        table, partitionPredicate, partitionIdleTime, javaSparkContext, spark());
+                return;
+            }
+        }
+
         List<AppendCompactTask> compactionTasks =
                 new UnawareBucketCompactionPlan(table, null, partitionPredicate, partitionIdleTime)
                         .tasks();
@@ -514,70 +529,7 @@ public class CompactProcedure extends BaseProcedure {
                     table.fullName());
             return;
         }
-
-        AppendCompactTaskSerializer serializer = new AppendCompactTaskSerializer();
-        List<byte[]> serializedTasks = new ArrayList<>();
-        try {
-            for (AppendCompactTask compactionTask : compactionTasks) {
-                serializedTasks.add(serializer.serialize(compactionTask));
-            }
-        } catch (IOException e) {
-            throw new RuntimeException("serialize compaction task failed");
-        }
-
-        int readParallelism = readParallelism(serializedTasks, spark());
-        LOG.info(
-                "Starting to execute {} append compact tasks of table {} with read parallelism {}.",
-                serializedTasks.size(),
-                table.fullName(),
-                readParallelism);
-        String commitUser = createCommitUser(table.coreOptions().toConfiguration());
-        JavaRDD<byte[]> commitMessageJavaRDD =
-                javaSparkContext
-                        .parallelize(serializedTasks, readParallelism)
-                        .mapPartitions(
-                                (FlatMapFunction<Iterator<byte[]>, byte[]>)
-                                        taskIterator -> {
-                                            BaseAppendFileStoreWrite write =
-                                                    (BaseAppendFileStoreWrite)
-                                                            table.store().newWrite(commitUser);
-                                            CoreOptions coreOptions = table.coreOptions();
-                                            if (coreOptions.rowTrackingEnabled()) {
-                                                write.withWriteType(
-                                                        SpecialFields.rowTypeWithRowTracking(
-                                                                table.rowType()));
-                                            }
-                                            AppendCompactTaskSerializer ser =
-                                                    new AppendCompactTaskSerializer();
-                                            List<byte[]> messages = new ArrayList<>();
-                                            try {
-                                                CommitMessageSerializer messageSer =
-                                                        new CommitMessageSerializer();
-                                                while (taskIterator.hasNext()) {
-                                                    AppendCompactTask task =
-                                                            ser.deserialize(
-                                                                    ser.getVersion(),
-                                                                    taskIterator.next());
-                                                    messages.add(
-                                                            messageSer.serialize(
-                                                                    task.doCompact(table, write)));
-                                                }
-                                                return messages.iterator();
-                                            } finally {
-                                                write.close();
-                                            }
-                                        });
-
-        try (TableCommitImpl commit = table.newCommit(commitUser)) {
-            CommitMessageSerializer messageSerializerser = new CommitMessageSerializer();
-            List<byte[]> serializedMessages = new ArrayList<>(commitMessageJavaRDD.collect());
-            List<CommitMessage> messages =
-                    deserializeCommitMessagesAndReleaseSerializedBytes(
-                            messageSerializerser, serializedMessages);
-            commit.commit(messages);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
+        AppendCompactExecutor.executeSingleBatch(table, compactionTasks, javaSparkContext, spark());
     }
 
     private void compactDataEvolutionTable(
@@ -759,17 +711,6 @@ public class CompactProcedure extends BaseProcedure {
         return tasks.stream()
                 .filter(task -> partitionInfo.get(task.partition()) <= historyMilli)
                 .collect(Collectors.toList());
-    }
-
-    private static List<CommitMessage> deserializeCommitMessagesAndReleaseSerializedBytes(
-            CommitMessageSerializer serializer, List<byte[]> serializedMessages)
-            throws IOException {
-        List<CommitMessage> messages = new ArrayList<>(serializedMessages.size());
-        for (int i = 0; i < serializedMessages.size(); i++) {
-            byte[] serializedMessage = serializedMessages.set(i, null);
-            messages.add(serializer.deserialize(serializer.getVersion(), serializedMessage));
-        }
-        return messages;
     }
 
     /** Plans one batch, pinning metadata reads to a snapshot only for previews. */
