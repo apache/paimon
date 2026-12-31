@@ -55,23 +55,19 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
-def _snapshot_entries(table):
+def _delta_entries(table, *, drop_stats=False):
     from pypaimon.execution.native.read.file_scan import manifest_entries
-    native = table._native_table()
-    return manifest_entries(table, native.read_snapshot_entries(native.latest_snapshot()), native=native)
 
-
-def _manifest_sources(table):
-    from pypaimon.execution.native.metadata import _native_snapshot
     native = table._native_table()
     snapshot = table.latest_snapshot()
     manifest, = native.read_manifest_list(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size)
-    return (native.read_manifest, manifest.file_name), (native.read_snapshot_entries, _native_snapshot(snapshot))
+    entries = native.read_manifest(manifest.file_name, drop_stats=drop_stats)
+    return manifest_entries(table, entries, native=native)
 
 
 def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp_path):
     table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}), partition_keys=["pt"])
-    entry, = _snapshot_entries(table)
+    entry, = _delta_entries(table)
     metadata = table.metadata_reader()
     with patch.object(metadata, "path_factory", side_effect=AssertionError("Path already resolved")):
         logical = metadata.data_file_path(entry)
@@ -91,7 +87,7 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
                      'amount': [Decimal('2.30')], 'pt': ['a/b']})
     table = _write_table(tmp_path, data, partition_keys=['pt', 'amount', 'created'],
                          options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
-    entry, = _snapshot_entries(table)
+    entry, = _delta_entries(table)
     metadata = table.metadata_reader()
     assert list(metadata.partition_spec(entry.partition).items()) == [
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
@@ -142,17 +138,14 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
 
 
 def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
-    from pypaimon.execution.native.read.file_scan import manifest_entries
-
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
-    for read, source in _manifest_sources(table):
-        for drop_stats in (True, False):
-            stats = manifest_entries(table, read(source, drop_stats=drop_stats))[0].file.key_stats
-            assert [field.name for field in stats.min_values.fields] == ["id"]
-            assert stats.min_values.get_field(0) == 10
-            assert stats.max_values.get_field(0) == 20
-            assert stats.null_counts == [0]
+    for drop_stats in (True, False):
+        stats = _delta_entries(table, drop_stats=drop_stats)[0].file.key_stats
+        assert [field.name for field in stats.min_values.fields] == ["id"]
+        assert stats.min_values.get_field(0) == 10
+        assert stats.max_values.get_field(0) == 20
+        assert stats.null_counts == [0]
 
 
 def test_native_implicit_value_fields_use_file_schema(tmp_path):
@@ -160,15 +153,13 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     table = _write_table(tmp_path, data, options={
         "row-tracking.enabled": "true", "data-evolution.enabled": "true",
         "data-evolution.write-cols-optimization.enabled": "true"})
-    files = _snapshot_entries(table)
+    files = _delta_entries(table)
     values = next(entry.file for entry in files if entry.file.write_cols is None)
     assert values.physical_columns == ["id"]
     split, = table.new_read_builder().new_scan().plan().splits()
     base = next(file for file in split.data_files() if file.write_cols is None)
     assert base.physical_columns == ["id"]
-    raw = next(entry.file for entry in table._native_table().read_snapshot_entries(
-        table._native_table().latest_snapshot()) if entry.file.write_cols is None)
-    assert values.value_stats_cols == raw.value_stats_cols
+    assert values.value_stats_cols == base.value_stats_cols
     assert [field.name for field in values.value_stats.min_values.fields] == ["id"]
     assert values.value_stats.min_values.get_field(0) == 1
 
@@ -221,7 +212,7 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     current = catalog.get_table("db.t")
     assert current.schema().id != original.schema().id
     with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
-        entry, = _snapshot_entries(current)
+        entry, = _delta_entries(current)
         split, = current.new_read_builder().new_scan().plan().splits()
         restored = pickle.loads(pickle.dumps(split))
         file, = split_files(restored)
@@ -237,7 +228,7 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
                          options={"bucket": "1", "merge-engine": "sparse-update"})
     assert table.field_names == ["id", "v"]
-    entry, = _snapshot_entries(table)
+    entry, = _delta_entries(table)
     assert entry.file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
     assert entry.file.write_cols is None
 
@@ -247,7 +238,7 @@ def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
     table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
     native = Mock(wraps=table._native_table())
     with patch.object(table, "_native_table", return_value=native):
-        entries = _snapshot_entries(table)
+        entries = _delta_entries(table)
     native.data_file_paths.assert_called_once()
     assert len(native.data_file_paths.call_args.args[0]) == len(entries) == 2
     for entry in entries:
@@ -255,20 +246,18 @@ def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
         assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
 
 
-def test_manifest_stats_are_optional_on_both_entry_paths(table):
-    from pypaimon.execution.native.read.file_scan import manifest_entries
+def test_manifest_stats_are_optional(table):
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
-    for read, source in _manifest_sources(table):
-        with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):
-            stripped = manifest_entries(table, read(source, drop_stats=True))[0].file
-        assert stripped.value_stats.min_values.fields == []
-        assert stripped.value_stats.max_values.fields == []
-        assert stripped.value_stats.null_counts == []
-        assert stripped.value_stats_cols == []
-        full = manifest_entries(table, read(source))[0].file
-        assert full.file_name == stripped.file_name
-        assert [field.name for field in full.value_stats.min_values.fields] == ['id']
+    with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):
+        stripped = _delta_entries(table, drop_stats=True)[0].file
+    assert stripped.value_stats.min_values.fields == []
+    assert stripped.value_stats.max_values.fields == []
+    assert stripped.value_stats.null_counts == []
+    assert stripped.value_stats_cols == []
+    full = _delta_entries(table)[0].file
+    assert full.file_name == stripped.file_name
+    assert [field.name for field in full.value_stats.min_values.fields] == ['id']
 
 
 def test_managers_share_native_storage(table):
