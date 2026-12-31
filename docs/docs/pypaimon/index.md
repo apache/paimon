@@ -24,10 +24,10 @@ under the License.
 
 # PyPaimon
 
-PyPaimon is the Python implementation of Apache Paimon. It connects to catalogs,
-reads and writes lakehouse tables, and makes text, vectors, images, and video
-available to Python data and training workflows. The core Python API does not
-require a JDK.
+PyPaimon is the Python API for Apache Paimon. It connects to catalogs,
+reads and writes tables, and makes text, vectors, images and video available
+to Python applications. These guides use the default Rust execution backend
+on Python 3.10 or newer. Core operations do not require a JDK.
 
 Start with [Installation](./installation), then run the [Quick Start](./quick-start)
 to create a local table, commit a batch, and read it back.
@@ -75,5 +75,5 @@ See [Install from source](./installation#install-from-source) to use this checko
 
 ## Optional Dependencies
 
-See [Optional dependencies](./installation#optional-dependencies) for file formats,
-compute frameworks, dataset importers, and their Python version requirements.
+See [Optional dependencies](./installation#optional-dependencies) for compute
+frameworks and dataset importers.
