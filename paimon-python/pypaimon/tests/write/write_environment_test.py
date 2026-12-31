@@ -70,7 +70,7 @@ def test_truncate_publication_error_never_retries_or_aborts(tmp_path, operation,
     cause = RuntimeError('snapshot may have published before response failed')
     getattr(native_commit, operation).side_effect = cause
     try:
-        with patch.object(commit, '_prepare', return_value=(native_commit, [])), \
+        with patch.object(table._write, 'prepare_commit', return_value=(native_commit, [])), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.truncate_table') as truncate, \
                 patch('pypaimon.execution.python.write.file_store_commit.'
