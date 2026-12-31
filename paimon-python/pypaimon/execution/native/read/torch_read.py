@@ -17,7 +17,9 @@
 
 """Native row selection and BLOB descriptor caching for Torch datasets."""
 
-from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from urllib.parse import urlparse
+
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS, auto_oss_blob_parallelism
 
 
 def prefetch_rows(dataset, splits):
@@ -43,8 +45,13 @@ def preload_torch_descriptors(dataset, max_bytes):
 
 
 def read_cached_blobs(dataset, refs):
-    limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-    return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
+    table = dataset.table_read.table
+    limit = dataset._blob_parallelism
+    if limit is None:
+        limit = 1
+        if len(refs) > 1 and urlparse(table.location()).scheme == 'oss':
+            limit = auto_oss_blob_parallelism(len(refs))
+    return table._native_table().file_io().read_blobs(refs, parallelism=min(MAX_TOTAL_BLOB_WORKERS, limit))
 
 
 def read_torch_rows(dataset, row_ids):

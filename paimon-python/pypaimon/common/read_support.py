@@ -17,10 +17,20 @@
 
 """Shared reader ownership, row selection and read options."""
 
+import os
 from typing import Optional
 
 
 MAX_TOTAL_BLOB_WORKERS = 64
+
+
+def auto_oss_blob_parallelism(capacity: int) -> int:
+    """Overlap OSS latency within the reader budget and this worker's CPU affinity."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return min(capacity, 8 * max(1, cpus))
 
 
 def restore_state(obj, state):
