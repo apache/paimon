@@ -488,7 +488,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.upsert_by_key', side_effect=NotImplementedError), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
             patch('pypaimon.execution.native.write.native_update.create_native_update',
                   side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -505,10 +505,10 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
         'age': [201, 201, 26, 30, 40, 50, 60],
     }
 
-    from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
+    from pypaimon.execution.native.write.native_update import NativeTableUpsert
     before = set(tmp_path.rglob('*.parquet'))
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
-    with patch.object(RustBatchTableUpdate, 'upsert_by_key', side_effect=RuntimeError('core upsert failed')), \
+    with patch.object(NativeTableUpsert, 'upsert', side_effect=RuntimeError('core upsert failed')), \
             patch.object(PythonTableUpsert, '_upsert_partition',
                          side_effect=AssertionError('retried as Python Arrow upsert')), \
             patch.object(PythonTableUpsert, '_upsert_row_partition',
@@ -732,7 +732,7 @@ def test_row_upsert_uses_public_operation_with_composite_null_keys(tmp_path, str
 @pytest.mark.parametrize('case', ['partial', 'float-key', 'empty-columns'])
 def test_row_upsert_input_capabilities(tmp_path, case):
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
+    from pypaimon.execution.native.write.native_update import NativeTableUpsert
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([
@@ -759,7 +759,7 @@ def test_row_upsert_input_capabilities(tmp_path, case):
         ]]
     if case == 'empty-columns':
         before = set(tmp_path.rglob('*.parquet'))
-        with patch.object(RustBatchTableUpdate, 'upsert_by_key',
+        with patch.object(NativeTableUpsert, 'upsert',
                           side_effect=AssertionError('Empty row update became all columns')), \
                 pytest.raises(ValueError, match='column_names cannot be empty'):
             builder.new_update().with_update_type([]).upsert_by_key(rows, ['id'])

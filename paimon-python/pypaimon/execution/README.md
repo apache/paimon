@@ -406,7 +406,7 @@ types at that boundary.
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` / `TableWrite` |
 | Commit | `PythonTableCommit` | `NativeTableCommit` / `TableCommit` |
-| Row ID / predicate update, delete, key upsert and MERGE | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
+| Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
 | Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
 | Shard update | `ShardTableUpdator` | `ShardTableUpdator` / `ShardTableUpdater` |
 | Bucket routing | Python input routers | `BucketRouter` / `DynamicBucketAssignerRouter` |
@@ -502,9 +502,9 @@ For Arrow row-ID updates and deletes, Native uses the Rust SDK's
 selects the mode even when a worker restores the request without a cached
 column projection. Stream calls pass the commit identifier at execution time.
 The shared input layer converts Python sequences to integers for deletes.
-Predicate operations, upsert and MERGE return commit messages directly from
-the selected backend. The Rust routers carry their schema and routing settings
-through pickle, including the bucket plan for postponed assignment.
+Predicate operations return commit messages directly from the selected backend.
+The Rust routers carry their schema and routing settings through pickle,
+including the bucket plan for postponed assignment.
 
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by

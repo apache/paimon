@@ -18,6 +18,12 @@
 """Construct writers and mutation operations for RustTable."""
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
+from pypaimon.write.write_builder import BatchWriteBuilder
+
+
+class NativeBatchWriteBuilder(BatchWriteBuilder):
+    def validate_input_columns(self, names):
+        self.table.validate_write_columns(names)
 
 
 def prepare_native(factory, *args, **kwargs):
@@ -118,10 +124,9 @@ def create_row_id_delete(table, precomputed):
 
 
 def upsert(request, data, upsert_keys, update_cols, *, configured=None):
-    from pypaimon.execution.native.write.native_update import upsert_by_key
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-    return prepare_native(upsert_by_key, request.table, request.commit_user, data, upsert_keys, update_cols,
-                          stream=request.commit_identifier != BATCH_COMMIT_IDENTIFIER, configured=configured)
+    from pypaimon.execution.native.write.native_update import create_native_upsert
+    return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys,
+                          update_cols, configured=configured)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
@@ -208,8 +213,8 @@ def build_global_index_drop(request, partition_filter):
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
-    from pypaimon.execution.native.write.native_merge_into import merge_into_native
-    return merge_into_native(
+    from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
+    return create_native_merge_into(
         table, source, on, when_matched, when_not_matched, commit_user, commit_identifier)
 
 

@@ -166,7 +166,7 @@ def upsert(request, data, upsert_keys, update_cols, *, configured=None):
             _validate_row_inputs(request, values, upsert_keys, update_cols)
     else:
         _validate_inputs(request, data, upsert_keys, update_cols)
-    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows).upsert()
+    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows)
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
@@ -229,7 +229,7 @@ def merge_into(table, source, on, when_matched, when_not_matched, commit_user, c
     from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
     return PythonTableMergeInto(
         table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-        commit_user=commit_user, commit_identifier=commit_identifier).prepare_commit()
+        commit_user=commit_user, commit_identifier=commit_identifier)
 
 
 def merge_transforms():

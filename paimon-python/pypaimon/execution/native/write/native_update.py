@@ -107,32 +107,46 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
         shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
 
 
-def upsert_by_key(table, commit_user, data, keys, columns, *, stream=False, configured=None):
-    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-
+def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None):
     first, data = upsert_input(data, columns)
-    writer = create_native_update(table, commit_user, columns, stream=stream, configured=configured)
-    if isinstance(first, (pa.Table, pa.RecordBatch)):
-        return writer.upsert_by_key(data, keys)
-
-    fields = [f for f in table.fields if is_blob_file_field(f) and f.name not in keys]
-    if not isinstance(first, dict):
-        data = (row_to_named_values(row, table.fields) for row in data)
-    elif fields:
-        data = (row.copy() for row in data)
-    if not fields:
-        return writer.upsert_by_key(data, keys)
-
-    blobs = NativeBlobRows(table.file_io)
-    writer.with_blob_uri_reader_factory(blobs)
-    try:
-        return writer.upsert_by_key(map(blobs.row_encoder(table.options, fields), data), keys)
-    finally:
-        writer.with_blob_uri_reader_factory(None)
-        blobs.clear()
+    writer = create_native_update(table, commit_user, columns, configured=configured)
+    return NativeTableUpsert(table, writer, keys, data, first)
 
 
 def create_native_predicate_update(table, commit_user, predicate, *, stream=False):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
     return create_native_update(table, commit_user, stream=stream), native_predicate
+
+
+class NativeTableUpsert:
+    """Submit Arrow tables or row-shape batches to the core Rust upsert writer."""
+
+    def __init__(self, table, writer, keys, data, first):
+        self.first = first
+        self.table = table
+        self.writer = writer
+        self.keys = keys
+        self.data = data
+
+    def upsert(self):
+        from pypaimon.execution.native.write.builder import prepare_native
+        from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
+        data = self.data
+        blobs = None
+        if not isinstance(self.first, (pa.Table, pa.RecordBatch)):
+            fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
+            if not isinstance(self.first, dict):
+                data = (row_to_named_values(row, self.table.fields) for row in data)
+            elif fields:
+                data = (row.copy() for row in data)
+            if fields:
+                blobs = NativeBlobRows(self.table.file_io)
+                data = map(blobs.row_encoder(self.table, fields), data)
+                self.writer.with_blob_uri_reader_factory(blobs)
+        try:
+            return prepare_native(self.writer.upsert_by_key, data, self.keys)
+        finally:
+            if blobs is not None:
+                self.writer.with_blob_uri_reader_factory(None)
+                blobs.clear()

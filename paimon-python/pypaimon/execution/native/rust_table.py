@@ -260,8 +260,7 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        from pypaimon.write.write_builder import BatchWriteBuilder
-        return BatchWriteBuilder(self)
+        return self._write.NativeBatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):

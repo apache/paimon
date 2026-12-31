@@ -70,7 +70,8 @@ class TableUpdate:
 
     def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[BatchCommitMessage]:
         request = TableUpsertByKey(self.table, self.commit_user, commit_identifier)
-        return self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
+        operation = self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
+        return operation.upsert()
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[BatchCommitMessage]:
