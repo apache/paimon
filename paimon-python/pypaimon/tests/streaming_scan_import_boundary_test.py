@@ -38,6 +38,6 @@ def test_stream_builder_import_does_not_load_either_backend():
         assert callable(StreamReadBuilder.new_streaming_scan)
         assert importlib.util.find_spec('pypaimon.read.streaming_table_scan') is None
     """
-    result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)], capture_output=True,
-                            universal_newlines=True, timeout=30)
+    result = subprocess.run([sys.executable, '-c', textwrap.dedent(source)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
