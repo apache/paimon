@@ -383,8 +383,9 @@ def test_invalid_search_inputs_fail(rest_catalog, case):
     elif case == 'missing-column':
         builder = table.new_full_text_search_builder().with_query('missing', match_query('paimon')).with_limit(1)
     elif case == 'partition':
-        with pytest.raises(ValueError, match='Partition filter'):
-            _builder(table, partition=table.new_read_builder().new_predicate_builder().equal('id', 1))
+        partition = table.new_read_builder().new_predicate_builder().equal('id', 1)
+        with pytest.raises(NotImplementedError, match="non-partition field 'id'"):
+            _builder(table, partition=partition).execute_local()
         assert indexes._ids(table) == list(range(8))
         return
     else:

@@ -18,9 +18,7 @@
 
 """Physical column compatibility for file readers outside the Python table reader."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, DataType, MapType, RowType, VectorType
 
@@ -36,8 +34,8 @@ _NATIVE_READ_ATOMIC_PROMOTIONS = frozenset({("INT", "BIGINT")})
 
 
 def _native_read_fields_compatible(
-    file_fields: list[DataField],
-    current_fields: list[DataField],
+    file_fields: List[DataField],
+    current_fields: List[DataField],
 ) -> bool:
     """Whether Daft can align the selected current fields by physical name."""
     file_fields_by_id = {field.id: field for field in file_fields}
@@ -97,11 +95,11 @@ def _native_read_types_compatible(
 
 
 def _blob_native_covering_files(
-    files: list[DataFileMeta],
-    task_columns: list[str],
-    blob_column_names: set[str],
-    partition_keys: list[str],
-) -> list[DataFileMeta] | None:
+    files: List['DataFileMeta'],
+    task_columns: List[str],
+    blob_column_names: Set[str],
+    partition_keys: List[str],
+) -> Optional[List['DataFileMeta']]:
     """Return the parquet files that can serve a blob-table split via Daft's
     native reader, or ``None`` if the split must use the pypaimon fallback.
 
@@ -121,7 +119,7 @@ def _blob_native_covering_files(
     if projected & set(blob_column_names):
         return None
 
-    covering: list[DataFileMeta] = []
+    covering: List['DataFileMeta'] = []
     for f in files:
         name = f.file_name
         write_cols = set(f.write_cols if f.write_cols is not None else f.physical_columns or [])
@@ -155,7 +153,7 @@ def _blob_native_covering_files(
             return None
         covering_ranges.append((f.first_row_id, f.first_row_id + f.row_count))
     covering_ranges.sort()
-    merged: list[tuple[int, int]] = []
+    merged: List[Tuple[int, int]] = []
     for start, end in covering_ranges:
         if merged and start < merged[-1][1]:
             return None
@@ -172,10 +170,10 @@ def _blob_native_covering_files(
 
 
 def _has_incompatible_file_schema(
-    table: Table,
-    schema_ids: list[int],
-    task_columns: list[str] | None,
-    cache: dict[int, bool],
+    table: 'Table',
+    schema_ids: List[int],
+    task_columns: Optional[List[str]],
+    cache: Dict[int, bool],
 ) -> bool:
     current_schema = table.schema()
     if task_columns is None:

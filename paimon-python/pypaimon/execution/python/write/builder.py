@@ -102,6 +102,14 @@ def create_shard_update(table, projection, columns, commit_user, shard, count, p
                              splits=None if plan is None else plan.plan().splits())
 
 
+def normalize_column(array, field):
+    import pyarrow as pa
+    from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
+
+    source = pa.Table.from_arrays([array], names=[field.name])
+    return normalize_arrow_write_nullability(source, pa.schema([field]))[field.name]
+
+
 def update_columns_by_row_id(operation, table, source, columns):
     import pyarrow.compute as pc
     from pypaimon.multimodal.columns import _validate_row_ids

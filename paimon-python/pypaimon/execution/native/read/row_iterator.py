@@ -20,8 +20,9 @@
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.common.read_projection import (
-    blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
-from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
+    blob_field_indices, blob_output_indices, vector_field_indices)
+from pypaimon.table.row.blob import (
+    Blob, BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef, BlobViewStruct)
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
 
@@ -43,28 +44,26 @@ def native_blob_ref(table, descriptor, ref=None):
 
 def native_rows(batches, table, fields):
     from pypaimon_rust.data import iter_rows
-    # Descriptor options name source fields. Match their physical identity so
-    # duplicate output columns and collision suffixes keep the same accessor.
-    source = table.fields
-    # Native Arrow reads have already resolved descriptor columns in payload
-    # mode, just as the Python row reader's BlobInlineConvertReader does.
     descriptors = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
-    descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
-                      if descriptors else set())
-
+    descriptor_indices, views = blob_output_indices(table, fields)
+    if views and table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED) and table.catalog_loader is not None:
+        views.clear()
     reader = FileUriReader(table.file_io)
 
-    def decode_blob(raw, descriptor):
-        if descriptor or (descriptors and BlobDescriptorSerde.is_descriptor(raw)):
+    def decode_blob(raw, pos):
+        if pos in views and BlobViewStruct.is_blob_view_struct(raw):
+            return Blob.from_view(BlobViewStruct.deserialize(raw))
+        if pos in descriptor_indices or (descriptors and BlobDescriptorSerde.is_descriptor(raw)):
             return BlobRef(reader, BlobDescriptor.deserialize(raw))
         return BlobData(raw)
 
     row = OffsetRow(
-        None, 1, len(fields), blob_decoder=decode_blob,
+        None, 1, len(fields),
         blob_field_indices=blob_field_indices(fields),
-        descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
+        descriptor_field_indices=descriptor_indices,
         vector_field_indices=vector_field_indices(fields))
     row.fields = fields
+    row._decode_blob_at = decode_blob
     for batch in batches:
         for values in iter_rows(batch):
             row.replace(values)
