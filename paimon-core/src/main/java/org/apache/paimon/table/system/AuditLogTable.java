@@ -283,18 +283,24 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
     }
 
     /** Push down predicate to dataScan and dataRead. */
-    Optional<Predicate> convert(Predicate predicate) {
-        PredicateReplaceVisitor converter = createPredicateConverter();
-        List<Predicate> result =
-                PredicateBuilder.splitAnd(predicate).stream()
-                        .map(p -> p.visit(converter))
-                        .filter(Optional::isPresent)
-                        .map(Optional::get)
-                        .collect(Collectors.toList());
+    private Optional<Predicate> convertForPushDown(Predicate predicate) {
+        List<Predicate> result = convertConjuncts(PredicateBuilder.splitAnd(predicate));
         if (result.isEmpty()) {
             return Optional.empty();
         }
         return Optional.of(PredicateBuilder.and(result));
+    }
+
+    private List<Predicate> convertConjuncts(List<Predicate> conjuncts) {
+        return conjuncts.stream()
+                .map(this::convert)
+                .filter(Optional::isPresent)
+                .map(Optional::get)
+                .collect(Collectors.toList());
+    }
+
+    Optional<Predicate> convert(Predicate predicate) {
+        return predicate.visit(createPredicateConverter());
     }
 
     private class AuditLogDataReader implements SnapshotReader {
@@ -375,7 +381,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         public SnapshotReader withFilter(Predicate predicate) {
             if (convertFilter) {
-                convert(predicate).ifPresent(wrapped::withFilter);
+                convertForPushDown(predicate).ifPresent(wrapped::withFilter);
             } else {
                 wrapped.withFilter(predicate);
             }
@@ -388,8 +394,8 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
                 wrapped.withFilter(predicate, pushdownPredicate);
                 return this;
             }
-            Optional<Predicate> converted = convert(predicate);
-            Optional<Predicate> convertedPushdown = convert(pushdownPredicate);
+            Optional<Predicate> converted = convertForPushDown(predicate);
+            Optional<Predicate> convertedPushdown = convertForPushDown(pushdownPredicate);
             if (converted.isPresent()) {
                 wrapped.withFilter(converted.get(), convertedPushdown.orElse(null));
             }
@@ -577,6 +583,8 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
     private class AuditLogBatchScan implements DataTableScan {
 
         private final DataTableScan batchScan;
+        private boolean hasResidualFilter;
+        @Nullable private Long limit;
 
         private AuditLogBatchScan(DataTableScan batchScan) {
             this.batchScan = batchScan;
@@ -584,7 +592,12 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public InnerTableScan withFilter(Predicate predicate) {
-            convert(predicate).ifPresent(batchScan::withFilter);
+            List<Predicate> conjuncts = PredicateBuilder.splitAnd(predicate);
+            List<Predicate> converted = convertConjuncts(conjuncts);
+            hasResidualFilter |= converted.size() < conjuncts.size();
+            if (!converted.isEmpty()) {
+                batchScan.withFilter(PredicateBuilder.and(converted));
+            }
             return this;
         }
 
@@ -596,7 +609,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public InnerTableScan withLimit(long limit) {
-            batchScan.withLimit(limit);
+            this.limit = limit;
             return this;
         }
 
@@ -638,6 +651,10 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public Plan plan() {
+            // A filter evaluated on log rows can discard all rows from the first splits.
+            if (limit != null && !hasResidualFilter) {
+                batchScan.withLimit(limit);
+            }
             return batchScan.plan();
         }
 
@@ -668,7 +685,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
 
         @Override
         public StreamDataTableScan withFilter(Predicate predicate) {
-            convert(predicate).ifPresent(streamScan::withFilter);
+            convertForPushDown(predicate).ifPresent(streamScan::withFilter);
             return this;
         }
 
@@ -788,7 +805,7 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
             this.predicate = predicate;
-            convert(predicate).ifPresent(dataRead::withFilter);
+            convertForPushDown(predicate).ifPresent(dataRead::withFilter);
             return this;
         }
 
