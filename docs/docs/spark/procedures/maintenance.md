@@ -338,9 +338,9 @@ CALL sys.expire_snapshots(table => 'default.T', retain_max => 10, options => 'sn
 ## expire_changelogs
 
 Expire separated changelog files. Unspecified arguments fall back to table properties
-(`changelog.num-retained.max` / `changelog.num-retained.min` / `changelog.time-retained`, or the
-corresponding `snapshot.*` options when changelog options are not set, and `snapshot.expire.limit`
-for `max_deletes`). `retain_min` and `retain_max` are applied against the latest snapshot id, not
+(`changelog.num-retained.max` / `changelog.num-retained.min` / `changelog.time-retained` /
+`changelog.expire.limit`, or the corresponding `snapshot.*` options when changelog options are not set). 
+`retain_min` and `retain_max` are applied against the latest snapshot id, not
 the long-lived changelog count. The procedure returns `deleted_changelogs_count`, the number of
 changelogs successfully deleted. A missing changelog, one skipped after a file-skipper failure, or
 one whose changelog file is still present after a failed deletion, is not included.

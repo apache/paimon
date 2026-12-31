@@ -105,8 +105,8 @@ To expire changelogs. Argument:
 For Flink 1.19 and later, explicit arguments override table retention options for this invocation
 without changing the stored table options. Omitted arguments use the table options:
 `retain_max` uses `changelog.num-retained.max`, `retain_min` uses `changelog.num-retained.min`,
-`older_than` uses `changelog.time-retained`, and `max_deletes` uses `snapshot.expire.limit`.
-Unset changelog retention options follow the corresponding snapshot retention options.
+`older_than` uses `changelog.time-retained`, and `max_deletes` uses `changelog.expire.limit`.
+Unset changelog options follow the corresponding snapshot options, including `snapshot.expire.limit`.
 This also applies to the `expire_changelogs` Flink action. Calling with only a table identifier
 therefore expires changelogs according to the table's retention policy. An explicitly supplied
 `older_than` must not be empty or whitespace-only.
