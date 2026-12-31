@@ -33,6 +33,13 @@ from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType
 ROW_KIND_COLUMN = "_row_kind"
 
 
+def table_arrow_schema(table, fields=None, *, runtime=False):
+    """Resolve fields on the selected backend without opening a reader or planning a scan."""
+    from pypaimon.table.source import ReadBuilder
+    builder = getattr(type(table), '_read_builder_type', ReadBuilder)
+    return builder.schema_for_fields(table.fields if fields is None else fields, runtime=runtime)
+
+
 def table_read_fields(table):
     """Columns available to projections and filters, including tracked row IDs."""
     from pypaimon.table.special_fields import SpecialFields

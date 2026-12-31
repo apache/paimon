@@ -30,6 +30,7 @@ from ray.data.datasource import datasink as ray_datasink
 from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.schema.data_types import AtomicType, DataField, MultisetType
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.write.ray_datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
@@ -42,6 +43,22 @@ def _write_result(write_returns):
     if not hasattr(ray_datasink, 'WriteResult'):
         return write_returns
     return ray_datasink.WriteResult(num_rows=0, size_bytes=0, write_returns=write_returns)
+
+
+@pytest.mark.execution_defaults
+def test_native_multiset_write_through_ray_sink(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema([
+        DataField(0, 'bag', MultisetType(False, AtomicType('STRING', False))),
+    ]), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_read_builder()
+    block = pa.table({'bag': [[('apple', 2)]]}, schema=builder.arrow_schema())
+    sink = PaimonDatasink(table)
+    sink.on_write_start()
+    sink.on_write_complete([sink.write([block], Mock(spec=TaskContext))])
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist() == block.to_pylist()
 
 
 class RaySinkTest(unittest.TestCase):

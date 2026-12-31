@@ -109,7 +109,10 @@ class ReadBuilder(ABC):
         return self.schema_for_fields(self.read_type())
 
     @staticmethod
-    def schema_for_fields(fields):
+    def schema_for_fields(fields, *, runtime=False):
+        if runtime:
+            from pypaimon.schema.arrow_schema import read_arrow_schema
+            return read_arrow_schema(fields)
         from pypaimon.schema.data_types import PyarrowFieldParser
         return PyarrowFieldParser.from_paimon_schema(fields)
 
