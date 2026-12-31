@@ -343,46 +343,19 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/read/sliced_split.py",
             "pypaimon/globalindex/indexed_split.py",
             "pypaimon/read/query_auth_projection.py",
-            "pypaimon/write/backend_dispatch.py",
-            "pypaimon/write/table_write.py",
-            "pypaimon/write/write_builder.py",
-            "pypaimon/write/merge_types.py",
-            "pypaimon/write/row_id_conflict.py",
             "pypaimon/execution/common/bucket_plan.py",
             "pypaimon/execution/native/write/postpone_bucket.py",
             "pypaimon/execution/native/write/native_merge_into.py",
             "pypaimon/execution/native/write/commit.py",
             "pypaimon/execution/native/write/native_write.py",
             "pypaimon/execution/native/write/native_blob_rows.py",
-            "pypaimon/write/bucket_plan.py",
-            "pypaimon/write/commit_message.py",
-            "pypaimon/write/commit_message_serializer.py",
-            "pypaimon/write/postpone_batch_table_write.py",
-            "pypaimon/write/ray_datasink.py",
-            "pypaimon/write/table_delete.py",
-            "pypaimon/write/table_update.py",
-            "pypaimon/write/table_commit.py",
-            "pypaimon/write/table_update_by_row_id.py",
-            "pypaimon/write/table_upsert_by_key.py",
             "pypaimon/ray/write_task.py",
-            "pypaimon/write/commit_identifier.py",
-            "pypaimon/write/commit_options.py",
-            "pypaimon/write/input_adapter.py",
-            "pypaimon/write/merge_inputs.py",
-            "pypaimon/write/merge_transform.py",
-            "pypaimon/write/postpone_bucket.py",
-            "pypaimon/write/row_id_plan.py",
             "pypaimon/execution/common/row_input.py",
-            "pypaimon/write/row_input.py",
-            "pypaimon/write/row_utils.py",
-            "pypaimon/write/update_validation.py",
             "pypaimon/read/read_dispatch.py",
             "pypaimon/globalindex/index_dispatch.py",
             "pypaimon/table/source/search_dispatch.py",
-            "pypaimon/write/update_dispatch.py",
             "pypaimon/execution/python/write/external_path_provider.py",
             "pypaimon/execution/python/read/predicate_json_parser.py",
-            "pypaimon/write/merge_condition.py",
             "pypaimon/common/map_blob_key_serializer.py",
             "pypaimon/utils/blob_view_lookup.py",
             "pypaimon/utils/numeric_utils.py",
@@ -396,7 +369,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/casting/numeric_utils.py",
             "pypaimon/casting/temporal_utils.py",
             "pypaimon/casting/row_to_string.py",
-            "pypaimon/write/partition_spec.py",
             "pypaimon/index/index_file_handler.py",
             "pypaimon/index/dynamic_bucket.py",
             "pypaimon/management/java_string.py",
@@ -404,7 +376,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/catalog/rest/abstract_rest_catalog.py",
             "pypaimon/execution/native/catalog/rest_catalog.py",
             "pypaimon/execution/native/rest_catalog.py",
-            "pypaimon/write/row_kind.py",
             "pypaimon/multimodal/primary_key_batch_lookup.py",
             "pypaimon/manifest/manifest_file_manager.py",
             "pypaimon/manifest/manifest_list_manager.py",
@@ -438,11 +409,6 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/filesystem/local_file_io.py",
             "pypaimon/data/variant_shredding.py",
             "pypaimon/globalindex/batch_vector_search.py",
-            "pypaimon/write/merge_inputs.py",
-            "pypaimon/write/merge_transform.py",
-            "pypaimon/write/row_id_plan.py",
-            "pypaimon/write/row_utils.py",
-            "pypaimon/write/table_upsert_by_key.py",
             "pypaimon/globalindex/btree/block_reader.py",
             "pypaimon/globalindex/btree_format/block_handle.py",
             "pypaimon/globalindex/bitmap/bitmap_index_writer.py",
@@ -451,6 +417,13 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/index/pksorted/pk_sorted_bucket_index_state.py",
             "pypaimon/index/pksorted/pk_sorted_index_group.py",
         )
+
+        def check_write_package(paths, prefix=""):
+            root = prefix + "pypaimon/write/"
+            self.assertEqual({name[len(root):] for name in paths if name.startswith(root)},
+                             {"__init__.py", "commit_callback.py"})
+
+        check_write_package(names)
         for name in internal_aliases:
             self.assertNotIn(name, names)
         for suffix in ("/LICENSE", "/NOTICE"):
@@ -463,6 +436,7 @@ class PackagingTest(unittest.TestCase):
                 self.assertIn(prefix + name, names)
             for name in execution_files:
                 self.assertIn(prefix + name, names)
+            check_write_package(names, prefix)
             for name in internal_aliases:
                 self.assertNotIn(prefix + name, names)
             self.assertFalse(any("requirements.txt" in name or "requirements-dev.txt" in name
