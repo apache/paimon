@@ -29,6 +29,8 @@ import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullVal
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
@@ -36,6 +38,7 @@ import org.apache.paimon.utils.ArrayUtils;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -141,7 +144,8 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
         return new Factory(conf, rowType, primaryKeys);
     }
 
-    private static class Factory implements MergeFunctionFactory<KeyValue> {
+    /** Creates aggregators for the value layout selected by the reader. */
+    public static class Factory implements MergeFunctionFactory<KeyValue> {
 
         private static final long serialVersionUID = 2L;
 
@@ -155,6 +159,65 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
             this.rowType = rowType;
             this.primaryKeys = primaryKeys;
             this.removeRecordOnDelete = options.aggregationRemoveRecordOnDelete();
+        }
+
+        @Override
+        public RowType adjustReadType(RowType readType) {
+            return adjustReadType(readType, new AggregateReadType(field -> field), true);
+        }
+
+        /** Resolve dependencies using the schema history available to the split reader. */
+        public RowType adjustReadType(
+                RowType readType, AggregateReadType planner, boolean mayHaveRetracts) {
+            return planner.adjust(
+                    readType, rowType, options, this::aggregateFunction, mayHaveRetracts);
+        }
+
+        /** Whether the read includes an array aggregate, optionally requiring a changed layout. */
+        public boolean hasArrayAggregate(RowType projection, boolean nestedOnly) {
+            for (DataField field : projection.getFields()) {
+                if (isArrayAggregate(field)) {
+                    DataField original = rowType.getField(field.id());
+                    if (!nestedOnly
+                            || !field.type().equals(original.type())
+                            || !field.name().equals(original.name())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public boolean isArrayAggregate(DataField field) {
+            return field.type() instanceof ArrayType
+                    && rowType.containsField(field.id())
+                    && AggregateReadType.isArrayAggregate(
+                            aggregateFunction(rowType.getField(field.id()).name()));
+        }
+
+        /** Restrict input alignment to aggregate arrays, leaving sibling projections intact. */
+        public RowType alignArrayInput(RowType input, RowType source) {
+            List<DataField> fields = null;
+            for (int i = 0; i < input.getFieldCount(); i++) {
+                DataField field = input.getFields().get(i);
+                if (!source.containsField(field.id()) || !isArrayAggregate(field)) {
+                    continue;
+                }
+                DataType type =
+                        AggregateReadType.alignInput(
+                                field.type(), source.getField(field.id()).type());
+                if (!type.equals(field.type())) {
+                    if (fields == null) {
+                        fields = new ArrayList<>(input.getFields());
+                    }
+                    fields.set(i, field.newType(type));
+                }
+            }
+            return fields == null ? input : input.copy(fields);
+        }
+
+        private String aggregateFunction(String name) {
+            return getAggFuncName(name, options, primaryKeys, options.sequenceField());
         }
 
         @Override

@@ -49,6 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -58,6 +59,22 @@ import static org.apache.paimon.utils.Preconditions.checkState;
 public class SchemaEvolutionUtil {
 
     private static final int NULL_FIELD_INDEX = -1;
+
+    /** Visits declared fields, including nested fields. */
+    public static void forEachField(DataType type, Consumer<DataField> visitor) {
+        if (type instanceof RowType) {
+            for (DataField child : ((RowType) type).getFields()) {
+                visitor.accept(child);
+                forEachField(child.type(), visitor);
+            }
+        } else if (type instanceof ArrayType) {
+            forEachField(((ArrayType) type).getElementType(), visitor);
+        } else if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            forEachField(map.getKeyType(), visitor);
+            forEachField(map.getValueType(), visitor);
+        }
+    }
 
     /**
      * Create index mapping from table fields to underlying data fields. For example, the table and
@@ -95,6 +112,11 @@ public class SchemaEvolutionUtil {
             }
         }
 
+        // A prefix projection still has to drop trailing fields, including the physical
+        // child retained to preserve an array of empty rows.
+        if (tableFields.size() != dataFields.size()) {
+            return indexMapping;
+        }
         for (int i = 0; i < indexMapping.length; i++) {
             if (indexMapping[i] != i) {
                 return indexMapping;
@@ -249,6 +271,8 @@ public class SchemaEvolutionUtil {
         return castExist ? converterMapping : null;
     }
 
+    // A collection can retain multiple converted elements. Share the conversion plan, but
+    // bind each row, array or map view to its own input on every invocation.
     private static CastExecutor<?, ?> createCastExecutor(DataType inputType, DataType targetType) {
         if (targetType.equalsIgnoreNullable(inputType)) {
             return CastExecutors.identityCastExecutor();
@@ -274,14 +298,12 @@ public class SchemaEvolutionUtil {
                 createCastFieldGetterMapping(
                         targetType.getFields(), inputType.getFields(), indexMapping);
 
-        ProjectedRow projectedRow = indexMapping == null ? null : ProjectedRow.from(indexMapping);
-        CastedRow castedRow = castFieldGetters == null ? null : CastedRow.from(castFieldGetters);
         return value -> {
-            if (projectedRow != null) {
-                value = projectedRow.replaceRow(value);
+            if (indexMapping != null) {
+                value = ProjectedRow.from(indexMapping).replaceRow(value);
             }
-            if (castedRow != null) {
-                value = castedRow.replaceRow(value);
+            if (castFieldGetters != null) {
+                value = CastedRow.from(castFieldGetters).replaceRow(value);
             }
             return value;
         };
@@ -295,23 +317,31 @@ public class SchemaEvolutionUtil {
                         createCastExecutor(
                                 inputType.getElementType(), targetType.getElementType()));
 
-        CastedArray castedArray = CastedArray.from(castElementGetter);
-        return castedArray::replaceArray;
+        return array -> CastedArray.from(castElementGetter).replaceArray(array);
     }
 
     private static CastExecutor<InternalMap, InternalMap> createMapCastExecutor(
             MapType inputType, MapType targetType) {
+        DataType inputKey = inputType.getKeyType();
+        DataType targetKey = targetType.getKeyType();
+        // An empty key projection can have a physical child to preserve the enclosing array.
+        // Allow dropping those fields without permitting a change to the key's leaf types.
         checkState(
-                inputType.getKeyType().equals(targetType.getKeyType()),
+                targetKey.isPrunedFrom(inputKey),
                 "Cannot cast map type %s to map type %s, because they have different key types.",
-                inputType.getKeyType(),
-                targetType.getKeyType());
-        CastElementGetter castElementGetter =
+                inputKey,
+                targetKey);
+        CastElementGetter keyProjection =
+                inputKey.equals(targetKey)
+                        ? null
+                        : new CastElementGetter(
+                                InternalArray.createElementGetter(inputKey),
+                                createCastExecutor(inputKey, targetKey));
+        CastElementGetter castValueGetter =
                 new CastElementGetter(
                         InternalArray.createElementGetter(inputType.getValueType()),
                         createCastExecutor(inputType.getValueType(), targetType.getValueType()));
 
-        CastedMap castedMap = CastedMap.from(castElementGetter);
-        return castedMap::replaceMap;
+        return map -> CastedMap.from(keyProjection, castValueGetter).replaceMap(map);
     }
 }

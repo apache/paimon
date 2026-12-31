@@ -75,7 +75,7 @@ public final class PostponeMergeRead {
 
     private MergeFileSplitRead newMergeRead(RowType readType) {
         MergeFileSplitRead read =
-                ((KeyValueFileStore) table.store()).newRead().withReadType(readType);
+                ((KeyValueFileStore) table.store()).newRead().withReadType(readType, mergeReadType);
         if (filter != null) {
             read.withFilter(filter);
         }

@@ -23,6 +23,7 @@ import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.metrics.MetricRegistry;
+import org.apache.paimon.operation.MergeFileSplitRead;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -63,6 +64,7 @@ public final class PostponeMergeReadBuilder implements Serializable {
     @Nullable private Predicate filter;
     @Nullable private PartitionPredicate partitionFilter;
     @Nullable private RowType readType;
+    @Nullable private RowType splitMergeReadType;
     @Nullable private transient MetricRegistry metricRegistry;
     @Nullable private transient String readProtectionTagName;
 
@@ -172,6 +174,15 @@ public final class PostponeMergeReadBuilder implements Serializable {
     }
 
     public PostponeMergeReadBuilder withReadType(RowType readType) {
+        // A task can receive a serialized builder before plan() sees the supplied splits.
+        // Pin the aggregate input when the projection is set, including on reconfiguration.
+        if (snapshot == null
+                && readType != null
+                && table.coreOptions().mergeEngine() == CoreOptions.MergeEngine.AGGREGATE) {
+            splitMergeReadType = newMergeRead().postponeArrayInput(readType, this::inputSchema);
+        } else {
+            splitMergeReadType = null;
+        }
         this.readType = readType;
         return this;
     }
@@ -272,7 +283,39 @@ public final class PostponeMergeReadBuilder implements Serializable {
     }
 
     private RowType mergeReadType(RowType resultReadType) {
-        return ((KeyValueFileStore) table.store()).newRead().adjustReadType(resultReadType);
+        if (splitMergeReadType != null) {
+            return splitMergeReadType;
+        }
+        MergeFileSplitRead read = newMergeRead();
+        if (snapshot != null || readType != null) {
+            RowType input = read.postponeArrayInput(resultReadType, this::inputSchema);
+            if (input != null) {
+                if (snapshot == null) {
+                    // A builder serialized before splitMergeReadType was added.
+                    splitMergeReadType = input;
+                }
+                return input;
+            }
+        }
+        return read.adjustReadType(resultReadType);
+    }
+
+    private MergeFileSplitRead newMergeRead() {
+        return ((KeyValueFileStore) table.store()).newRead();
+    }
+
+    private TableSchema inputSchema() {
+        Snapshot selected =
+                snapshot == null
+                        ? TimeTravelUtil.tryTravelToSnapshot(table).orElse(null)
+                        : snapshot;
+        if (selected == null) {
+            // Supplied splits can include staged files that are not in a snapshot yet.
+            return table.schemaManager().latest().orElse(table.schema());
+        }
+        return selected.schemaId() > table.schema().id()
+                ? table.schemaManager().schema(selected.schemaId())
+                : table.schema();
     }
 
     private RowType keyType() {
