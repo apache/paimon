@@ -139,6 +139,9 @@ def test_inspecting_bitmap_does_not_shift_discarded_hits():
     assert isinstance(shifted, NativeScoredResult)
     assert list(shifted.results()) == [1]
     assert shifted.score_getter()(1) == 1.0
+    shifted = NativeScoredResult(GlobalIndexResult.from_scored_row_ids({0: .25, 1: 1.})).top_k(1).offset(-1)
+    assert shifted.score_getter()(0) == 1.0
+    assert shifted.score_getter()(-1) is None
 
 
 def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
