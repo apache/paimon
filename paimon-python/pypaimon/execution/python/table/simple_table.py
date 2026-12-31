@@ -23,7 +23,6 @@ from typing import Dict, Optional, TypeVar
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.simple_table import _SimpleTableOptions, validate_simple_table_read
 from pypaimon.table.table import Table
 
 _T = TypeVar("_T", bound="SimpleTable")
@@ -35,6 +34,8 @@ class SimpleTable(Table):
     def __init__(self, file_io: FileIO, identifier: Identifier, table_schema: TableSchema,
                  location: str, options: Optional[Dict[str, str]] = None,
                  comment: Optional[str] = None, uuid: Optional[str] = None):
+        from pypaimon.table.simple_table import _SimpleTableOptions
+
         self.file_io = file_io
         self.identifier = identifier
         self.table_schema = table_schema
@@ -60,6 +61,7 @@ class SimpleTable(Table):
         return self._comment
 
     def _validate_read_options(self) -> None:
+        from pypaimon.table.simple_table import validate_simple_table_read
         validate_simple_table_read(self)
 
     def copy(self: _T, options: Optional[dict] = None, *, dynamic_options: Optional[dict] = None) -> _T:
@@ -68,7 +70,7 @@ class SimpleTable(Table):
             raise TypeError("Specify either options or dynamic_options")
         merged = self.options.with_overrides(options or dynamic_options or {})
         result = copy(self)
-        result.options = _SimpleTableOptions(merged)
+        result.options = type(self.options)(merged)
         result.table_schema = self.table_schema.copy(new_options=merged)
         result._validate_read_options()
         return result

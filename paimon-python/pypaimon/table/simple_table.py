@@ -17,11 +17,17 @@
 
 """Shared read options and the serialized options type for fixed-schema tables."""
 
+import sys
 from typing import Dict
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.snapshot import time_travel_util
 from pypaimon.table.table import Table, TableOptions
+
+__all__ = ['SimpleTable', 'validate_simple_table_read']
+
+if sys.version_info < (3, 7):
+    from pypaimon.execution.python.table.simple_table import SimpleTable
 
 
 class _SimpleTableOptions(TableOptions):
