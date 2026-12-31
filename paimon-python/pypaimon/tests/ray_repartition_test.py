@@ -484,14 +484,16 @@ class RayShuffleTest(unittest.TestCase):
         def write(counts):
             builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(PostponeBucketPlan(counts))
             with closing(builder.new_write()) as writer:
-                writer.write_ray(data, hash_fixed_precluster='off')
+                return writer.write_ray(data, hash_fixed_precluster='off')
 
         counts = {('a',): 3, ('b',): 5}
         with patch('pypaimon.ray.write._collect_partition_stats', side_effect=AssertionError('re-planned input')):
             with self.assertRaisesRegex(Exception, 'Missing bucket plan|does not contain an input partition'):
                 write({('a',): 3})
             self.assertIsNone(table.latest_snapshot())
-            write(counts)
+            result = write(counts)
+        self.assertEqual(2, result.row_count)
+        self.assertEqual(table.latest_snapshot().id, result.snapshot_id)
         self.assertEqual(counts, plan_counts(table._write.create_postpone_bucket_planner(table).current_plan()))
         self.assertEqual([1, 2], sorted(self._read_table(identifier)['id'].tolist()))
 

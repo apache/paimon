@@ -169,7 +169,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         messages[0].deleted_files.extend(old_files)
 
         commit = write_builder.new_commit()
-        file_store_commit = python_commit(commit).file_store_commit
+        file_store_commit = python_commit(commit)
         original_try_commit = file_store_commit._try_commit
         file_store_commit._try_commit = (
             lambda commit_kind, *args, **kwargs:
@@ -2459,6 +2459,21 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
         self.assertIn('multiple source rows', str(ctx.exception))
 
+    def test_same_table_latest_delta_deletes_only_the_source_rows(self):
+        target = self._create_table({
+            **self.de_options, 'scan.mode': 'latest-delta', 'deletion-vectors.enabled': 'true',
+        })
+        self._write(target, self._source(ids=(1,)))
+        self._write(target, self._source(ids=(2,)))
+        merge_into(
+            target=target, source=target, catalog_options=self.catalog_options,
+            on=['_ROW_ID'], when_matched=[WhenMatched.delete()], num_partitions=_TEST_NUM_PARTITIONS,
+        )
+        table = self.catalog.get_table(target).copy({'scan.mode': 'latest-full'})
+        reader = table.new_read_builder()
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        self.assertEqual([1], rows.column('id').to_pylist())
+
     def test_self_merge_update_literal(self):
         target = self._create_table()
         self._write(
@@ -2914,7 +2929,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
             injected[0] = True
             coordinator_commit_users.append(write_builder.commit_user)
-            file_store_commit = python_commit(commit).file_store_commit
+            file_store_commit = python_commit(commit)
             real_atomic_commit = file_store_commit.snapshot_commit.commit
             real_duplicate_check = file_store_commit._is_duplicate_commit
 

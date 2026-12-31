@@ -122,8 +122,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             self.assertEqual(len(messages[0].new_files), 1)
             messages[0].new_files = [messages[0].new_files[0].assign_first_row_id(first_row_id)]
             messages[0].deleted_files.extend(old_files)
-            original_try_commit = python_commit(commit).file_store_commit._try_commit
-            python_commit(commit).file_store_commit._try_commit = (
+            original_try_commit = python_commit(commit)._try_commit
+            python_commit(commit)._try_commit = (
                 lambda commit_kind, *args, **kwargs: original_try_commit('COMPACT', *args, **kwargs)
             )
             commit.commit(messages)
@@ -455,7 +455,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         def open_publisher(write_builder):
             self.assertEqual(write_builder.table.table_schema.id, current_schema_id)
             publisher = original_commit(write_builder)
-            timeouts.append(python_commit(publisher).file_store_commit.commit_timeout)
+            timeouts.append(python_commit(publisher).commit_timeout)
             return publisher
 
         with patch.object(rewriter, 'time', clock), patch.object(

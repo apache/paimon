@@ -23,6 +23,7 @@ from pypaimon.table import sink
 
 if TYPE_CHECKING:
     from ray.data import Dataset
+    from pypaimon.ray.datasink import PaimonWriteResult
 
 
 def bucket_plan_batch(table, counts):
@@ -54,7 +55,7 @@ class DistributedWrite:
         ray_remote_args: Optional[Dict[str, Any]] = None,
         hash_fixed_precluster: str = "auto",
         static_partition: Optional[dict] = None,
-    ) -> None:
+    ) -> Optional["PaimonWriteResult"]:
         """
         Write a Ray Dataset to Paimon table.
 
@@ -75,8 +76,8 @@ class DistributedWrite:
                 overrides any builder-level partition spec.
         """
         from pypaimon.ray.write import _write_ray
-        _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
-                   hash_fixed_precluster, static_partition)
+        return _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
+                          hash_fixed_precluster, static_partition)
 
     def _distributed_write_options(self, *, overwrite=False):
         return {}

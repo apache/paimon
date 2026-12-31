@@ -61,6 +61,13 @@ def _adapt_spec(spec, callable_input_columns=None):
     return values
 
 
+def native_clauses(matched, inserts, columns=None):
+    return {
+        'when_matched': [(c.condition, _adapt_spec(c.update, columns)) for c in matched],
+        'when_not_matched': [(c.condition, _adapt_spec(c.insert)) for c in inserts],
+    }
+
+
 def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
     from pypaimon_rust.datafusion import MergePlan
     from pypaimon.execution.common.merge_inputs import MergeActions
@@ -70,9 +77,7 @@ def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
     binding = MergePlan._bind(_native_table(table), on, same_view=same_view)
     columns = list(read_columns) + [SpecialFields.ROW_ID.name] if binding.self_merge and read_columns else None
     updates, appends, required = binding.resolve(
-        [(c.condition, _adapt_spec(c.update, columns)) for c in matched],
-        [(c.condition, _adapt_spec(c.insert)) for c in inserts],
-        read_columns=read_columns)
+        read_columns=read_columns, **native_clauses(matched, inserts, columns))
     return MergeActions(binding.on, updates, appends, required, binding.self_merge, tuple(read_columns))
 
 

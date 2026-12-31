@@ -616,6 +616,8 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
     }), False)
     action = WhenMatched.delete('s.value = 1')
     with patch.object(merge, '_normalize_source', side_effect=AssertionError('loaded source')):
+        with pytest.raises(ValueError, match="unknown target column 'missing'"):
+            merge._prepare('default.t', object(), options, [action], [], {'missing': 'id'})
         with pytest.raises(ValueError, match='deletion-vectors.enabled'):
             merge._prepare('default.no_dv', object(), options, [action, WhenMatched.update('*')], [], ['id'])
         for clauses, error in [

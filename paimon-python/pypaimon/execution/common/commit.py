@@ -108,13 +108,6 @@ class BatchCommit(Commit, sink.BatchTableCommit):
             return
         self._publish(messages, BATCH_COMMIT_IDENTIFIER, snapshot_properties)
 
-    def truncate_table(self):
-        self._claim_batch()
-        return self.publisher().truncate_table()
-
-    def truncate_partitions(self, partitions):
-        return self.publisher().truncate_partitions(partitions)
-
 
 class StreamCommit(Commit):
     def __init__(self, table, commit_user):

@@ -64,6 +64,8 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
             bucket_plan = self._planner.current_plan()
         self._bucket_plan = bucket_plan
         self._pending_inputs = []
+        self._partition_stats = {}
+        self._closed = False
         super().__init__(table, commit_user, static_partition)
 
     def _create_file_store_write(self, commit_user):
@@ -92,36 +94,42 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
             self.row_key_extractor.num_buckets(partition),
         )
 
-    def _buffer_input(self, data) -> bool:
-        if self._planner is None:
-            return False
-        return any(
-            partition not in self._bucket_plan
-            for partition in self._planner.input_partition_stats(data)
-        )
+    def _check_open(self):
+        if self._closed:
+            raise RuntimeError("TableWrite is closed")
+        if self._batch_committed:
+            raise RuntimeError("BatchTableWrite only supports one prepare_commit")
 
-    def write_arrow(self, data: pa.Table, bucket=None):
+    def write_arrow(self, data, bucket=None):
+        self._check_open()
         if bucket is not None:
             raise ValueError('Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables')
+        # Validate every chunk before routing or buffering any rows from this call.
         data = self._prepare_arrow_data(data)
-        if not self._buffer_input(data):
-            return super().write_arrow(data)
-        self._pending_inputs.extend(
-            ("batch", batch, self.file_store_write.write_cols) for batch in data.to_batches())
+        for batch in (data,) if isinstance(data, pa.RecordBatch) else data.to_batches():
+            self.write_prepared_arrow_batch(batch)
 
-    def write_arrow_batch(self, data: pa.RecordBatch, bucket=None):
-        if bucket is not None:
-            raise ValueError('Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables')
-        data = self._prepare_arrow_data(data)
-        if not self._buffer_input(data):
-            return super().write_arrow_batch(data)
-        self._pending_inputs.append(("batch", data, self.file_store_write.write_cols))
-
-    def write_row(self, row):
+    def write_prepared_arrow_batch(self, data: pa.RecordBatch):
+        self._check_open()
         if self._planner is None:
-            return super().write_row(row)
+            return super().write_prepared_arrow_batch(data)
 
-        values_by_name = self._row_input_values(row)
+        # Route known partitions immediately, even in a mixed batch. Replaying an
+        # older row after a later write to the same key would reverse their order.
+        pending = self._planner.accumulate(data, self._partition_stats)
+        if not any(pending):
+            return super().write_prepared_arrow_batch(data)
+        if not all(pending):
+            mask = pa.array(pending)
+            super().write_prepared_arrow_batch(data.filter(pa.compute.invert(mask)))
+            data = data.filter(mask)
+        self._pending_inputs.append((data, self.file_store_write.write_cols))
+
+    def write_named_row(self, row, values_by_name):
+        self._check_open()
+        if self._planner is None:
+            return super().write_named_row(row, values_by_name)
+
         column_names = (
             self.file_store_write.write_cols
             if self.file_store_write.write_cols is not None
@@ -144,48 +152,46 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
             CoreOptions.blob_view_fields(self.table.options),
         )
         arrow_row = row_values_to_arrow_table(self.table, values_by_name, column_names)
-        size = self._planner.input_partition_stats(arrow_row)[partition][1]
-        self._pending_inputs.append(
-            ("row", ((row, values_by_name), partition, size), self.file_store_write.write_cols))
+        self._planner.accumulate(arrow_row, self._partition_stats)
+        self._pending_inputs.append(((row, values_by_name), self.file_store_write.write_cols))
 
     def _flush_pending_inputs(self):
         if not self._pending_inputs:
             return
-
-        partition_stats = {}
-        for input_type, value, _ in self._pending_inputs:
-            if input_type == "batch":
-                stats_by_partition = (
-                    self._planner.input_partition_stats(value))
-            else:
-                _, partition, size = value
-                stats_by_partition = {partition: (1, size)}
-            for partition, stats in stats_by_partition.items():
-                rows, size = partition_stats.get(partition, (0, 0))
-                partition_stats[partition] = (
-                    rows + stats[0], size + stats[1])
-
-        self._bucket_plan = self._planner.plan(
-            partition_stats,
-        )
+        self._bucket_plan = self._planner.plan(self._partition_stats)
         self.row_key_extractor.with_bucket_plan(self._bucket_plan)
-        inputs = self._pending_inputs
-        self._pending_inputs = []
-        # A sparse writer can change its projection while new partitions wait for their bucket plan.
+        # A sparse writer can change its projection while new partitions wait for a plan.
         write_cols = self.file_store_write.write_cols
         try:
-            for input_type, value, input_cols in inputs:
+            for value, input_cols in self._pending_inputs:
                 self.file_store_write.write_cols = input_cols
-                if input_type == "batch":
-                    super().write_arrow_batch(value)
+                if isinstance(value, pa.RecordBatch):
+                    super().write_prepared_arrow_batch(value)
                 else:
-                    super().write_named_row(*value[0])
+                    super().write_named_row(*value)
         finally:
             self.file_store_write.write_cols = write_cols
+            self._pending_inputs.clear()
+            self._partition_stats.clear()
 
     def _prepare_commit(self, commit_identifier) -> List[CommitMessage]:
+        if self._closed:
+            raise RuntimeError("TableWrite is closed")
         self._flush_pending_inputs()
         return super()._prepare_commit(commit_identifier)
+
+    def _discard_pending(self):
+        self._closed = True
+        self._pending_inputs.clear()
+        self._partition_stats.clear()
+
+    def abort(self):
+        self._discard_pending()
+        super().abort()
+
+    def close(self):
+        self._discard_pending()
+        super().close()
 
     def _distributed_write_options(self, *, overwrite=False) -> Dict[str, Any]:
         if self._planner is None:

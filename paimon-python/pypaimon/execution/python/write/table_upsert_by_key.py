@@ -31,7 +31,7 @@ from pypaimon.common.options.core_options import (
 from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.data_types import AtomicType, is_blob_file_field
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.internal_row import InternalRow
@@ -41,6 +41,20 @@ from pypaimon.execution.python.write.table_write import PythonTableWrite
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
+
+
+def _snapshot_blob(value):
+    # A MAP can be a dict or a sequence of pairs. Keep streams and one-shot
+    # iterators opaque until last-write-wins has selected their row.
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, dict):
+        return {key: _snapshot_blob(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_snapshot_blob(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_snapshot_blob(item) for item in value)
+    return value
 
 
 def _key_predicate(builder, field, values):
@@ -186,6 +200,7 @@ class PythonTableUpsert:
         from pypaimon.execution.python.write.row_utils import row_to_named_values
         from pypaimon.table.row.generic_row import GenericRow
 
+        blobs = {field.name for field in self.table.fields if is_blob_file_field(field)}
         for row in rows:
             values = row.copy() if isinstance(row, dict) else row_to_named_values(row, self.table.fields)
             unknown = values.keys() - self.table.field_dict.keys()
@@ -196,8 +211,14 @@ class PythonTableUpsert:
             key = tuple(values[name] for name in keys)
             if any(isinstance(value, Blob) for value in key):
                 raise ValueError("Blob values are not supported as upsert keys.")
-            if isinstance(row, dict):
-                row = GenericRow(list(values.values()), [self.table.field_dict[name] for name in values])
+            for name in blobs.intersection(values):
+                values[name] = _snapshot_blob(values[name])
+            if isinstance(row, dict) or blobs:
+                fields = [self.table.field_dict[name] for name in values]
+                if isinstance(row, dict):
+                    row = GenericRow(list(values.values()), fields)
+                else:
+                    row = GenericRow(list(values.values()), fields, row.get_row_kind())
             yield tuple(values[name] for name in self.table.partition_keys), key, (row, values)
 
     @staticmethod

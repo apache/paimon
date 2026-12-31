@@ -98,15 +98,14 @@ class _NativeUpdate:
 
     def _merge(self, source, on, matched, inserts):
         from pypaimon.execution.common.merge_arrow import _normalize_memory_source
-        from pypaimon.execution.native.write.merge_transform import _adapt_spec
+        from pypaimon.execution.native.write.merge_transform import native_clauses
 
         check_merge_backend(self.table, source)
         same_view = _same_read_view(self.table, source)
         source = _native_read_builder(source) if _is_table_like(source) else _normalize_memory_source(source)
-        return self._update.merge_from(
-            source, on=on, same_view=same_view,
-            when_matched=[(c.condition, _adapt_spec(c.update)) for c in matched],
-            when_not_matched=[(c.condition, _adapt_spec(c.insert)) for c in inserts])
+        return prepare_native(
+            self._update.merge_from, source, on=on, same_view=same_view,
+            preserve_user_errors=True, **native_clauses(matched, inserts))
 
 
 class NativeBatchTableUpdate(_NativeUpdate, BatchUpdate):
@@ -123,9 +122,9 @@ class NativeBatchTableUpdate(_NativeUpdate, BatchUpdate):
         return prepare_native(self._update.upsert_by_key, rows, upsert_keys)
 
     def update_by_predicate(self, predicate, assignments, read_columns=None):
-        # The SDK preserves exceptions from user assignments, including NotImplementedError.
-        return self._update.update_by_predicate(
-            _predicate(predicate), dict(assignments), read_columns=list(read_columns or ()))
+        return prepare_native(
+            self._update.update_by_predicate, _predicate(predicate), dict(assignments),
+            read_columns=list(read_columns or ()), preserve_user_errors=True)
 
     def delete_by_predicate(self, predicate):
         return prepare_native(self._update.delete_by_predicate, _predicate(predicate))
@@ -152,8 +151,9 @@ class NativeStreamTableUpdate(_NativeUpdate, StreamUpdate):
 
     def update_by_predicate(self, predicate, assignments, commit_identifier, read_columns=None):
         identifier = validate_commit_identifier(commit_identifier)
-        return self._update.update_by_predicate(
-            _predicate(predicate), dict(assignments), identifier, read_columns=list(read_columns or ()))
+        return prepare_native(
+            self._update.update_by_predicate, _predicate(predicate), dict(assignments), identifier,
+            read_columns=list(read_columns or ()), preserve_user_errors=True)
 
     def delete_by_predicate(self, predicate, commit_identifier):
         identifier = validate_commit_identifier(commit_identifier)

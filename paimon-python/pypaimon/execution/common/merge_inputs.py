@@ -55,13 +55,17 @@ class MergeActions:
 
 def _same_read_view(target_table, source):
     return (_is_table_like(source) and _same_table(target_table, source)
-            and (source is target_table or not (
-                _has_selected_read_view(target_table) or _has_selected_read_view(source))))
+            and not _has_selected_read_view(target_table) and not _has_selected_read_view(source))
 
 
 def _has_selected_read_view(table):
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-    return table.is_snapshot_pinned() or not set(SCAN_KEYS).isdisjoint(table.options())
+    from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
+
+    options = table.options()
+    return (table.is_snapshot_pinned()
+            or options.get(CoreOptions.SCAN_MODE.key(), 'default') not in ('default', 'latest-full', 'full')
+            or any(key in options for key in SCAN_KEYS + INCREMENTAL_SCAN_KEYS))
 
 
 def _is_table_like(obj) -> bool:

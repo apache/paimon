@@ -289,22 +289,23 @@ class PythonPostponeBucketPlanner:
         return combined
 
     def input_partition_stats(self, data) -> Dict[Tuple, Tuple[int, int]]:
-        if self._partition_keys:
-            columns = [data.column(key) for key in self._partition_keys]
-            partitions = [
-                tuple(column[row].as_py() for column in columns)
-                for row in range(data.num_rows)
-            ]
-        else:
-            partitions = [()] * data.num_rows
-
         stats = {}
+        self.accumulate(data, stats)
+        return stats
+
+    def accumulate(self, data, stats):
+        """Count unplanned rows and identify them in input order for local buffering."""
+        keys = [data.column(key) for key in self._partition_keys]
+        unknown = []
         fields = [self._field_dict[name] for name in data.schema.names]
         columns = [data.column(i) for i in range(len(fields))]
         collect_size = (self.default_bucket_num is None
                         and self.target_row_num_per_bucket is None)
-        for row, partition in enumerate(partitions):
-            if partition in self._known_num_buckets:
+        for row in range(data.num_rows):
+            partition = tuple(column[row].as_py() for column in keys)
+            pending = partition not in self._known_num_buckets
+            unknown.append(pending)
+            if not pending:
                 continue
             data_size = 0
             if collect_size:
@@ -312,7 +313,7 @@ class PythonPostponeBucketPlanner:
                 data_size = _BinaryRowSizeEstimator.row_size(values, fields)
             row_count, total_size = stats.get(partition, (0, 0))
             stats[partition] = (row_count + 1, total_size + data_size)
-        return stats
+        return unknown
 
     def plan(
         self,

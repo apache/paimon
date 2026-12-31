@@ -340,7 +340,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         messages[0].deleted_files.extend(old_files)
 
         commit = wb.new_commit()
-        file_store_commit = python_commit(commit).file_store_commit
+        file_store_commit = python_commit(commit)
         original_try_commit = file_store_commit._try_commit
         file_store_commit._try_commit = (
             lambda commit_kind, *args, **kwargs:

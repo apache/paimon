@@ -1677,13 +1677,13 @@ class TableWriteTest(unittest.TestCase):
                 'dt': ['p1'],
             }, schema=self.pk_pa_schema))
             messages = write.prepare_commit()
-            real_commit = python_commit(commit).file_store_commit.snapshot_commit.commit
+            real_commit = python_commit(commit).snapshot_commit.commit
 
             def capture_statistics(base_snapshot_uuid, snapshot, statistics):
                 captured_statistics.extend(statistics)
                 return real_commit(base_snapshot_uuid, snapshot, statistics)
 
-            python_commit(commit).file_store_commit.snapshot_commit.commit = capture_statistics
+            python_commit(commit).snapshot_commit.commit = capture_statistics
             commit.commit(messages)
 
         self.assertEqual(2, captured_statistics[0].total_buckets)
@@ -1751,7 +1751,7 @@ class TableWriteTest(unittest.TestCase):
                     return False
                 raise AssertionError('Bucket conflict should precede another CAS')
 
-            python_commit(commit_three).file_store_commit.snapshot_commit.commit = (
+            python_commit(commit_three).snapshot_commit.commit = (
                 fail_cas_after_concurrent_commit)
             with self.assertRaisesRegex(RuntimeError, "Total buckets"):
                 commit_three.commit(messages_three)
@@ -1788,7 +1788,7 @@ class TableWriteTest(unittest.TestCase):
                 for file in message_files(message)
             ]
             uncertain_error = TimeoutError('lost commit response')
-            file_store_commit = python_commit(commit).file_store_commit
+            file_store_commit = python_commit(commit)
             file_store_commit.commit_max_retries = 1
             snapshot_commit = file_store_commit.snapshot_commit
             real_commit = snapshot_commit.commit

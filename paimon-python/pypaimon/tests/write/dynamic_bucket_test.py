@@ -674,7 +674,7 @@ class DynamicBucketTest(unittest.TestCase):
                 for message in messages
                 for entry in message.index_adds
             ]
-            original_snapshot_commit = python_commit(commit).file_store_commit.snapshot_commit
+            original_snapshot_commit = python_commit(commit).snapshot_commit
             snapshot_commit = original_snapshot_commit.commit
             calls = 0
 
@@ -697,7 +697,7 @@ class DynamicBucketTest(unittest.TestCase):
                 'commit',
                 side_effect=lose_first_compare_and_set,
             ), patch.object(
-                python_commit(commit).file_store_commit,
+                python_commit(commit),
                 '_commit_retry_wait',
             ):
                 commit.commit(messages)

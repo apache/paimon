@@ -140,13 +140,14 @@ def postpone_write_builder(table, bucket_plan=None):
     return NativePostponeFixedBucketWriteBuilder(table, bucket_plan)
 
 
-def prepare_native(factory, *args, **kwargs):
-    """Preserve SDK fork errors even when an adapter wraps them."""
+def prepare_native(factory, *args, preserve_user_errors=False, **kwargs):
+    """Unwrap SDK fork errors without translating exceptions from user callbacks."""
     try:
         return factory(*args, **kwargs)
     except Exception as error:
         propagate_fork_safety_error(error)
-        if isinstance(error, NotImplementedError) and 'native.enabled=false' not in str(error):
+        if (not preserve_user_errors and isinstance(error, NotImplementedError)
+                and 'native.enabled=false' not in str(error)):
             unsupported_native(str(error))
         raise
 

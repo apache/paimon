@@ -22,19 +22,18 @@ from unittest.mock import Mock
 import pytest
 
 from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit
-from pypaimon.execution.python.write.table_commit import PythonTableCommit
+from pypaimon.execution.python.write.table_commit import PythonStreamTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.native.write.native_commit import NativeBatchTableCommit, NativeStreamTableCommit
 
 
 def _publish(backend, core, overwrite, messages, identifier, properties=None):
-    if backend == 'native':
-        owner = (NativeBatchTableCommit(Mock(), 'user', overwrite) if overwrite is not None
-                 else NativeStreamTableCommit(Mock(), 'user'))
-        owner._execution = core
-        return owner._publish(messages, identifier, properties)
-    return PythonTableCommit(core, overwrite_partition=overwrite).commit(messages, identifier, properties)
+    batch, stream = ((NativeBatchTableCommit, NativeStreamTableCommit) if backend == 'native'
+                     else (PythonBatchTableCommit, PythonStreamTableCommit))
+    owner = batch(Mock(), 'user', overwrite) if identifier == BATCH_COMMIT_IDENTIFIER else stream(Mock(), 'user')
+    owner._execution = core
+    return owner._publish(messages, identifier, properties)
 
 
 @pytest.mark.parametrize('backend', ['python', 'native'])
@@ -82,7 +81,9 @@ def test_commit_executor_preserves_prepared_files_when_publication_outcome_is_un
 @pytest.mark.parametrize('backend', ['python', 'native'])
 def test_partition_truncate_does_not_consume_the_append_commit(backend):
     core = Mock()
-    executor = core if backend == 'native' else PythonTableCommit(core)
+    cls = NativeBatchTableCommit if backend == 'native' else PythonBatchTableCommit
+    executor = cls(Mock(), 'user')
+    executor._execution = core
     partitions = [{'pt': 'a'}]
     executor.truncate_partitions(partitions)
     _publish(backend, core, {} if backend == "native" else None, [], BATCH_COMMIT_IDENTIFIER)
@@ -116,10 +117,12 @@ def test_public_commit_calls_one_executor_protocol_without_replay(monkeypatch, b
             owner.commit(messages)
     else:
         owner.commit(messages, snapshot_properties={'checkpoint': 'batch'})
-    args = (prepared, BATCH_COMMIT_IDENTIFIER) if backend == 'python' else (prepared,)
-    kwargs = {} if backend == 'native' and failure else {
-        'snapshot_properties': None if failure else {'checkpoint': 'batch'}}
-    executor.commit.assert_called_once_with(*args, **kwargs)
+    kwargs = {} if failure else {'snapshot_properties': {'checkpoint': 'batch'}}
+    if backend == 'python':
+        executor.commit.assert_called_once_with(
+            commit_messages=prepared, commit_identifier=BATCH_COMMIT_IDENTIFIER, **kwargs)
+    else:
+        executor.commit.assert_called_once_with(prepared, **kwargs)
     table.new_snapshot_commit.assert_not_called()
     executor.abort.assert_not_called()
     with pytest.raises(RuntimeError, match='one-time'):

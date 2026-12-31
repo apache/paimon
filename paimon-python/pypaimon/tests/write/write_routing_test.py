@@ -172,7 +172,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
             patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
-                                static_partition=partition) is None
+                                static_partition=partition) is write_dataset.return_value
     write_dataset.assert_called_once_with(
         dataset, table, overwrite=True, concurrency=3, ray_remote_args={'num_cpus': 2},
         hash_fixed_precluster='map_groups', static_partition={'pt': 'builder'} if partition is None else partition)

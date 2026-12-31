@@ -22,7 +22,6 @@ from unittest.mock import Mock
 from parameterized import parameterized
 
 from pypaimon.tests.commit_utils import python_commit
-from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
@@ -69,14 +68,14 @@ class TestTableCommit(unittest.TestCase):
                         tuple(entry.partition.values), entry.bucket, entry.index_file)
                         for message in messages for entry in message.index_adds)
                 self.assertTrue(paths)
-                publish = python_commit(commit).file_store_commit.commit
+                publish = python_commit(commit).commit
 
                 def fail_commit(*args, **kwargs):
                     if published:
                         publish(*args, **kwargs)
                     raise OSError('Commit outcome is unknown')
 
-                with patch.object(python_commit(commit).file_store_commit, 'commit', side_effect=fail_commit):
+                with patch.object(python_commit(commit), 'commit', side_effect=fail_commit):
                     with self.assertRaisesRegex(OSError, 'Commit outcome is unknown'):
                         commit.commit(messages, 1) if stream else commit.commit(messages)
                 # An unknown commit outcome must never trigger explicit commit abort.
@@ -147,12 +146,12 @@ class TestTableCommit(unittest.TestCase):
         commit.table.identifier = 'default.test_table'
         commit.commit_user = 'test_user'
         commit.overwrite_partition = overwrite_partition
-        commit._execution = PythonTableCommit(Mock(), overwrite_partition)
+        commit._execution = Mock()
         commit._batch_committed = False
         commit._commit_callbacks = []
         from pypaimon.execution.python.write import builder
         commit.table._write = builder
-        return commit, python_commit(commit).file_store_commit
+        return commit, python_commit(commit)
 
     # -- Overwrite mode: should always call overwrite(), even with empty messages --
 

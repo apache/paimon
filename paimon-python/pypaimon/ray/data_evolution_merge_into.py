@@ -26,7 +26,7 @@ import pyarrow as pa
 
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.common.merge_inputs import MergeActions
+from pypaimon.execution.common.merge_inputs import MergeActions, _has_selected_read_view
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
@@ -167,29 +167,48 @@ def _prepare(
     table._write.check_update_access(table)
     transforms = table._write.merge_transforms()
     read_columns = tuple(dict.fromkeys(read_columns or ()))
+    same_table = isinstance(source, str) and source == target
+    windowed = _has_selected_read_view(table)
+    if windowed:
+        from pypaimon.snapshot.time_travel_util import TIME_TRAVEL_KEYS, full_snapshot_options
+        if table.is_snapshot_pinned() or any(key in table.options() for key in TIME_TRAVEL_KEYS):
+            raise ValueError("MERGE target must be the branch head.")
     actions = transforms.resolve_merge(
         table, on, when_matched, when_not_matched,
-        same_view=isinstance(source, str) and source == target, read_columns=read_columns)
+        same_view=same_table and not windowed, read_columns=read_columns)
 
     # Ray may execute the source pipeline to discover its schema.
     source_ds = source_table = source_names = None
     if not actions.self_merge:
         if isinstance(source, str):
-            source_table = catalog.get_table(source)
+            from pypaimon.table.special_fields import SpecialFields
+
+            source_table = table if same_table else catalog.get_table(source)
             source_table._write.check_update_access(source_table)
             source_names = list(source_table.field_names)
+            if SpecialFields.ROW_ID.name in actions.source_keys:
+                source_names.append(SpecialFields.ROW_ID.name)
         else:
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
 
     from pypaimon.common.read_projection import table_arrow_schema
     plan = transforms.plan_merge(table_arrow_schema(table), source_names, actions)
-    if source_table is not None:
+    if source_table is not None and _has_selected_read_view(source_table):
+        # Passing a snapshot ID to read_paimon would replace the source window.
+        reader = source_table.pin_read_view().new_read_builder().with_projection(plan.source_projection)
+        source_ds = reader.new_read().to_ray(reader.new_scan().plan())
+    elif source_table is not None:
         snapshot = source_table.latest_snapshot()
         source_ds = _normalize_source(
             source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
             projection=plan.source_projection,
         )
+
+    # Mutations always route against the complete target, even when the catalog
+    # table also served as a windowed source.
+    if windowed:
+        table = table.copy_without_time_travel(full_snapshot_options(table.options(), None))
 
     return _PrepareCtx(
         target=target,

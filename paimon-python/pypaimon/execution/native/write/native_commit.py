@@ -95,6 +95,13 @@ class NativeBatchTableCommit(_NativeCommit, BatchCommit):
         with commit_errors():
             self.publisher().commit(messages, **kwargs)
 
+    def truncate_table(self):
+        self._claim_batch()
+        return self.publisher().truncate_table()
+
+    def truncate_partitions(self, partitions):
+        return self.publisher().truncate_partitions(partitions)
+
 
 class NativeStreamTableCommit(_NativeCommit, StreamCommit):
     def _publish(self, messages, identifier, snapshot_properties):

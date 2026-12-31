@@ -103,6 +103,9 @@ def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
         )
 
     row_id = SpecialFields.ROW_ID.name
+    for name, _ in pairs:
+        if name != row_id and name not in table.field_names:
+            raise ValueError(f"unknown target column '{name}'")
     self_merge = same_view and pairs == [(row_id, row_id)]
     updates, appends = _prepare_clauses(table, matched, inserts, dict(pairs), self_merge)
     has_callable = any(
@@ -135,9 +138,11 @@ def plan_merge(target_schema, source_columns, actions):
     self_merge = actions.self_merge
     if self_merge:
         source_columns = target_columns
-    extra = {row_id} if self_merge else set()
-    source_names = set(source_columns) | extra
-    delete_target, delete_source = _condition_columns(matched, source_names, set(target_columns) | extra)
+    source_names = set(source_columns)
+    if self_merge:
+        source_names.add(row_id)
+    # The target projection always carries the row ID, including windowed self-table joins.
+    delete_target, delete_source = _condition_columns(matched, source_names, set(target_columns) | {row_id})
     _, insert_source = _condition_columns(inserts, source_names)
 
     def assignments(clauses, target, source):

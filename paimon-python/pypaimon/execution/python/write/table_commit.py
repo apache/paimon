@@ -30,48 +30,29 @@ class _PythonCommit:
         return messages if abort else [m for m in messages if not m.is_empty()]
 
     def _publish(self, messages, identifier, snapshot_properties):
-        self.publisher().commit(messages, identifier, snapshot_properties=snapshot_properties)
+        commit = self.publisher()
+        kwargs = dict(commit_messages=messages, commit_identifier=identifier)
+        if snapshot_properties is not None:
+            kwargs['snapshot_properties'] = snapshot_properties
+        if self.overwrite_partition is not None:
+            return commit.overwrite(overwrite_partition=self.overwrite_partition, **kwargs)
+        # Ignored batches were already skipped. Publish empty stream checkpoints.
+        if not messages:
+            kwargs['allow_empty_commit'] = True
+        return commit.commit(**kwargs)
 
 
 class PythonBatchTableCommit(_PythonCommit, BatchCommit):
-    pass
+    def truncate_table(self):
+        self._claim_batch()
+        return self.publisher().truncate_table(BATCH_COMMIT_IDENTIFIER)
+
+    def truncate_partitions(self, partitions):
+        return self.publisher().drop_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
 
 
 class PythonStreamTableCommit(_PythonCommit, StreamCommit):
     pass
-
-
-class PythonTableCommit:
-    """Adapt Python publication to the common table-commit execution protocol."""
-
-    def __init__(self, file_store_commit, overwrite_partition=None):
-        self.file_store_commit = file_store_commit
-        self.overwrite_partition = overwrite_partition
-
-    def commit(self, messages, commit_identifier, snapshot_properties=None):
-        kwargs = dict(commit_messages=messages, commit_identifier=commit_identifier)
-        if snapshot_properties is not None:
-            kwargs['snapshot_properties'] = snapshot_properties
-        if self.overwrite_partition is not None:
-            return self.file_store_commit.overwrite(
-                overwrite_partition=self.overwrite_partition, **kwargs)
-        # The public committer already skipped ignored empty batches. An
-        # empty stream checkpoint must be published even after unpickling.
-        if not messages:
-            kwargs['allow_empty_commit'] = True
-        return self.file_store_commit.commit(**kwargs)
-
-    def abort(self, messages):
-        return self.file_store_commit.abort(messages)
-
-    def truncate_table(self):
-        return self.file_store_commit.truncate_table(BATCH_COMMIT_IDENTIFIER)
-
-    def truncate_partitions(self, partitions):
-        return self.file_store_commit.drop_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
-
-    def close(self):
-        return self.file_store_commit.close()
 
 
 def snapshot_commit(environment, manager):
@@ -90,10 +71,9 @@ def create_python_commit(owner):
     if snapshot_commit is None:
         raise RuntimeError("Table does not provide a SnapshotCommit instance")
     try:
-        commit = FileStoreCommit(
+        return FileStoreCommit(
             snapshot_commit, owner.table, owner.commit_user,
             commit_callbacks=owner._commit_callbacks, close_commit_callbacks=False)
-        return PythonTableCommit(commit, owner.overwrite_partition)
     except Exception:
         close = getattr(snapshot_commit, 'close', None)
         if close is not None:

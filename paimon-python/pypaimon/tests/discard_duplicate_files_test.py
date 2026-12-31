@@ -79,7 +79,7 @@ def test_retry_discards_only_files_published_by_concurrent_append(tmp_path):
     shared = _prepare(table, 1)
     fresh = _prepare(table, 2)
     commit = table.new_batch_write_builder().new_commit()
-    publisher = python_commit(commit).file_store_commit.snapshot_commit
+    publisher = python_commit(commit).snapshot_commit
     original = publisher.commit
 
     attempts = []

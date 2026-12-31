@@ -75,6 +75,50 @@ def _write(table, rows, plan=None, overwrite=False):
         commit.close()
 
 
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('method', ['abort', 'close'])
+def test_postpone_cannot_publish_discarded_inputs(tmp_path, native, method):
+    table = _table(tmp_path, catalog=CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native}))
+    writer = table.new_postpone_fixed_bucket_write_builder().new_write()
+    writer.write_arrow_batch(_batch([(1, 'a', 1)]))
+    writer.write_row(GenericRow([2, 'b', 2], table.fields))
+    getattr(writer, method)()
+    with pytest.raises(RuntimeError, match='closed'):
+        writer.prepare_commit()
+    assert table.latest_snapshot() is None
+
+
+@pytest.mark.python_only
+def test_postpone_validates_all_chunks_before_buffering(tmp_path):
+    table = _table(tmp_path)
+    writer = table.new_postpone_fixed_bucket_write_builder().new_write()
+    try:
+        data = pa.Table.from_batches([_batch([(1, 'a', 1)]), _batch([(None, 'b', 2)])])
+        with pytest.raises(ValueError, match='id'):
+            writer.write_arrow(data)
+        with pytest.raises(ValueError, match='Precomputed bucket'):
+            writer.write_arrow(data.slice(0, 0), bucket=1)
+        assert writer.prepare_commit() == []
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_postpone_mixed_batch_preserves_existing_partition_order(tmp_path, native):
+    table = _table(tmp_path, catalog=CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native}))
+    _write(table, [(1, 'a', 1)])
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.Table.from_batches([_batch([(1, 'a', 2), (2, 'b', 2)])]))
+        writer.write_arrow_batch(_batch([(1, 'a', 3)]))
+        writer.write_row(GenericRow([2, 'b', 4], table.fields))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    assert _rows(table) == [dict(id=1, p='a', v=3), dict(id=2, p='b', v=4)]
+
+
 @pytest.mark.parametrize('explicit_plan', [False, True])
 def test_fixed_buckets_are_visible_to_both_readers(
         tmp_path, rest_client, explicit_plan):

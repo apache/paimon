@@ -528,7 +528,7 @@ types at that boundary.
 | Split read | `PythonTableRead` | `TableRead` |
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` |
-| Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
+| Commit | `FileStoreCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
 | Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
 | Shard update | `ShardTableUpdator` | `ShardTableUpdator` / `ShardTableUpdater` |

@@ -219,7 +219,7 @@ def test_collection_commit_exception_preserves_files(
             publish = native.commit
         else:
             from pypaimon.tests.commit_utils import python_commit
-            publish = python_commit(commit).file_store_commit.commit
+            publish = python_commit(commit).commit
 
         def fail_commit(*args, **kwargs):
             if published:

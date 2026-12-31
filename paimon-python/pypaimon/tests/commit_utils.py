@@ -18,10 +18,9 @@
 
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
-    from pypaimon.execution.python.write.table_commit import PythonTableCommit
-    commit = owner.publisher()
-    assert isinstance(commit, PythonTableCommit)
-    return commit
+    from pypaimon.execution.python.write.table_commit import PythonBatchTableCommit, PythonStreamTableCommit
+    assert isinstance(owner, (PythonBatchTableCommit, PythonStreamTableCommit))
+    return owner.publisher()
 
 
 def message_files(message):

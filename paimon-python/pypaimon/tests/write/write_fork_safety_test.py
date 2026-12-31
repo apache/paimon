@@ -27,7 +27,8 @@ from pypaimon.tests.write.write_routing_test import SCHEMA, _writer_table
 
 
 _OPERATIONS = ['batch-write', 'stream-write', 'commit', 'upsert', 'row-id-updater', 'update', 'batch-update',
-               'predicate-update', 'delete', 'predicate-delete', 'direct-row-id-updater', 'direct-row-id-delete']
+               'predicate-update', 'stream-predicate-update', 'delete', 'predicate-delete', 'direct-row-id-updater',
+               'direct-row-id-delete']
 
 
 class _ForkSafetyError(RuntimeError):
@@ -95,11 +96,16 @@ def _operation(tmp_path, operation):
                     invoke = lambda: updater.update_by_arrow_batches_with_row_id([data])
                 factory = ('update_by_arrow_with_row_id' if operation == 'update'
                            else 'update_by_arrow_batches_with_row_id')
-            elif operation == 'predicate-update':
+            elif operation in ('predicate-update', 'stream-predicate-update'):
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
                 factory = 'update_by_predicate'
-                invoke = lambda: updater.update_by_predicate(None, {'value': 'new'})
+                args = {}
+                if operation == 'stream-predicate-update':
+                    module = 'pypaimon_rust.StreamTableUpdate.'
+                    updater = table.new_stream_write_builder().new_update()
+                    args['commit_identifier'] = 7
+                invoke = lambda: updater.update_by_predicate(None, {'value': 'new'}, **args)
             elif operation == 'delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
