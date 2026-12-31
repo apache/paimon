@@ -211,6 +211,29 @@ def shard_update(table, projection, columns, commit_user, shard, count, *, strea
                           projection, columns, shard, count, stream=stream, plan=plan, owner=owner)
 
 
+def normalize_column(array, field):
+    import pyarrow as pa
+    from pypaimon_rust.data import normalize_array_for_write
+    from pypaimon.schema.arrow_schema import _check_write_nullability, arrow_schemas_compatible
+
+    # Column updates may restore child nullability, but never coerce physical types.
+    if not arrow_schemas_compatible(pa.schema([field.with_type(array.type)]), pa.schema([field]),
+                                    check_nested_nullability=False):
+        return array
+
+    def normalize(chunk):
+        try:
+            return normalize_array_for_write(chunk, field.type)
+        except ValueError:
+            # Recover the public error's full field path only on invalid input.
+            _check_write_nullability(chunk, field.with_nullable(True), field.name)
+            raise
+
+    if isinstance(array, pa.ChunkedArray):
+        return pa.chunked_array([normalize(chunk) for chunk in array.chunks], type=field.type)
+    return normalize(array)
+
+
 def update_columns_by_row_id(operation, table, source, columns):
     from pypaimon.multimodal.columns import _InvalidRowId
 

@@ -23,7 +23,7 @@ from pypaimon.utils.path import to_file_io_path
 
 def partition_row(data, fields):
     from pypaimon.schema.data_types import DataField
-    from pypaimon.table.row.generic_row import GenericRowDeserializer
+    from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
 
     return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
 

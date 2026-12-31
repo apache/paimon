@@ -19,8 +19,6 @@
 
 import json
 
-import pyarrow as pa
-
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import DataField, DataTypeParser, RowType
 
@@ -40,12 +38,4 @@ def arrow_schema(fields, *, runtime=False):
     from pypaimon_rust.data import read_arrow_schema
     if runtime:
         fields = runtime_read_type(RowType(True, fields)).fields
-    schema = read_arrow_schema(json.dumps([field.to_dict() for field in fields]))
-    if runtime:
-        return schema
-    # Declared fields expose column comments. Keep Parquet field IDs on runtime batches.
-    return pa.schema([
-        column.with_metadata({b'description': field.description.encode('utf-8')})
-        if field.description else column.remove_metadata()
-        for column, field in zip(schema, fields)
-    ])
+    return read_arrow_schema(json.dumps([field.to_dict() for field in fields]), declared=not runtime)

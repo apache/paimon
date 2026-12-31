@@ -54,14 +54,7 @@ class SystemTableRead(TableRead):
         return self._materialise(splits)
 
     def to_iterator(self, splits: List[Split]) -> Iterator[dict]:
-        arrow_table = self.to_arrow(splits)
-        column_names = arrow_table.schema.names
-        for batch in arrow_table.to_batches():
-            py_columns = [batch.column(i).to_pylist()
-                          for i in range(batch.num_columns)]
-            for row_idx in range(batch.num_rows):
-                yield {column_names[c]: py_columns[c][row_idx]
-                       for c in range(batch.num_columns)}
+        yield from self.system_table.base_table._read.system_rows(self.to_arrow(splits))
 
     def to_record_batch_iterator(
         self, splits: List[Split]

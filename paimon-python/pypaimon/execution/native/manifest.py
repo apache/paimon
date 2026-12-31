@@ -25,7 +25,7 @@ from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.binary_row import BinaryRow
-from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
 from pypaimon.execution.native.file_metadata import index_file
 
 

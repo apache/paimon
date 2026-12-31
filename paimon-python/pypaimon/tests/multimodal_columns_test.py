@@ -1428,19 +1428,21 @@ def test_update_columns_by_row_id_preserves_commit_state_when_close_fails(frames
 
 @pytest.mark.execution_defaults
 def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames):
-    from unittest.mock import Mock
+    from pypaimon_rust import BatchTableUpdate
+    from pypaimon.execution.native.write import native_update
 
-    backend = Mock()
-    backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.execution.native.write.native_update.create_native_update", return_value=backend) as create:
+    # Configuration and execution look up the same update context. Fail only the SDK write.
+    with patch.object(native_update, "_UpdateContext", wraps=native_update._UpdateContext) as create, \
+            patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
+                         side_effect=OSError("native execution failed")) as write:
         with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:
                 frames.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "label": ["new"]}), columns=["label"])
     create.assert_called_once()
     assert create.call_args[0][0]._read_snapshot.id == snapshot
-    backend.update_by_arrow_with_row_id.assert_called_once()
+    write.assert_called_once()
     assert failure.value.phase == "write"
     assert failure.value.commit_outcome == "not_started"
     assert str(failure.value.__cause__) == "native execution failed"

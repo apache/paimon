@@ -2155,6 +2155,14 @@ class BlobTest(unittest.TestCase):
             self.assertIsInstance(blob, BlobRef)
             self.assertEqual(blob.to_data(), data)
 
+    def test_offset_row_custom_decoder_receives_descriptor_flag(self):
+        from pypaimon.table.row.offset_row import OffsetRow
+
+        row = OffsetRow((b"ref", b"raw"), 0, 2, blob_field_indices=[0, 1],
+                        descriptor_field_indices=[0], blob_decoder=lambda raw, descriptor: (raw, descriptor))
+        self.assertEqual((b"ref", True), row.get_blob(0))
+        self.assertEqual((b"raw", False), row.get_blob(1))
+
     def test_offset_row_get_blob_materialized_descriptor_payload(self):
         from pypaimon.table.row.blob import BlobData
         from pypaimon.table.row.offset_row import OffsetRow

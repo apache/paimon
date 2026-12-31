@@ -91,6 +91,11 @@ class PythonReadBuilder(ReadBuilder):
         return table._schema
 
     @staticmethod
+    def system_rows(table):
+        for batch in table.to_batches(max_chunksize=512):
+            yield from batch.to_pylist()
+
+    @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.python.read.system.reader import read_system_table
         return read_system_table(read, splits)

@@ -18,6 +18,15 @@
 """Search factories. SDK scans, plans, splits, readers and hits stay in Rust."""
 
 
+def split_filter(predicate, keys):
+    # Rust plans partition pruning and residual filters from the original tree.
+    return (), [predicate]
+
+
+def partition_filter(predicate, keys):
+    return predicate
+
+
 def new_vector_scan(request):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
     native = _native_vector_builder(request, request._native_batch_search)

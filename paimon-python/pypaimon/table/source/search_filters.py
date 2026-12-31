@@ -18,7 +18,7 @@
 """Search builder filters shared by vector, full-text and hybrid queries."""
 
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.predicate_utils import _split_and, bind_predicate_indices, predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 
 
 def _append(previous, parts):
@@ -38,13 +38,7 @@ class SearchFilters:
         if not keys:
             self._filter = _append(self._filter, [predicate])
             return self
-        positions = {name: i for i, name in enumerate(keys)}
-        partitions, data = [], []
-        for part in _split_and(predicate):
-            if predicate_field_names(part).issubset(positions):
-                partitions.append(bind_predicate_indices(part, positions))
-            else:
-                data.append(part)
+        partitions, data = self._table._search.split_filter(predicate, keys)
         self._partition_filter = _append(self._partition_filter, partitions)
         self._filter = _append(self._filter, data)
         return self
@@ -60,6 +54,6 @@ class SearchFilters:
             raise ValueError(
                 "Partition filter must reference only partition keys "
                 "(%s); got non-partition field(s): %s" % (keys, sorted(extras)))
-        bound = bind_predicate_indices(partition_filter, {name: i for i, name in enumerate(keys)})
+        bound = self._table._search.partition_filter(partition_filter, keys)
         self._partition_filter = _append(self._partition_filter, [bound])
         return self

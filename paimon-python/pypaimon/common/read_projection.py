@@ -174,6 +174,23 @@ def descriptor_field_names_for_table(table) -> Set[str]:
     return names
 
 
+def blob_output_indices(table, fields):
+    """Classify row values by source ID, including aliases and repeated columns."""
+    options = table.options
+    views = CoreOptions.blob_view_fields(options)
+    # Only video frames remain descriptors after payload materialization.
+    descriptors = (descriptor_field_names_for_table(table) if options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
+                   else CoreOptions.video_frame_fields(options))
+    if not views and not descriptors:
+        return set(), set()
+
+    def positions(names):
+        ids = {field.id for field in table.fields if field.name in names}
+        return {i for i, field in enumerate(fields) if field.id in ids}
+
+    return positions(descriptors), positions(views)
+
+
 def descriptor_field_indices_for_table(table, fields: List[DataField]) -> Set[int]:
     return descriptor_field_indices(
         fields, descriptor_field_names_for_table(table))

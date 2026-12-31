@@ -21,12 +21,29 @@ from copy import copy
 from typing import NamedTuple
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.predicate_utils import _split_and, bind_predicate_indices, predicate_field_names
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
     PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily,
 )
 from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
+
+
+def split_filter(predicate, keys):
+    # Python manifest pruning evaluates partition-only rows.
+    positions = {name: i for i, name in enumerate(keys)}
+    partitions, data = [], []
+    for part in _split_and(predicate):
+        if predicate_field_names(part).issubset(positions):
+            partitions.append(bind_predicate_indices(part, positions))
+        else:
+            data.append(part)
+    return partitions, data
+
+
+def partition_filter(predicate, keys):
+    return bind_predicate_indices(predicate, {name: i for i, name in enumerate(keys)})
 
 
 def _is_primary_key_vector_search(request):

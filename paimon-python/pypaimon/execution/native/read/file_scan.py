@@ -18,7 +18,7 @@
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.native.file_metadata import data_file
-from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
 
 
 def manifest_entries(table, entries, *, native=None, drop_stats=False):

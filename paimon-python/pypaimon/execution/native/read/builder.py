@@ -145,6 +145,15 @@ def system_table_type(table):
     return system_table_type(table)
 
 
+def system_rows(table):
+    from pypaimon_rust.data import iter_rows
+
+    names = table.schema.names
+    for batch in table.to_batches():
+        for row in iter_rows(batch, preserve_map=True):
+            yield dict(zip(names, row))
+
+
 def read_system_table(read, splits):
     from pypaimon.execution.native.read.system_table import read_system_table
     return read_system_table(read, splits)
