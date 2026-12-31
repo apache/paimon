@@ -23,11 +23,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, is_native_commit
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -67,11 +67,10 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     assert isinstance(table, RustTable) == native
     assert is_rust_table(table) == native
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert is_native_writer(writer) == native
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == native
+        assert is_native_commit(commit._execution) == native
     finally:
         writer.close()
         commit.close()

@@ -112,25 +112,23 @@ class DataFilePathDirectoryTest(unittest.TestCase):
     def test_write_dispatches_with_configured_directory(self):
         table = self._create_with_options(
             "db.t_native_write", {"data-file.path-directory": "data"})
-        from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+        from pypaimon.write.table_write import BatchTableWrite
 
         builder = table.new_batch_write_builder()
-        adapter = mock.Mock(spec=NativeBatchTableWrite)
+        adapter = mock.Mock(spec=BatchTableWrite)
         messages = []
         adapter.prepare_commit.return_value = messages
-        with mock.patch("pypaimon.execution.native.write.native_write.create_native_write",
+        with mock.patch("pypaimon.execution.native.write.builder.create_write_execution",
                         return_value=adapter) as prepare:
             writer = builder.new_write()
-        self.assertIs(writer, adapter)
-        prepare.assert_called_once_with(
-            table, builder.commit_user, None, False,
-            restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None)
-        self.assertEqual(prepare.call_args[0][0].options.to_map()['data-file.path-directory'], 'data')
+        self.assertIs(writer._execution, adapter)
+        self.assertIs(prepare.call_args[0][0], writer)
+        self.assertEqual(writer.table.options.to_map()['data-file.path-directory'], 'data')
         batch = pa.record_batch(
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
             writer.write_arrow_batch(batch)
-            adapter.write_arrow_batch.assert_called_once_with(batch)
+            adapter.write_arrow_batch.assert_called_once_with(batch, None)
             self.assertIs(writer.prepare_commit(), messages)
             adapter.prepare_commit.assert_called_once_with()
         finally:
@@ -149,7 +147,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
                     mock.patch(
                         "pypaimon.execution.native.write.native_commit.to_native_commit_messages", return_value=[]):
                 prepared, messages = commit._prepare([])
-                self.assertIs(prepared._native_commit, sentinel)
+                self.assertIs(prepared, sentinel)
                 self.assertTrue(prepared._is_batch)
                 self.assertEqual(messages, [])
         finally:

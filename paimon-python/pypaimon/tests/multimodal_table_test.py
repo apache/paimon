@@ -2034,8 +2034,10 @@ class MultimodalTableTest(unittest.TestCase):
             thread.start()
             try:
                 uri = "http://127.0.0.1:%d/object" % server.server_port
-                with patch("pypaimon.execution.native.write.native_blob_rows._BlobRowReader.new_input_stream",
-                           side_effect=AssertionError("standard input opened in Python")):
+                with patch("pypaimon.table.row.blob.BlobRef.new_input_stream",
+                           side_effect=AssertionError("HTTP reference opened in Python")), patch(
+                        "pypaimon.table.row.blob.BlobData.new_input_stream",
+                        side_effect=AssertionError("ordinary bytes opened as a stream")):
                     store.put_object("http", uri=uri, offset=2, length=4)
                     store.put_object("open", uri=uri + "/open", offset=2)
                     store.put_object("inline", body=b"bytes")

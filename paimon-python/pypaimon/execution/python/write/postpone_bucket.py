@@ -233,6 +233,8 @@ class PythonPostponeBucketPlanner:
                         "{}".format(self.target_size_per_bucket)
                     )
 
+        from pypaimon.execution.common.bucket_plan import statistics_schema
+        self._statistics_schema = statistics_schema(table)
         self._partition_keys = list(table.partition_keys)
         self._field_dict = dict(table.field_dict)
         if known_num_buckets is None:
@@ -265,27 +267,9 @@ class PythonPostponeBucketPlanner:
     def current_plan(self) -> PostponeBucketPlan:
         return PostponeBucketPlan(self._known_num_buckets)
 
-    def partition_statistics(self, batch):
-        import pickle
-        import pyarrow as pa
-
-        stats = self.input_partition_stats(batch)
-        return pa.table({
-            "partition": pa.array([pickle.dumps(key) for key in stats], type=pa.binary()),
-            "rows": pa.array([value[0] for value in stats.values()], type=pa.int64()),
-            "size": pa.array([value[1] for value in stats.values()], type=pa.int64()),
-        })
-
-    @staticmethod
-    def combine_statistics(batches):
-        import pickle
-        combined = {}
-        for batch in batches:
-            for partition, rows, size in zip(*(column.to_pylist() for column in batch.columns)):
-                key = pickle.loads(partition)
-                count, total = combined.get(key, (0, 0))
-                combined[key] = count + rows, total + size
-        return combined
+    def input_statistics(self, batch):
+        from pypaimon.execution.common.bucket_plan import statistics_batch
+        return statistics_batch(self._statistics_schema, self.input_partition_stats(batch))
 
     def input_partition_stats(self, data) -> Dict[Tuple, Tuple[int, int]]:
         if self._partition_keys:
@@ -317,6 +301,18 @@ class PythonPostponeBucketPlanner:
         self,
         partition_stats: Dict[Tuple, Tuple[int, int]],
     ) -> PostponeBucketPlan:
+        if not isinstance(partition_stats, dict):
+            import pyarrow as pa
+            if isinstance(partition_stats, pa.RecordBatch):
+                partition_stats = [partition_stats]
+            elif isinstance(partition_stats, pa.Table):
+                partition_stats = partition_stats.to_batches()
+            combined = {}
+            for batch in partition_stats:
+                for row in zip(*(column.to_pylist() for column in batch.columns)):
+                    count, size = combined.get(row[:-2], (0, 0))
+                    combined[row[:-2]] = count + row[-2], size + row[-1]
+            partition_stats = combined
         for partition, (row_count, data_size) in partition_stats.items():
             partition = tuple(partition)
             if partition in self._known_num_buckets:
