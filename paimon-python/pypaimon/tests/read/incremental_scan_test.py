@@ -816,6 +816,12 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
     for timestamp, value in ((100, '1'), (200, '2'), (300, '1')):
         _write(table, timestamp, [{'k': 1, 'v': value}])
     options = {selector: window, 'incremental-between-scan-mode': mode}
+    if mode == 'diff' and isinstance(table, RustTable):
+        # The intermediate update is undone by the last commit.
+        plan, rows = _read_incremental_options(table, options)
+        assert plan_snapshot_id(plan) == 3
+        assert rows == []
+        return
     if mode in ('diff', 'invalid'):
         with pytest.raises(NotImplementedError if mode == 'diff' else ValueError, match=mode):
             _read_incremental_options(table, options)
