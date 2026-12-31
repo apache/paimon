@@ -15,10 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 from copy import copy
-from typing import Optional
+from typing import Optional, TypeVar
 
 from pypaimon.common.java_string import is_blank
 from pypaimon.management.permission_assignment import PermissionAssignment
+
+
+_Request = TypeVar('_Request', bound='_ListRequest')
 
 
 class _ListRequest:
@@ -44,7 +47,7 @@ class _ListRequest:
     def get_max_results(self) -> Optional[int]:
         return self._max_results
 
-    def with_page_token(self, new_page_token: Optional[str]):
+    def with_page_token(self: _Request, new_page_token: Optional[str]) -> _Request:
         request = copy(self)
         request._page_token = new_page_token
         return request

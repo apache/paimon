@@ -435,13 +435,13 @@ def test_commit_response_failure_keeps_published_index_files(rest_catalog, kind)
     table = _create(catalog)
     _append(table, ROWS)
     from pypaimon.execution.native.write import native_index_build
-    original = native_index_build.execute_native_global_index
+    original = native_index_build.build_native_global_index
 
-    def publish_then_raise(*args):
-        original(*args)
+    def publish_then_raise(*args, **kwargs):
+        original(*args, **kwargs)
         raise OSError('commit response lost')
 
-    with patch.object(native_index_build, 'execute_native_global_index', publish_then_raise):
+    with patch.object(native_index_build, 'build_native_global_index', publish_then_raise):
         with pytest.raises(OSError, match='commit response lost'):
             table.create_global_index('name', index_type=kind)
     published = _files(table)

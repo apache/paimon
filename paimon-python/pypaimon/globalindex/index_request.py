@@ -17,12 +17,10 @@
 
 """Shared request semantics for creating and dropping global indexes."""
 
-from typing import List, Optional, Sequence, Union
+from typing import List, Optional, Sequence, TYPE_CHECKING, Union
 
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
-from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.predicate_utils import partition_selector
+if TYPE_CHECKING:
+    from pypaimon.common.predicate import Predicate
 
 
 class IndexRequest:
@@ -44,7 +42,8 @@ class IndexRequest:
                     % (column, self._table.identifier)
                 )
 
-    def _run(self, operation, empty, **kwargs):
+    def _run(self, operation, *, execute=False, **kwargs):
+        from pypaimon.common.options.core_options import CoreOptions, StartupMode
         from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
 
         options = self._table.options.to_map()
@@ -58,12 +57,16 @@ class IndexRequest:
         if selection is not None:
             constant = selection.constant_value()
             if constant is False:
-                return empty
+                return 0 if execute else []
             if constant is True:
                 selection = None
-        return operation(self, selection, **kwargs)
+        return operation(self, selection, execute=execute, **kwargs)
 
-    def _resolve_partition_filter(self) -> Optional[Predicate]:
+    def _resolve_partition_filter(self) -> Optional['Predicate']:
+        from pypaimon.common.predicate import Predicate
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.common.predicate_utils import partition_selector
+
         if self._partition_filter is not None:
             if not isinstance(self._partition_filter, Predicate):
                 raise ValueError("partition_filter requires a Predicate. Pass partition specs via partitions.")
@@ -97,7 +100,7 @@ class IndexRequest:
             partition_predicates.append(predicate_builder.and_predicates(sub_predicates))
         if not partition_predicates:
             return predicate_builder.always_false()
-        return predicate_builder.or_predicates(partition_predicates)
+        return partition_selector(self._table, predicate_builder.or_predicates(partition_predicates))
 
 
 def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:

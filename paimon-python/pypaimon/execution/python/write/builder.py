@@ -224,27 +224,18 @@ def _index_partition_filter(request, predicate):
     return rewrite_predicate_indices(predicate, request._table.partition_keys_fields)
 
 
-def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+def build_global_index(request, partition_filter, *, execute, **kwargs):
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-    return PythonGlobalIndexBuilder(request).build(
-        _index_partition_filter(request, partition_filter), execution=execution, concurrency=concurrency,
-        ray_remote_args=ray_remote_args)
-
-
-def build_global_index_drop(request, partition_filter):
-    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
-    return execute(request, _index_partition_filter(request, partition_filter))
-
-
-def execute_global_index(request, partition_filter):
     from pypaimon.globalindex.index_request import commit_index_changes
-    return commit_index_changes(request._table, build_global_index(request, partition_filter))
+    messages = PythonGlobalIndexBuilder(request).build(_index_partition_filter(request, partition_filter), **kwargs)
+    return commit_index_changes(request._table, messages) if execute else messages
 
 
-def execute_global_index_drop(request, partition_filter, *, dry_run):
+def build_global_index_drop(request, partition_filter, *, execute, dry_run=False):
+    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as build
     from pypaimon.globalindex.index_request import commit_index_changes
-    messages = build_global_index_drop(request, partition_filter)
-    return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run)
+    messages = build(request, _index_partition_filter(request, partition_filter))
+    return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run) if execute else messages
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):

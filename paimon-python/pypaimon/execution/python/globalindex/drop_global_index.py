@@ -19,10 +19,9 @@
 
 from typing import List
 
-from pypaimon.execution.python.manifest.centroid_index_groups import has_centroid_scalar_fields
 from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.write.commit_message import CommitMessage
 
 
 def build_global_index_drop(self, partition_filter):
@@ -41,35 +40,12 @@ def build_global_index_drop(self, partition_filter):
             return False
         if (_indexed_field_ids(global_meta) != target_field_ids
                 and not (target_field_ids == [global_meta.index_field_id]
-                         and has_centroid_scalar_fields(global_meta))):
+                         and global_meta.has_centroid_scalar_fields())):
             return False
         return partition_filter is None or evaluate(partition_filter, entry.partition)
 
     entries = self._table.metadata_reader().index_entries(snapshot, should_delete)
-    if not entries:
-        return []
-
-    by_partition = {}
-    for entry in entries:
-        key = tuple(entry.partition.values)
-        by_partition.setdefault(key, []).append(
-            IndexManifestEntry(
-                kind=1,
-                partition=entry.partition,
-                bucket=entry.bucket,
-                index_file=entry.index_file,
-            )
-        )
-
-    return [
-        CommitMessage(
-            partition=partition,
-            bucket=0,
-            new_files=[],
-            index_deletes=deletes,
-        )
-        for partition, deletes in by_partition.items()
-    ]
+    return build_index_delete_msgs(entries)
 
 
 def _indexed_field_ids(global_meta) -> List[int]:

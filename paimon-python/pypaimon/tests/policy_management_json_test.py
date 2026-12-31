@@ -105,6 +105,7 @@ class PolicyManagementJsonTest(unittest.TestCase):
             table_resource(), PolicyType.COLUMN_MASKING, "analyst", "email", None, 25)
 
         page = request.with_page_token(" \t")
+        self.assertIs(type(page), type(request))
         self.assertEqual(" \t", page.get_page_token())
         self.assertEqual(25, page.get_max_results())
         self.assertIsNone(request.get_page_token())

@@ -25,6 +25,20 @@ import textwrap
 import pytest
 
 
+def test_index_metadata_does_not_load_array_libraries_or_execution():
+    script = r"""
+import sys
+from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC, GlobalIndexMeta
+
+meta = GlobalIndexMeta(0, 1, 2, [3], CENTROID_INDEX_MAGIC + b"\x01R")
+assert meta.has_centroid_scalar_fields() and meta.is_centroid_router()
+assert 'pyarrow' not in sys.modules and 'numpy' not in sys.modules
+assert 'pypaimon.execution.python' not in sys.modules
+"""
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=30)
+
+
 def test_index_read_build_and_drop_do_not_import_python_index_execution():
     script = r"""
 import importlib.abc
@@ -279,6 +293,10 @@ def test_index_functions_are_callable_in_any_import_order(first):
     }
     script = imports[first] + """
 from pypaimon.globalindex import create_global_index, drop_global_index
+from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
+from pypaimon.globalindex.create_global_index import GlobalIndexBuilder as Builder
+from pypaimon.globalindex.drop_global_index import GlobalIndexDropper as Dropper
+assert Builder is GlobalIndexBuilder and Dropper is GlobalIndexDropper
 assert callable(create_global_index) and callable(drop_global_index)
 """
     subprocess.run([sys.executable, '-c', script], check=True, timeout=30)

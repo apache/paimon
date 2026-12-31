@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from pypaimon.table.paths import TablePaths
 
 
+_SNAPSHOT_UNSET = object()
+
+
 class TableMetadataReader:
     def __init__(self, table: "Table"):
         self._table = table
@@ -63,10 +66,10 @@ class TableMetadataReader:
         return self.snapshot_manager().list_snapshots(limit)
 
     def index_entries(
-            self, snapshot: Optional["Snapshot"] = None,
+            self, snapshot: Optional["Snapshot"] = _SNAPSHOT_UNSET,
             entry_filter: Optional[Callable[["IndexManifestEntry"], bool]] = None) -> List["IndexManifestEntry"]:
-        """Read the index manifest of a specified snapshot, defaulting to the branch head."""
-        if snapshot is None:
+        """Omit snapshot for the branch head. An explicit None selects an empty view."""
+        if snapshot is _SNAPSHOT_UNSET:
             snapshot = self._table.latest_snapshot()
         if snapshot is None:
             return []

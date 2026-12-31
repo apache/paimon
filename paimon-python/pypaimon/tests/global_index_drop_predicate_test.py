@@ -17,7 +17,7 @@
 
 """Index selection accepts immutable table and partition layout predicates."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from copy import deepcopy
 from unittest.mock import patch
 
@@ -32,10 +32,12 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 
 
+SCHEMA = pa.schema([('id', pa.int32()), ('first', pa.string()), ('second', pa.string())])
+
+
 def _table(catalog, multipartition=False):
-    schema = pa.schema([('id', pa.int32()), ('first', pa.string()), ('second', pa.string())])
     catalog.create_table('default.index_predicates', Schema.from_pyarrow_schema(
-        schema, partition_keys=['second', 'first'] if multipartition else ['second'], options={
+        SCHEMA, partition_keys=['second', 'first'] if multipartition else ['second'], options={
             'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         }), False)
     table = catalog.get_table('default.index_predicates')
@@ -44,7 +46,7 @@ def _table(catalog, multipartition=False):
     try:
         writer.write_arrow(pa.Table.from_pydict({
             'id': [1, 2, 3], 'first': ['A', 'B', 'A'], 'second': ['x', 'x', 'y'],
-        }, schema=schema))
+        }, schema=SCHEMA))
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -208,3 +210,67 @@ def test_local_native_index_actions_execute_in_rust(tmp_path):
         assert table.latest_snapshot().id == before
         assert table.drop_global_index('id') == count
         assert table.latest_snapshot().id == before + 1
+
+
+def test_index_changes_preserve_commit_prefix_and_empty_snapshot(rest_client):
+    table = _table(rest_client).copy({'commit.user-prefix': 'loader'})
+    empty = table.copy_with_snapshot(None)
+    count = table.create_global_index('id')
+    created = table.latest_snapshot()
+    assert count > 0 and created.commit_user.startswith('loader_')
+    assert table.metadata_reader().index_entries()
+    assert table.metadata_reader().index_entries(empty.resolve_snapshot()) == []
+    assert table.drop_global_index('id') == count
+    dropped = table.latest_snapshot()
+    assert dropped.commit_user.startswith('loader_') and dropped.commit_user != created.commit_user
+
+
+def test_index_partition_specs_normalize_arrow_scalars_like_predicates(rest_client):
+    table = _table(rest_client)
+    value = pa.scalar('x')
+    predicate = table.new_read_builder().new_predicate_builder().equal('second', value)
+    count = table.create_global_index('id', partitions={'second': value})
+    assert count > 0
+    assert table.drop_global_index('id', partition_filter=predicate, dry_run=True) == count
+    assert table.drop_global_index('id', partitions=[{'second': value}]) == count
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('operation', ['create', 'drop', 'conflict'])
+def test_native_index_commit_rechecks_inputs_after_concurrent_write(rest_catalog, operation):
+    catalog, server = rest_catalog
+    table = _table(catalog)
+    if not isinstance(table, RustTable):
+        pytest.skip('requires native execution')
+    if operation == 'drop':
+        table.create_global_index('id')
+    before = table.latest_snapshot().id
+    publish = server._table_commit_handle
+
+    def concurrent_write(method, data, identifier, branch=None):
+        if attempts.call_count == 1:
+            builder = server._get_file_table(identifier, branch).new_batch_write_builder()
+            with closing(builder.new_commit()) as commit:
+                if operation == 'conflict':
+                    update = pa.table({'_ROW_ID': [0], 'id': pa.array([4], pa.int32())})
+                    commit.commit(builder.new_update().update_by_arrow_with_row_id(update))
+                else:
+                    with closing(builder.new_write()) as writer:
+                        writer.write_arrow(pa.Table.from_pylist([dict(id=4, first='C', second='y')], schema=SCHEMA))
+                        commit.commit(writer.prepare_commit())
+        return publish(method, data, identifier, branch)
+
+    with patch.object(server, '_table_commit_handle', side_effect=concurrent_write) as attempts:
+        if operation == 'conflict':
+            with pytest.raises(Exception, match='Global index source conflict'):
+                table.create_global_index('id')
+            assert attempts.call_count == 1
+            assert table.latest_snapshot().id == before + 1
+            assert not table.metadata_reader().index_entries()
+            return
+        action = table.create_global_index if operation == 'create' else table.drop_global_index
+        assert action('id', partitions={'second': 'x'}) == 1
+    assert attempts.call_count == 2
+    assert table.latest_snapshot().id == before + 2
+    expected = 'x' if operation == 'create' else 'y'
+    assert [e.partition.values[0] for e in table.metadata_reader().index_entries()] == [expected]

@@ -19,7 +19,6 @@
 
 from typing import List, Optional, Sequence
 
-from pypaimon.execution.python.manifest.centroid_index_groups import has_centroid_scalar_fields
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.table.source.split import DataSplit
@@ -82,7 +81,7 @@ def indexed_row_ranges(
             meta is None
             or index_file.index_type != index_type
             or meta.index_field_id != index_field_id
-            or (meta.extra_field_ids and not has_centroid_scalar_fields(meta))
+            or (meta.extra_field_ids and not meta.has_centroid_scalar_fields())
         ):
             continue
         ranges.append(Range(meta.row_range_start, meta.row_range_end))

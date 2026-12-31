@@ -30,6 +30,11 @@ class IndexEntriesTest(unittest.TestCase):
         self.assertEqual([], TableMetadataReader(table).index_entries())
         table.latest_snapshot.assert_called_once_with()
 
+    def test_explicit_empty_snapshot_does_not_read_head(self):
+        table = Mock(spec=['latest_snapshot'])
+        self.assertEqual([], TableMetadataReader(table).index_entries(None))
+        table.latest_snapshot.assert_not_called()
+
     def test_filter_uses_only_the_supplied_snapshot(self):
         table = Mock()
         snapshot = object()

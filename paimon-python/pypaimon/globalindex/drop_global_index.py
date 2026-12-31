@@ -17,19 +17,21 @@
 
 """Drop global index files from Python."""
 
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, TYPE_CHECKING, Union
 
-from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-from pypaimon.table.sink import BatchCommitMessage
+
+if TYPE_CHECKING:
+    from pypaimon.common.predicate import Predicate
+    from pypaimon.table.sink import BatchCommitMessage
 
 
 def drop_global_index(
     table,
     index_column: Union[str, Sequence[str]],
     index_type: str = BTREE_IDENTIFIER,
-    partition_filter: Optional[Predicate] = None,
+    partition_filter: Optional['Predicate'] = None,
     partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
     dry_run: bool = False,
 ) -> int:
@@ -46,7 +48,7 @@ def drop_global_index(
         partition_filter=partition_filter,
         partitions=partitions,
     )
-    return dropper._run(table._write.execute_global_index_drop, 0, dry_run=dry_run)
+    return dropper._run(table._write.build_global_index_drop, execute=True, dry_run=dry_run)
 
 
 class GlobalIndexDropper(IndexRequest):
@@ -57,10 +59,10 @@ class GlobalIndexDropper(IndexRequest):
         table,
         index_column: Union[str, Sequence[str]],
         index_type: str = BTREE_IDENTIFIER,
-        partition_filter: Optional[Predicate] = None,
+        partition_filter: Optional['Predicate'] = None,
         partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
     ):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
-    def build(self) -> List[BatchCommitMessage]:
-        return self._run(self._table._write.build_global_index_drop, [])
+    def build(self) -> List['BatchCommitMessage']:
+        return self._run(self._table._write.build_global_index_drop)

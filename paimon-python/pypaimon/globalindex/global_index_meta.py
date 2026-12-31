@@ -35,16 +35,14 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
+    def has_centroid_scalar_fields(self) -> bool:
+        return bool(self.extra_field_ids) and self.is_centroid_index()
+
     def is_centroid_index(self) -> bool:
         return _is_centroid_index(self.index_meta)
 
-    def has_centroid_scalar_fields(self) -> bool:
-        from pypaimon.execution.python.manifest.centroid_index_groups import has_centroid_scalar_fields
-        return has_centroid_scalar_fields(self)
-
     def is_centroid_router(self) -> bool:
-        from pypaimon.execution.python.manifest.centroid_index_groups import is_centroid_router
-        return is_centroid_router(self)
+        return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, GlobalIndexMeta):

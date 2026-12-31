@@ -242,6 +242,7 @@ class PermissionManagementJsonTest(unittest.TestCase):
                 ResourceType.DATABASE, "sales", None, None, None, None, "SELECT", None, 25)
 
         page = database_access.with_page_token(" \t")
+        self.assertIs(type(page), type(database_access))
         self.assertEqual(" \t", page.get_page_token())
         self.assertEqual(25, page.get_max_results())
         self.assertIsNone(database_access.get_page_token())

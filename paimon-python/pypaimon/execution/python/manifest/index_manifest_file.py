@@ -29,7 +29,7 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.execution.python.manifest.centroid_index_groups import (
-    centroid_routers, check_centroid_deletes, has_centroid_scalar_fields, is_centroid_router,
+    centroid_routers, check_centroid_deletes,
 )
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
@@ -385,9 +385,9 @@ def _global_index_ranges(entries):
         if entry.kind != _ADD or meta is None or not _is_global_index(file.index_type):
             continue
         # A centroid group has the same range and fields as its router.
-        if meta.is_centroid_index() and not is_centroid_router(meta):
+        if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if has_centroid_scalar_fields(meta) else tuple(meta.extra_field_ids or ())
+        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
         groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)
