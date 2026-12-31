@@ -56,7 +56,7 @@ modules = [
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
     'pypaimon.write.commit_callback',
     'pypaimon.table.data_evolution_merge_into',
-    'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_options',
+    'pypaimon.globalindex.vindex_options',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
@@ -65,12 +65,12 @@ modules = [
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
     'pypaimon.data.map_shared_shredding',
-    'pypaimon.data.variant_shredding', 'pypaimon.data.variant_path',
+    'pypaimon.data.variant_path',
     'pypaimon.tag.tag_manager', 'pypaimon.consumer.consumer_manager',
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
-    'pypaimon.schema.schema_manager', 'pypaimon.table.paths',
+    'pypaimon.schema.schema_manager', 'pypaimon.table.paths', 'pypaimon.table.simple_table',
     'pypaimon.common.auth_transform',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
@@ -149,7 +149,7 @@ def test_file_io_managers_require_an_explicit_backend(tmp_path):
     from pypaimon.consumer import Consumer, ConsumerManager
     from pypaimon.execution.python.consumer_manager import PythonConsumerManager
     from pypaimon.execution.python.tag_manager import PythonTagManager
-    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
     path = str(tmp_path)
     file_io = LocalFileIO(path)

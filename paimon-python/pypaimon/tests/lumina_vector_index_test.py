@@ -27,7 +27,7 @@ import pytest
 lumina_data = pytest.importorskip("lumina_data")
 from lumina_data import LuminaBuilder
 
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.execution.python.globalindex.lumina.lumina_index_meta import LuminaIndexMeta
 from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (

@@ -122,7 +122,7 @@ def build_self_merge_update_plan(
         if dynamic_options else table
     )
     scan_table = scan_table.pin_read_view()
-    read_builder = scan_table.new_read_builder().with_projection(projection.target_columns)
+    read_builder = scan_table.new_read_builder().for_update().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
     scan_plan = read_builder.new_scan().plan_all()
@@ -166,6 +166,7 @@ def _apply_self_merge_update_group(context, group_plan):
         context.scan_table,
         context.predicate,
         context.read_type,
+        update_read=True,
     )
     row_id_name, *update_columns = context.update_schema.names
     transforms = context.table._write.merge_transforms()
@@ -536,10 +537,10 @@ def distributed_update_apply(
 def _read_output_schema(table, read_cols: Sequence[str]) -> "pa.Schema":
     """Result schema: each projected column's type plus int64 ``_ROW_ID``, in
     ``read_cols`` order. Shared by the empty-result paths so they can't drift."""
-    from pypaimon.schema.arrow_schema import read_arrow_schema
+    from pypaimon.common.read_projection import table_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
-    full = read_arrow_schema(table.fields + [SpecialFields.ROW_ID])
+    full = table_arrow_schema(table, table.fields + [SpecialFields.ROW_ID], runtime=True)
     return pa.schema([full.field(col) for col in read_cols])
 
 

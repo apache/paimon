@@ -56,6 +56,17 @@ _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 _TEST_NUM_PARTITIONS = 2
 
 
+def _filter_tree(predicate):
+    """Compare physical filters without requiring a backend-specific predicate class."""
+    if isinstance(predicate, dict):
+        return (predicate['method'], predicate.get('field'),
+                [_filter_tree(child) for child in predicate['children']]
+                if 'children' in predicate else predicate['literals'])
+    return (predicate.method, predicate.field,
+            [_filter_tree(child) for child in predicate.literals]
+            if predicate.method in ('and', 'or') else predicate.literals)
+
+
 class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     pa_schema = pa.schema([
@@ -3665,9 +3676,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             },
         )
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'in')
-        self.assertEqual(predicate.field, 'id')
-        self.assertEqual(predicate.literals, [1, 3])
+        self.assertEqual(_filter_tree(predicate), ('in', 'id', [1, 3]))
         self.assertEqual(
             plan.context.scan_table.table_schema.options.get(
                 CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()),
@@ -3717,19 +3726,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(result['num_matched'], 3)
         self.assertEqual(self._read_sorted(target)['age'], [99, 99, 99])
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'and')
-        self.assertEqual(
-            (predicate.literals[0].field,
-             predicate.literals[0].literals),
-            ('name', ['Alice']),
-        )
-        large_or = predicate.literals[1]
-        self.assertEqual(large_or.method, 'or')
-        self.assertEqual(len(large_or.literals), 2000)
-        self.assertTrue(all(
-            child.method == 'and' and len(child.literals) == 2
-            for child in large_or.literals
-        ))
+        method, _, (first, second) = _filter_tree(predicate)
+        self.assertEqual(method, 'and')
+        self.assertEqual(first[1:], ('name', ['Alice']))
+        self.assertEqual(second[0], 'or')
+        self.assertEqual(len(second[2]), 2000)
+        self.assertTrue(all(op == 'and' and len(args) == 2 for op, _, args in second[2]))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_pushdown_handles_evolved_file_groups(self):
@@ -3846,8 +3848,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(result['num_matched'], 1)
         self.assertEqual(self._read_sorted(target)['id'], [1, 3])
         predicate = mock_read.call_args[1]['filter']
-        self.assertEqual((predicate.method, predicate.field, predicate.literals),
-                         ('equal', 'id', [2]))
+        self.assertEqual(_filter_tree(predicate), ('equal', 'id', [2]))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_multiple_conditions_push_down_or(self):
@@ -3872,11 +3873,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
         self.assertEqual(result['num_matched'], 2)
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'or')
-        self.assertEqual(
-            [(p.field, p.literals) for p in predicate.literals],
-            [('id', [1]), ('id', [3])],
-        )
+        method, _, children = _filter_tree(predicate)
+        self.assertEqual(method, 'or')
+        self.assertEqual([child[1:] for child in children], [('id', [1]), ('id', [3])])
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_unconditional_clause_disables_pushdown(self):
@@ -3951,7 +3950,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
         self.assertEqual(result['num_matched'], 2)
         predicate = plan.context.predicate
-        self.assertEqual(predicate.field, 'UserID')
+        self.assertEqual(_filter_tree(predicate)[1], 'UserID')
         table = self.catalog.get_table(target)
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()

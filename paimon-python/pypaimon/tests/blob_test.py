@@ -40,7 +40,7 @@ from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.concat_batch_reader import (BlobFallbackBatchReader)
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator, FormatBlobReader)
@@ -6094,7 +6094,7 @@ class CoalesceRangesTest(unittest.TestCase):
     (JingsongLi's IO-merging suggestion) while returning identical bytes."""
 
     def test_single_lane_runs_without_executor(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as directory:

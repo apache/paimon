@@ -60,6 +60,8 @@ pypaimon/
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
+    data_types.py               Logical types, field IDs and standalone Arrow conversion
+    arrow_schema.py             Read nullability and shared Arrow input compatibility
     variant_read_type.py        Typed Variant projection metadata
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
@@ -77,7 +79,7 @@ pypaimon/
     sliced_split.py             Per-file slices
     query_auth_split.py         Split and captured authorization result
   utils/sharding.py             Row bounds shared by scans and datasets
-  table/system/                 System table schemas, SystemSplit and Arrow output
+  table/system/                 System table definitions, SystemSplit and read builders
   torch/
     factory.py                  TableRead.to_torch options and dataset selection
     dataset.py                  Map-style and streaming PyTorch datasets
@@ -94,8 +96,6 @@ pypaimon/
       write.py                  Shared builder options and distributed write methods
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
-      vindex_input.py           Vector index input callbacks and stream ownership
-      vindex_reader.py          Lazy initialization and close for standalone vector readers
       commit.py                 Batch and stream lifecycle and callbacks
       commit_message.py         Mutable file increments for Python writers and native imports
       commit_options.py         Commit settings and retry limits shared with Ray
@@ -114,12 +114,16 @@ pypaimon/
         options.py              Python catalog, storage and per-field options
         table_options.py        Python scan, writer, cache and index settings
       schema/                   Type casts, field defaults, column directives and physical schemas
+        avro.py                 Arrow schema conversion for fastavro
+        nested_types.py         Nested type checks for Python readers, writers and schema validation
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
+        simple_table.py         Fixed-schema base for Python file tables
       utils/                    Typed paths, numeric and calendar conversions, batches and 32-bit bitmaps
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
+      variant_shredding.py      VARIANT value encoders shared by Python readers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
@@ -130,6 +134,7 @@ pypaimon/
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
+          primary_key_splits.py File positions and ranges for Python primary-key search
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
@@ -141,12 +146,15 @@ pypaimon/
         commit_message_serializer.py Java v14 commit message decoding
         merge_transform.py      Projection planning and first-match clause evaluation
         merge_assignment.py     Arrow assignment and callable evaluation
+        search/batch_vector_search.py Python batch query representation
       globalindex/              Index file codecs, option translation, readers and writers
+        vindex/vindex_input.py  Python callback streams and reader ownership
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
+      schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
       manifest.py               Rust manifest readers
       read/                     Rust scan/read/search, temporal and system metadata adapters
@@ -215,8 +223,16 @@ Hybrid queries use the table's backend for route planning, child execution and
 rank fusion. Custom Python hooks require a Python table.
 Each scan, reader, writer and committer selects its implementation once from
 the table's execution mode when the builder creates it.
-LeRobot uses the same scan interface for indexed reads. A standalone Vindex
-reader uses native.enabled and requires the selected engine to be available.
+LeRobot uses the same scan interface for indexed reads. Vector index readers
+belong to the selected search implementation.
+
+A row-tracked scan can pass Arrow row IDs directly to the Rust read builder.
+The scan returns a set of visible rows. Ordered batch sampling applies the
+requested order and repetitions after the scan. A window dataset reuses the
+input checked when it built the window index. Torch calls `supports_lookup()`
+on the same row ID index used for range selection. It reads rows up front for scored
+splits, untracked files and any query authorization. Ordinary filters and
+deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
 Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
@@ -263,11 +279,9 @@ Each raw vector split carries its scalar-only ranges through edits, reordering
 and serialization. Rust recomputes the plan's filter from these ranges. Rows
 requested for scoring by any raw split still participate in the search.
 
-The Vindex adapter calls `search_scored` to keep shard-local hits in Rust as
-`ScoredRowIds`. The SDK's `search` method still returns dictionaries.
-`OffsetGlobalIndexReader` applies the shard offset once for single and batch
-queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
-including for a shard starting at zero. Emptiness checks, offsets and top-k
+Native vector search keeps shard-local hits and scoring in Rust. The Python
+reader applies shard offsets through `OffsetGlobalIndexReader` for single and
+batch queries, including for a shard starting at zero. Native emptiness checks, offsets and top-k
 selection stay in Rust and preserve the read snapshot. Once a caller obtains the
 mutable bitmap, future operations use its current contents. Python execution
 owns vector type checks, the paimon-vindex writer options and the full-text
@@ -275,13 +289,16 @@ SDK metadata codec. Built-in scored results support pickle after selection,
 offsets and bitmap access. Custom score getters must themselves support pickle.
 The public query types share one conversion from global to shard-local row IDs.
 
-Arrow read schemas and logical type-change rules stay in `schema`. Shared
-metadata text and local time conversions stay in `utils`. Python execution
-owns numeric formatting, calendar arithmetic, array value conversion and
-batch construction for its readers. The schema manager validates local
-type changes using the shared static executable-cast rules. Python commit
-partition-spec parsing also belongs to its
-executor; Native commits pass the spec to Rust.
+Shared logical types and read nullability rules stay in `schema`. Native
+builders, readers and writers use Rust to map logical fields to Arrow.
+Ray and Daft use the table's backend when preparing Arrow schemas for workers.
+Declared schemas preserve column comments and write constraints. Read
+results allow nulls from missing columns and schema evolution casts.
+Python execution owns schema file I/O, Avro conversion and local type
+change validation. It also handles numeric formatting, calendar arithmetic,
+array value conversion and batch construction for its readers. Shared
+metadata text and local time conversions stay in `utils`. Python commits
+parse partition specs locally. Native commits pass the spec to Rust.
 
 Public MAP projections and VARIANT values remain in `data`. The Python
 executor owns Parquet shredding schemas, physical field IDs, offset handling
@@ -427,11 +444,10 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
-* Replace internal imports of `pypaimon.globalindex.vindex_input` with
-  `pypaimon.execution.common.vindex_input`. The standalone reader import
-  in `pypaimon.globalindex.vindex_reader` is unchanged. Shared execution
-  now owns lazy initialization, cancellation and close. Python vector type
-  checks moved to `pypaimon.execution.python.globalindex.vindex_options`.
+* Use the table search builder for vector queries. The standalone
+  `pypaimon.globalindex.vindex_reader` facade has been removed. Python
+  callback streams live in `pypaimon.execution.python.globalindex.vindex.vindex_input`
+  and vector type checks in `pypaimon.execution.python.globalindex.vindex_options`.
 * Replace direct imports of `pypaimon.globalindex.index_request.IndexRequest`
   with `GlobalIndexBuilder` or `GlobalIndexDropper` from `pypaimon.globalindex`.
   Their shared request base is private.
@@ -633,10 +649,8 @@ explicit `TableCommit.abort` remains for known abandoned, uncommitted files.
 Close retained readers on completion, cancellation and failures. Cleanup errors
 must not replace a primary read/conversion failure. Ray adapters close their
 worker readers, and Torch prefetch producers observe cancellation while waiting
-on a full queue. Vindex initialization/close support callback reentry without
-publishing a candidate cancelled during initialization. When a parallel input
-callback closes its own reader, the loader drains the reads and releases the
-candidate. An independent caller waits for initialization to finish.
+on a full queue. Python Vindex readers own their callback streams and close
+them when initialization fails or the reader closes.
 
 Tests cover process-isolated backend imports, public hooks and serialization,
 empty results versus unsupported operations, source cleanup, fallback boundaries

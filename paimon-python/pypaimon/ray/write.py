@@ -25,7 +25,7 @@ import pyarrow as pa
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
@@ -169,7 +169,7 @@ def _consume_write_results(
 
 def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
-    schema = read_arrow_schema(table.fields)
+    schema = table_arrow_schema(table, runtime=True)
     stats_schema = planner.statistics_schema()
 
     def statistics(batch):

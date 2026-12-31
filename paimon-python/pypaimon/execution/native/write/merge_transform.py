@@ -95,14 +95,7 @@ def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns
 
 
 def scan_predicate(plan, fields):
-    from pypaimon.common.predicate import Predicate
-
-    def convert(node):
-        if 'children' in node:
-            return Predicate(node['method'], None, None, [convert(child) for child in node['children']])
-        return Predicate(node['method'], node['index'], node['field'], node['literals'] or None)
-
-    return convert(plan.scan_predicate) if plan.scan_predicate else None
+    return plan.scan_predicate
 
 
 class _NativeMergeTransform:

@@ -443,7 +443,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
     assert ctx.is_self_merge is self_merge
     if self_merge:
         predicate = ctx.self_merge_scan_predicate
-        assert (predicate.method, predicate.field, predicate.literals) == ('greaterThan', 'value', [0])
+        assert (predicate['method'], predicate['field'], predicate['literals']) == ('greaterThan', 'value', [0])
+        builder = table.new_read_builder().for_update().with_filter(predicate)
+        with patch('pypaimon.execution.native.read.builder._predicate_to_native',
+                   side_effect=AssertionError("rebuilt an SDK filter")):
+            plan = builder.new_scan().plan()
+            assert builder.new_read().to_arrow(plan).num_rows == 0
     else:
         assert ctx.self_merge_scan_predicate is None
     if operation == 'update':

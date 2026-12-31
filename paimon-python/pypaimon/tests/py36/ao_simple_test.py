@@ -32,6 +32,12 @@ from pypaimon.tests.py36.pyarrow_compat import table_sort_by
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
+def test_simple_table_import():
+    from pypaimon.table.simple_table import SimpleTable
+    from pypaimon.execution.python.table.format.format_table import FormatTable
+    assert issubclass(FormatTable, SimpleTable)
+
+
 class AOSimpleTest(RESTBaseTest):
     def setUp(self):
         super().setUp()

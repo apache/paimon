@@ -328,37 +328,27 @@ class NativeSearchRead:
             plan._snapshot = snapshot
         return _plan_to_native(plan, self._full_text)
 
-    def read_plan(self, plan, executor=None):
+    def _execute(self, plan, executor, *, batch):
         native = self._get_native_reader()
         plan = self._plan(plan)
         if executor is None:
-            result = native.read_plan(plan)
-        else:
-            self._validate_task_execution()
-            from pypaimon.execution.native.read.search_execution import native_task_executor
-            callback = native_task_executor(self._table, executor)
-            try:
-                result = native._read_plan_with_executor(plan, callback)
-            finally:
-                callback.cancel()
-                callback.raise_if_failed()
-        return _result(result, self._primary_key)
+            return native.read_batch_plan(plan) if batch else native.read_plan(plan)
+
+        self._validate_task_execution()
+        from pypaimon.execution.native.read.search_execution import native_task_executor
+        callback = native_task_executor(self._table, executor)
+        try:
+            execute = native._read_batch_plan_with_executor if batch else native._read_plan_with_executor
+            return execute(plan, callback)
+        finally:
+            callback.cancel()
+            callback.raise_if_failed()
+
+    def read_plan(self, plan, executor=None):
+        return _result(self._execute(plan, executor, batch=False), self._primary_key)
 
     def read_batch_plan(self, plan, executor=None):
-        native = self._get_native_reader()
-        plan = self._plan(plan)
-        if executor is None:
-            results = native.read_batch_plan(plan)
-        else:
-            self._validate_task_execution()
-            from pypaimon.execution.native.read.search_execution import native_task_executor
-            callback = native_task_executor(self._table, executor)
-            try:
-                results = native._read_batch_plan_with_executor(plan, callback)
-            finally:
-                callback.cancel()
-                callback.raise_if_failed()
-        return [_result(result, self._primary_key) for result in results]
+        return [_result(result, self._primary_key) for result in self._execute(plan, executor, batch=True)]
 
     def _validate_task_execution(self):
         if self._primary_key:

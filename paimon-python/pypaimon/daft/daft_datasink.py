@@ -29,6 +29,7 @@ from daft.io.sink import DataSink, WriteResult
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
 
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
@@ -315,9 +316,7 @@ def make_fixed_bucket_udf(table: Table):
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     router = table._write.create_input_router(table)
 
     @daft.func.batch(return_dtype=DataType.int32())
@@ -340,9 +339,7 @@ def make_dynamic_routing_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     router = table._write.create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
     return_fields = {
         assigner_column: DataType.int32(),
@@ -388,9 +385,7 @@ def make_dynamic_bucket_assignment_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     partition_names = set(table.partition_keys)
     output_fields = [
@@ -466,10 +461,9 @@ def make_group_write_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.bucket_mode import BucketMode
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     dynamic_bucket = BucketMode.from_table(table) == BucketMode.HASH_DYNAMIC
 
