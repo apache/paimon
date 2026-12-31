@@ -23,6 +23,7 @@ import org.apache.paimon.CoreOptions.SortOrder;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.mergetree.compact.aggregate.FieldAggregator;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldAggregatorFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullValueAggFactory;
@@ -407,25 +408,23 @@ public class PartialUpdateMergeFunction implements MergeFunction<KeyValue> {
                             // Mark these sequence fields as processed
                             isProcessedSequenceField[field] = true;
                         }
-                    } else {
-                        // retract normal field
-                        if (aggregator == null) {
-                            row.setField(i, null);
-                        } else {
-                            // retract agg field
-                            Object accumulator = getters[i].getFieldOrNull(row);
-                            row.setField(
-                                    i,
-                                    aggregator.retract(
-                                            accumulator, getters[i].getFieldOrNull(kv.value())));
-                        }
+                        continue;
                     }
-                } else if (aggregator != null) {
-                    // retract agg field for old sequence
+                    if (aggregator == null) {
+                        row.setField(i, null);
+                    }
+                }
+                if (aggregator != null) {
+                    // Aggregated fields also retract older sequences. A nested delete must not
+                    // inherit the group's higher sequence when aggReversed sees a later reinsert.
                     Object accumulator = getters[i].getFieldOrNull(row);
+                    Object retracted =
+                            aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value()));
                     row.setField(
                             i,
-                            aggregator.retract(accumulator, getters[i].getFieldOrNull(kv.value())));
+                            retracted instanceof WrappedGenericArray
+                                    ? ((WrappedGenericArray) retracted).wrappedArray()
+                                    : retracted);
                 }
             }
         }

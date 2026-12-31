@@ -20,7 +20,9 @@ package org.apache.paimon.mergetree.compact;
 
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -273,6 +275,42 @@ public class PartialUpdateMergeFunctionTest {
                     .as("Projected: %s, input: %s, expected: %s", project, records[i], expected[i])
                     .isTrue();
         }
+    }
+
+    @Test
+    public void testNestedReinsertAfterLowerSequenceGroupRetract() {
+        Options options = new Options();
+        options.set("merge-engine", "partial-update");
+        options.set("fields.seq.sequence-group", "items");
+        options.set("fields.items.aggregate-function", "nested_update");
+        options.set("fields.items.nested-key", "id");
+        RowType item =
+                RowType.builder().field("id", DataTypes.INT()).field("v", DataTypes.INT()).build();
+        RowType type =
+                RowType.builder()
+                        .field("pk", DataTypes.INT().notNull())
+                        .field("seq", DataTypes.INT())
+                        .field("items", DataTypes.ARRAY(item))
+                        .build();
+        MergeFunction<KeyValue> fn =
+                PartialUpdateMergeFunction.factory(options, type, ImmutableList.of("pk")).create();
+        fn.reset();
+        for (int seq : new int[] {4, 1, 2, 3}) {
+            RowKind kind = seq == 1 ? RowKind.UPDATE_BEFORE : RowKind.INSERT;
+            GenericArray items = new GenericArray(new Object[] {GenericRow.of(20, seq)});
+            fn.add(
+                    new KeyValue()
+                            .replace(
+                                    GenericRow.of(1),
+                                    sequence++,
+                                    kind,
+                                    GenericRow.of(1, seq, items)));
+        }
+        // The group stays at 4, but the retract at 1 must not erase the reinsert at 2.
+        InternalRow result = fn.getResult().value();
+        assertThat(result.getInt(1)).isEqualTo(4);
+        assertThat(result.getArray(2).size()).isEqualTo(1);
+        assertThat(result.getArray(2).getRow(0, 2)).isEqualTo(GenericRow.of(20, 2));
     }
 
     @Test

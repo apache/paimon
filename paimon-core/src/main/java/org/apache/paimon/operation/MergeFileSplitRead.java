@@ -41,6 +41,8 @@ import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.mergetree.compact.ReducerMergeFunctionWrapper;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedUpdateAggFactory;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -69,6 +71,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.CoreOptions.MergeEngine.AGGREGATE;
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.predicate.PredicateBuilder.containsFields;
 import static org.apache.paimon.predicate.PredicateBuilder.splitAnd;
@@ -525,42 +528,38 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         }
 
         final RecordReader<KeyValue> postponeReader;
+        RecordReader<List<KeyValue>> realGroups = null;
         try {
+            // A delete at seq 1 must not inherit seq 3 from a later insert and erase a
+            // real-bucket value at seq 2. Either bucket can straddle the other's updates.
+            if (udsComparator != null && !realFiles.isEmpty() && hasKeyedNestedUpdate()) {
+                realGroups = readRealBucket(realSplit, udsComparator, new KeyValueGroup());
+            }
             postponeReader =
-                    postponeBuffer.createReader(keyComparator, mfFactory.create(valueType));
+                    postponeBuffer.createReader(
+                            keyComparator, mfFactory.create(valueType), realGroups);
         } catch (IOException | RuntimeException e) {
+            if (realGroups != null) {
+                closeAndSuppress(realGroups, e);
+            }
             postponeBuffer.clear();
             throw e;
         }
 
-        if (realFiles.isEmpty()) {
+        if (realFiles.isEmpty() || realGroups != null) {
             return finishMergeReader(postponeReader, forceKeepDelete);
         }
 
-        // Postpone records make real-file value filters unsafe before the final merge.
         final RecordReader<KeyValue> realBucketReader;
         try {
             if (requiresClusteringMerge(realFiles)) {
                 return createClusteringReader(realSplit, postponeReader);
             }
-            DeletionVector.Factory dvFactory =
-                    DeletionVector.factory(
-                            fileIO, realFiles, realSplit.deletionFiles().orElse(null));
-            KeyValueFileReaderFactory realFileReaderFactory =
-                    readerFactoryBuilder.build(
-                            realSplit.partition(),
-                            realSplit.bucket(),
-                            dvFactory,
-                            false,
-                            filtersForKeys);
             realBucketReader =
-                    MergeTreeReaders.readerForMergeTree(
-                            new IntervalPartition(realFiles, keyComparator).partition(),
-                            realFileReaderFactory,
-                            keyComparator,
+                    readRealBucket(
+                            realSplit,
                             udsComparator,
-                            new ReducerMergeFunctionWrapper(mfFactory.create(valueType)),
-                            mergeSorter);
+                            new ReducerMergeFunctionWrapper(mfFactory.create(valueType)));
         } catch (IOException | RuntimeException e) {
             closeAndSuppress(postponeReader, e);
             throw e;
@@ -580,6 +579,62 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             throw e;
         }
         return finishMergeReader(reader, forceKeepDelete);
+    }
+
+    private boolean hasKeyedNestedUpdate() {
+        if (options.mergeEngine() != AGGREGATE) {
+            return false;
+        }
+        for (String field : tableSchema.fieldNames()) {
+            if (!options.fieldNestedUpdateAggNestedKey(field).isEmpty()
+                    && FieldNestedUpdateAggFactory.NAME.equalsIgnoreCase(
+                            AggregateMergeFunction.getAggFuncName(
+                                    field, options, tableSchema.primaryKeys(), sequenceFields))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private <T> RecordReader<T> readRealBucket(
+            DataSplit split,
+            @Nullable UserDefinedSeqComparator udsComparator,
+            MergeFunctionWrapper<T> merger)
+            throws IOException {
+        List<DataFileMeta> files = split.dataFiles();
+        DeletionVector.Factory dvFactory =
+                DeletionVector.factory(fileIO, files, split.deletionFiles().orElse(null));
+        // Postpone records make real-file value filters unsafe before the final merge.
+        KeyValueFileReaderFactory factory =
+                readerFactoryBuilder.build(
+                        split.partition(), split.bucket(), dvFactory, false, filtersForKeys);
+        return MergeTreeReaders.readerForMergeTree(
+                new IntervalPartition(files, keyComparator).partition(),
+                factory,
+                keyComparator,
+                udsComparator,
+                merger,
+                mergeSorter);
+    }
+
+    /** At most one record per sorted run, valid until the reader advances to the next key. */
+    private static class KeyValueGroup implements MergeFunctionWrapper<List<KeyValue>> {
+        private final List<KeyValue> records = new ArrayList<>();
+
+        @Override
+        public void reset() {
+            records.clear();
+        }
+
+        @Override
+        public void add(KeyValue kv) {
+            records.add(kv);
+        }
+
+        @Override
+        public List<KeyValue> getResult() {
+            return records;
+        }
     }
 
     private static void closeAndSuppress(RecordReader<?> reader, Exception exception) {
