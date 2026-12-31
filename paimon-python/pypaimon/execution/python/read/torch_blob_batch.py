@@ -56,10 +56,30 @@ def _range_session(dataset):
         return session
 
 
+def _same_storage_schema(table, schema_id):
+    """An option-only commit can advance the schema without changing any stored column."""
+    from pypaimon.common.options.core_options import CoreOptions
+
+    current = table.table_schema
+    if (schema_id is None or not 0 <= schema_id < current.id
+            or table.catalog_environment.rest_table_response is not None):
+        return False
+    previous = table.schema_manager.get_schema(schema_id)
+    if (previous is None or previous.id != schema_id or previous.fields != current.fields
+            or previous.partition_keys != current.partition_keys or previous.primary_keys != current.primary_keys
+            or previous.highest_field_id != current.highest_field_id or previous.version != current.version):
+        return False
+    options = CoreOptions.from_dict(previous.options)
+    return (options.data_evolution_enabled() and options.row_tracking_enabled()
+            and not options.query_auth_enabled and not options.blob_descriptor_fields()
+            and not options.blob_view_fields() and not options.video_frame_fields())
+
+
 def _aligned_files(read, splits, name):
-    # A single aligned file at the current schema version needs no column
+    # A single aligned file with unchanged physical fields needs no column
     # reconciliation. Leave masks, deletions, overlays and renames to the planner.
     files = []
+    older_schemas = set()
     for split in splits:
         if type(split) is not IndexedSplit:
             return None
@@ -70,12 +90,19 @@ def _aligned_files(read, splits, name):
         if data.file_name.endswith('.blob'):
             data, blob = blob, data
         if (not data.file_name.endswith('.parquet') or not blob.file_name.endswith('.blob')
-                or data.schema_id != read.table.table_schema.id or data.schema_id != blob.schema_id
+                or data.schema_id != blob.schema_id
                 or blob.write_cols != [name] or not data.write_cols or name in data.write_cols
                 or data.first_row_id is None or data.first_row_id != blob.first_row_id
                 or data.row_count != blob.row_count):
             return None
+        if data.schema_id != read.table.table_schema.id:
+            if data.external_path is not None or blob.external_path is not None:
+                return None
+            older_schemas.add(data.schema_id)
         files.append((blob, split.row_ranges()))
+    # Resolve each older schema once via the table's existing schema cache.
+    if any(not _same_storage_schema(read.table, schema_id) for schema_id in older_schemas):
+        return None
     return files
 
 
