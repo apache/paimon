@@ -49,6 +49,14 @@ class PythonReadBuilder(ReadBuilder):
     captures_scan_request = False
     plan_windows = staticmethod(PythonWindowIndex.plan)
 
+    def new_read(self):
+        read = super().new_read()
+        if self.table.is_primary_key_table:
+            # Validate merge options before even a raw-file or empty scan can
+            # bypass the merge reader. Reuse this executor on the first read.
+            read._execution = self.prepare_read(read)
+        return read
+
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             return super()._with_row_ids(ids)
