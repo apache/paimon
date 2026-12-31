@@ -18,18 +18,17 @@
 import uuid
 from collections import defaultdict
 from io import BytesIO
-from typing import List, Optional, TYPE_CHECKING
+from typing import Callable, List, Optional, TYPE_CHECKING
 
 import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.manifest.reader import IndexManifestFileReader
-
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.common.metadata import same_fields
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
+from pypaimon.execution.python.manifest.avro import avro_codec
 from pypaimon.execution.python.manifest.centroid_index_groups import (
     centroid_routers, check_centroid_deletes,
 )
@@ -38,6 +37,7 @@ from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
 
 if TYPE_CHECKING:
+    from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
 
 # DV and global-index sub-schemas required by INDEX_MANIFEST_ENTRY_SCHEMA for
@@ -93,28 +93,32 @@ _ADD = 0
 _HASH_INDEX = "HASH"
 
 
-class IndexManifestFile(IndexManifestFileReader):
+class IndexManifestFile:
 
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX
 
     def __init__(self, table: "Table"):
-        from pypaimon.manifest import avro_codec
-
         self.table = table
-        manifest_path = table.table_path.rstrip('/')
-        self.manifest_path = f"{manifest_path}/manifest"
-        self.file_io = table.file_io
-        self.partition_keys_fields = self.table.partition_keys_fields
-        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
+
+    def read_snapshot(
+            self, snapshot: Optional["Snapshot"],
+            entry_filter: Optional[Callable[[IndexManifestEntry], bool]] = None) -> List[IndexManifestEntry]:
+        if snapshot is None or not snapshot.index_manifest:
+            return []
+        entries = self.read(snapshot.index_manifest)
+        return entries if entry_filter is None else [entry for entry in entries if entry_filter(entry)]
+
+    def _path(self, name):
+        return f"{self.table.table_path.rstrip('/')}/manifest/{name}"
 
     def read(self, index_manifest_name: str) -> List[IndexManifestEntry]:
         return _unique_index_entries(self._read_entries(index_manifest_name), {})
 
     def _read_entries(self, index_manifest_name):
-        index_manifest_path = f"{self.manifest_path}/{index_manifest_name}"
+        index_manifest_path = self._path(index_manifest_name)
 
-        with self.file_io.new_input_stream(index_manifest_path) as input_stream:
+        with self.table.file_io.new_input_stream(index_manifest_path) as input_stream:
             file_bytes = input_stream.read()
 
         # Detect format: Avro files start with 'Obj' magic bytes
@@ -129,6 +133,7 @@ class IndexManifestFile(IndexManifestFileReader):
         try:
             buffer = BytesIO(file_bytes)
             reader = fastavro.reader(buffer)
+            partition_fields = self.table.partition_keys_fields
 
             for record in reader:
                 # Parse deletion vector ranges
@@ -164,7 +169,7 @@ class IndexManifestFile(IndexManifestFileReader):
                     kind=record['_KIND'],
                     partition=GenericRowDeserializer.from_bytes(
                         record['_PARTITION'],
-                        self.partition_keys_fields
+                        partition_fields
                     ),
                     bucket=record['_BUCKET'],
                     index_file=index_file_meta
@@ -187,6 +192,7 @@ class IndexManifestFile(IndexManifestFileReader):
         entries = []
         try:
             data = json.loads(file_bytes.decode('utf-8'))
+            partition_fields = self.table.partition_keys_fields
             for record in data:
                 index_file_data = record.get('index_file', {})
                 global_index_data = index_file_data.get('global_index_meta')
@@ -215,7 +221,7 @@ class IndexManifestFile(IndexManifestFileReader):
                 from pypaimon.table.row.generic_row import GenericRow
                 partition_values = record.get('partition', [])
                 # Use partition key fields from table schema
-                partition = GenericRow(partition_values, self.partition_keys_fields)
+                partition = GenericRow(partition_values, partition_fields)
 
                 entry = IndexManifestEntry(
                     kind=record.get('kind', 0),
@@ -292,17 +298,19 @@ class IndexManifestFile(IndexManifestFileReader):
 
     def write(self, entries: List[IndexManifestEntry]) -> str:
         file_name = f"index-manifest-{uuid.uuid4()}"
-        path = f"{self.manifest_path}/{file_name}"
+        path = self._path(file_name)
+        file_io = self.table.file_io
+        codec = avro_codec(self.table.options.get(py_options.MANIFEST_COMPRESSION))
         records = [self._to_avro_record(e) for e in entries]
         try:
             buffer = BytesIO()
             fastavro.writer(
                 buffer, INDEX_MANIFEST_ENTRY_SCHEMA, records,
-                codec=self._codec)
-            with self.file_io.new_output_stream(path) as output_stream:
+                codec=codec)
+            with file_io.new_output_stream(path) as output_stream:
                 output_stream.write(buffer.getvalue())
         except Exception as e:
-            self.file_io.delete_quietly(path)
+            file_io.delete_quietly(path)
             raise RuntimeError(
                 f"Exception occurs when writing records to {path}. Clean up."
             ) from e

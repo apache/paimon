@@ -18,6 +18,7 @@
 
 from copy import copy
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.search.search_types import (
     PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
@@ -59,7 +60,7 @@ class PrimaryKeyFullTextScan(FullTextScan):
             if isinstance(split, DataSplit):
                 source_splits.append(split)
 
-        entries = scan_table.metadata_reader().index_entries(
+        entries = IndexManifestFile(scan_table).read_snapshot(
             snapshot, lambda entry: _matches(
                 entry, self._definition.field_id,
                 self._definition.index_type, self._partition_filter))

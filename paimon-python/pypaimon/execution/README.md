@@ -71,7 +71,8 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Reader contracts, manifest entries and schemas
+  manifest/                     Manifest entries and file metadata values
+  snapshot/                     Snapshot values, paths, commit contract and selector names
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
     split.py                    Physical files and split metadata
@@ -123,7 +124,7 @@ pypaimon/
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       variant_shredding.py      VARIANT value encoders shared by Python readers
-      manifest/                 Manifest I/O, sidecars, statistics and partition listing
+      manifest/                 Avro schemas and codecs, manifest I/O, sidecars and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
@@ -159,7 +160,7 @@ pypaimon/
       runtime.py                Lazy SDK discovery and process safety
       schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
-      manifest.py               Rust manifest readers
+      metadata.py               Rust metadata managers and table paths
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -238,6 +239,20 @@ splits, untracked files and any query authorization. Ordinary filters and
 deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
+An explicit snapshot ID selects the historical fields using the snapshot already
+loaded by the metadata reader. Pinning the head preserves the current read schema.
+Use the `$files` system table for live data files and `$manifests` for data manifests.
+Native system tables read through Rust. Python execution merges snapshot entries
+in `ManifestFileManager` and owns its Avro codecs and commit conflict merging.
+The two raw manifest commands use Python Avro readers with the configured
+table's FileIO, including Native FileIO. `table list-manifests` shares the
+`$manifests` schema and row conversion but reads the selected lists separately
+to retain their names and base, delta or changelog labels. `table manifest`
+reads a named file directly to preserve ADD and DELETE entries in file order.
+
+Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
+chunk and merges the ranges during planning.
+
 Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
 rebuild readers from the constructor fields, preserving update mode without
 copying the executor or subclass state. Python
@@ -255,9 +270,9 @@ copy starts with the same request and binds its own executor.
 
 Python uses one request for authorization and file planning. A restricted
 query can read authorized splits but cannot list raw file metadata or run
-`plan_all()`. Scan partition listings follow batch visibility. Catalog
-listings and `plan_all()` include level-zero files even when a normal batch
-read skips them. Statistics belong to one plan.
+`plan(all_files=True)`. Scan partition listings follow batch visibility. Catalog
+listings and `plan(all_files=True)` include level-zero files even when a
+normal batch read skips them. Statistics belong to one plan.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
@@ -328,10 +343,12 @@ use the table's write backend to create routers and assigners. Ray also uses
 that backend to resolve postpone bucket counts before workers write. The native
 builder creates the Rust planner. Ray streams worker statistics as Arrow batches
 to that planner and forwards the returned batch to the router and writers.
-Python execution owns its own planner and bucket count mapping. Both backends
-expose index manifest entries through `table.metadata_reader().index_entries()`.
-Callers that have already selected a snapshot pass it to the reader, including
-`None` for an empty view. Only omitting the argument looks up the branch head.
+Python execution owns its own planner and bucket count mapping.
+
+Use the `$table_indexes` system table to inspect indexes on either backend.
+Python execution reads raw entries with
+`IndexManifestFile(table).read_snapshot(snapshot)`.
+Callers pass the selected snapshot explicitly, including `None` for an empty view.
 
 Local native global index changes use the Rust builder's `execute()` method.
 Both local execution and staged builds use the same request validation and
@@ -458,8 +475,9 @@ to it through the Native adapters.
   `execution/python/globalindex/batch_vector_reader.py` and
   `execution/python/globalindex/vindex/vindex_input.py`. Use the public
   `GlobalIndexReader` contract for custom readers.
-* Use `table.metadata_reader().index_entries(snapshot)` instead of the unused
-  `INDEX_MANIFEST_ENTRY` schema constant. A snapshot with no index manifest
+* Use the `$table_indexes` system table for index metadata. Python execution
+  reads raw entries with `IndexManifestFile(table).read_snapshot(snapshot)`.
+  A snapshot with no index manifest
   has no index entries. A referenced manifest must be readable because it
   can contain deletion vectors. Restore a missing file before retrying.
   Python counts repeated identical ADD records in older manifests once.
@@ -594,12 +612,15 @@ Native write builders share one SDK builder per configuration. The public
 writer and committer hold the SDK objects directly. Native publication converts
 messages once, registers callbacks on the chosen committer and passes the
 checkpoint identifier only for streams. Batch truncation uses the identifier
-owned by the committer.
+owned by the committer. Native listeners share the SDK context, which can be
+retained after the committer closes. Reading `commit_entries` resolves the batch
+of file paths using the committer's partition and bucket rules.
 Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.
 
-Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
+The batch scan forwards `plan(all_files=True)` to the selected backend for
+that call only. Ordinary reads on the same scan keep their projection.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same

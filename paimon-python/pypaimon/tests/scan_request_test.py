@@ -21,6 +21,7 @@ from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pyarrow as pa
 import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
@@ -76,6 +77,13 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     assert copied._request.shard == (1, 2)
     with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=[object(), object()]):
         assert copied._execution is not scan._execution
+
+
+def test_scan_keeps_arrow_chunks_until_execution():
+    ids = pa.chunked_array([[3, 1], [2, 3]], type=pa.int64())
+    scan = _builder().new_scan().with_row_ranges(ids)
+    assert scan._request.row_ranges is ids
+    assert copy(scan)._request.row_ranges is ids
 
 
 def test_invalid_changes_do_not_replace_a_configured_request():

@@ -749,6 +749,8 @@ class PaimonLeRobotWriter:
         self._require_open("flush")
         if self.pending_episodes == 0:
             return None
+        from pypaimon.execution.common.commit import SnapshotIdRecorder
+
         commit_started = False
         resources = ExitStack()
         episode_write = None
@@ -898,6 +900,8 @@ class PaimonLeRobotWriter:
 
         if self._table_write is not None:
             return
+        from pypaimon.execution.common.commit import SnapshotIdRecorder
+
         builder = self._table.raw_table.new_batch_write_builder()
         self._table_write = builder.new_write()
         self._table_commit = builder.new_commit()

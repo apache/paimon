@@ -87,7 +87,7 @@ with TemporaryDirectory() as directory, ExitStack() as stack:
     assert not hasattr(scan, 'file_scanner')
     core_builder.with_filter.assert_called_once_with(
         {'method': 'greaterThan', 'field': 'id', 'literals': [0]})
-    core_scan.plan.assert_called_once_with()
+    core_scan.plan.assert_called_once_with(all_files=False)
 
     # Use the same Core Scan/Plan/Read protocol as the Native search adapters.
     search_plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])

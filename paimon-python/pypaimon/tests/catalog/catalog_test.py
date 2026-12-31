@@ -21,7 +21,6 @@
 import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
@@ -691,7 +690,7 @@ def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
 
 @pytest.mark.parametrize('native', [True, False])
 def test_filesystem_partition_listing_uses_selected_snapshot(tmp_path, native):
-    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
+    from pypaimon.tests.table_utils import partition_rows
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     cat.create_database('default', True)
@@ -704,21 +703,18 @@ def test_filesystem_partition_listing_uses_selected_snapshot(tmp_path, native):
     pinned = table.copy_with_snapshot(table.latest_snapshot())
     _write(table, [{'id': 2, 'pt': 'second'}])
 
-    assert list_partitions_from_file_system(empty).elements == []
-    assert len(list_partitions_from_file_system(table).elements) == 2
-    with patch('pypaimon.execution.python.manifest.partition_listing.partition_entries',
-               side_effect=AssertionError('Python partition scan')) if native else nullcontext():
-        predicate = table.new_read_builder().new_predicate_builder().equal('pt', 'first')
-        builder = table.new_read_builder().with_partition_filter(predicate).with_limit(0)
-        entry, = builder.new_scan().list_partition_entries()
-        assert entry.spec == {'pt': 'first'}
-        assert entry.partition and entry.file_size_in_bytes > 0
-        part, = list_partitions_from_file_system(pinned).elements
-        assert part.total_buckets == entry.total_buckets == 8
-        assert part.file_size_in_bytes == entry.file_size_in_bytes
-        assert part.spec == {'pt': 'first'}
-        assert part.record_count == part.file_count == 1
-        assert part.last_file_creation_time > 0
+    assert partition_rows(empty) == []
+    assert len(partition_rows(table)) == 2
+    row, = partition_rows(pinned)
+    assert row['partition'] == 'pt=first'
+    assert row['last_update_time'] is not None
+    parts = cat.list_partitions_paged('default.t').elements
+    assert len(parts) == 2
+    part, = [part for part in parts if part.spec == {'pt': 'first'}]
+    assert part.total_buckets == row['total_buckets'] == 8
+    assert part.file_size_in_bytes == row['file_size_in_bytes'] > 0
+    assert part.record_count == part.file_count == row['record_count'] == row['file_count'] == 1
+    assert part.last_file_creation_time > 0
 
 
 def test_filesystem_create_validates_sequence_field(tmp_path):

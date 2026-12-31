@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
@@ -76,7 +77,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         # belongs to the column. Keep one source from this exact snapshot.
         metric_file = None
         all_index_files = []
-        for entry in self._table.metadata_reader().index_entries(snapshot):
+        for entry in IndexManifestFile(self._table).read_snapshot(snapshot):
             file = entry.index_file
             meta = file.global_index_meta
             if meta is None:

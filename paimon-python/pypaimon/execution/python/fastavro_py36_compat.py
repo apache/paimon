@@ -45,9 +45,9 @@ def _apply_zstd_patch():
 
     def _fixed_zstandard_read_block(decoder):
         from fastavro._read import read_long
-        
+
         length = read_long(decoder)
-        
+
         if hasattr(decoder, 'read_fixed'):
             data = decoder.read_fixed(length)
         elif hasattr(decoder, 'read'):

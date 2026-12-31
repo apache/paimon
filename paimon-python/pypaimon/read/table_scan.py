@@ -24,7 +24,6 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common import cached_property
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
@@ -90,10 +89,8 @@ class TableScan(source.TableScan):
                 raise TypeError("Expected int64 row IDs")
             if row_ranges.null_count:
                 raise ValueError("Row IDs cannot contain nulls")
-            ranges = as_array(row_ranges)
-        else:
-            ranges = tuple((r.from_, r.to) for r in row_ranges)
-        return self._configure(row_ranges=ranges)
+            return self._configure(row_ranges=row_ranges)
+        return self._configure(row_ranges=tuple((r.from_, r.to) for r in row_ranges))
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
         if not isinstance(seed, int):
@@ -102,25 +99,8 @@ class TableScan(source.TableScan):
             raise ValueError("chunk_shuffle chunk_size must be a positive int")
         return self._configure(chunk_shuffle=(seed, chunk_size))
 
-    def plan(self) -> ScanPlan:
-        return self._execution.plan()
-
-    def list_partition_entries(self, *, include_level0=False):
-        backend = self.table._read
-        return backend.planner.list_partition_entries(backend.metadata_scan(self), include_level0=include_level0)
-
-    def file_group_ranges(self):
-        """List overlapping row-ID ranges before projection, row selection and LIMIT."""
-        backend = self.table._read
-        return backend.planner.file_group_ranges(backend.metadata_scan(self))
-
-    def plan_all(self) -> ScanPlan:
-        """Plan splits including L0 and all matching data-evolution column files.
-
-        Existing filters and limits still apply. Query authorization must be
-        unrestricted, as required by writer restore, overwrite and indexing.
-        """
-        return self._execution.plan_all()
+    def plan(self, *, all_files: bool = False) -> ScanPlan:
+        return self._execution.plan(all_files=all_files)
 
     def group_by_bucket(self):
         """Group unrestricted splits by their physical bucket for a bucket join."""

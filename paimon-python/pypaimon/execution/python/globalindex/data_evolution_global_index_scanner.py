@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Collection, List, Optional
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common.index_options import IndexOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.global_index_evaluator import (
@@ -192,7 +193,7 @@ class DataEvolutionGlobalIndexScanner:
             return global_index_meta.index_field_id in filter_field_ids
 
         snapshot = _resolve_snapshot(table, snapshot)
-        entries = table.metadata_reader().index_entries(snapshot, index_file_filter)
+        entries = IndexManifestFile(table).read_snapshot(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
 
         if len(scanned_index_files) == 0:

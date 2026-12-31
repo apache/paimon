@@ -19,6 +19,7 @@
 
 from typing import List, Optional, Sequence
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.globalindex.sorted_index_schema import incompatible_sorted_runs, sorted_run
 from pypaimon.execution.python.read.predicate import evaluate
@@ -50,7 +51,7 @@ def plan_index_ranges(table, snapshot, partition_filter, index_field_id, index_t
     if not next_row_id or next_row_id <= 0:
         return [], []
     entries = []
-    for entry in table.metadata_reader().index_entries(snapshot):
+    for entry in IndexManifestFile(table).read_snapshot(snapshot):
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None

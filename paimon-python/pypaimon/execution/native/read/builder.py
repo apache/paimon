@@ -157,10 +157,6 @@ def create_scan(scan):
     return planner.create_scan(scan.table, scan._request)
 
 
-def metadata_scan(scan):
-    return planner._scan_builder(scan.table, scan._request).new_scan()
-
-
 def stream_scan(table, *, predicate=None, read_type=None, poll_interval_ms=1000,
                 bucket_filter=None, consumer_id=None):
     from pypaimon.execution.native import runtime

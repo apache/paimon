@@ -1063,6 +1063,57 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual(['{}', '{}', '9007199254740993', '9007199254740994'], rows[0][-4:])
         self.assertEqual(['-', '-'], rows[1][-2:])
 
+    def test_cli_table_list_manifests_skips_unrequested_lists(self):
+        identifier, table, _ = self._create_manifest_table()
+        os.remove(os.path.join(table.table_path, 'manifest', 'delta-2'))
+        for args, expected in [(('--limit', '1'), 'base'), (('--type', 'changelog'), 'changelog')]:
+            result = json.loads(self._run_table_command_success('list-manifests', identifier, *args, '-f', 'json'))
+            self.assertEqual([expected], [row['type'] for row in result['manifests']])
+
+    def test_cli_table_raw_manifests_use_catalog_file_io(self):
+        identifier, table, _ = self._create_manifest_table()
+        with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table), \
+                patch.object(table.file_io, 'new_input_stream', wraps=table.file_io.new_input_stream) as opened:
+            result = json.loads(self._run_table_command_success(
+                'list-manifests', identifier, '--type', 'delta', '-f', 'json'))
+            row, = result['manifests']
+            self._run_table_command_success('manifest', identifier, '--file', row['file_name'])
+        names = [Path(args[0]).name for args, _ in opened.call_args_list if '/manifest/' in str(args[0])]
+        self.assertEqual([row['manifest_list'], row['file_name']], names)
+
+    def test_cli_table_list_manifests_checks_snapshot_list_names(self):
+        identifier, _ = self._create_snapshot_table(
+            snapshots=[self._snapshot(1, delta_manifest_list='../other')])
+        with patch.object(ManifestListManager, 'read') as read:
+            out, err, code = self._run_table_command('list-manifests', identifier, '--type', 'delta')
+            self.assertEqual(('', 1), (out, code))
+            self.assertIn('file name', err)
+            read.assert_not_called()
+
+    def test_cli_table_raw_manifests_reject_query_auth(self):
+        identifier, table = self._create_snapshot_table(options={'query-auth.enabled': 'true'}, snapshots=[])
+        with patch.object(type(table), 'latest_snapshot') as latest, \
+                patch.object(ManifestFileManager, 'read') as read:
+            for args in (('list-manifests', identifier), ('manifest', identifier, '--file', 'manifest-1')):
+                with self.subTest(args=args):
+                    out, err, code = self._run_table_command(*args)
+                    self.assertEqual(('', 1), (out, code))
+                    self.assertIn('query-auth', err)
+            latest.assert_not_called()
+            read.assert_not_called()
+
+    def test_cli_table_list_manifests_partition_stats(self):
+        identifier = 'test_db.manifest_partitions'
+        schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+        self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+        self._append_table_row(identifier, id=1, pt='west')
+        result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))
+        row, = result['manifests']
+        self.assertEqual(('{west}', '{west}'), (row['min_partition_stats'], row['max_partition_stats']))
+        from pypaimon.cli.cli_table import _read_system_table
+        system = _read_system_table(self.catalog.get_table(identifier), 'manifests', None)
+        self.assertEqual(system.to_pylist(), [{k: v for k, v in row.items() if k not in ('type', 'manifest_list')}])
+
     def test_cli_table_list_manifests_empty_and_missing_snapshot(self):
         identifier, _ = self._create_snapshot_table(snapshots=[])
         result = json.loads(self._run_table_command_success('list-manifests', identifier, '-f', 'json'))
@@ -1089,6 +1140,8 @@ class CliTableTest(unittest.TestCase):
                          (result['table'], result['manifest_file'], result['manifest_path']))
         self.assertEqual([('ADD', {}, 0), ('DELETE', {}, 0)],
                          [(e['kind'], e['partition'], e['bucket']) for e in result['entries']])
+        for item in result['entries']:
+            self.assertEqual(item['file']['file_path'], item['file']['logical_path'])
         file = result['entries'][0]['file']
         expected = dict(file_name='data-test.parquet', file_format='parquet', file_size=1024, row_count=2,
                         schema_id=0, min_sequence_number=9007199254740993, first_row_id=None, file_source='APPEND',

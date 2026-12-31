@@ -33,7 +33,7 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.table.metadata_reader import TableMetadataReader
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
@@ -601,18 +601,18 @@ class PlanSnapshotFetchRegressionTest(
         rb = travel_table.new_read_builder()
         rb = rb.with_filter(rb.new_predicate_builder().equal('id', 1))
 
-        orig_scan = TableMetadataReader.index_entries
+        orig_scan = IndexManifestFile.read_snapshot
         seen_snapshot_ids = []
 
         def spy_scan(self_h, snapshot, entry_filter=None):
             seen_snapshot_ids.append(snapshot.id if snapshot else None)
             return orig_scan(self_h, snapshot, entry_filter)
 
-        with patch.object(TableMetadataReader, 'index_entries', spy_scan):
+        with patch.object(IndexManifestFile, 'read_snapshot', spy_scan):
             rb.new_scan().plan().splits()
 
         self.assertTrue(seen_snapshot_ids,
-                        "TableMetadataReader.index_entries was never called")
+                        "IndexManifestFile.read_snapshot was never called")
         self.assertEqual(
             snapshot_1_id, seen_snapshot_ids[0],
             msg=f"Global index evaluated against snapshot "

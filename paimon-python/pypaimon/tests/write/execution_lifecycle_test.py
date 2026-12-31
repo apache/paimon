@@ -199,7 +199,9 @@ def _data_evolution_table(tmp_path, native=True):
 
 def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
     import pyarrow as pa
+    from unittest.mock import PropertyMock
     from pypaimon.execution.common.commit import SnapshotIdRecorder
+    from pypaimon_rust import CommitCallbackContext
 
     table = _data_evolution_table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -210,14 +212,13 @@ def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
         commit.add_commit_callback(recorder)
         retained = Mock()
         commit.add_commit_callback(retained)
-        with patch('pypaimon.execution.native.read.file_scan.manifest_entries',
-                   side_effect=AssertionError('converted unused manifest entries')), \
-                patch('pypaimon.execution.native.metadata._snapshot',
-                      side_effect=AssertionError('decoded unused snapshot')):
+        with patch.object(CommitCallbackContext, 'commit_entries', new_callable=PropertyMock,
+                          side_effect=AssertionError('materialized unused manifest entries')), \
+                patch.object(CommitCallbackContext, 'snapshot', new_callable=PropertyMock,
+                             side_effect=AssertionError('materialized unused snapshot')):
             commit.commit(writer.prepare_commit())
         assert recorder.snapshot_id == 1
         context = retained.call.call_args[0][0]
-        from pypaimon_rust import CommitCallbackContext
         assert isinstance(context, CommitCallbackContext)
         assert context.snapshot.id() == context.snapshot_id == 1
         assert len(context.commit_entries) == 1

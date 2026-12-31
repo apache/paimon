@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import message_files, python_commit
+from pypaimon.tests.commit_utils import callback_snapshot, message_files, python_commit
 import os
 import shutil
 import tempfile

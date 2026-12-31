@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 import pypaimon.multimodal as pm
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
@@ -55,9 +56,10 @@ def table(tmp_path):
 
 
 def entries(table):
-    return sorted((e.index_file for e in table.raw_table.metadata_reader().index_entries(
-        table.raw_table.snapshot_manager().get_latest_snapshot()) if e.index_file.index_type in VINDEX_IDENTIFIERS),
-        key=lambda f: f.global_index_meta.row_range_start)
+    raw = table.raw_table
+    files = IndexManifestFile(raw).read_snapshot(raw.latest_snapshot())
+    return sorted((e.index_file for e in files if e.index_file.index_type in VINDEX_IDENTIFIERS),
+                  key=lambda f: f.global_index_meta.row_range_start)
 
 
 def build(table, metric='l2'):

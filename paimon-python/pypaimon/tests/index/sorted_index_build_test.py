@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
@@ -36,7 +37,7 @@ from pypaimon.execution.python.index.data_evolution_index_source_meta import Dat
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native.read.plan import native_plan
+from pypaimon.execution.native.read.plan import create_scan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
@@ -95,7 +96,7 @@ def _commit(table, messages):
 
 
 def _files(table):
-    return [entry.index_file for entry in table.metadata_reader().index_entries()]
+    return [entry.index_file for entry in IndexManifestFile(table).read_snapshot(table.latest_snapshot())]
 
 
 def _assert_index_source(files, snapshot_id, schema_id):
@@ -433,7 +434,7 @@ def test_bitmap_dictionary_order_across_backends(rest_catalog, native_writer, bl
         (predicates.less_than('value', second), [0, 3]),
     ]:
         assert _ids(unindexed, predicate) == expected
-        plan = native_plan(table, ScanRequest(read_predicate=predicate))
+        plan = create_scan(table, ScanRequest(read_predicate=predicate)).plan()
         assert any(split.row_ranges() is not None for split in plan.splits())
         assert _ids(table, predicate) == expected
         assert _ids(python, predicate) == expected
@@ -458,7 +459,7 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
     assert all(file.global_index_meta.source_meta == struct.pack('>iiqq', 0x44454958, 2, 1, source_schema_id)
                for file in files)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'a')
-    plan = native_plan(table, ScanRequest(read_predicate=predicate))
+    plan = create_scan(table, ScanRequest(read_predicate=predicate)).plan()
     # Ordered bitmap probes need the build schema to verify the dictionary
     # ordering. With an unknown schema Core scans the original rows instead.
     assert any(split.row_ranges() is not None for split in plan.splits()) == (

@@ -58,7 +58,8 @@ modules = [
     'pypaimon.table.data_evolution_merge_into',
     'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
-    'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
+    'pypaimon.table.metadata_reader', 'pypaimon.manifest.index_manifest_entry',
+    'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
     'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
@@ -132,10 +133,10 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.partition_listing import partition_entries
 from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 from pypaimon.table.row.generic_row import GenericRow
-table = SimpleNamespace(metadata_reader=lambda: SimpleNamespace(partition_spec=lambda row: {}))
 file = SimpleNamespace(creation_time=Timestamp(metadata_local_millis(1700000000123)), file_size=8, row_count=1)
 entry = SimpleNamespace(partition=GenericRow([], []), file=file, total_buckets=1)
-stats, = partition_entries(table, [entry])
+stats, = partition_entries([entry])
+assert stats.partition is entry.partition
 assert stats.last_file_creation_time == 1700000000123
 assert not any(name.startswith("pypaimon.execution.python.read.system") for name in sys.modules)
 """

@@ -33,6 +33,7 @@ import pytest
 import ray
 
 from pypaimon.execution.common import commit_options
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -149,7 +150,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             list(table.field_names) + [SpecialFields.ROW_ID.name]
         )
-        plan = read_builder.new_scan().plan_all()
+        plan = read_builder.new_scan().plan(all_files=True)
         old_files = [
             file for split in plan.splits() for file in split.files
         ]
@@ -2574,7 +2575,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self._write(target, self._source(ids=(1, 2)))
         self._write(target, self._source(ids=(3, 4)))
         table = self.catalog.get_table(target)
-        packed_splits = table.new_read_builder().new_scan().plan_all().splits()
+        packed_splits = table.new_read_builder().new_scan().plan(all_files=True).splits()
         self.assertEqual(len(packed_splits), 1)
 
         with patch.object(
@@ -3752,7 +3753,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in table.metadata_reader().index_entries(snapshot)
+            for entry in IndexManifestFile(table).read_snapshot(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 
