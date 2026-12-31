@@ -84,6 +84,80 @@ def _read_rest_cached_twice(file_io, path, connection):
     connection.close()
 
 
+def _read_shared(cache, path, barrier, results):
+    delegate = _CountingLocalFileIO()
+    file_io = CachingFileIO(delegate, cache)
+    barrier.wait(timeout=30)
+    with file_io.new_input_stream(path) as stream:
+        results.put((stream.read(), delegate.opens))
+
+
+@unittest.skipUnless(os.name == 'posix', 'Requires POSIX file locking')
+class SharedDiskCacheTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.options = {
+            'local-cache.enabled': 'true', 'local-cache.shared': 'true',
+            'local-cache.dir': directory.name, 'local-cache.max-size': '1 mb',
+            'local-cache.block-size': '16 b'}
+
+    def cache(self):
+        from pypaimon.common.options import Options
+        return CachingFileIO.create_cache_manager(Options(self.options))
+
+    def test_workers_share_cold_read(self):
+        path = os.path.join(self.options['local-cache.dir'], 'btree-global-index-test.index')
+        data = b'cached index' * 5
+        with open(path, 'wb') as out:
+            out.write(data)
+        cache = self.cache()
+        ctx = multiprocessing.get_context('spawn')
+        barrier, results = ctx.Barrier(2), ctx.Queue()
+        workers = [ctx.Process(target=_read_shared, args=(cache, path, barrier, results))
+                   for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        try:
+            reads = [results.get(timeout=40) for _ in workers]
+            self.assertEqual([data, data], [value for value, _ in reads])
+            self.assertEqual(1, sum(opens for _, opens in reads))
+            self.assertEqual(data[:16], cache.get_block(path, 0))
+        finally:
+            for worker in workers:
+                worker.join(5)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+
+    def test_shared_budget_and_invalidation(self):
+        self.options['local-cache.max-size'] = '16 b'
+        first, second = self.cache(), self.cache()
+        first.put_block('a', 0, b'a' * 16)
+        second.put_block('b', 0, b'b' * 16)
+        self.assertIsNone(first.get_block('a', 0))
+        self.assertEqual(b'b' * 16, first.get_block('b', 0))
+        first.invalidate('b')
+        self.assertIsNone(second.get_block('b', 0))
+
+    def test_cache_write_failure_preserves_remote_read(self):
+        cache = self.cache()
+        cache._db.execute('PRAGMA query_only=ON')
+        delegate = MagicMock()
+        delegate.get_file_size.return_value = 5
+        delegate.new_input_stream.return_value = io.BytesIO(b'index')
+        with CachingInputStream(delegate, 'path', cache) as stream:
+            self.assertEqual(b'index', stream.read())
+        self.assertIsNone(cache.get_block('path', 0))
+
+    def test_requires_directory_and_limit(self):
+        for key in ('local-cache.dir', 'local-cache.max-size'):
+            with patch.dict(self.options):
+                del self.options[key]
+                with self.assertRaisesRegex(ValueError, key):
+                    self.cache()
+
+
 class LocalDiskCacheManagerTest(unittest.TestCase):
 
     def setUp(self):

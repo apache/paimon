@@ -528,6 +528,10 @@ LOCAL_CACHE_ENABLED = ConfigOption(
         "Whether to enable local block cache for file reads. If local-cache.dir is configured, disk "
         "cache is used; otherwise memory cache is used."))
 
+LOCAL_CACHE_SHARED = ConfigOption(
+    "local-cache.shared", bool, default_value=False,
+    description="Share the local disk cache across processes on one host.")
+
 LOCAL_CACHE_DIR = ConfigOption(
     "local-cache.dir", str,
     description="Directory for local block cache on disk. If not configured, memory cache is used instead.")

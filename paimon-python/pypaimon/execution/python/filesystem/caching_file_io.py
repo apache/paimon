@@ -39,6 +39,7 @@ from typing import Optional
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.execution.python.file_io import PythonFileIO
+from pypaimon.execution.python.filesystem.shared_disk_cache import SharedDiskCacheManager
 from pypaimon.execution.python.utils.file_type import FileType
 
 
@@ -329,6 +330,9 @@ class CachingInputStream(io.RawIOBase):
 
     def _get_file_size(self) -> int:
         if self._file_size == -1:
+            if isinstance(self._cache, SharedDiskCacheManager):
+                self._file_size = self._cache.load_size(self._file_path, self._file_io)
+                return self._file_size
             cached = self._cache.get_file_size(self._file_path)
             if cached >= 0:
                 self._file_size = cached
@@ -389,31 +393,50 @@ class CachingInputStream(io.RawIOBase):
             batch_end = min(batch_start + batch_size, last + 1)
             blocks = [self._cache.get_block(self._file_path, bi)
                       for bi in range(batch_start, batch_end)]
-            i = 0
-            while i < len(blocks):
-                if blocks[i] is not None:
-                    yield batch_start + i, blocks[i]
-                    i += 1
-                    continue
-                begin = i
-                while i < len(blocks) and blocks[i] is None:
-                    i += 1
-                offset = (batch_start + begin) * block_size
-                end = min((batch_start + i) * block_size, self._get_file_size())
-                data = self._read_remote(offset, end - offset)
-                if len(data) > end - offset:
-                    raise OSError("Cache range read exceeded request")
-                complete = len(data) == end - offset
-                for j in range(begin, i):
-                    lo = (j - begin) * block_size
-                    block = data[lo:lo + block_size]
-                    if not block:
-                        break
-                    if complete:
-                        self._cache.put_block(self._file_path, batch_start + j, block)
-                    yield batch_start + j, block
-                if not complete:
-                    return
+            complete = True
+            if None in blocks:
+                if isinstance(self._cache, SharedDiskCacheManager):
+                    # Recheck misses after waiting for a concurrent reader.
+                    with self._cache.load_lock(self._file_path):
+                        for i, block in enumerate(blocks):
+                            if block is None:
+                                blocks[i] = self._cache.get_block(self._file_path, batch_start + i)
+                        complete = self._fill_blocks(batch_start, blocks)
+                else:
+                    complete = self._fill_blocks(batch_start, blocks)
+            for i, block in enumerate(blocks):
+                yield batch_start + i, block
+            if not complete:
+                return
+
+    def _fill_blocks(self, batch_start, blocks):
+        block_size = self._cache.block_size
+        i = 0
+        while i < len(blocks):
+            if blocks[i] is not None:
+                i += 1
+                continue
+            begin = i
+            while i < len(blocks) and blocks[i] is None:
+                i += 1
+            offset = (batch_start + begin) * block_size
+            end = min((batch_start + i) * block_size, self._get_file_size())
+            data = self._read_remote(offset, end - offset)
+            if len(data) > end - offset:
+                raise OSError("Cache range read exceeded request")
+            complete = len(data) == end - offset
+            for j in range(begin, i):
+                lo = (j - begin) * block_size
+                block = data[lo:lo + block_size]
+                if not block:
+                    break
+                if complete:
+                    self._cache.put_block(self._file_path, batch_start + j, block)
+                blocks[j] = block
+            if not complete:
+                del blocks[begin + (len(data) + block_size - 1) // block_size:]
+                return False
+        return True
 
     def _read_remote(self, offset: int, size: int) -> bytes:
         stream = self._get_remote_stream()
@@ -501,6 +524,10 @@ class CachingFileIO(PythonFileIO):
         cache_dir = opts.get(py_options.LOCAL_CACHE_DIR)
         max_size_opt = opts.get(py_options.LOCAL_CACHE_MAX_SIZE)
         block_size = opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes()
+        if opts.get(py_options.LOCAL_CACHE_SHARED):
+            if not cache_dir or max_size_opt is None:
+                raise ValueError("Shared cache requires local-cache.dir and local-cache.max-size")
+            return SharedDiskCacheManager(cache_dir, max_size_opt.get_bytes(), block_size)
         if cache_dir is not None:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_DISK_CACHE_MAX_SIZE)

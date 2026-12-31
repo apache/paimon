@@ -126,6 +126,7 @@ The Java snippet is a method-body fragment; declare or handle the catalog except
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `local-cache.enabled` | Boolean | false | Whether to enable local block cache for file reads. |
+| `local-cache.shared` | Boolean | false | Share the disk cache across PyPaimon workers on one host. |
 | `local-cache.dir` | String | (none) | Directory for storing cached blocks on disk. If not configured, memory cache is used. |
 | `local-cache.max-size` | MemorySize | See below | Maximum cached block bytes per cache manager. Least recently used blocks are evicted when the limit is exceeded. |
 | `local-cache.block-size` | MemorySize | 1 mb | Block size for caching. Files are logically divided into fixed-size blocks and cached independently. |
@@ -171,8 +172,12 @@ reference to the shared manager; the last reference releases the shared entry. A
 
 ### PyPaimon workers
 
+To share blocks across Python processes, set `local-cache.shared=true` with the same
+`local-cache.dir` and `local-cache.max-size` on a local POSIX filesystem. Use a separate
+directory per trusted catalog. Python and native readers use separate caches and size limits.
+
 With `spawn`, PyPaimon preserves cache configuration when `CachingFileIO` is pickled. Workers reuse
-process-local managers across tasks; memory entries are not copied from the parent, and disk caches
+process-local managers across tasks; memory entries are not copied from the parent, and non-shared disk caches
 scan their directory on first restore. With `fork`, create the catalog after forking to avoid
 inheriting cache locks.
 
