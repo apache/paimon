@@ -29,9 +29,9 @@ from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnR
 pytestmark = pytest.mark.execution_defaults
 
 
-def _update(spec, condition=None, columns=None):
+def _update(spec, condition=None):
     from pypaimon_rust.datafusion import WhenMatched
-    return WhenMatched.update(transforms._adapt_spec(spec, columns), condition)
+    return WhenMatched.update(transforms._adapt_spec(spec), condition)
 
 
 def _insert(spec, condition=None):
@@ -55,6 +55,26 @@ def _table(tmp_path, schema, backend='native'):
     return catalog.get_table('default.target')
 
 
+@pytest.mark.parametrize('backend', ['native', 'python'])
+def test_merge_actions_validate_the_source_without_repeating_resolution(tmp_path, backend):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
+
+    table = _table(tmp_path, pa.schema([('id', pa.int64()), ('k', pa.int64()), ('v', pa.int64())]), backend)
+    actions = table._write.merge_transforms().resolve_merge(
+        table, {'k': 'key', 'id': 'uid'}, [WhenMatched.update({'v': 's.delta'})],
+        [WhenNotMatched({'v': 's.delta'})], same_view=False)
+    assert actions.target_keys == ['k', 'id']
+    assert actions.source_to_target == [('key', 'k'), ('uid', 'id')]
+    with pytest.raises(ValueError, match='missing from source'):
+        actions.plan(['uid', 'delta'])
+    with pytest.raises(ValueError, match='missing columns'):
+        actions.plan(['key', 'uid'])
+    plan = actions.plan(['delta', 'uid', 'extra', 'key'])
+    assert plan.source_projection == ['delta', 'uid', 'key']
+    assert plan.updates.output_schema.names == ['_ROW_ID', 'v']
+    assert plan.inserts.target_columns == ['k', 'id']
+
+
 def test_prepared_self_merge_callback_preserves_read_columns_after_pickle(tmp_path):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
 
@@ -62,11 +82,15 @@ def test_prepared_self_merge_callback_preserves_read_columns_after_pickle(tmp_pa
     actions = transforms.resolve_merge(
         _table(tmp_path, schema), iter(['_ROW_ID']), [WhenMatched.update({'value': _project_value})], [],
         same_view=True, read_columns=['value'])
-    plan = transforms.plan_merge(schema, None, actions)
-    transform = transforms.for_updates(actions.matched, actions.source_to_target, plan.updates.output_schema)
+    plan = actions.plan()
+    transform = transforms.for_matched(
+        actions.matched, actions.source_to_target, plan.updates.output_schema,
+        callable_input_columns=[*actions.read_columns, '_ROW_ID'])
     worker = pickle.loads(pickle.dumps(transform))
     batch = pa.table({'t._ROW_ID': [7], 't.value': [88]})
-    assert worker(batch).to_pydict() == {'_ROW_ID': [7], 'value': [88]}
+    updates, deletes = worker(batch)
+    assert updates.to_pydict() == {'_ROW_ID': [7], 'value': [88]}
+    assert len(deletes) == 0
 
 
 def test_worker_uses_prepared_projection_for_identity_assignment(tmp_path):
@@ -76,7 +100,7 @@ def test_worker_uses_prepared_projection_for_identity_assignment(tmp_path):
     actions = transforms.resolve_merge(
         _table(tmp_path, schema), ['id'], [WhenMatched.update({'value': 's.value', 'name': target_col('name')})],
         [], same_view=False)
-    plan = transforms.plan_merge(schema, ['id', 'value'], actions)
+    plan = actions.plan(['id', 'value'])
     assert 'name' not in plan.updates.target_columns
     transform = transforms.for_updates(actions.matched, actions.source_to_target, plan.updates.output_schema)
     worker = pickle.loads(pickle.dumps(transform))
@@ -189,15 +213,11 @@ def test_self_update_callable_keeps_explicit_unqualified_projection():
         return rows.column('value')
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    clauses = [_update({'value': assignment}, condition='s.id > 1', columns=['value', 'id'])]
-    target = pa.schema([('id', pa.int64()), ('value', pa.int32())])
-    from pypaimon.execution.common.merge_inputs import MergeActions
-    plan = transforms.plan_merge(target, ['id'], MergeActions([('id', 'id')], clauses))
-    assert plan.updates.source_columns == ['id']
-    assert not calls
+    clauses = [_update({'value': assignment}, condition='s.id > 1')]
     transform = transforms.for_updates(
-        clauses, [('id', 'id')], schema,
+        clauses, [('id', 'id')], schema, callable_input_columns=['value', 'id'],
     )
+    assert not calls
     batch = pa.table({'t._ROW_ID': [0, 1], 't.id': [1, 2],
                       't.value': pa.array([3, 4], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 1, 'value': 4}]
@@ -224,7 +244,7 @@ def test_coalesced_key_preserves_subquery_scope(tmp_path, backend, condition, ex
     schema = pa.schema([('key', pa.int64())])
     actions = execution.resolve_merge(
         _table(tmp_path, schema, backend), {'key': 'id'}, [WhenMatched.delete(condition)], [], same_view=False)
-    plan = execution.plan_merge(schema, ['id'], actions)
+    plan = actions.plan(['id'])
     assert plan.deletes.target_columns == ['_ROW_ID', 'key']
     delete = execution.for_deletes(actions.matched, actions.source_to_target, plan.deletes.output_schema)
     batch = pa.table({'t._ROW_ID': [19, 23], 't.key': [1, 2]})
@@ -245,7 +265,7 @@ def test_identity_update_consumes_rows_without_planning_column_files(tmp_path, b
         _table(tmp_path, schema, backend), {'_ROW_ID': 'id'},
         [WhenMatched.update({'value': 't.value'}, 't.value = 1'), WhenMatched.delete()], [],
         same_view=False)
-    plan = execution.plan_merge(schema, ['id'], actions)
+    plan = actions.plan(['id'])
     assert plan.updates is None
     assert plan.deletes.target_columns == ['_ROW_ID', 'value']
     delete = execution.for_deletes(actions.matched, actions.source_to_target, plan.deletes.output_schema)

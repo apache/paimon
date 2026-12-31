@@ -130,7 +130,7 @@ class NativeBatchTableUpdate(_NativeUpdate, BatchUpdate):
         return prepare_native(self._update.delete_by_predicate, _predicate(predicate))
 
     def delete_by_row_id(self, row_ids):
-        return prepare_native(self._update.delete_by_row_id, row_ids, coerce_sequence=True)
+        return prepare_native(self._update.delete_by_row_id, row_ids)
 
     def merge_into(self, source, *, on, when_matched=(), when_not_matched=()):
         return self._merge(source, on, when_matched, when_not_matched)
@@ -161,7 +161,7 @@ class NativeStreamTableUpdate(_NativeUpdate, StreamUpdate):
 
     def delete_by_row_id(self, row_ids, commit_identifier):
         return prepare_native(
-            self._update.delete_by_row_id, row_ids, validate_commit_identifier(commit_identifier), coerce_sequence=True)
+            self._update.delete_by_row_id, row_ids, validate_commit_identifier(commit_identifier))
 
     def merge_into(self, source, *, on, when_matched=(), when_not_matched=(), commit_identifier):
         validate_commit_identifier(commit_identifier)

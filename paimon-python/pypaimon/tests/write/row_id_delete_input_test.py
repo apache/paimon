@@ -27,7 +27,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.common.row_id import capture_row_id_plan
-from pypaimon.execution.python.write.table_delete import normalize_row_ids
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])
 
@@ -73,7 +72,7 @@ def _ids(table):
 def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
     worker_table = table
     row_ids = {
-        'sequence': [1, '3', 1.9],
+        'sequence': [1, 3, 1],
         'slice': pa.array([99, 1, 3, 1, 99], type=pa.uint32()).slice(1, 3),
         'chunked': pa.chunked_array([[], [1, 3], [], [1]], type=pa.int16()),
     }[layout]
@@ -147,8 +146,7 @@ def test_native_delete_preserves_arrow_chunks_and_buffer_ownership(table, dtype)
     visited = []
 
     class ArrowOnlyDelete:
-        def delete_by_row_id(self, ids, commit_identifier=None, *, coerce_sequence):
-            assert coerce_sequence
+        def delete_by_row_id(self, ids, commit_identifier=None):
             assert isinstance(ids, pa.ChunkedArray)
             assert ids.num_chunks == 2 and ids.chunk(0).offset == 1
             assert [chunk.buffers()[1].address for chunk in ids.chunks] == [
@@ -177,7 +175,7 @@ def test_stream_row_id_operations_keep_commit_identifiers_after_pickle(table, co
         data = pa.table({'_ROW_ID': [1], 'v': pa.array([42], type=pa.int32())})
         commit.commit(worker.update_by_arrow_with_row_id(data, 7), 7)
         assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 7
-        commit.commit(worker.delete_by_row_id(['2'], 8), 8)
+        commit.commit(worker.delete_by_row_id([2], 8), 8)
         assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 8
     finally:
         commit.close()
@@ -186,7 +184,26 @@ def test_stream_row_id_operations_keep_commit_identifiers_after_pickle(table, co
     assert rows.to_pydict() == {'id': [0, 1, 3], 'v': [0, 42, 3]}
 
 
-def test_sequence_callers_keep_integer_coercion():
-    assert normalize_row_ids([1, '2', 3.9, True]) == [1, 2, 3, 1]
-    with pytest.raises(ValueError, match='must not be null'):
-        normalize_row_ids([0, None])
+@pytest.mark.parametrize('entry', ['planned', 'batch', 'stream'])
+def test_invalid_iterable_cannot_stage_a_partial_delete(table, entry):
+    if entry == 'planned':
+        plan = capture_row_id_plan(table)
+
+        def delete(ids):
+            return table._write.delete_planned_rows(table, plan, ids)
+    elif entry == 'stream':
+        update = table.new_stream_write_builder().new_update()
+
+        def delete(ids):
+            return update.delete_by_row_id(ids, 7)
+    else:
+        delete = table.new_batch_write_builder().new_update().delete_by_row_id
+
+    before = set(Path(table.table_path).rglob('*'))
+    for invalid, error in [('1', TypeError), (1.9, TypeError), (False, TypeError), (None, ValueError),
+                           (1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError)]:
+        with pytest.raises(error):
+            delete(iter([0, invalid]))
+        assert set(Path(table.table_path).rglob('*')) == before
+    _commit(table, delete(iter([1, 1, 3])))
+    assert _ids(table) == [0, 2]

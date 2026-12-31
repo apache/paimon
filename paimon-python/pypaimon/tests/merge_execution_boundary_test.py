@@ -83,14 +83,13 @@ else:
     writer = builder.new_update.return_value
     writer.merge_from.return_value = []
     def assignment(batch):
-        assert batch.column_names == ['s.id', 's.value', 't.id', 't.value']
-        return batch.column('s.value')
+        raise AssertionError('the Python adapter must not invoke callbacks')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
     with patch('pypaimon.execution.native.table._native_table', return_value=core):
         assert table.new_batch_write_builder().new_update().merge_into(data, on=['id'], when_matched=matched) == []
     writer.merge_from.assert_called_once()
     callback = writer.merge_from.call_args.kwargs['when_matched'][0][1]['value'].value
-    assert callback(pa.table({'t.id': [1], 't.value': [3], 's.id': [1], 's.value': [9]})).to_pylist() == [9]
+    assert callback is assignment
     assert writer.merge_from.call_args.kwargs['when_matched'][0][0] == 's.value > t.value'
 assert not any(name.startswith('pypaimon.ray') or name == blocked
                or name.startswith(blocked + '.') for name in sys.modules)

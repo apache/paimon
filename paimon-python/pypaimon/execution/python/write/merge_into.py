@@ -24,12 +24,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.execution.python.write.merge_transform import (
+    MergeActions,
     _MergePlan,
     for_deletes,
     for_matched,
     for_inserts,
     for_updates,
-    plan_merge,
     resolve_merge,
 )
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -39,7 +39,6 @@ from pypaimon.execution.common.merge_arrow import _normalize_memory_source
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.execution.common.merge_inputs import (
-    MergeActions,
     _same_read_view,
     _is_table_like,
 )
@@ -96,9 +95,7 @@ class PythonTableMergeInto:
         target_table = target_table._copy_with_snapshot(base_snapshot)
         source_table = None if actions.self_merge else _normalize_source(source, actions.source_keys)
         source_names = None if actions.self_merge else source_table.schema.names
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
-        plan = plan_merge(schema, source_names, actions)
+        plan = actions.plan(source_names)
         tables = _build_tables(target_table, source_table, actions, plan, target_empty=base_snapshot is None)
         return _prepare_commit_messages(target_table, *tables, commit_user, commit_identifier)
 

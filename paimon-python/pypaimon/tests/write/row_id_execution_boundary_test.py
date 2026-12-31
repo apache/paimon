@@ -194,8 +194,8 @@ class Execution:
     def update_columns(self, data, columns):
         assert data['_ROW_ID'].to_pylist() == [3] and columns == ['value']
         return self.commit_messages
-    def delete_by_row_id(self, row_ids, *, coerce_sequence):
-        assert coerce_sequence and row_ids == [3]
+    def delete_by_row_id(self, row_ids):
+        assert row_ids == [3]
         return self.commit_messages
 
     def new_update_by_row_id(self):

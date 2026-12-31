@@ -193,7 +193,7 @@ def create_shard_update(table, projection, columns, commit_user, shard, count, p
 def delete_planned_rows(table, plan, row_ids):
     from pypaimon.execution.native.write.native_update import worker_update
     update = prepare_native(worker_update, table, None, plan)
-    return update.delete_by_row_id(row_ids, coerce_sequence=True)
+    return update.delete_by_row_id(row_ids)
 
 
 def create_postpone_bucket_planner(table, bucket_plan=None, *, overwrite=False):

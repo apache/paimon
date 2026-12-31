@@ -4550,47 +4550,44 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
         return _NormalizedClause(spec=spec, condition=condition)
 
-    def _actions(self, clause, key='id', *, insert=False):
-        from pypaimon.execution.common.merge_inputs import MergeActions
-        return MergeActions([('id', key)], inserts=[clause]) if insert else MergeActions([('id', key)], [clause])
+    def _actions(self, fields, clause, key='id', *, insert=False):
+        from pypaimon.execution.python.write.merge_transform import MergeActions
+        schema = self._schema(fields)
+        if insert:
+            return MergeActions(schema, [('id', key)], inserts=[clause])
+        return MergeActions(schema, [('id', key)], [clause])
 
     def test_unconditional_set_excludes_target_update_col(self):
-        from pypaimon.execution.python.write.merge_transform import plan_merge
         from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
-        plan = plan_merge(self._schema(['id', 'feature', 'image']), ['id', 'feature'],
-                          self._actions(self._clause({'feature': SourceColumnRef('feature')})))
+        actions = self._actions(['id', 'feature', 'image'], self._clause({'feature': SourceColumnRef('feature')}))
+        plan = actions.plan(['id', 'feature'])
         self.assertEqual(['_ROW_ID', 'id'], plan.updates.target_columns)
 
     def test_condition_adds_referenced_target_cols(self):
-        from pypaimon.execution.python.write.merge_transform import plan_merge
         from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         fields = ['id', 'feature', 'age', 'image']
         clause = self._clause({'feature': SourceColumnRef('feature')}, condition='s.age > t.age')
-        plan = plan_merge(self._schema(fields), fields, self._actions(clause))
+        plan = self._actions(fields, clause).plan(fields)
         self.assertEqual(['_ROW_ID', 'id', 'age'], plan.updates.target_columns)
 
     def test_matched_source_projection_prunes_unneeded_cols(self):
-        from pypaimon.execution.python.write.merge_transform import plan_merge
         from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
         clause = self._clause(
             {'age': SourceColumnRef('id'), 'name': TargetColumnRef('name'), 'note': LiteralValue('literal')},
             condition="s.status = 't.fake' AND s.score > t.score",
         )
-        plan = plan_merge(self._schema(['id', 'age', 'name', 'note', 'score']),
-                          ['uid', 'id', 'name', 'status', 'score', 'payload'],
-                          self._actions(clause, 'uid'))
+        actions = self._actions(['id', 'age', 'name', 'note', 'score'], clause, 'uid')
+        plan = actions.plan(['uid', 'id', 'name', 'status', 'score', 'payload'])
         self.assertEqual(['uid', 'id', 'status', 'score'], plan.updates.source_columns)
 
     def test_literal_update_source_projection_keeps_only_join_key(self):
-        from pypaimon.execution.python.write.merge_transform import plan_merge
         from pypaimon.table.data_evolution_merge_into import LiteralValue
 
         fields = ['id', 'name', 'age', 'payload']
-        plan = plan_merge(self._schema(fields), fields,
-                          self._actions(self._clause({'name': LiteralValue('updated')})))
+        plan = self._actions(fields, self._clause({'name': LiteralValue('updated')})).plan(fields)
         self.assertEqual(['id'], plan.updates.source_columns)
 
     def test_matched_update_selects_needed_source_cols(self):
@@ -4624,17 +4621,15 @@ class TargetProjectionTest(unittest.TestCase):
                 'pypaimon.ray.ray_paimon.read_paimon',
                 return_value=target_ds,
         ):
-            from pypaimon.execution.python.write import merge_transform
             out = build_matched_ds(
                 transform=Mock(),
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
                 source_on=['id'],
-                projection=merge_transform.plan_merge(
-                    self._schema(['id', 'name']), ['id', 'name'],
-                    self._actions(self._clause({'name': SourceColumnRef('name')})),
-                ).updates,
+                projection=self._actions(
+                    ['id', 'name'], self._clause({'name': SourceColumnRef('name')}),
+                ).plan(['id', 'name']).updates,
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=1,
             )
@@ -4692,17 +4687,15 @@ class TargetProjectionTest(unittest.TestCase):
                 'ray.data.context.DataContext.get_current',
                 side_effect=AssertionError('must use target Dataset context'),
         ):
-            from pypaimon.execution.python.write import merge_transform
             build_matched_ds(
                 transform=Mock(),
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
                 source_on=['id'],
-                projection=merge_transform.plan_merge(
-                    self._schema(['id', 'name']), ['id', 'name'],
-                    self._actions(self._clause({'name': SourceColumnRef('name')})),
-                ).updates,
+                projection=self._actions(
+                    ['id', 'name'], self._clause({'name': SourceColumnRef('name')}),
+                ).plan(['id', 'name']).updates,
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=None,
                 estimated_size_bytes=512,
@@ -4740,10 +4733,9 @@ class TargetProjectionTest(unittest.TestCase):
             source_ds=source_ds,
             source_on=['id'],
             clauses=[self._clause({'name': SourceColumnRef('name')})],
-            projection=merge_transform.plan_merge(
-                pa.schema([('id', pa.int32()), ('name', pa.string())]), ['id', 'name'],
-                self._actions(self._clause({'name': SourceColumnRef('name')}), insert=True),
-            ).inserts,
+            projection=self._actions(
+                ['id', 'name'], self._clause({'name': SourceColumnRef('name')}), insert=True,
+            ).plan(['id', 'name']).inserts,
             catalog_options={'warehouse': '/tmp/warehouse'},
             num_partitions=1,
             target_empty=True,

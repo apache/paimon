@@ -26,7 +26,7 @@ import pyarrow as pa
 
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.common.merge_inputs import MergeActions, _has_selected_read_view
+from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
@@ -64,7 +64,7 @@ class _PrepareCtx:
     table: Any
     source_ds: Any
     base_snapshot: Any
-    actions: MergeActions
+    actions: Any
     plan: Any
     catalog_options: Dict[str, str]
     self_merge_scan_predicate: Optional[Predicate] = None
@@ -192,8 +192,7 @@ def _prepare(
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
 
-    from pypaimon.common.read_projection import table_arrow_schema
-    plan = transforms.plan_merge(table_arrow_schema(table), source_names, actions)
+    plan = actions.plan(source_names)
     if source_table is not None and _has_selected_read_view(source_table):
         # Passing a snapshot ID to read_paimon would replace the source window.
         reader = source_table.pin_read_view().new_read_builder().with_projection(plan.source_projection)

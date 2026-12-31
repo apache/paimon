@@ -40,7 +40,7 @@ def native_protocol(monkeypatch, request):
 
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs, callable_input_columns):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
             return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
@@ -93,13 +93,13 @@ def _update_schema():
     ])
 
 
-def _native_update(clauses, callable_input_columns=None):
-    typed = [WhenMatched.update(transforms._adapt_spec(c.spec, callable_input_columns), c.condition)
+def _native_update(clauses):
+    typed = [WhenMatched.update(transforms._adapt_spec(c.spec), c.condition)
              for c in clauses]
     return transforms.for_updates(typed, [('source_id', 'id')], _update_schema())
 
 
-def test_update_restores_callable_aliases_and_preserves_result_chunks(native_protocol):
+def test_update_passes_the_original_callable_and_preserves_result_chunks(native_protocol):
     observed = []
     chunks = pa.chunked_array([
         pa.array([101], pa.int32()), pa.array([202], pa.int32()),
@@ -125,8 +125,8 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
         assert clauses[0].condition == '"t.id" > 0'
         assignment = clauses[0].assignments['value']
         assert assignment.kind == 'function'
-        callback = assignment.value
-        assert callback(rows).equals(result['value'])
+        assert assignment.value is values
+        assert values(rows).equals(result['value'])
         return result
 
     native_protocol.execute.side_effect = execute
@@ -135,27 +135,24 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
     assert actual is result
     assert actual['value'].num_chunks == 2
     assert len(observed) == 1
-    assert observed[0].column_names == ['s.source_id', 's.value', 't._ROW_ID', 't.id', 't.value']
     assert observed[0]['s.source_id'].equals(batch['t.id'])
 
 
-def test_self_update_keeps_explicit_callable_read_order(native_protocol):
+@pytest.mark.execution_defaults
+def test_self_update_keeps_explicit_callable_read_order():
+    from pypaimon_rust.datafusion import WhenMatched
+
     observed = []
 
     def values(view):
         observed.append(view)
         return view['value']
 
-    transform = _native_update(
-        [_NormalizedClause({'value': values})], ['value', '_ROW_ID', 'id'],
+    clause = WhenMatched.update(transforms._adapt_spec({'value': values}))
+    transform = transforms.for_updates(
+        [clause], [('source_id', 'id')], _update_schema(), ['value', '_ROW_ID', 'id'],
     )
     batch = _joined_batch()
-
-    def execute(rows, compiled):
-        callback = compiled[2][0].assignments['value'].value
-        return pa.Table.from_arrays([rows['t._ROW_ID'], callback(rows)], schema=_update_schema())
-
-    native_protocol.execute.side_effect = execute
     assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 10}, {'_ROW_ID': 8, 'value': 20}]
     assert observed[0].column_names == ['value', '_ROW_ID', 'id']
 
@@ -268,9 +265,8 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     assert kwargs['when_not_matched'] == [('s.value > 0', {
         'id': MergeAssignment.source_column('source_id'), 'value': MergeAssignment.literal(5),
     })]
-    joined = pa.table({'t.id': [1], 't.value': [3], 't.other': [4], 's.source_id': [1], 's.value': [11]})
-    assert matched[1][1]['value'].value(joined).to_pylist() == [11]
-    assert callback.call_args[0][0].column_names == ['s.source_id', 's.value', 't.id', 't.other', 't.value']
+    assert matched[1][1]['value'].value is callback
+    callback.assert_not_called()
 
 
 def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
@@ -284,7 +280,10 @@ def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     assert result['_ROW_ID'].to_pylist() == [7, 8]
 
 
-def test_insert_callback_retains_source_aliases_and_dictionary_types(native_protocol):
+@pytest.mark.execution_defaults
+def test_insert_callback_retains_source_aliases_and_dictionary_types():
+    from pypaimon_rust.datafusion import WhenNotMatched
+
     batch = pa.table({
         's.source_id': pa.array([1, 2], pa.int32()).dictionary_encode(),
         's.value': pa.array([10, 20], pa.int32()),
@@ -299,11 +298,6 @@ def test_insert_callback_retains_source_aliases_and_dictionary_types(native_prot
     schema = pa.schema([('value', pa.int32())])
     transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec({'value': values}))], schema)
 
-    def execute(rows, compiled):
-        assert compiled[3] == 'insert'
-        return pa.Table.from_arrays([compiled[2][0].assignments['value'].value(rows)], schema=schema)
-
-    native_protocol.execute.side_effect = execute
     assert transform(batch)['value'].to_pylist() == [10, 20]
     assert observed[0].column_names == ['s.source_id', 's.value']
     assert observed[0]['s.source_id'].type == batch['s.source_id'].type
@@ -360,6 +354,7 @@ def test_failure_preserves_exception_identity_without_python_replay(native_proto
 @pytest.mark.parametrize('self_merge', [False, True])
 def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.execution.python.write.merge_transform import MergeActions
 
     transforms = Mock()
     table = SimpleNamespace(_write=SimpleNamespace(merge_transforms=lambda: transforms))
@@ -368,8 +363,9 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
     ctx = merge._PrepareCtx(
         target='default.t', table=table, source_ds=object(), base_snapshot=SimpleNamespace(id=3, total_record_count=1),
-        actions=merge.MergeActions([('id', 'source_id')], matched, [_NormalizedClause({'value': LiteralValue(2)})],
-                                   self_merge=self_merge, read_columns=('value',)),
+        actions=MergeActions(_update_schema(), [('id', 'source_id')], matched,
+                             [_NormalizedClause({'value': LiteralValue(2)})],
+                             self_merge=self_merge, read_columns=('value',)),
         plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object()),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
     )
@@ -512,7 +508,7 @@ sys.meta_path.insert(0, RejectOtherBackend())
 if native:
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs, callable_input_columns):
             return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema

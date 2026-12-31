@@ -18,6 +18,7 @@
 import uuid
 from bisect import bisect_right
 from dataclasses import dataclass
+from operator import index
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import pyarrow as pa
@@ -55,14 +56,18 @@ class _AnchorRange:
 
 
 def normalize_row_ids(row_ids):
-    """Keep historical integer coercion for plain Python sequences."""
     if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
         return normalize_arrow_row_ids(row_ids).to_pylist()
     values = []
     for row_id in row_ids:
         if row_id is None:
             raise ValueError('_ROW_ID value must not be null.')
-        values.append(int(row_id))
+        if isinstance(row_id, bool):
+            raise TypeError('_ROW_ID must be an integer, not bool')
+        value = index(row_id)
+        if not -(1 << 63) <= value < (1 << 63):
+            raise OverflowError('_ROW_ID is outside the signed 64-bit range.')
+        values.append(value)
     return values
 
 

@@ -69,25 +69,6 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, on, is_self_m
     return matched, inserts
 
 
-def required_source_columns(matched_specs, not_matched_specs):
-    from pypaimon.table.data_evolution_merge_into import SourceColumnRef
-    return {value.column for clause in matched_specs + not_matched_specs
-            for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
-
-
-def _validate_source_columns(target_names, source_names, source_on_cols, required):
-    if source_names is None:
-        # The table reader resolves ON keys. Only these keys may expose metadata to SET.
-        names = set(target_names).union(source_on_cols)
-    else:
-        names = set(source_names)
-        missing = [name for name in source_on_cols if name not in names]
-        if missing:
-            raise ValueError(f"'on' columns {missing} missing from source schema {list(source_names)}.")
-    if not required.issubset(names):
-        raise ValueError(f"source is missing columns {sorted(required - names)} referenced by SET spec")
-
-
 def _normalize_on(on):
     pairs = list(on.items()) if isinstance(on, Mapping) else [(key, key) for key in on]
     if not pairs:
