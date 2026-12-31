@@ -87,7 +87,7 @@ class SystemTableRead(TableRead):
 
         if splits and (len(splits) != 1 or not isinstance(splits[0], SystemSplit)):
             raise TypeError("SystemTableRead expects one SystemSplit")
-        return self.system_table.base_table._read_builder_type.read_system_table(self, splits)
+        return self.system_table.base_table._read.read_system_table(self, splits)
 
     def _base_table(self, split):
         table = self.system_table.base_table

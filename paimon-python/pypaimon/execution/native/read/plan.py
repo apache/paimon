@@ -17,7 +17,6 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.diagnostics.scan_stats import ScanStats
@@ -35,7 +34,7 @@ def _scan_builder(table, request, *, limit=None, projection=None):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False):
+def create_scan(table, request):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -56,80 +55,49 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
             # Keep the public argument error while Core checks the scan configuration.
             raise ValueError(str(error)) from error
     if request.shard is not None:
-        if table.is_primary_key_table or request.chunk_shuffle is not None:
-            scan = scan.with_shard(*request.shard)
-        else:
-            scan = scan.with_row_position_shard(*request.shard)
+        scan = scan.with_shard(*request.shard, balanced=True)
     elif request.row_slice is not None:
         scan = scan.with_row_position_slice(*request.row_slice)
-    return scan.plan_all() if all_files else scan.plan()
-
-
-def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
-    """Create Rust's stateful StreamTableScan with the canonical reader type."""
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), predicate, None, None, read_type=read_type)
-    scan = builder.new_stream_scan()
-    if bucket_filter is not None:
-        scan.with_bucket_filter(bucket_filter)
-    if consumer_id is not None:
-        scan.with_consumer_id(consumer_id)
     return scan
 
 
-class NativeTableScan:
-    """Adapt the public scan configuration to Core planning."""
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False):
+    scan = create_scan(table, request)
+    return scan.plan_all() if all_files else scan.plan()
 
-    def __init__(self, scan):
-        self._scan = scan
 
-    def plan(self):
-        # Core requests and captures query authorization with its own plan.
-        return self._plan()
+def group_by_bucket(scan):
+    return scan.plan().group_by_bucket()
 
-    def plan_all(self):
-        return self._plan(all_files=True)
 
-    def group_by_bucket(self):
-        return self.plan().group_by_bucket()
+def group_by_range(scan, other, key, other_key, count, maximum):
+    left, right = scan.plan(), other.plan()
+    if not left or not right:
+        return []
+    return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
 
-    def group_by_range(self, other, key, other_key, count, maximum):
-        left, right = self.plan(), other.plan()
-        if not left or not right:
-            return []
-        return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
 
-    def file_group_ranges(self):
-        from pypaimon.utils.range import Range
-        return [Range(start, end) for start, end in self._file_scan().file_group_ranges()]
+def list_partition_entries(scan, *, include_level0=False):
+    if include_level0:
+        scan = scan.with_file_filters(skip_level0=False)
+    return scan.list_partition_entries()
 
-    def _file_scan(self):
-        # Metadata uses the same filters, before projection and LIMIT.
-        return _scan_builder(self._scan.table, self._scan._request).new_scan()
 
-    def list_partition_entries(self, *, include_level0=False):
-        scan = self._file_scan()
-        if include_level0:
-            scan = scan.with_file_filters(skip_level0=False)
-        return scan.list_partition_entries()
+def file_group_ranges(scan):
+    from pypaimon.utils.range import Range
+    return [Range(start, end) for start, end in scan.file_group_ranges()]
 
-    def scan_with_stats(self):
-        # Core records counters in the same planning pass.
-        plan = self.plan()
-        return plan, ScanStats.from_native(plan.stats())
 
-    def explain(self):
-        plan = self.plan()
-        summary = plan.summary().to_dict()
-        summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
-        return plan, summary
+def scan_with_stats(scan):
+    plan = scan.plan()
+    return plan, ScanStats.from_native(plan.stats())
 
-    def _plan(self, all_files=False):
-        try:
-            return native_plan(self._scan.table, self._scan._request, all_files=all_files)
-        except Exception as e:
-            runtime.propagate_fork_safety_error(e)
-            raise
+
+def explain(scan):
+    plan = scan.plan()
+    summary = plan.summary().to_dict()
+    summary.update(native_planned=True, planning_counters=plan.stats().to_dict())
+    return plan, summary
 
 
 class FrameReader:

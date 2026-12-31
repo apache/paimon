@@ -43,7 +43,7 @@ def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
     scan = table.new_read_builder().new_scan()
     # Catalog listings include partitions whose files are all at level zero.
     if py_options.batch_scan_skip_level0(table.options):
-        entries = scan._execution.list_partition_entries(include_level0=True)
+        entries = scan.list_partition_entries(include_level0=True)
     else:
         entries = scan.list_partition_entries()
     return PagedList(elements=[

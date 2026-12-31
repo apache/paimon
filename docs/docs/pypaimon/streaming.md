@@ -33,7 +33,9 @@ real-time data pipelines and ETL jobs.
 
 ### Basic Streaming Read
 
-Use `StreamReadBuilder` to create a streaming scan that continuously polls for new snapshots:
+`StreamReadBuilder.new_streaming_scan()` returns the selected backend's scan.
+Native execution returns `pypaimon_rust.StreamTableScan` directly. Both backends
+support polling and manual checkpoints.
 
 ```python
 table = catalog.get_table('database_name.table_name')
@@ -61,18 +63,29 @@ asyncio.run(process_stream())
 
 ### Synchronous Streaming
 
-For simpler use cases, you can use the synchronous wrapper:
+Use `stream_sync()` to poll for plans from synchronous code. Call `close()`
+when you finish using the scan.
 
 ```python
-# Synchronous streaming
-for plan in scan.stream_sync():
-    arrow_table = table_read.to_arrow(plan.splits())
-    process(arrow_table)
+try:
+    for plan in scan.stream_sync():
+        arrow_table = table_read.to_arrow(plan.splits())
+        process(arrow_table)
+finally:
+    scan.close()
 ```
 
 ### Manual Position Control
 
-You can directly read and set the scan position via `next_snapshot_id`:
+With `with_consumer_id()`, requesting the next plan from the same iterator
+acknowledges the previous plan. Switching iterators leaves the last yielded
+plan unacknowledged and keeps the scan at its current position. A new iterator
+can retry a failed checkpoint write. For manual control, call `scan.plan()`
+once per poll and `scan.notify_checkpoint_complete(scan.checkpoint())` after
+processing the plan.
+
+`next_snapshot_id` reads the current checkpoint. Assigning it calls `restore()`
+and discards any pending acknowledgement.
 
 ```python
 # Save current position

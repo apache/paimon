@@ -63,7 +63,7 @@ class _LabeledDataset(TorchDataset):
 
 
 class _EmptyTableRead:
-    _execution = PythonTableRead
+    table = FileStoreTable
     read_type = []
 
     def __init__(self, limit=None):
@@ -829,7 +829,7 @@ class TorchReadTest(unittest.TestCase):
         expected = read.to_arrow(splits).to_pylist()
         self.assertEqual(b'', expected[3]['image'])
         self.assertIsNone(expected[7]['image'])
-        reader = read._execution
+        reader = read.table._read.torch
         with patch.object(reader, 'read_cached_blobs', wraps=reader.read_cached_blobs) as fetch:
             dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
             self.addCleanup(dataset.close)

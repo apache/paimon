@@ -72,7 +72,7 @@ def _chunk_row_count(splits, table):
     total = 0
     for split in splits:
         if table is not None and (isinstance(split, IndexedSplit) or has_nested_selection(split)):
-            rows = table._read_builder_type.selected_row_count(table, split)
+            rows = table._read.selected_row_count(table, split)
         else:
             count = getattr(split, "merged_row_count", None)
             rows = count() if count is not None else None

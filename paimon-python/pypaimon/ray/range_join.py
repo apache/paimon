@@ -52,7 +52,7 @@ def _range_scan(table, projection, partitions):
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    return rb.new_scan()._execution, schema_id
+    return rb.new_scan(), schema_id
 
 
 def _restrict_to_range(arrow_table, col, lo, hi):

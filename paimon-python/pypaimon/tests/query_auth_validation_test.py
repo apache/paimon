@@ -810,7 +810,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
         return SimpleNamespace(
-            _read_builder_type=PythonReadBuilder,
+            _read=PythonReadBuilder,
             fields=cached, options=CoreOptions(Options({})),
             is_primary_key_table=False,
             metadata_reader=_exploding_metadata_reader,
@@ -904,7 +904,7 @@ class TestReaderAppliesTheRules(unittest.TestCase):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
         metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
         table = SimpleNamespace(
-            _read_builder_type=PythonReadBuilder,
+            _read=PythonReadBuilder,
             fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
             metadata_reader=lambda: metadata)
         read = TableRead(table, None, fields if projected is None else projected)
