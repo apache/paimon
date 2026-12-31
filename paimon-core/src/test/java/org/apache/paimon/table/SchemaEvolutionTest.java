@@ -25,6 +25,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.DataFormatTestUtil;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
@@ -45,10 +46,12 @@ import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LazyField;
 
@@ -102,6 +105,207 @@ public class SchemaEvolutionTest {
         identifier = SchemaManager.identifierFromPath(tablePath.toString(), true);
         schemaManager = new FileSystemSchemaManager(LocalFileIO.create(), tablePath);
         commitUser = UUID.randomUUID().toString();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"nested_update, seq", "nested_partial_update, seq", "nested_update, k"})
+    public void testNestedTimeAfterSchemaEvolution(String function, String key) throws Exception {
+        DataType source = DataTypes.TIME(3);
+        RowType item =
+                DataTypes.ROW(
+                        new DataField(2, "k", DataTypes.INT()),
+                        new DataField(3, "seq", source),
+                        new DataField(4, "payload", source));
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.ARRAY(item))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.items.aggregate-function", function)
+                        .option("fields.items.nested-key", key);
+        if (key.equals("k")) {
+            schema.option("fields.items.nested-sequence-field", "seq");
+        }
+        schemaManager.createTable(schema.build());
+        for (int i = 0; i < 2; i++) {
+            // Read the two files through separate schema mappings.
+            if (i == 1) {
+                schemaManager.commitChanges(SchemaChange.updateComment("v1"));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                int value = i == 0 ? 45_296_987 : 45_296_111;
+                GenericRow element = GenericRow.of(7, value, value);
+                write.write(GenericRow.of(1, new GenericArray(new Object[] {element})));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+        DataType target = DataTypes.TIMESTAMP(0);
+        schemaManager.commitChanges(
+                SchemaChange.updateColumnType(
+                        new String[] {"items", "element", "seq"}, target, true),
+                SchemaChange.updateColumnType(
+                        new String[] {"items", "element", "payload"}, target, true));
+        FileStoreTable evolved = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        List<String> values = new ArrayList<>();
+        forEachRemaining(
+                evolved,
+                null,
+                row -> {
+                    InternalArray items = row.getArray(1);
+                    for (int i = 0; i < items.size(); i++) {
+                        InternalRow element = items.getRow(i, 3);
+                        values.add(
+                                element.getTimestamp(1, 0).getMillisecond()
+                                        + "/"
+                                        + element.getTimestamp(2, 0).getMillisecond());
+                    }
+                });
+        if (key.equals("seq")) {
+            assertThat(values).containsExactlyInAnyOrder("45296987/45296000", "45296111/45296000");
+        } else {
+            assertThat(values).containsExactly("45296987/45296000");
+        }
+    }
+
+    @Test
+    public void testMapTimeAfterSchemaEvolution() throws Exception {
+        RowType value =
+                DataTypes.ROW(
+                        new DataField(2, "payload", DataTypes.TIME(3)),
+                        new DataField(3, "ts", DataTypes.TIME(3)));
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.MAP(DataTypes.INT(), value))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.default-aggregate-function", "merge_map_with_keytime")
+                        .build());
+        for (int i = 0; i < 2; i++) {
+            if (i == 1) {
+                schemaManager.commitChanges(SchemaChange.updateComment("v1"));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                int time = i == 0 ? 45_296_111 : 45_296_987;
+                write.write(
+                        GenericRow.of(
+                                1,
+                                new GenericMap(
+                                        Collections.singletonMap(7, GenericRow.of(time, time)))));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+        DataType target = DataTypes.TIMESTAMP(0);
+        schemaManager.commitChanges(
+                SchemaChange.updateColumnType(new String[] {"items", "value", "ts"}, target, true),
+                SchemaChange.updateColumnType(
+                        new String[] {"items", "value", "payload"}, target, true));
+        FileStoreTable evolved = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        List<Long> values = new ArrayList<>();
+        forEachRemaining(
+                evolved,
+                null,
+                row -> {
+                    InternalRow item = row.getMap(1).valueArray().getRow(0, 2);
+                    values.add(item.getTimestamp(1, 0).getMillisecond());
+                    values.add(item.getTimestamp(0, 0).getMillisecond());
+                });
+        assertThat(values).containsExactly(45_296_987L, 45_296_000L);
+    }
+
+    @Test
+    public void testTimeSequenceAfterSchemaEvolution() throws Exception {
+        DataType source = DataTypes.TIME(3);
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("seq", source)
+                        .column("payload", source)
+                        .primaryKey("id")
+                        .option("sequence.field", "seq")
+                        .option("metadata.stats-mode", "full")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .build());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        // A late delete must still sort before the insert when the old files are read.
+        for (int i = 0; i < 2; i++) {
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                int value = i == 0 ? 45_296_987 : 45_296_111;
+                write.write(
+                        GenericRow.ofKind(
+                                i == 0 ? RowKind.INSERT : RowKind.DELETE, 1, value, value));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+
+        DataType target = DataTypes.TIMESTAMP(0);
+        schemaManager.commitChanges(
+                SchemaChange.updateColumnType("seq", target),
+                SchemaChange.updateColumnType("payload", target));
+        table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        ReadBuilder read = table.newReadBuilder();
+        List<String> rows = new ArrayList<>();
+        read.newRead()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(
+                        row ->
+                                rows.add(
+                                        row.getTimestamp(1, 0).getMillisecond()
+                                                + "/"
+                                                + row.getTimestamp(2, 0).getMillisecond()));
+        assertThat(rows).containsExactly("45296987/45296000");
+
+        // Both files have a single row. Their bounds must use the same casts as the reader.
+        ReadBuilder files = new FilesTable(table).newReadBuilder();
+        List<String> bounds = new ArrayList<>();
+        files.newRead()
+                .createReader(files.newScan().plan())
+                .forEachRemaining(
+                        row -> {
+                            assertThat(row.getString(11)).isEqualTo(row.getString(12));
+                            bounds.add(row.getString(11).toString());
+                        });
+        assertThat(bounds)
+                .containsExactlyInAnyOrder(
+                        "{id=1, payload=1970-01-01T12:34:56, seq=1970-01-01T12:34:56.987}",
+                        "{id=1, payload=1970-01-01T12:34:56, seq=1970-01-01T12:34:56.111}");
+    }
+
+    @Test
+    public void testTimeToTimestampPrecisionOnRead() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("t", DataTypes.TIME(3))
+                        .option("file.format", "parquet")
+                        .option("bucket", "-1")
+                        .build());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(45_296_987));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        schemaManager.commitChanges(SchemaChange.updateColumnType("t", DataTypes.TIMESTAMP(0)));
+        table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        assertThat(table.rowType().getTypeAt(0)).isEqualTo(DataTypes.TIMESTAMP(0));
+        ReadBuilder read = table.newReadBuilder();
+        List<Long> values = new ArrayList<>();
+        read.newRead()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(row -> values.add(row.getTimestamp(0, 0).getMillisecond()));
+        assertThat(values).containsExactly(45_296_000L);
     }
 
     @Test

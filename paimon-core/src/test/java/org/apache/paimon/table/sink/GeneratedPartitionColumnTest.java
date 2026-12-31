@@ -115,6 +115,48 @@ class GeneratedPartitionColumnTest {
     }
 
     @Test
+    void testDeleteWithGeneratedTimePartitionAfterUpgrade() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("t", DataTypes.TIME(3))
+                        .generatedColumn("pt", DataTypes.TIMESTAMP(0), "CAST(t AS TIMESTAMP(0))")
+                        .partitionKeys("pt")
+                        .primaryKey("id", "pt")
+                        .option("bucket", "1")
+                        .build();
+        Path path = new Path(tempDir.resolve("time-partitions").toUri());
+        new FileSystemSchemaManager(LocalFileIO.create(), path).createTable(schema);
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        BatchWriteBuilder inserts = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = inserts.newWrite();
+                BatchTableCommit commit = inserts.newCommit()) {
+            // Older writers kept the full millisecond value in the generated partition.
+            write.write(GenericRow.of(1, 45_296_987, Timestamp.fromEpochMillis(45_296_987)));
+            write.write(GenericRow.of(1, 45_296_000, Timestamp.fromEpochMillis(45_296_000)));
+            commit.commit(write.prepareCommit());
+        }
+
+        FileStoreTable reopened = FileStoreTableFactory.create(LocalFileIO.create(), path);
+        BatchWriteBuilder deletes = reopened.newBatchWriteBuilder();
+        try (BatchTableWrite write = deletes.newWrite();
+                BatchTableCommit commit = deletes.newCommit()) {
+            write.withWriteType(reopened.rowType().project("id", "t"));
+            GenericRow delete = GenericRow.of(1, 45_296_987);
+            delete.setRowKind(RowKind.DELETE);
+            write.write(delete);
+            commit.commit(write.prepareCommit());
+        }
+
+        try (RecordReaderIterator<InternalRow> rows =
+                new RecordReaderIterator<>(
+                        reopened.newRead().createReader(reopened.newScan().plan()))) {
+            assertThat(rows.next().getInt(1)).isEqualTo(45_296_000);
+            assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    @Test
     void testSchemaEvolutionProtectsDependencies() throws Exception {
         FileStoreTable table = createTable(false);
         FileSystemSchemaManager manager =
