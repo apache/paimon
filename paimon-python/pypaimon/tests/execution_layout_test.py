@@ -60,7 +60,7 @@ modules = [
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
-    'pypaimon.index.dynamic_bucket', 'pypaimon.data.map_shared_shredding',
+    'pypaimon.data.map_shared_shredding',
     'pypaimon.data.variant_shredding', 'pypaimon.data.variant_path',
     'pypaimon.tag.tag_manager', 'pypaimon.consumer.consumer_manager',
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',

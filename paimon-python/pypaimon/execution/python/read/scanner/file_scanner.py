@@ -440,7 +440,6 @@ class FileScanner:
                 or not any(split.raw_convertible for split in splits)):
             return splits
 
-        from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
             PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily)
         from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
@@ -455,7 +454,7 @@ class FileScanner:
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}
-        entries = IndexFileHandler(self.table).scan(
+        entries = self.table.metadata_reader().index_entries(
             snapshot,
             lambda entry: (
                 entry.kind == 0

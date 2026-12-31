@@ -72,7 +72,6 @@ class LookupIndex:
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             is_supported_scalar_index,
         )
-        from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
         from pypaimon.execution.python.utils.file_type import FileType
 
@@ -84,7 +83,7 @@ class LookupIndex:
         self.table.file_io = CachingFileIO(
             table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
         field_id = table.field_dict[key].id
-        self.files = [entry.index_file for entry in IndexFileHandler(table).scan(
+        self.files = [entry.index_file for entry in table.metadata_reader().index_entries(
             self.snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
             and entry.index_file.global_index_meta.index_field_id == field_id)]
 

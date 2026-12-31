@@ -25,6 +25,20 @@ import textwrap
 import pytest
 
 
+def test_index_metadata_does_not_load_array_libraries_or_execution():
+    script = r"""
+import sys
+from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC, GlobalIndexMeta
+
+meta = GlobalIndexMeta(0, 1, 2, [3], CENTROID_INDEX_MAGIC + b"\x01R")
+assert meta.has_centroid_scalar_fields() and meta.is_centroid_router()
+assert 'pyarrow' not in sys.modules and 'numpy' not in sys.modules
+assert 'pypaimon.execution.python' not in sys.modules
+"""
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=30)
+
+
 def test_index_read_build_and_drop_do_not_import_python_index_execution():
     script = r"""
 import importlib.abc
@@ -71,6 +85,7 @@ options = CoreOptions(Options({
     'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'true',
 }))
 table = SimpleNamespace(
+    is_snapshot_pinned=lambda: False,
     _write=native_write, options=options, identifier='db.table', is_primary_key_table=False,
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},
 )
@@ -197,6 +212,7 @@ from pypaimon.execution.python.write import builder as python_write
 read_builder = Mock()
 read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
 table = SimpleNamespace(
+    is_snapshot_pinned=lambda: False,
     _write=python_write, options=CoreOptions(Options({
         'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'false',
     })),
@@ -238,6 +254,16 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectExecution())
 import pypaimon.globalindex as indexes
 
+class PartialReader(indexes.GlobalIndexReader):
+    def close(self):
+        pass
+
+reader = PartialReader()
+ref = indexes.FieldRef(0, 'id', 'INT')
+assert reader.visit_equal(field_ref=ref, literal=2).result() is None
+assert reader.visit_is_null(field_ref=ref).result() is None
+assert reader.visit_in(field_ref=ref, literals=[2]).result() is None
+assert reader.visit_not_between(field_ref=ref, min_v=1, max_v=3).result() is None
 for name in indexes.__all__:
     exported = getattr(indexes, name)
     # Existing public import paths still resolve in transported references.
@@ -256,3 +282,27 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('first', ['builders', 'functions', 'modules'])
+def test_index_functions_are_callable_in_any_import_order(first):
+    imports = {
+        'builders': 'from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper',
+        'functions': 'from pypaimon.globalindex import create_global_index, drop_global_index',
+        'modules': 'import pypaimon.globalindex.create_global_index, pypaimon.globalindex.drop_global_index',
+    }
+    script = imports[first] + """
+from pypaimon.globalindex import create_global_index, drop_global_index
+from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
+from pypaimon.globalindex.create_global_index import GlobalIndexBuilder as Builder
+from pypaimon.globalindex.drop_global_index import GlobalIndexDropper as Dropper
+from typing import get_type_hints, List, Optional
+from pypaimon.common.predicate import Predicate
+from pypaimon.table.sink import BatchCommitMessage
+for action, builder in [(create_global_index, Builder), (drop_global_index, Dropper)]:
+    assert get_type_hints(action)['partition_filter'] == Optional[Predicate]
+    assert get_type_hints(builder.build)['return'] == List[BatchCommitMessage]
+assert Builder is GlobalIndexBuilder and Dropper is GlobalIndexDropper
+assert callable(create_global_index) and callable(drop_global_index)
+"""
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=30)

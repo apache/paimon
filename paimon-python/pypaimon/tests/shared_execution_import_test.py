@@ -56,6 +56,42 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_native_management_records_do_not_load_python_rest():
+    source = """
+import sys
+from types import SimpleNamespace
+from pypaimon.execution.native.catalog import records
+
+resource = SimpleNamespace(resource_type=SimpleNamespace(name='TABLE'), database='db', table='orders',
+                           function=None, view=None)
+grant = SimpleNamespace(resource=resource, access='select', principal='analyst', columns=None, expire_time=None)
+policy = SimpleNamespace(resource=resource, principal='analyst', column_mask=None,
+                         row_filter=SimpleNamespace(predicate='id > 0'))
+assert records.assignment(grant).get_access() == 'SELECT'
+assert records.policy(policy).get_row_filter().get_predicate() == 'id > 0'
+assert not any(name.startswith('pypaimon.execution.python.rest') for name in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', source], check=True, timeout=30)
+
+
+def test_native_management_records_round_trip():
+    sdk = pytest.importorskip('pypaimon_rust')
+    if not hasattr(sdk, 'PermissionAssignment') or not hasattr(sdk, 'DataPolicy'):
+        pytest.skip('This pypaimon-rust version predates management records')
+    from pypaimon.execution.native.catalog import records
+    from pypaimon.management.data_policy import DataPolicy
+    from pypaimon.management.permission_assignment import PermissionAssignment
+    from pypaimon.management.permission_resource import PermissionResource
+    from pypaimon.management.resource_type import ResourceType
+    from pypaimon.management.row_filter import RowFilter
+
+    resource = PermissionResource(ResourceType.TABLE, 'db', 'orders', None, None)
+    grant = PermissionAssignment(resource, 'select', 'analyst')
+    policy = DataPolicy.row_filter(resource, RowFilter('id > 0'), 'analyst')
+    assert records.assignment(records.native_assignment(grant)).to_dict() == grant.to_dict()
+    assert records.policy(records.native_policy(policy)).to_dict() == policy.to_dict()
+
+
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
     from pypaimon.execution.native.runtime import propagate_fork_safety_error

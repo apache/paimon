@@ -18,14 +18,18 @@
 
 """Access to versioned and physical metadata without exposing storage managers."""
 
-from typing import List, Optional, TYPE_CHECKING
+from typing import Callable, List, Optional, TYPE_CHECKING, cast
 
 
 if TYPE_CHECKING:
+    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
     from pypaimon.table.paths import TablePaths
+
+
+_SNAPSHOT_UNSET = cast(Optional["Snapshot"], object())
 
 
 class TableMetadataReader:
@@ -60,6 +64,17 @@ class TableMetadataReader:
 
     def list_snapshots(self, limit: Optional[int] = None) -> List["Snapshot"]:
         return self.snapshot_manager().list_snapshots(limit)
+
+    def index_entries(
+            self, snapshot: Optional["Snapshot"] = _SNAPSHOT_UNSET,
+            entry_filter: Optional[Callable[["IndexManifestEntry"], bool]] = None) -> List["IndexManifestEntry"]:
+        """Omit snapshot for the branch head. An explicit None selects an empty view."""
+        if snapshot is _SNAPSHOT_UNSET:
+            snapshot = self._table.latest_snapshot()
+        if snapshot is None:
+            return []
+        entries = self._table.index_manifest_file_reader().read_snapshot(snapshot)
+        return entries if entry_filter is None else [entry for entry in entries if entry_filter(entry)]
 
     def consumers(self):
         return self.consumer_manager().consumers()

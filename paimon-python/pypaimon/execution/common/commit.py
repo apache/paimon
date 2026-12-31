@@ -57,6 +57,19 @@ class NativeIncrements(_NonEmptyIncrements):
     """SDK messages already filtered and type-checked together by Rust."""
 
 
+def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
+    if not messages:
+        return 0
+    count = sum(m.deleted_index_count() if drop else m.added_index_count() for m in messages)
+    if not dry_run:
+        commit = table.new_batch_write_builder().new_commit()
+        try:
+            commit.commit(messages)
+        finally:
+            commit.close()
+    return count
+
+
 def messages_for_commit(table, messages):
     # Format committers validate every message before an overwrite can clear a partition.
     from pypaimon.table.table import Table

@@ -114,6 +114,10 @@ class _StubTable:
         self.file_io = object()
         self._entries = entries
 
+    def metadata_reader(self):
+        from pypaimon.table.metadata_reader import TableMetadataReader
+        return TableMetadataReader(self)
+
     def tag_manager(self):
         return None
 
@@ -307,7 +311,7 @@ def _install_raw_full_text_read_builder(table, text_column_name, row_id_to_text,
 
 
 def _patch_snapshot(testcase, entries, snapshot=None):
-    """Stub IndexFileHandler.scan + snapshot resolution."""
+    """Stub TableMetadataReader.index_entries + snapshot resolution."""
 
     if snapshot is None:
         snapshot = types.SimpleNamespace(id=1)
@@ -329,7 +333,7 @@ def _patch_snapshot(testcase, entries, snapshot=None):
         return [e for e in entries if entry_filter(e)]
 
     testcase._scan_patch = mock.patch(
-        "pypaimon.index.index_file_handler.IndexFileHandler.scan",
+        "pypaimon.table.metadata_reader.TableMetadataReader.index_entries",
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(

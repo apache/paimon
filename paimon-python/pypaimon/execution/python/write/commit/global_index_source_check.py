@@ -74,7 +74,6 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
 
 
 def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, index_entries):
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
     updates = [entry for entry in existing_row_changes if entry.kind == 0]
     deletes = [entry for entry in existing_row_changes if entry.kind == 1]
@@ -85,7 +84,7 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
         return (meta is not None and meta.is_centroid_router() and entry.index_file.file_name not in removed
                 and (deletes or meta.has_centroid_scalar_fields()))
 
-    sources = [(snapshot.id, entry) for entry in IndexFileHandler(detection.table).scan(snapshot, retained)]
+    sources = [(snapshot.id, entry) for entry in detection.table.metadata_reader().index_entries(snapshot, retained)]
     if deletes and sources and _check_column_changes(detection, sources, deletes) is not None:
         raise RuntimeError("Delete affects an active centroid index. Prepare the delete again or drop the index.")
     scalar_sources = [(source_id, entry) for source_id, entry in sources

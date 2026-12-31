@@ -22,10 +22,8 @@ from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnU
 
 
 def scan_global_index_entries(table, snapshot):
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
-    handler = IndexFileHandler(table=table)
-    return handler.scan(
+    return table.metadata_reader().index_entries(
         snapshot, lambda e: e.index_file.global_index_meta is not None
     )
 

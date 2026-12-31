@@ -24,7 +24,6 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -48,7 +47,7 @@ def _batch(ids, p='a', value='v'):
 
 
 def _indexes(table):
-    return IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    return table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
 
 
 def _write(table, batch):
