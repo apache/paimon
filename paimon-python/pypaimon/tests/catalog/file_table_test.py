@@ -363,11 +363,12 @@ def test_format_default_partition_filter(tmp_path, value):
     table = _format_table(tmp_path, data.schema, ['pt'], **{'partition.default-name': 'NA'})
     batch = table.new_batch_write_builder()
     batch.new_commit().commit(_prepare(batch, data))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    parts = catalog.list_partitions_paged('default.t').elements
+    assert any(part.spec == {'pt': 'NA'} for part in parts)
+    assert all(part.file_count == part.record_count == -1 for part in parts)
     for marker in ['NA', None]:
         reader = table.new_read_builder().with_partition_filter({'pt': marker})
-        entry, = reader.new_scan().list_partition_entries()
-        assert entry.spec == {'pt': 'NA'}
-        assert entry.file_count == entry.record_count == -1
         split, = reader.new_scan().plan().splits()
         assert split.partition() == {'pt': 'NA'}
         assert split_partition(split).to_dict() == {'pt': None}

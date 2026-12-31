@@ -221,10 +221,7 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
         assert isinstance(updater._execution, PythonTableUpdateByRowId)
 
 
-@pytest.mark.parametrize('operation', [
-    *SCAN_PLANS,
-    pytest.param(lambda scan: scan.list_partition_entries(), id='list_partition_entries'),
-])
+@pytest.mark.parametrize('operation', SCAN_PLANS)
 def test_unauthorized_scan_never_opens_manifests(search_table, operation):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 

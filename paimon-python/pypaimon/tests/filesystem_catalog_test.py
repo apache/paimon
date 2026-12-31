@@ -829,6 +829,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                                  {p.spec['dt'] for p in partitions if p.record_count != 2})
 
     def test_list_partitions_preserves_colliding_specs(self):
+        from pypaimon.tests.table_utils import python_table
         from pypaimon.execution.python.rest.rest_exception import NotImplementedException
         from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
@@ -861,7 +862,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                 rest_catalog.rest_api = MagicMock()
                 rest_catalog.rest_api.list_partitions_paged.side_effect = NotImplementedException(
                     "partition listing not implemented")
-                rest_catalog.get_table = MagicMock(return_value=table)
+                rest_catalog.get_table = MagicMock(return_value=python_table(table))
                 for reader in [catalog, rest_catalog]:
                     partitions = reader.list_partitions_paged(identifier).elements
                     self.assertEqual(len(partitions), 3)

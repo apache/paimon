@@ -163,8 +163,6 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
             assert {tuple(split_partition(split).values) for split in plan.splits()} == {
                 ('east', 'a'), ('west', 'a')}
             assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
-            assert {(entry.spec['region'], entry.spec['p']) for entry in scan.list_partition_entries()} == {
-                ('east', 'a'), ('west', 'a')}
 
 
 def test_unmasked_partition_selector_with_a_masked_row_predicate(source):

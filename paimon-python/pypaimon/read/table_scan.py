@@ -102,10 +102,6 @@ class TableScan(source.TableScan):
     def plan(self, *, all_files: bool = False) -> ScanPlan:
         return self._execution.plan(all_files=all_files)
 
-    def list_partition_entries(self, *, include_level0=False):
-        backend = self.table._read
-        return backend.planner.list_partition_entries(backend.metadata_scan(self), include_level0=include_level0)
-
     def group_by_bucket(self):
         """Group unrestricted splits by their physical bucket for a bucket join."""
         return self.table._read.planner.group_by_bucket(self._execution)

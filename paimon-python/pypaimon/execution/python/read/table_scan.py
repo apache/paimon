@@ -239,7 +239,3 @@ class PythonTableScan:
     def explain(self):
         from pypaimon.execution.python.read.explain import explain
         return explain(self)
-
-    def list_partition_entries(self, *, include_level0=False):
-        from pypaimon.execution.python.manifest.partition_listing import partition_entries
-        return partition_entries(self._scan.table, self.plan_files(include_level0=include_level0))

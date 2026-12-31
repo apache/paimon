@@ -40,3 +40,9 @@ def python_table(table):
 def rust_table(table):
     return RustTable(table.file_io, table.identifier, table.table_path,
                      table.table_schema)
+
+
+def partition_rows(table):
+    from pypaimon.table.system.system_table_loader import load
+    builder = load('partitions', table).new_read_builder()
+    return builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist()

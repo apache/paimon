@@ -120,10 +120,6 @@ class PythonReadBuilder(ReadBuilder):
         return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
 
     @staticmethod
-    def metadata_scan(scan):
-        return scan._execution
-
-    @staticmethod
     def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
         if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:

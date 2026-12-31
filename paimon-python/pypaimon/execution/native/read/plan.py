@@ -22,24 +22,19 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.diagnostics.scan_stats import ScanStats
 
 
-def _scan_builder(table, request, *, limit=None, projection=None):
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table, update_read=request.update_read),
-        request.read_predicate, limit, projection)
-    selection = request.partition_filter
-    if selection is None:
-        return builder
-    if isinstance(selection, dict):
-        return builder.with_partition_spec(selection)
-    return builder.with_partition_filter(native_builder._predicate_to_native(selection))
-
-
 def create_scan(table, request: ScanRequest = ScanRequest()):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
         projection = [field.name for field in request.read_type]
-    builder = _scan_builder(table, request, limit=request.read_limit, projection=projection)
+    builder = native_builder._configure_native_read_builder(
+        native_builder._native_read_builder(table, update_read=request.update_read),
+        request.read_predicate, request.read_limit, projection)
+    selection = request.partition_filter
+    if isinstance(selection, dict):
+        builder = builder.with_partition_spec(selection)
+    elif selection is not None:
+        builder = builder.with_partition_filter(native_builder._predicate_to_native(selection))
     if request.row_ranges is not None:
         builder = builder.with_row_ranges(request.row_ranges)
     scan = builder.new_scan()
@@ -70,12 +65,6 @@ def group_by_range(scan, other, key, other_key, count, maximum):
     if not left or not right:
         return []
     return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
-
-
-def list_partition_entries(scan, *, include_level0=False):
-    if include_level0:
-        scan = scan.with_file_filters(skip_level0=False)
-    return scan.list_partition_entries()
 
 
 def scan_with_stats(scan):

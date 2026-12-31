@@ -40,10 +40,6 @@ class TableScan(ABC):
         call and requires unrestricted access.
         """
 
-    def list_partition_entries(self):
-        """Return physical file statistics for each selected partition."""
-        raise NotImplementedError("This scan does not support partition listing")
-
 
 class TableRead(ABC):
     @abstractmethod

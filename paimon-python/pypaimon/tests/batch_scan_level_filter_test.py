@@ -136,7 +136,8 @@ def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
 
 @pytest.mark.parametrize('engine,dv', [('first-row', False), ('deduplicate', True)])
 def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_path, engine, dv):
-    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
+    from pypaimon.tests.table_utils import partition_rows
+    from pypaimon.table.source.split import split_partition
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -149,9 +150,11 @@ def test_listing_partitions_includes_level_zero_without_changing_batch_scan(tmp_
     _write(table, [{'id': 1, 'v': 'base'}], 100, level=1)
     _write(table, [{'id': 2, 'v': 'pending'}], 200)
     scan = table.new_read_builder().new_scan()
-    assert len(scan.plan().splits()) == 1
-    assert [entry.spec['v'] for entry in scan.list_partition_entries()] == ['base']
-    assert sorted(part.spec['v'] for part in list_partitions_from_file_system(table).elements) == ['base', 'pending']
+    split, = scan.plan().splits()
+    assert split_partition(split).values == ['base']
+    assert sorted(row['partition'] for row in partition_rows(table)) == ['v=base', 'v=pending']
+    parts = catalog.list_partitions_paged('default.parts').elements
+    assert sorted(part.spec['v'] for part in parts) == ['base', 'pending']
     assert len(scan.plan().splits()) == 1
 
 

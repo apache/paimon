@@ -127,10 +127,10 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.partition_listing import partition_entries
 from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 from pypaimon.table.row.generic_row import GenericRow
-table = SimpleNamespace(metadata_reader=lambda: SimpleNamespace(partition_spec=lambda row: {}))
 file = SimpleNamespace(creation_time=Timestamp(metadata_local_millis(1700000000123)), file_size=8, row_count=1)
 entry = SimpleNamespace(partition=GenericRow([], []), file=file, total_buckets=1)
-stats, = partition_entries(table, [entry])
+stats, = partition_entries([entry])
+assert stats.partition is entry.partition
 assert stats.last_file_creation_time == 1700000000123
 assert not any(name.startswith("pypaimon.execution.python.read.system") for name in sys.modules)
 """
