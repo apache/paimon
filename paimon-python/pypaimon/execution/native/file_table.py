@@ -17,30 +17,15 @@
 
 """Adapt public Format Table metadata to and from Rust."""
 
-import json
 from urllib.parse import quote
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
-from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.sink import WrittenFile
 
 
 def public_path(path):
     # LocalFileIO decodes a file URI once. Keep partition escapes such as %2F literal.
     return quote(path, safe=':/') if path.startswith('file:') else path
-
-
-def format_arrow_schema(fields):
-    from pypaimon_rust.data import read_arrow_schema
-    return read_arrow_schema(json.dumps([f.to_dict() for f in fields]))
-
-
-def format_split(table, split):
-    file, = split.files()
-    default = table.options.options.get(CoreOptions.PARTITION_DEFAULT_NAME)
-    partition = {key: None if value == default else value for key, value in split.partition().items()}
-    return FormatDataSplit(public_path(file.path), file.file_size, partition or None, split)
 
 
 def format_messages(files):

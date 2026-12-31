@@ -46,7 +46,6 @@ class DataEvolutionFullTextScan(FullTextScan):
         self._filter = filter_
 
     def scan(self) -> FullTextScanPlan:
-        from pypaimon.index.index_file_handler import IndexFileHandler
 
         if not self._text_columns:
             return FullTextScanPlan([])
@@ -59,7 +58,6 @@ class DataEvolutionFullTextScan(FullTextScan):
         if snapshot is None:
             return FullTextScanPlan([])
 
-        index_file_handler = IndexFileHandler(table=self._table)
         partition_filter = self._partition_filter
 
         def index_file_filter(entry):
@@ -74,8 +72,8 @@ class DataEvolutionFullTextScan(FullTextScan):
                 and _supports_full_text_search(entry.index_file.index_type)
             )
 
-        from pypaimon.read.push_down_utils import _get_all_fields
-        filter_names = _get_all_fields(self._filter) if self._filter is not None else set()
+        from pypaimon.common.predicate_utils import predicate_field_names
+        filter_names = predicate_field_names(self._filter) if self._filter is not None else set()
         filter_ids = {field.id for field in self._table.fields if field.name in filter_names}
 
         def selected(entry):
@@ -88,7 +86,7 @@ class DataEvolutionFullTextScan(FullTextScan):
             return (meta is not None and file.index_type in ('btree', 'bitmap')
                     and bool(filter_ids.intersection([meta.index_field_id] + list(meta.extra_field_ids or []))))
 
-        entries = index_file_handler.scan(snapshot, selected)
+        entries = self._table.metadata_reader().index_entries(snapshot, selected)
         all_index_files = [entry.index_file for entry in entries if index_file_filter(entry)]
         scalar_files = [entry.index_file for entry in entries if entry.index_file.index_type in ('btree', 'bitmap')]
         # Java requires an existing full-text definition before admitting raw ranges.

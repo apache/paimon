@@ -24,6 +24,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import split_bucket, split_streaming
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
@@ -66,7 +69,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
         else:
             plan = scan.plan()
         if isinstance(table, RustTable):
-            assert all(getattr(split, '_native_split', None) is not None
+            assert all(is_native_split(split)
                        for split in plan.splits())
             read_guard = patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -101,7 +104,7 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
                 python_plan, python_rows = read(python_table(table), predicate, shard)
                 native_plan, native_rows = read(table, predicate, shard)
                 assert native_rows == python_rows
-                assert native_plan.snapshot_id == python_plan.snapshot_id == snapshot_id
+                assert plan_snapshot_id(native_plan) == plan_snapshot_id(python_plan) == snapshot_id
                 for view in (python_table(table), table):
                     _, limited = read(view, predicate, shard, limit=1)
                     assert len(limited) <= 1
@@ -114,10 +117,10 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
         plan, actual = read(view)
         assert actual == expected
         if not cross_partition:
-            assert 1 in {split.bucket for split in plan.splits()}
+            assert 1 in {split_bucket(split) for split in plan.splits()}
         # A time-travel scan must not use the latest migration/deletion state.
         old_plan, old_rows = read(view.copy({'scan.snapshot-id': '1'}))
-        assert old_plan.snapshot_id == 1
+        assert plan_snapshot_id(old_plan) == 1
         assert old_rows == initial
 
     # Java DeleteExistingProcessor emits DELETE in the old partition with
@@ -141,10 +144,10 @@ def test_pk_bucket_growth_and_partition_migration(tmp_path, cross_partition):
                     plan = scan.plan()
             else:
                 plan = scan.plan()
-            assert all(split.is_streaming for split in plan.splits())
+            assert all(split_streaming(split) for split in plan.splits())
             if view is table:
                 from pypaimon.table.row.row_kind import RowKind
-                assert all(getattr(split, '_native_split', None) is not None
+                assert all(is_native_split(split)
                            for split in plan.splits())
                 read = builder.new_read()
                 read.include_row_kind = True

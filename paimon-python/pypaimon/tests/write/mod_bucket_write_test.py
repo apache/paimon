@@ -24,10 +24,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
+from pypaimon.tests.split_utils import split_bucket
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
@@ -109,6 +110,7 @@ def test_hive_single_bucket_retains_existing_row_and_arrow_routing():
     extractor = _extractor(_schema(pa.int32(), {'bucket-function.type': 'hive', 'bucket': '1'}))
     batch = pa.record_batch([pa.array([-3, 0, 17], pa.int32())], names=['id'])
     assert extractor.extract_partition_bucket_batch(batch)[1] == [0, 0, 0]
+    assert extractor.extract_partition_bucket_row({})[1] == 0
     for value in [-3, 0, 17]:
         assert extractor.extract_partition_bucket_row({'id': value})[1] == 0
 
@@ -121,11 +123,11 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guard:
             if isinstance(table, RustTable):
                 guard.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.new_writer',
+                    'pypaimon.execution.python.write.builder.create_write_execution',
                     side_effect=AssertionError('fallback')))
                 guard.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.commit',
@@ -136,7 +138,7 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
                     side_effect=AssertionError('automatic routing')))
             writer.write_arrow(pa.table({'id': pa.array([17], pa.int32()), 'value': ['explicit']}), bucket=3)
             messages = writer.prepare_commit()
-            assert [message.bucket for message in messages] == [3]
+            assert [message.bucket for message in python_messages(messages)] == [3]
             commit.commit(messages)
     finally:
         writer.close()
@@ -161,11 +163,11 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
     values = [minimum, -17, -3, -1, 0, 5, 17, maximum]
     arrow_schema = pa.schema([('id', data_type), ('value', pa.string())])
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.new_writer',
+                    'pypaimon.execution.python.write.builder.create_write_execution',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',
@@ -190,7 +192,7 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
     rows = []
     for split in read_builder.new_scan().plan().splits():
         split_rows = reader.to_arrow([split]).to_pylist()
-        assert all(row['id'] % 5 == split.bucket for row in split_rows)
+        assert all(row['id'] % 5 == split_bucket(split) for row in split_rows)
         rows.extend(split_rows)
     assert sorted(rows, key=lambda row: row['id']) == [
         {'id': value, 'value': 'updated' if value == -3 else 'original'} for value in sorted(values)]

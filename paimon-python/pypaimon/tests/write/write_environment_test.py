@@ -23,10 +23,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -108,7 +108,7 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
         batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        create.assert_called_once_with(table, commit.commit_user, None, batch=True)
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._write_context)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])
@@ -135,7 +135,7 @@ def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_clien
     assert table.uuid() == rest_client.get_table(table.identifier).uuid()
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], schema=_SCHEMA))
         with patch('pypaimon.execution.python.write.file_store_commit.'
@@ -275,7 +275,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.ray.data_evolution_merge_transform import _merge_callable_input
+    from pypaimon.execution.common.merge_arrow import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -289,7 +289,7 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     from pypaimon.execution.python.write.merge_transform import plan_merge
-    from pypaimon.ray.data_evolution_merge_transform import _NormalizedClause
+    from pypaimon.write.merge_types import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])
@@ -299,28 +299,7 @@ def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     assert plan.updates.target_columns == ['_ROW_ID'] + fields
 
 
-def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
-    from pypaimon.schema.data_types import AtomicType
-    from pypaimon.table.row.blob import Blob, BlobDescriptor
-    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    rows = NativeBlobRows()
-    blob_type = AtomicType('BLOB')
-    known = BlobDescriptor.deserialize(rows.encode(Blob.from_data(b'known'), blob_type)).uri
-    unknown = BlobDescriptor.deserialize(rows.encode(Blob.from_data(b'unknown'), blob_type)).uri
-    reader = rows.create(known)
-    assert rows.create(known) is reader
-    rows.release_consumed()
-    assert not rows._supports_uri(known)
-    assert rows._supports_uri(unknown)
-    with rows.create(unknown).new_input_stream(unknown) as stream:
-        assert stream.read() == b'unknown'
-    rows.clear()
-    assert not rows.readers
-    assert not rows._consumed
-
-
 def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):
-    from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
     schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'postpone')})
     catalog.create_database('default', True)
@@ -332,12 +311,12 @@ def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):
     builder = table.new_postpone_fixed_bucket_write_builder()
     writer = builder.new_write()
     if isinstance(table, RustTable):
-        assert isinstance(writer, NativePostponeFixedBucketTableWrite)
+        assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], schema=schema))
         writer.write_arrow(pa.Table.from_pylist([{'id': n, 'pt': 'a'} for n in [3, 4, 5, 6]], schema=schema))
         messages = writer.prepare_commit()
-        assert {m.partition: m.total_buckets for m in messages} == {('a',): 3, ('b',): 1}
+        assert {m.partition: m.total_buckets for m in python_messages(messages)} == {('a',): 3, ('b',): 1}
         builder.new_commit().commit(messages)
     finally:
         writer.close()
@@ -384,61 +363,3 @@ def test_truncate_partition_specs_use_java_typed_strings(tmp_path, rest_client, 
         assert [row['id'] for row in _rows(table)] == [2]
     finally:
         commit.close()
-
-
-@pytest.mark.python_only
-@pytest.mark.parametrize('fail', [False, True])
-def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
-    from pypaimon_rust import TableType
-    from types import SimpleNamespace
-    from pypaimon.common.options.core_options import CoreOptions
-    from pypaimon.common.options.options import Options
-    from pypaimon.schema.data_types import AtomicType, DataField
-    from pypaimon.table.row.blob import Blob, BlobDescriptor
-    from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-
-    # Exercise the bridge's deferred input lifetime without creating a table:
-    # Python catalog validation does not allow a primary-key BLOB schema.
-    fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'pt', AtomicType('STRING')),
-              DataField(2, 'payload', AtomicType('BLOB'))]
-    table = SimpleNamespace(
-        table_type=TableType.TABLE, table_schema=SimpleNamespace(fields=fields), fields=fields,
-        primary_keys=['id', 'pt'],
-        field_dict={field.name: field for field in fields}, partition_keys=['pt'],
-        is_primary_key_table=True, cross_partition_update=False,
-        options=CoreOptions(Options({'bucket': '-2', 'postpone.target-row-num-per-bucket': '1'})))
-    backend = Mock()
-    staged, payloads = [], []
-    backend.write_row.side_effect = lambda values, kind: staged.append(pa.array(values['payload'])[0].as_py())
-    writer = NativePostponeFixedBucketTableWrite(table, 'job', None, None, backend)
-    factory = backend.with_blob_uri_reader_factory.call_args[0][0]
-    error = RuntimeError('prepare failed')
-
-    def prepare():
-        for encoded in staged:
-            uri = BlobDescriptor.deserialize(encoded).uri
-            with factory.create(uri).new_input_stream(uri) as stream:
-                payloads.append(stream.read())
-        if fail:
-            raise error
-        return []
-
-    backend.prepare_commit.side_effect = prepare
-    try:
-        for identifier in [1, 2]:
-            writer.write_row(GenericRow(
-                [identifier, 'new', Blob.from_data(str(identifier).encode())], fields))
-        assert len(factory.readers) == 2
-        assert not payloads
-        if fail:
-            with pytest.raises(RuntimeError) as raised:
-                writer.prepare_commit()
-            assert raised.value is error
-        else:
-            assert writer.prepare_commit() == []
-        assert payloads == [b'1', b'2']
-        assert not factory.readers
-        backend.abort.assert_not_called()
-    finally:
-        writer.close()

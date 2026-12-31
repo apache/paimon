@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.tests.commit_utils import python_message
 from pypaimon.tests.write.conflict_detection_test import _make_entry
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
 from pypaimon.write.commit_message import CommitMessage
@@ -68,17 +69,18 @@ def test_structured_conflict_survives_worker_serialization(from_entry):
 
 @pytest.mark.parametrize('batch', [False, True])
 def test_commit_translates_only_typed_row_id_conflicts(batch):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
     native = _native_conflict(module)
     core = Mock()
     core.commit.side_effect = native
-    commit = NativeTableCommit(core, is_batch=batch)
+    from pypaimon.execution.native.write.builder import publish
+    from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
+    owner = Mock(spec=BatchTableCommit if batch else StreamTableCommit)
     with patch.dict(sys.modules, {'pypaimon_rust': module}):
         with pytest.raises(RowIdExistenceConflict) as raised:
-            commit.commit([], 7)
+            publish(owner, core, [], 7, None)
     error = raised.value
     assert error.__cause__ is native
     assert error.entry is None
@@ -93,7 +95,6 @@ def test_commit_translates_only_typed_row_id_conflicts(batch):
 @pytest.mark.parametrize('opaque_message', ['unknown commit result', 'Row ID existence conflict: not a typed error'])
 @pytest.mark.parametrize('native_available', [False, True])
 def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
@@ -103,7 +104,9 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
     core.commit.side_effect = failure
     with patch.dict(sys.modules, {'pypaimon_rust': module if native_available else None}):
         with pytest.raises(ValueError) as raised:
-            NativeTableCommit(core, is_batch=True).commit([], 7)
+            from pypaimon.execution.native.write.builder import publish
+            from pypaimon.write.table_commit import BatchTableCommit
+            publish(Mock(spec=BatchTableCommit), core, [], 7, None)
     assert raised.value is failure
     assert _find_row_id_conflict(failure) is None
     core.abort.assert_not_called()
@@ -171,17 +174,23 @@ def test_check_rejects_invalid_message_transport_before_io(baseline, backend):
     from importlib import import_module
     table = Mock(_write=import_module(f'pypaimon.execution.{backend}.write.builder'))
     message = CommitMessage((), 0, [], check_from_snapshot=baseline)
-    with patch.object(table._write, 'check_row_id_conflicts') as check, pytest.raises(ValueError):
+    with patch('pypaimon.execution.native.write.native_commit.create_native_commit') as create, \
+            patch('pypaimon.execution.python.read.auth_support._authorize_update') as authorize, \
+            pytest.raises(ValueError, match='Invalid row-ID conflict check snapshot'):
         check_row_id_conflicts(table, [message], 1, 1)
-    check.assert_not_called()
+    create.assert_not_called()
+    authorize.assert_not_called()
     table.snapshot_manager.assert_not_called()
 
 
 def test_check_preserves_message_iterator_after_transport_validation():
-    table = Mock()
-    message = CommitMessage((), 0, [], check_from_snapshot=1)
-    check_row_id_conflicts(table, iter([message]), 2, 1)
-    table._write.check_row_id_conflicts.assert_called_once_with(table, [message], 2, 1)
+    from pypaimon.execution.python.write import builder
+    table = Mock(_write=builder)
+    message = CommitMessage((), 0, [], check_from_snapshot=1, compact_before=[Mock()])
+    with patch('pypaimon.execution.python.read.auth_support._authorize_update'), \
+            pytest.raises(NotImplementedError, match='compact increments'):
+        check_row_id_conflicts(table, iter([message]), 2, 1)
+    table.snapshot_manager.assert_not_called()
 
 
 @pytest.mark.parametrize('baseline', [None, 2])
@@ -217,7 +226,8 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     commit = table.new_batch_write_builder().new_commit()
     commit.commit(changes)
     commit.close()
-    staged = replace(changes[0], new_files=[replace(changes[0].new_files[0], file_name='still-prepared.parquet')])
+    change = python_message(changes[0])
+    staged = replace(change, new_files=[replace(change.new_files[0], file_name='still-prepared.parquet')])
     before = sorted(path.name for path in tmp_path.rglob('*') if path.is_file())
     with patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit',
                side_effect=AssertionError('a publisher was constructed')), patch.object(

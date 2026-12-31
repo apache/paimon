@@ -18,13 +18,13 @@
 """Catalog, storage and field options used by Python execution."""
 
 from pypaimon.common.memory_size import MemorySize
-from pypaimon.common.options.config import CatalogOptions as SharedCatalogOptions, FuseOptions as SharedFuseOptions
+from pypaimon.common.options.config import CatalogOptions as SharedCatalogOptions
 from pypaimon.common.options.config_option import ConfigOption
 
 
 def field_option(options, field, suffix, value_type, default=None):
     """Read a typed per-field option from the table's CoreOptions."""
-    return options.options.get(ConfigOption(f"fields.{field}.{suffix}", value_type), default)
+    return options.get(ConfigOption(f"fields.{field}.{suffix}", value_type), default)
 
 
 def map_storage_layout(options, field):
@@ -144,6 +144,8 @@ class SecurityOptions:
 
 
 class CatalogOptions(SharedCatalogOptions):
+    DATA_TOKEN_ENABLED = ConfigOption(
+        SharedCatalogOptions.DATA_TOKEN_ENABLED_KEY, bool, default_value=False, description="Enable data token")
     CACHE_BLOB_INDEX_MAX_SIZE = ConfigOption(
         "cache.blob-index.max-size", MemorySize, default_value=MemorySize.of_mebi_bytes(64),
         description="Maximum estimated Python BLOB index cache size per catalog.")
@@ -194,7 +196,10 @@ class CatalogOptions(SharedCatalogOptions):
             "paths such as OSS or S3."))
 
 
-class FuseOptions(SharedFuseOptions):
+class FuseOptions:
+    FUSE_ENABLED = ConfigOption(
+        SharedCatalogOptions.FUSE_ENABLED_KEY, bool, default_value=False,
+        description="Whether to enable FUSE local path mapping")
     FUSE_ROOT = ConfigOption("fuse.root", str, description="FUSE mounted local root path, e.g., /mnt/fuse/warehouse")
     FUSE_VALIDATION_MODE = ConfigOption(
         "fuse.validation-mode", str, default_value="strict",

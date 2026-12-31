@@ -22,6 +22,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
+from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.build_info import full_version as build_full_version
@@ -38,7 +39,6 @@ from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
@@ -159,18 +159,18 @@ class FileStoreCommit:
 
         self.manifest_target_size = table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes()
 
-        self.commit_max_retries = table.options.get(CoreOptions.COMMIT_MAX_RETRIES)
-        self.commit_timeout = table.options.commit_timeout()
-        self.commit_min_retry_wait = table.options.commit_min_retry_wait()
-        self.commit_max_retry_wait = table.options.commit_max_retry_wait()
+        self.commit_max_retries = table.options.get(commit_options.COMMIT_MAX_RETRIES)
+        self.commit_timeout = commit_options.commit_timeout(table.options)
+        self.commit_min_retry_wait = commit_options.min_retry_wait(table.options)
+        self.commit_max_retry_wait = commit_options.max_retry_wait(table.options)
         self.row_id_conflict_rewrite_max_size = (
-            table.options.data_evolution_row_id_conflict_rewrite_max_size()
+            commit_options.rewrite_max_size(table.options)
         )
 
         self.commit_scanner = CommitScanner(table, self.manifest_list_manager)
 
         self.conflict_detection = ConflictDetection(
-            data_evolution_enabled=table.options.data_evolution_enabled(),
+            data_evolution_enabled=table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED),
             snapshot_manager=self.snapshot_manager,
             manifest_list_manager=self.manifest_list_manager,
             table=table,
@@ -193,7 +193,7 @@ class FileStoreCommit:
             *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
         ignore_empty_commit = not allow_empty_commit and self.table.options.get(
-            CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+            commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
         if not commit_messages and ignore_empty_commit:
             return
 
@@ -613,7 +613,8 @@ class FileStoreCommit:
         # Deletion vectors make mixed update/delete commits OVERWRITE.
         existing_row_changes = (
             [entry for entry in commit_entries if entry.file.first_row_id is not None]
-            if commit_kind in ('APPEND', 'OVERWRITE') and self.table.options.data_evolution_enabled() else [])
+            if commit_kind in ('APPEND', 'OVERWRITE')
+            and self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) else [])
         update_files = [entry.file for entry in existing_row_changes if entry.kind == 0]
         if existing_row_changes and latest_snapshot is not None and latest_snapshot.index_manifest is not None:
             from pypaimon.execution.python.write.commit.global_index_source_check import check_retained_centroid_indexes
@@ -621,7 +622,7 @@ class FileStoreCommit:
                 self.conflict_detection, latest_snapshot, existing_row_changes, index_entries)
 
         # Apply row tracking logic after conflict detection (matches Java ordering)
-        row_tracking_enabled = self.table.options.row_tracking_enabled()
+        row_tracking_enabled = self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
         next_row_id = None
         if row_tracking_enabled:
             commit_entries = self._assign_snapshot_id(new_snapshot_id, commit_entries)
@@ -871,10 +872,11 @@ class FileStoreCommit:
                             entries.extend(self.manifest_file_manager.read(
                                 manifest.file_name, drop_stats=False,
                                 file_size=manifest.file_size))
+                        paths = self.table.path_factory()
                         for entry in entries:
                             file = entry.file
-                            file.file_path = file.physical_path() if file.external_path else canonical_data_file_path(
-                                self.table, tuple(entry.partition.values), entry.bucket, file.file_name)
+                            file.file_path = file.physical_path() if file.external_path else (
+                                paths.physical_data_file_path(entry.partition.values, entry.bucket, file.file_name))
                         self._notify_commit_callbacks(
                             snapshot, entries, commit_identifier)
                     return True
@@ -1035,8 +1037,8 @@ class FileStoreCommit:
                 path = None
                 try:
                     if not file.physical_path():
-                        file.file_path = canonical_data_file_path(
-                            self.table, tuple(message.partition), message.bucket, file.file_name)
+                        file.file_path = self.table.path_factory().physical_data_file_path(
+                            message.partition, message.bucket, file.file_name)
                     for path in file.collect_files():
                         self.table.file_io.delete_quietly(path)
                 except Exception as error:
@@ -1054,12 +1056,7 @@ class FileStoreCommit:
                         path = self.table.path_factory().bucket_index_path(
                             tuple(entry.partition.values), entry.bucket, index_file)
                     else:
-                        path = (
-                            index_file.external_path
-                            or self.table.path_factory()
-                            .global_index_path_factory()
-                            .to_path(file_name)
-                        )
+                        path = self.table.path_factory().index_file_path(index_file)
                     self.table.file_io.delete_quietly(path)
                 except Exception as error:
                     logger.warning(
@@ -1103,7 +1100,6 @@ class FileStoreCommit:
             # Java PartitionEntry.toPartitionStatistics reuses the path value
             # computer, without path escaping. Group by serialized partition rows:
             # NULL and whitespace remain distinct even if their names coincide.
-            partition_spec = dict(zip(self.table.partition_keys, path_factory._canonical_partition(partition_value)))
             partition_key = GenericRowSerializer.to_bytes(entry.partition)
 
             file_meta = entry.file
@@ -1112,7 +1108,7 @@ class FileStoreCommit:
 
             if partition_key not in partition_stats:
                 partition_stats[partition_key] = {
-                    'partition_spec': partition_spec,
+                    'partition_spec': path_factory.partition_spec(partition_value),
                     'record_count': 0,
                     'file_count': 0,
                     'file_size_in_bytes': 0,

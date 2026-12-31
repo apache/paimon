@@ -49,7 +49,7 @@ from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition)
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
 
@@ -251,7 +251,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             schema = TableSchema(
                 fields=[field],
                 options={"global-index.search-mode": mode})
-            table = SimpleNamespace(table_schema=schema)
+            table = _search_table(schema)
             with self.subTest(mode=mode), self.assertRaisesRegex(
                     NotImplementedError, "only supports the FAST"):
                 PrimaryKeyFullTextRead(
@@ -279,11 +279,16 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertEqual([(1, 2), (4, 4)],
                          [(r.from_, r.to) for r in result.splits[0].row_ranges()])
         self.assertEqual([0.9, 0.8, 0.7], result.splits[0].scores())
+        replay = PrimaryKeyScoredResult(7, [source], reversed(result.positions))
+        self.assertEqual(tuple(reversed(result.positions)), replay.positions)
+        self.assertEqual(result.splits[0].scores(), replay.splits[0].scores())
+        with self.assertRaisesRegex(ValueError, 'duplicate physical positions'):
+            PrimaryKeyScoredResult(7, [source], [result.positions[0], result.positions[0].with_score(0.1)])
 
     def test_search_position_partitions_use_java_binary_row_bytes(self):
         from pypaimon.table.row.binary_row import BinaryRow
         from pypaimon.table.row.generic_row import GenericRowSerializer
-        from pypaimon.table.source.primary_key_scored_result import _partition_bytes
+        from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
 
         self.assertEqual(bytes(12), _partition_bytes(GenericRow([], [])))
         fields = [DataField(0, 'pt', AtomicType('INT'))]
@@ -344,9 +349,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertFalse(_allowed(split, "data.parquet", 0))
 
     def test_pk_vector_refine_factor_overflow_is_rejected_before_search(self):
-        table = SimpleNamespace(options=SimpleNamespace(
-            options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-            family_index_search_mode=lambda option: GlobalIndexSearchMode.FAST))
+        table = SimpleNamespace(options=CoreOptions.from_dict({
+            "global-index.ivf-pq.index-columns": "embedding", "vector-index.search-mode": "fast"}))
         reader = PrimaryKeyVectorRead(
             table, 2147483647, DataField(1, "embedding", AtomicType("VECTOR(1)")),
             [0.0], options={"ivf.refine_factor": "2"})
@@ -368,9 +372,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 (GlobalIndexSearchMode.FAST, 0),
                 (GlobalIndexSearchMode.FULL, 1),
                 (GlobalIndexSearchMode.DETAIL, 1)):
-            table = SimpleNamespace(options=SimpleNamespace(
-                options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-                family_index_search_mode=lambda option, mode=mode: mode))
+            table = SimpleNamespace(options=CoreOptions.from_dict({
+                "global-index.ivf-pq.index-columns": "embedding", "vector-index.search-mode": mode.value}))
             reader = PrimaryKeyVectorRead(table, 1, field, [0.0])
             with self.subTest(mode=mode), mock.patch.object(
                     reader, "_raw_candidates", return_value=[]) as raw_candidates:
@@ -452,6 +455,13 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         index_snapshots = []
 
         class _ScanTable:
+            def metadata_reader(self):
+                return self
+
+            def index_entries(self, selected_snapshot, entry_filter):
+                index_snapshots.append(selected_snapshot)
+                return []
+
             table_schema = schema
             fields = schema.fields
 
@@ -477,20 +487,10 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 copied_options.append(options)
                 return _ScanTable()
 
-        class _IndexHandler:
-            def __init__(self, table):
-                self.table = table
-
-            def scan(self, selected_snapshot, entry_filter):
-                index_snapshots.append(selected_snapshot)
-                return []
-
         with mock.patch(
                 "pypaimon.execution.python.read.search.primary_key_vector_scan."
                 "TimeTravelUtil.try_travel_to_snapshot",
-                return_value=snapshot), mock.patch(
-                "pypaimon.execution.python.read.search.primary_key_vector_scan.IndexFileHandler",
-                _IndexHandler):
+                return_value=snapshot):
             plan = PrimaryKeyVectorScan(
                 _Table(), schema.fields[0], index_type="vindex").scan()
 

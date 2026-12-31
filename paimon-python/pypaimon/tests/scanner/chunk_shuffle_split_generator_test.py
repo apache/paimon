@@ -32,16 +32,18 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.chunk_shuffle_split_generator import (
     AppendChunkShuffleSplitGenerator,
     DataEvolutionChunkShuffleSplitGenerator,
     _LiveRowRangeSlicer,
 )
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
@@ -49,8 +51,7 @@ from pypaimon.utils.range import Range
 def _mock_table(table_path='/tmp/_chunk_shuffle_test_path'):
     table = Mock()
     table.table_path = table_path
-    table.options = Mock()
-    table.options.row_tracking_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
     return table
 
 
@@ -66,8 +67,6 @@ def _mock_entry(
     entry.file.file_size = file_size
     entry.file.row_count = row_count
     entry.file.first_row_id = first_row_id
-    # Swallow set_file_path so we don't need to mock partition path encoding.
-    entry.file.set_file_path = Mock()
     return entry
 
 
@@ -122,7 +121,6 @@ def _mock_de_entry(
     file.first_row_id = first_row_id
     file.max_sequence_number = max_sequence_number
     file.row_id_range = lambda f=first_row_id, c=row_count: Range(f, f + c - 1)
-    file.set_file_path = Mock()
     entry.file = file
     return entry
 
@@ -138,6 +136,9 @@ def _de_file(file_name, first_row_id, row_count):
 
 def _split_signature(split):
     """A stable, comparable identity for a split — what the worker would actually read."""
+    if is_native_split(split):
+        files = tuple(f.file_name for f in split.data_files())
+        return (tuple(split_partition(split).values), split.bucket(), files, tuple(split.row_ranges() or ()))
     if isinstance(split, SlicedSplit):
         underlying = split.data_split()
         files = tuple(f.file_name for f in underlying.files)
@@ -342,7 +343,7 @@ class ChunkShuffleSplitGeneratorAlgoTest(unittest.TestCase):
 
     def test_row_tracking_chunks_use_global_row_ids(self):
         table = _mock_table()
-        table.options.row_tracking_enabled.return_value = True
+        table.options = CoreOptions.from_dict({'row-tracking.enabled': 'true'})
         entries = [
             _mock_entry([], 0, 'f1', 2, first_row_id=100),
             _mock_entry([], 0, 'f2', 2, first_row_id=200),
@@ -811,7 +812,7 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         plan = scan.plan()
         # All splits should be from partition 'p1'
         for split in plan.splits():
-            partition_values = split.partition.values
+            partition_values = split_partition(split).values
             self.assertEqual(tuple(partition_values), ('p1',))
 
     def _partitioned_table_with_data(self, name):
@@ -1184,7 +1185,7 @@ class DataEvolutionChunkShuffleEndToEndTest(unittest.TestCase):
         table_commit.close()
 
     def _assert_commit_has_main_and_multiple_blob_files(self, commit_messages):
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         main_files = [f for f in all_files if not DataFileMeta.is_blob_file(f.file_name)]
         blob_files = [f for f in all_files if DataFileMeta.is_blob_file(f.file_name)]
         self.assertGreaterEqual(len(main_files), 1)
@@ -1196,9 +1197,8 @@ class DataEvolutionChunkShuffleEndToEndTest(unittest.TestCase):
     def _assert_splits_include_blob_files(self, splits):
         self.assertGreater(len(splits), 0)
         for split in splits:
-            data_split = split.data_split() if isinstance(split, IndexedSplit) else split
             blob_files = [
-                f for f in data_split.files
+                f for f in split_files(split)
                 if DataFileMeta.is_blob_file(f.file_name)
             ]
             self.assertGreater(

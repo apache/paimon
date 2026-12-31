@@ -242,6 +242,7 @@ def test_batch_windows_read_and_retain_context_once(frames, predicate, expected)
     assert [dataset[0]["state"] if len(dataset) else None for dataset in windows] == expected
     for dataset in windows[1:]:
         assert dataset._splits is windows[0]._splits
+        assert dataset._window_index is windows[0]._window_index
         for name in ("_row_ids", "_group_starts", "_group_lengths", "_group_first_orders"):
             assert np.shares_memory(getattr(dataset, name), getattr(windows[0], name))
             assert not getattr(dataset, name).flags.writeable

@@ -25,8 +25,8 @@ import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner, compute_assigner
-from pypaimon.index.dynamic_bucket import resolve_bucket_snapshot, to_signed_int32
+from pypaimon.execution.python.write.bucket_metadata import resolve_bucket_snapshot
+from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner, compute_assigner, to_signed_int32
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
@@ -146,10 +146,10 @@ class PostponeFixedBucketInputRouter(PartitionKeyExtractor):
 
     def __init__(self, table, bucket_plan):
         super().__init__(table.table_schema)
-        if table.options.bucket() != BucketMode.POSTPONE_BUCKET.value:
+        if table.options.get(CoreOptions.BUCKET) != BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "Postpone fixed bucket writes require bucket = -2, got {}".format(
-                    table.options.bucket()
+                    table.options.get(CoreOptions.BUCKET)
                 )
             )
         bucket_function = str(
@@ -216,7 +216,7 @@ class FixedBucketInputRouter(PartitionKeyExtractor):
     def __init__(self, table_schema: TableSchema):
         super().__init__(table_schema)
         options = CoreOptions.from_dict(table_schema.options)
-        self.num_buckets = options.bucket()
+        self.num_buckets = options.get(CoreOptions.BUCKET)
         if self.num_buckets <= 0:
             raise ValueError(f"Fixed bucket mode requires bucket > 0, got {self.num_buckets}")
 
@@ -259,6 +259,9 @@ class FixedBucketInputRouter(PartitionKeyExtractor):
         ]
 
     def _extract_bucket_row(self, values_by_name: Dict[str, Any]) -> int:
+        # A projected row may omit the hash key when the only target is bucket zero.
+        if self.num_buckets == 1:
+            return 0
         self._check_automatic_bucket_function()
         if self.bucket_function == 'mod':
             return self._mod_bucket(values_by_name[self.bucket_keys[0]])

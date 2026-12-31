@@ -22,10 +22,12 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pytest
 
 from pypaimon.data._variant_binary import _primitive_header
 from pypaimon.data.generic_variant import _DOUBLE, GenericVariant
-from pypaimon.data.variant_path import (
+from pypaimon.data import variant_get, variant_to_pylist, variant_replace
+from pypaimon.execution.python.variant_path import (
     _checked_object_layout,
     _compile_paths,
     _metadata_cache,
@@ -33,11 +35,8 @@ from pypaimon.data.variant_path import (
     _path_positions,
     _rebuilt_offsets,
     _vectorized_get_chunk,
-    variant_get,
-    variant_to_pylist,
-    variant_replace,
 )
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.variant_shredding import (
     _build_object_value,
     _encode_scalar_to_value_bytes,
 )
@@ -51,7 +50,7 @@ def _variants(values):
 
 
 def _float_variants(values):
-    metadata = b'\x01\x00'
+    metadata = b'\x01\x00\x00'
     return GenericVariant.to_arrow_array([
         GenericVariant(
             _encode_scalar_to_value_bytes(value, pa.float32()), metadata)
@@ -75,7 +74,7 @@ def _typed_object(fields):
     value = _build_object_value([
         (key_ids[name], _encode_scalar_to_value_bytes(item, data_type))
         for name, (item, data_type) in fields.items()
-    ])
+    ], key_dict=key_ids)
     return GenericVariant.to_arrow_array([
         GenericVariant(value, metadata)])
 
@@ -165,7 +164,7 @@ class TestVariantToPylist(unittest.TestCase):
         variant = GenericVariant.from_python({'field': 123})
         truncated = GenericVariant(
             variant.value()[:-1], variant.metadata())
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_to_pylist(
                 GenericVariant.to_arrow_array([truncated]), ['field'])
 
@@ -179,7 +178,7 @@ class TestVariantToPylist(unittest.TestCase):
         column = GenericVariant.to_arrow_array([
             GenericVariant(value, valid.metadata())])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_to_pylist(column, ['a'])
         self.assertEqual(variant_to_pylist(column, ['b']), [{'b': 2.0}])
 
@@ -197,7 +196,7 @@ class TestVariantToPylist(unittest.TestCase):
         column = GenericVariant.to_arrow_array([
             GenericVariant(value, valid.metadata())])
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_to_pylist(column, ['a'])
 
     def test_selected_offsets_cross_encoded_integer_width(self):
@@ -214,6 +213,7 @@ class TestVariantToPylist(unittest.TestCase):
 
 class TestVariantGet(unittest.TestCase):
 
+    @pytest.mark.python_only
     def test_medium_float_batch_keeps_vectorized_reader(self):
         column = _variants([
             {'field%03d' % i: float(i + row) for i in range(128)}
@@ -227,7 +227,7 @@ class TestVariantGet(unittest.TestCase):
             vectorized_results.append(result is not None)
             return result
 
-        with patch('pypaimon.data.variant_path._vectorized_get_chunk',
+        with patch('pypaimon.execution.python.variant_path._vectorized_get_chunk',
                    side_effect=track_vectorized):
             result = variant_get(column, paths)
 
@@ -254,6 +254,7 @@ class TestVariantGet(unittest.TestCase):
         self.assertEqual(nodes[3], (2, 'key', 'left'))
         self.assertEqual(nodes[4], (2, 'key', 'right'))
 
+    @pytest.mark.python_only
     def test_metadata_cache_is_bounded_and_released(self):
         column = _variants([
             {'value': float(index), 'key_%d' % index: index}
@@ -266,7 +267,7 @@ class TestVariantGet(unittest.TestCase):
             return _metadata_key_ids(metadata)
 
         with patch(
-                'pypaimon.data.variant_path._metadata_key_ids',
+                'pypaimon.execution.python.variant_path._metadata_key_ids',
                 side_effect=parse_metadata):
             result = variant_get(column, '$.value', pa.float64())
 
@@ -318,7 +319,7 @@ class TestVariantGet(unittest.TestCase):
         column = _variants([fields, fields])
 
         with patch(
-                'pypaimon.data.variant_path._vectorized_get_chunk',
+                'pypaimon.execution.python.variant_path._vectorized_get_chunk',
                 side_effect=AssertionError(
                     "wide flat lookup should be shared")):
             result = variant_get(column, paths)
@@ -347,7 +348,7 @@ class TestVariantGet(unittest.TestCase):
         paths['$["field.000"]'] = pa.float64()
 
         with patch(
-                'pypaimon.data.variant_path._vectorized_get_chunk',
+                'pypaimon.execution.python.variant_path._vectorized_get_chunk',
                 side_effect=AssertionError(
                     "wide flat lookup should be shared")):
             result = variant_get(_typed_object(fields), paths)
@@ -373,7 +374,7 @@ class TestVariantGet(unittest.TestCase):
         })
 
         with patch(
-                'pypaimon.data.variant_path._vectorized_get_chunk',
+                'pypaimon.execution.python.variant_path._vectorized_get_chunk',
                 side_effect=AssertionError(
                     "wide flat lookup should be shared")):
             result = variant_get(_variants([fields]), paths)
@@ -484,7 +485,7 @@ class TestVariantGet(unittest.TestCase):
         duplicate_id = bytearray(original)
         duplicate_id[id_start + id_width:id_start + 2 * id_width] = (
             duplicate_id[id_start:id_start + id_width])
-        with self.assertRaisesRegex(ValueError, 'duplicate object field id'):
+        with self.assertRaisesRegex(ValueError, 'duplicate object field id|object key order'):
             variant_get(GenericVariant.to_arrow_array([
                 GenericVariant(bytes(duplicate_id), variant.metadata())
             ]), paths)
@@ -493,7 +494,7 @@ class TestVariantGet(unittest.TestCase):
         duplicate_offset[
             offset_start + offset_width:offset_start + 2 * offset_width
         ] = duplicate_offset[offset_start:offset_start + offset_width]
-        with self.assertRaisesRegex(ValueError, 'invalid object offsets'):
+        with self.assertRaisesRegex(ValueError, 'invalid object offsets|Malformed Variant offsets'):
             variant_get(GenericVariant.to_arrow_array([
                 GenericVariant(bytes(duplicate_offset), variant.metadata())
             ]), paths)
@@ -627,7 +628,7 @@ class TestVariantGet(unittest.TestCase):
             pa.array([valid.value()[:-8]]),
             pa.array([valid.metadata()]),
         ], names=['value', 'metadata'])
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_get(column, '$.value', pa.float64())
 
         value = _build_object_value([
@@ -640,12 +641,12 @@ class TestVariantGet(unittest.TestCase):
                 GenericVariant.from_python({'a': 0, 'b': 0}).metadata(),
             )
         ])
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_get(siblings, '$.a', pa.float64())
 
     def test_rejects_invalid_arguments(self):
         column = _variants([{'value': 1.0}])
-        with self.assertRaisesRegex(ValueError, "Invalid VARIANT path"):
+        with self.assertRaisesRegex(ValueError, "Invalid (?:VARIANT|Variant) path"):
             variant_get(column, 'value', pa.float64())
         with self.assertRaisesRegex(TypeError, "PyArrow data type"):
             variant_get(column, '$.value', 'DOUBLE')
@@ -796,7 +797,7 @@ class TestVariantReplace(unittest.TestCase):
             [None] + [{'value': float(index)} for index in range(1, size)])
 
         with patch(
-                'pypaimon.data.variant_path._path_positions',
+                'pypaimon.execution.python.variant_path._path_positions',
                 wraps=_path_positions,
         ) as slow_path:
             current = variant_get(column, '$.value', pa.float64())
@@ -817,7 +818,7 @@ class TestVariantReplace(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._path_positions',
+                'pypaimon.execution.python.variant_path._path_positions',
                 wraps=_path_positions,
         ) as slow_path:
             current = variant_get(column, '$.value', pa.float64())
@@ -834,7 +835,7 @@ class TestVariantReplace(unittest.TestCase):
         ])
 
         with patch(
-                'pypaimon.data.variant_path._path_positions',
+                'pypaimon.execution.python.variant_path._path_positions',
                 wraps=_path_positions,
         ) as slow_path:
             current = variant_get(column, '$.missing', pa.float64())
@@ -899,7 +900,7 @@ class TestVariantReplace(unittest.TestCase):
             GenericVariant(value, valid.metadata())])
         original = column.to_pylist()
 
-        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT"):
+        with self.assertRaisesRegex(ValueError, "MALFORMED_VARIANT|Malformed Variant"):
             variant_replace(column, '$.a', pa.scalar(3.0))
         self.assertEqual(column.to_pylist(), original)
 
@@ -915,7 +916,7 @@ class TestVariantReplace(unittest.TestCase):
         column = _variants([{'value': 1.0}, {'value': 2.0}])
         cases = [
             ('value', pa.scalar(1.0), False,
-             ValueError, "Invalid VARIANT path"),
+             ValueError, "Invalid (?:VARIANT|Variant) path"),
             ('$.value', pa.array([1.0]), False,
              ValueError, "length must match"),
             ('$.value', 1.0, False,

@@ -17,14 +17,13 @@
 
 from typing import Sequence, Set, Tuple
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 
 
 def scan_global_index_entries(table, snapshot):
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
-    handler = IndexFileHandler(table=table)
-    return handler.scan(
+    return table.metadata_reader().index_entries(
         snapshot, lambda e: e.index_file.global_index_meta is not None
     )
 
@@ -80,7 +79,7 @@ def _updated_columns_for_commit(table, messages):
             schema = schemas[file.schema_id]
             # None also represents full-row updates and compact normal files.
             # Dedicated Blob/vector files retain their explicit write columns.
-            written = {names_by_id[field.id] for field in schema.data_file_fields(file.write_cols)
+            written = {names_by_id[field.id] for field in data_file_fields(schema, file.write_cols)
                        if field.id in names_by_id}
             if written:
                 columns.update(written)

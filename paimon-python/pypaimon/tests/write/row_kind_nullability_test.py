@@ -24,10 +24,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, writer_with_core
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeTableWrite
 from pypaimon.execution.python.write.row_kind import skip_write_row
 
 
@@ -91,10 +91,10 @@ def test_ignored_delete_may_omit_non_key_not_null_values(tmp_path, input_, strea
     writer, commit = builder.new_write(), builder.new_commit()
     expected = dict(id=2, op='+I', seq=2, value=42)
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert is_native_writer(writer) == native
         _write(writer, table, schema, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
         if native:
-            assert writer._native_writer is not None
+            assert writer._execution is not None
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
         commit.commit(messages, 1) if stream else commit.commit(messages)
     finally:
@@ -115,12 +115,12 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
     writer, commit = builder.new_write(), builder.new_commit()
     expected = dict(id=2, op='+I', seq=2, value=42)
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert is_native_writer(writer) == native
         # A whole-table STRING cast checks unrelated top-level NOT NULL
         # fields, and would reject this DELETE before its row kind is applied.
         _write(writer, table, transport, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
         if native:
-            assert writer._native_writer is not None
+            assert writer._execution is not None
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
         commit.commit(messages, 1) if stream else commit.commit(messages)
     finally:
@@ -142,10 +142,10 @@ def test_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kin
     invalid = dict(id=1, op=kind, seq=1, value=10)
     invalid[field] = None
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         with pytest.raises(ValueError, match=r'non-null column\(%s\)' % field):
             _write(writer, table, schema, [invalid], input_)
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         assert not list(tmp_path.rglob('*.parquet'))
         assert table.snapshot_manager().get_latest_snapshot() is None
     finally:
@@ -156,16 +156,20 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     import pandas as pd
 
     table, schema = _table(tmp_path, native=True)
-    native = Mock()
-    writer = NativeBatchTableWrite(table, 'user', None, native)
+    writer = table.new_batch_write_builder().new_write()
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
-    writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
-    native.write_arrow.assert_called_once()
-    transported = native.write_arrow.call_args[0][0]
+    receive = Mock()
+    try:
+        writer.write_arrow_batch = receive
+        writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
+        receive.assert_called_once()
+        transported = receive.call_args[0][0]
+        assert writer._execution is not None
+    finally:
+        writer.close()
     assert transported.to_pylist() == rows
     assert transported.schema.field('value').nullable
-    assert not writer._schema.field('value').nullable
-    assert writer._native_writer is not None
+    assert not schema.field('value').nullable
 
 
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'pk-without-filter'])
@@ -178,12 +182,14 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
                         pa.field('value', pa.int32(), nullable=False)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if primary_key else [], options={
-            'bucket': '1'}), False)
+            'bucket': '1' if primary_key else '-1'}), False)
     table = catalog.get_table('default.t')
     data = pd.DataFrame([dict(id=1, value=None)])
     writer = table.new_batch_write_builder().new_write()
     native = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
-    facade = NativeBatchTableWrite(native.get_table('default.t'), 'native-user', None, Mock())
+    facade = native.get_table('default.t').new_batch_write_builder().new_write()
+    receive = Mock()
+    facade.write_arrow_batch = receive
     try:
         with pytest.raises(ValueError, match='non-null column|non-nullable'):
             writer.write_pandas(data)
@@ -192,17 +198,18 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
             # core writer enforces logical INSERT nullability, covered by the
             # retained DELETE integration tests.
             facade.write_pandas(data)
-            transported = facade._native_writer.write_arrow.call_args[0][0]
+            transported = receive.call_args[0][0]
             assert transported.column('value').to_pylist() == [None]
             assert transported.schema.field('value').nullable
-            assert not facade._schema.field('value').nullable
+            assert not schema.field('value').nullable
         else:
             with pytest.raises(ValueError, match='non-nullable'):
                 facade.write_pandas(data)
-            facade._native_writer.write_arrow.assert_not_called()
+            receive.assert_not_called()
         assert not writer._execution.file_store_write.data_writers
     finally:
         writer.close()
+        facade.close()
 
 
 def test_delete_null_exception_is_limited_to_non_cross_partition_deduplicate(tmp_path):
@@ -240,7 +247,10 @@ def test_bridge_leaves_nested_value_validation_to_core():
     table = SimpleNamespace(table_schema=Schema.from_pyarrow_schema(declared),
                             table_type=TableType.TABLE, options=CoreOptions.from_dict({}))
     native = Mock()
-    writer = NativeBatchTableWrite(table, "user", None, native)
+    from pypaimon.execution.native.write import builder
+    table._write = builder
+    table.fields = table.table_schema.fields
+    writer = writer_with_core(table, native)
     writer.write_arrow(data)
     native.write_arrow.assert_called_once_with(data, None)
 

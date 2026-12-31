@@ -34,11 +34,11 @@ pypaimon = pytest.importorskip("pypaimon")
 daft = pytest.importorskip("daft")
 
 from daft.recordbatch.micropartition import MicroPartition
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.daft import daft_datasink
 from pypaimon.daft.daft_paimon import _read_table, _write_table
 from pypaimon.daft.daft_datasink import PaimonDataSink
-from pypaimon.index.index_file_handler import IndexFileHandler
 
 
 @pytest.fixture
@@ -130,7 +130,7 @@ def test_bare_datasink_rejects_multiple_primary_key_write_tasks(catalog):
         str(data_file.external_path or data_file.file_path)
         for result in results
         for message in result.result
-        for data_file in message.new_files
+        for data_file in message_files(message)
     ]
     assert staged_paths
 
@@ -287,7 +287,7 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in IndexFileHandler(table).scan(snapshot)
+        for entry in table.metadata_reader().index_entries(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert hash_indexes
@@ -306,7 +306,7 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
     def reject_fallback(*args, **kwargs):
         raise AssertionError('Grouped Daft write fell back to Python')
 
-    monkeypatch.setattr('pypaimon.execution.python.write.builder.new_writer', reject_fallback)
+    monkeypatch.setattr('pypaimon.execution.python.write.builder.create_write_execution', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
     })
@@ -325,7 +325,7 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
         expected['dt'] = ['a', 'b', 'c']
     assert _read_table(table).sort('id').to_pydict() == expected
     if bucket == '-1':
-        indexes = [entry for entry in IndexFileHandler(table).scan(
+        indexes = [entry for entry in table.metadata_reader().index_entries(
             table.snapshot_manager().get_latest_snapshot())
             if entry.index_file.index_type == 'HASH']
         assert sum(entry.index_file.row_count for entry in indexes) == len(expected['id'])
@@ -344,7 +344,7 @@ def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, ig
     _write_table(daft.from_pydict({'id': [1, 1], 'value': ['ignored', 'retained'],
                                   'op': [kind, '+I']}), table).to_pydict()
     assert _read_table(table).to_pydict() == {'id': [1], 'value': ['retained'], 'op': ['+I']}
-    indexes = [entry for entry in IndexFileHandler(table).scan(
+    indexes = [entry for entry in table.metadata_reader().index_entries(
         table.snapshot_manager().get_latest_snapshot()) if entry.index_file.index_type == 'HASH']
     assert len(indexes) == 1
     assert indexes[0].index_file.row_count == 1
@@ -452,7 +452,7 @@ def test_hash_dynamic_pk_overwrite_replaces_hash_index(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in IndexFileHandler(table).scan(snapshot)
+        for entry in table.metadata_reader().index_entries(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert sum(entry.index_file.row_count for entry in hash_indexes) == 1

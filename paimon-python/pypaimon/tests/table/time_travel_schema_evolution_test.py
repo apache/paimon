@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
@@ -556,7 +556,7 @@ class TestTimeTravelSchemaEvolution:
         source.write_bytes(payload)
         messages = self._write(original, {'id': 1, 'payload': BlobDescriptor(
             source.as_uri(), 0, len(payload)).serialize()})
-        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.new_files)
+        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.written_files())
         self.catalog.alter_table('test.t', [
             SchemaChange.drop_column('payload'),
             SchemaChange.add_column('reference', AtomicType('BYTES'), '__BLOB_DESCRIPTOR_FIELD'),

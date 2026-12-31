@@ -20,12 +20,12 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_commit, is_native_writer, message_files
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.tests.write.blob_write_test import _read, _physical_files
 
 pytestmark = pytest.mark.execution_defaults
@@ -77,13 +77,13 @@ def test_collection_blob_write_cross_reads_and_rolls(tmp_path, external, descrip
     writer, commit = builder.new_write(), builder.new_commit()
     expected = []
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         for identifier in range(1, 3 if stream else 2):
             data, rows = _data(table, tmp_path, descriptor, identifier * 3)
             writer.write_arrow(data)
             expected.extend(rows)
             messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
-            files = [file for message in messages for file in message.new_files]
+            files = [file for message in messages for file in message_files(message)]
             for name in ('items', 'attrs'):
                 dedicated = [file for file in files if file.write_cols == [name]]
                 assert dedicated and all(file.file_name.endswith('.blob') for file in dedicated)
@@ -91,7 +91,7 @@ def test_collection_blob_write_cross_reads_and_rolls(tmp_path, external, descrip
             commit.commit(messages, identifier) if stream else commit.commit(messages)
             assert _read(table) == expected
             if isinstance(table, RustTable):
-                assert writer._native_writer is not None
+                assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()
@@ -104,14 +104,14 @@ def test_collection_blob_descriptors_are_payload_ranges(tmp_path, rest_client, o
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow(data)
         messages = writer.prepare_commit()
-        normal = [file for message in messages for file in message.new_files if file.file_name.endswith('.parquet')]
+        normal = [file for message in messages for file in message_files(message)
+                  if file.file_name.endswith('.parquet')]
         assert all(file.write_cols == (None if optimize else ['id']) for file in normal)
         commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
         rows = _read(table.copy({'blob-as-descriptor': 'true'}))
         assert rows[1]['items'] is None and rows[2]['items'] == []
         assert rows[1]['attrs'] is None and rows[2]['attrs'] == []
@@ -138,7 +138,7 @@ def test_collection_blob_failed_writes_and_abort_clean_all_groups(tmp_path, acti
     table = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         data, _ = _data(table, tmp_path, False, 1)
         writer.write_arrow(data)
         assert {path.suffix for path in _physical_files(tmp_path)} == {'.parquet', '.blob'}
@@ -170,7 +170,7 @@ def test_stream_collection_failure_keeps_already_committed_groups(tmp_path, acti
         data, expected = _data(table, tmp_path, False, 1)
         writer.write_arrow(data)
         messages = writer.prepare_commit(1)
-        committed = {file.file_name for message in messages for file in message.new_files}
+        committed = {file.file_name for message in messages for file in message.written_files()}
         commit.commit(messages, 1)
         assert writer.prepare_commit(2) == []
         if action == 'failed-write':
@@ -199,7 +199,7 @@ def test_collection_commit_exception_preserves_files(
     writer, commit = builder.new_write(), builder.new_commit()
     expected = []
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         if stream:
             data, rows = _data(table, tmp_path, True, 1)
             writer.write_arrow(data)
@@ -342,7 +342,7 @@ def test_not_null_collection_children_ignore_masked_and_unreferenced_values(
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
         assert _read(table) == data.to_pylist()

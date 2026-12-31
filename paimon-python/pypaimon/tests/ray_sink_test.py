@@ -30,11 +30,11 @@ from ray.data.datasource import datasink as ray_datasink
 from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.ray_datasink import (
-    PaimonDatasink,
-    _cast_to_table_schema,
-    _consume_write_results,
-)
+from pypaimon.schema.data_types import AtomicType, DataField, MultisetType
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.write.ray_datasink import PaimonDatasink
+from pypaimon.ray.write import _consume_write_results
+from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_write import TableWrite
 
@@ -43,6 +43,23 @@ def _write_result(write_returns):
     if not hasattr(ray_datasink, 'WriteResult'):
         return write_returns
     return ray_datasink.WriteResult(num_rows=0, size_bytes=0, write_returns=write_returns)
+
+
+@pytest.mark.execution_defaults
+def test_native_multiset_write_through_ray_sink(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema([
+        DataField(0, 'bag', MultisetType(False, AtomicType('STRING', False))),
+    ]), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_read_builder()
+    block = pa.table({'bag': [[('apple', 2)]]}, schema=builder.arrow_schema())
+    sink = PaimonDatasink(table)
+    sink.on_write_start()
+    sink.on_write_complete([sink.write([block], Mock(spec=TaskContext))])
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist() == block.to_pylist()
 
 
 class RaySinkTest(unittest.TestCase):
@@ -387,7 +404,7 @@ class RaySinkTest(unittest.TestCase):
         result = datasink.write([single_block], ctx)
         self.assertIsInstance(result, list)
         if result:
-            self.assertTrue(all(isinstance(msg, CommitMessage) for msg in result))
+            self.assertEqual(sum(f.row_count for msg in result for f in msg.written_files()), 3)
 
         block1 = pa.table({
             'id': [4, 5],
@@ -402,7 +419,7 @@ class RaySinkTest(unittest.TestCase):
         result = datasink.write([block1, block2], ctx)
         self.assertIsInstance(result, list)
         if result:
-            self.assertTrue(all(isinstance(msg, CommitMessage) for msg in result))
+            self.assertEqual(sum(f.row_count for msg in result for f in msg.written_files()), 4)
 
         # Workers share the driver's commit user and create their own writers.
         builder = datasink._writer_builder
@@ -489,8 +506,8 @@ class RaySinkTest(unittest.TestCase):
             messages = datasink.write([data], Mock(spec=TaskContext))
 
         load.assert_not_called()
-        self.assertEqual({0, 1}, {message.bucket for message in messages})
-        self.assertEqual({2}, {message.total_buckets for message in messages})
+        self.assertEqual({0, 1}, {message.bucket for message in python_messages(messages)})
+        self.assertEqual({2}, {message.total_buckets for message in python_messages(messages)})
 
     @pytest.mark.python_only
     def test_write_failure_preserves_prepared_dedicated_files(self):
@@ -768,7 +785,7 @@ class RaySinkTest(unittest.TestCase):
         paths = [
             file.external_path or file.file_path
             for message in messages
-            for file in message.new_files
+            for file in message_files(message)
         ]
 
         message_col = '__messages__'

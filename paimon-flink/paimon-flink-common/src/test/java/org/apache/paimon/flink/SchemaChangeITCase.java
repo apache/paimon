@@ -18,7 +18,9 @@
 
 package org.apache.paimon.flink;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.utils.DateTimeUtils;
 
@@ -1041,6 +1043,66 @@ public class SchemaChangeITCase extends CatalogITCaseBase {
                                 + "  WATERMARK FOR `ts` AS `ts`\n"
                                 + ")")
                 .doesNotContain("schema");
+    }
+
+    @Test
+    public void testComputedColumnsAfterNativeColumnDrop() throws Exception {
+        sql(
+                "CREATE TABLE T (id INT, obsolete STRING, doubled AS id * 2 COMMENT 'twice the id',"
+                        + " next_id AS id + 1)");
+        sql("INSERT INTO T VALUES (4, 'old')");
+
+        flinkCatalog()
+                .catalog()
+                .alterTable(
+                        Identifier.create(tEnv.getCurrentDatabase(), "T"),
+                        SchemaChange.dropColumn("obsolete"),
+                        false);
+
+        assertThatCode(() -> table("T")).doesNotThrowAnyException();
+        assertThat(sql("SELECT * FROM T")).containsExactly(Row.of(4, 8, 5));
+        assertThat(sql("SHOW CREATE TABLE T").get(0).toString())
+                .contains("COMMENT 'twice the id'")
+                .doesNotContain("schema.");
+
+        sql("ALTER TABLE T ADD note STRING");
+        assertThat(sql("SELECT * FROM T")).containsExactly(Row.of(4, 8, 5, null));
+        assertThat(paimonTable("T").options())
+                .containsEntry("schema.1.comment", "twice the id")
+                .doesNotContainKeys("schema.2.comment", "schema.3.name");
+    }
+
+    @Test
+    public void testAuditLogComputedColumnsAfterNativeColumnDrops() throws Exception {
+        sql("CREATE TABLE T (id INT, x INT, y INT, doubled AS id * 2, next_id AS id + 1)");
+        sql("INSERT INTO T VALUES (4, 1, 2)");
+
+        Identifier identifier = Identifier.create(tEnv.getCurrentDatabase(), "T");
+        flinkCatalog().catalog().alterTable(identifier, SchemaChange.dropColumn("x"), false);
+        flinkCatalog().catalog().alterTable(identifier, SchemaChange.dropColumn("y"), false);
+
+        assertThat(sql("SELECT * FROM `T$audit_log`")).containsExactly(Row.of("+I", 4, 8, 5));
+    }
+
+    @Test
+    public void testNativeColumnDropWithLegacyPhysicalColumnOptions() throws Exception {
+        sql(
+                "CREATE TABLE T (id INT, obsolete STRING, doubled AS id * 2) WITH ("
+                        + "'schema.0.name' = 'id', 'schema.0.data-type' = 'INT',"
+                        + "'schema.1.name' = 'obsolete', 'schema.1.data-type' = 'STRING')");
+        flinkCatalog()
+                .catalog()
+                .alterTable(
+                        Identifier.create(tEnv.getCurrentDatabase(), "T"),
+                        SchemaChange.dropColumn("obsolete"),
+                        false);
+
+        assertThat(sql("DESC T"))
+                .extracting(row -> row.getField(0))
+                .containsExactly("id", "doubled");
+        assertThat(sql("DESC `T$audit_log`"))
+                .extracting(row -> row.getField(0))
+                .containsExactly("rowkind", "id", "doubled");
     }
 
     @Test

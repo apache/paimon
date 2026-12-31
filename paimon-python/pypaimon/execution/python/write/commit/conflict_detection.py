@@ -21,12 +21,12 @@ Conflict detection for commit operations.
 
 import bisect
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType
-from pypaimon.utils.file_store_path_factory import _escape_partition_component
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict
@@ -248,12 +248,7 @@ class ConflictDetection:
         if not values:
             return "<non-partitioned>"
         try:
-            path_factory = self.table.path_factory()
-            partition_values = path_factory._canonical_partition(values)
-            return "/".join(
-                "{}={}".format(_escape_partition_component(key), _escape_partition_component(partition_values[i]))
-                for i, key in enumerate(path_factory.partition_keys)
-            )
+            return "/".join(self.table.path_factory().partition_path_components(values))
         except Exception:
             # Formatting diagnostics must not hide the original commit conflict.
             return str(values)
@@ -405,11 +400,10 @@ class ConflictDetection:
         ]
 
     def check_global_index_row_id_existence(self, base_entries, delta_index_entries=None):
-        if not self.data_evolution_enabled:
-            return None
-
         indexes_to_check = self.global_index_file_additions(delta_index_entries)
-        if not indexes_to_check:
+        if not indexes_to_check or self.table.is_primary_key_table:
+            return None
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return None
 
         data_ranges = {}
@@ -460,7 +454,11 @@ class ConflictDetection:
             if stale is not None and (
                     current.file.first_row_id != stale.file.first_row_id
                     or current.file.row_count != stale.file.row_count):
-                return RowIdExistenceConflict._from_delete(stale, current)
+                error = RowIdExistenceConflict._from_fields(
+                    stale.file.file_name, stale.file.first_row_id, stale.file.row_count, stale.bucket,
+                    current.file.first_row_id, current.file.row_count)
+                error.entry = stale
+                return error
 
         if next_row_id is None:
             return None

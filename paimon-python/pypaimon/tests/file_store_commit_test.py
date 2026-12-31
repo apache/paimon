@@ -23,10 +23,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
+from pypaimon.tests.commit_utils import message_files, python_message
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
@@ -44,7 +45,7 @@ from pypaimon.execution.python.write.file_store_commit import (
     _reject_compact_increment,
     _row_id_check_from_messages,
 )
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.table_paths import PythonTablePaths
 
 
 class TestRowIdCheckFromMessages(unittest.TestCase):
@@ -111,7 +112,9 @@ class TestExplicitCommitAbort(unittest.TestCase):
                 index_deletes=[old_index], compact_index_adds=[index_entry],
                 compact_index_deletes=[old_index])
             commit = FileStoreCommit.__new__(FileStoreCommit)
-            commit.table = Mock(file_io=LocalFileIO())
+            commit.table = Mock(file_io=LocalFileIO(), table_path=directory,
+                                partition_keys_fields=[], options=CoreOptions.from_dict({}))
+            commit.table.path_factory.return_value = PythonTablePaths(commit.table)
             commit.abort([message])
             commit.abort([message])
             for i, path in enumerate(paths):
@@ -134,12 +137,13 @@ class TestFileStoreCommitRowTracking(unittest.TestCase):
     def setUp(self):
         self.mock_table = Mock()
         self.mock_table.partition_keys = ['dt', 'region']
-        self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
+        self.mock_table.partition_keys_fields = [
+            DataField(0, 'dt', AtomicType('STRING')), DataField(1, 'region', AtomicType('STRING'))]
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
+        self.mock_table.path_factory.return_value = PythonTablePaths(self.mock_table)
         self.mock_snapshot_commit = Mock()
 
     def _create_file_store_commit(self):
@@ -355,12 +359,11 @@ class TestFileStoreCommit(unittest.TestCase):
             DataField(0, 'dt', AtomicType('STRING')),
             DataField(1, 'region', AtomicType('STRING')),
         ]
-        self.mock_table.path_factory.return_value = FileStorePathFactory(
-            '/test/table/path', ['dt', 'region'], '__DEFAULT_PARTITION__', False)
         self.mock_table.current_branch.return_value = 'main'
         self.mock_table.table_path = '/test/table/path'
         self.mock_table.file_io = Mock()
-        self.mock_table.options.get.return_value.get_bytes.return_value = 8 * 1024 * 1024
+        self.mock_table.options = CoreOptions.from_dict({})
+        self.mock_table.path_factory.return_value = PythonTablePaths(self.mock_table)
 
         # Mock snapshot commit
         self.mock_snapshot_commit = Mock()
@@ -440,7 +443,6 @@ class TestFileStoreCommit(unittest.TestCase):
         file_store_commit = self._create_file_store_commit()
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit
@@ -823,6 +825,7 @@ class TestFileStoreCommit(unittest.TestCase):
         # Update mock table to have no partition keys
         self.mock_table.partition_keys = []
         self.mock_table.partition_keys_fields = []
+        self.mock_table.path_factory.return_value = PythonTablePaths(self.mock_table)
 
         # Create FileStoreCommit instance
         file_store_commit = self._create_file_store_commit()
@@ -960,7 +963,6 @@ class TestFileStoreCommit(unittest.TestCase):
         self.mock_table.identifier = 'default.test_table'
         self.mock_table.table_schema = Mock()
         self.mock_table.table_schema.id = 7
-        self.mock_table.options.row_tracking_enabled.return_value = False
 
         snapshot_commit = MagicMock()
         snapshot_commit.__enter__.return_value = snapshot_commit
@@ -1088,12 +1090,12 @@ class TestFileStoreCommit(unittest.TestCase):
     def _to_entries(self, commit_messages):
         commit_entries = []
         for msg in commit_messages:
-            partition = GenericRow(list(msg.partition), self.mock_table.partition_keys_fields)
-            for file in msg.new_files:
+            partition = GenericRow(list(python_message(msg).partition), self.mock_table.partition_keys_fields)
+            for file in message_files(msg):
                 commit_entries.append(ManifestEntry(
                     kind=0,
                     partition=partition,
-                    bucket=msg.bucket,
+                    bucket=python_message(msg).bucket,
                     total_buckets=None,
                     file=file
                 ))

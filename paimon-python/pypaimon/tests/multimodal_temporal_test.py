@@ -90,6 +90,14 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             self._row_id_fetcher([]).fetch(np.array([], dtype=np.int64)).num_rows, 0)
 
+    def test_row_id_fetch_preserves_unrelated_key_errors(self):
+        fetcher = self._row_id_fetcher([1])
+        error = KeyError("missing column")
+        fetcher._read.to_arrow.side_effect = error
+        with self.assertRaises(KeyError) as caught:
+            fetcher.fetch([1])
+        self.assertIs(caught.exception, error)
+
     @staticmethod
     def _row_id_fetcher(ids):
         fetcher = temporal._RowIdFetcher.__new__(temporal._RowIdFetcher)
@@ -97,7 +105,11 @@ class MultimodalTemporalTest(unittest.TestCase):
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         fetcher._row_id_index = PythonRowIdReadIndex([])
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
+        from pypaimon.execution.python.read.table_read import PythonTableRead
         fetcher._read = mock.Mock(output_projection=None)
+        execution = PythonTableRead.__new__(PythonTableRead)
+        execution.request = fetcher._read
+        fetcher._read._read_row_ids = execution.read_row_ids
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
             temporal._ROW_ID: pa.array(ids, type=pa.int64()),
@@ -311,6 +323,8 @@ class MultimodalTemporalTest(unittest.TestCase):
                 closed.append(True)
 
         builder = mock.Mock()
+        from pypaimon.execution.python.read.batches import _sized_record_batches
+        builder.new_read.return_value.table._read.batches.return_value.rebatch = _sized_record_batches
         builder.new_read.return_value._to_managed_arrow_batch_reader.return_value = Reader()
         query = mock.Mock(_temporal_empty=False)
         with mock.patch.object(temporal, "_metadata_builders", return_value=(

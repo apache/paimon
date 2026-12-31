@@ -18,22 +18,15 @@
 """Python positional I/O delegates vector-index queries and scores to Rust core."""
 
 import io
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.vector_search import VectorSearch
-from pypaimon.globalindex.vindex_input import (
+from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
 )
 from pypaimon.globalindex.vindex_options import (
     VINDEX_IDENTIFIERS,
-)
-from pypaimon.globalindex.vindex_reader import (
-    VindexVectorGlobalIndexReader,
 )
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -109,15 +102,27 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
     reader = _native_type()(input_, 'index', len(data))
     try:
         assert reader.metric() == 'l2'
+        assert not hasattr(reader, 'search_results')
         queries = [[1., 1.], [0., 1.]] if batch else [[1., 1.]]
         # Row 2 is a live NULL vector. It counts toward the filter's cardinality,
         # but cannot yield a hit; deleted rows 0 and 3 must never be returned.
         results = reader.search(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        selections = reader.search_scored(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        import pickle
+        from pypaimon_rust import ScoredRowIds
+        assert all(isinstance(result, ScoredRowIds) for result in selections)
+        selections = pickle.loads(pickle.dumps(selections))
+        assert [result.row_ids() for result in selections] == results
+        assert selections[0].to_global(100).row_ids() == {k + 100: v for k, v in results[0].items()}
+        with pytest.raises(ValueError, match='int64'):
+            selections[0].to_global((1 << 63) - 1)
         reference = _reference_scores(kind, data, queries)
         assert [sorted(result) for result in results] == [[1, 4]] * len(queries)
         for result, scores in zip(results, reference):
             assert result == pytest.approx({row_id: scores[row_id] for row_id in [1, 4]})
         for selected in ([], [2]):
+            assert reader.search_scored(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
+                None] * len(queries)
             assert reader.search(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
         # Filters and options belong to a call, rather than leaking across calls.
@@ -134,42 +139,6 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
     stream.close()
     with pytest.raises(ValueError, match='closed'):
         reader.search([[1., 1.]], 1)
-
-
-@pytest.mark.parametrize('batch', [False, True])
-def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
-    kind, data = index_bytes
-    reference = _reference_scores(kind, data, [[1., 1.]])[0]
-
-    class FileIO:
-        def __init__(self):
-            self.stream = io.BytesIO(data)
-
-        def new_input_stream(self, path):
-            assert path == '/indexes/file'
-            return self.stream
-
-    file_io = FileIO()
-    reader = VindexVectorGlobalIndexReader(
-        file_io, '/indexes', [GlobalIndexIOMeta('file', len(data))], {'native.enabled': True})
-    with patch('paimon_vindex.VectorIndexReader', side_effect=AssertionError('third-party FFI used')):
-        try:
-            assert reader.vector_metric() == 'l2'
-            include = _bitmap([1, 2, 4])
-            if batch:
-                query = BatchVectorSearch(
-                    [[1., 1.], [0., 1.]], 64, 'embedding', options=_options(kind))
-                results = reader.visit_batch_vector_search(query.with_include_row_ids(include)).result()
-            else:
-                query = VectorSearch([1., 1.], 64, 'embedding', options=_options(kind))
-                results = [reader.visit_vector_search(query.with_include_row_ids(include)).result()]
-            assert [sorted(result.results()) for result in results] == [[1, 4]] * len(results)
-            assert results[0].score_getter()(1) == pytest.approx(reference[1])
-        finally:
-            reader.close()
-    assert file_io.stream.closed
-    assert reader._reader is None
-    assert reader._index_input is None
 
 
 def test_core_errors_and_query_option_overrides(index_bytes):

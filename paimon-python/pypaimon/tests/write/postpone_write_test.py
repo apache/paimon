@@ -23,8 +23,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()),
@@ -66,7 +66,7 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
     table = _table(tmp_path, {}, rest_client)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for checkpoint in range(1, 3 if stream else 2):
             data = [(5, 'a/b', 10, '+I'), (1, 'a/b', 20, '-U'),
@@ -74,9 +74,9 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
             for start in (0, 2, 4):
                 writer.write_arrow_batch(_batch(data[start:start + 2]))
             messages = writer.prepare_commit(checkpoint) if stream else writer.prepare_commit()
-            assert writer._native_writer is not None
-            assert {m.bucket for m in messages} == {-2}
-            files = [f for m in messages for f in m.new_files]
+            assert is_native_writer(writer)
+            assert {m.bucket for m in python_messages(messages)} == {-2}
+            files = [f for m in messages for f in message_files(m)]
             assert [f.row_count for f in files] == [4, 1]
             assert all('-u-' + builder.commit_user + '-s-' in f.file_name for f in files)
             assert [(f.min_key.values, f.max_key.values) for f in files] == [([5], [2]), ([1], [1])]
@@ -106,11 +106,11 @@ def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
         if overwrite:
             builder.overwrite()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow_batch(_batch([(1, 'a', 20 if overwrite else 10, '+I')]))
             messages = writer.prepare_commit()
-            files = [f for m in messages for f in m.new_files]
+            files = [f for m in messages for f in message_files(m)]
             assert _file_rows(table, files) == [(1, 'a', 20 if overwrite else 10, '+I')]
             all_files.extend(files)
             if isinstance(table, RustTable):
@@ -131,7 +131,7 @@ def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
     try:
         writer.write_arrow_batch(_batch([(2, 'b', 30, '+I')]))
         messages = writer.prepare_commit()
-        paths = [f.file_path for m in messages for f in m.new_files]
+        paths = [f.file_path for m in messages for f in message_files(m)]
         writer.abort()
         assert paths and all(table.file_io.exists(path) for path in paths)
     finally:
@@ -151,13 +151,13 @@ def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
 def test_postpone_validates_retract_without_merging_events(tmp_path, engine, extra, accepted, kind):
     table = _table(tmp_path, {'merge-engine': engine, **extra})
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([(3, 'a', 10, '+I'), (1, 'a', 20, '+I'), (3, 'a', 30, '+I')]))
         retract = [(3, 'a', 5, kind)]
         if accepted:
             writer.write_arrow_batch(_batch(retract))
-            files = [f for m in writer.prepare_commit() for f in m.new_files]
+            files = [f for m in writer.prepare_commit() for f in message_files(m)]
             assert _file_rows(table, files) == [
                 (3, 'a', 10, '+I'), (1, 'a', 20, '+I'), (3, 'a', 30, '+I'), *retract]
         else:
@@ -181,11 +181,11 @@ def test_postpone_first_retract_state_survives_checkpoints_and_is_partition_loca
         # retract in this writer, even if the next kind is UPDATE_BEFORE.
         writer.write_arrow_batch(_batch([(2, 'a', 2, '-U')]))
         second = writer.prepare_commit(2)
-        assert _file_rows(table, [f for m in second for f in m.new_files]) == [(2, 'a', 2, '-U')]
+        assert _file_rows(table, [f for m in second for f in message_files(m)]) == [(2, 'a', 2, '-U')]
         assert writer.prepare_commit(3) == []
         with pytest.raises(Exception, match='(?i)retract'):
             writer.write_arrow_batch(_batch([(1, 'b', 1, '-U')]))
-        assert all(table.file_io.exists(f.file_path) for m in first + second for f in m.new_files)
+        assert all(table.file_io.exists(f.file_path) for m in first + second for f in message_files(m))
     finally:
         writer.close()
 
@@ -212,8 +212,8 @@ def test_pending_files_participate_in_partition_metadata_deletes(tmp_path, opera
             predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
             messages = builder.new_update().delete_by_predicate(predicate)
             assert len(messages) == 1
-            assert messages[0].bucket == -2
-            assert len(messages[0].deleted_files) == 1
+            assert python_message(messages[0]).bucket == -2
+            assert len(python_message(messages[0]).deleted_files) == 1
             commit.commit(messages)
     finally:
         commit.close()

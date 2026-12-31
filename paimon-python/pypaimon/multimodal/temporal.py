@@ -27,11 +27,13 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import reader_from_generator
+from pypaimon.multimodal.arrow_utils import reader_from_generator
 
 
 _ROW_ID = SpecialFields.ROW_ID.name
@@ -624,11 +626,11 @@ def _require_scan(query, label):
 def _pin_scan_to_snapshot(query):
     table = query._table
     options = table.options
-    if not options.row_tracking_enabled(False):
+    if not options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             "Temporal alignment requires 'row-tracking.enabled' = 'true'.")
     if (options.get(CoreOptions.SCAN_MODE) == StartupMode.INCREMENTAL
-            or any(options.options.contains_key(key) for key in CoreOptions.INCREMENTAL_SCAN_KEYS)):
+            or any(options.contains_key(key) for key in time_travel_util.INCREMENTAL_SCAN_KEYS)):
         raise ValueError(
             "Temporal alignment does not support incremental scans; "
             "inputs must "
@@ -641,13 +643,14 @@ def _pin_scan_to_snapshot(query):
     empty = snapshot is None
     tag_name = (
         options.get(CoreOptions.SCAN_TAG_NAME)
-        if options.options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
+        if options.contains_key(CoreOptions.SCAN_TAG_NAME.key())
         else None
     )
     if snapshot is not None:
         table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
+    pinned._row_ids = query._row_ids
     pinned._projection = query._projection
     pinned._limit = query._limit
     pinned._include_row_id = query._include_row_id
@@ -706,25 +709,18 @@ def _metadata_batches(query, on, by, batch_size):
         _metadata_builders(query, on, by))
     if getattr(query, "_temporal_empty", False):
         return
-    reader = read_builder.new_read()._to_managed_arrow_batch_reader(splits)
-    try:
-        pending = []
-        pending_rows = 0
+    read = read_builder.new_read()
+    reader = read._to_managed_arrow_batch_reader(splits)
+
+    def validated():
         for batch in reader:
-            metadata = pa.Table.from_batches([batch]).select(output_columns)
-            _validate_metadata(query, metadata, key_columns)
-            start = 0
-            while start < len(metadata):
-                size = min(batch_size - pending_rows, len(metadata) - start)
-                pending.append(metadata.slice(start, size))
-                pending_rows += size
-                start += size
-                if pending_rows == batch_size:
-                    yield pa.concat_tables(pending)
-                    pending = []
-                    pending_rows = 0
-        if pending:
-            yield pa.concat_tables(pending)
+            metadata = batch.select(output_columns)
+            _validate_metadata(query, pa.Table.from_batches([metadata]), key_columns)
+            yield metadata
+
+    try:
+        for batch in read.table._read.batches().rebatch(validated(), batch_size):
+            yield pa.Table.from_batches([batch])
     finally:
         reader.close()
 
@@ -736,8 +732,7 @@ def _metadata_builders(query, on, by):
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     plan_builder = table.new_read_builder()
-    if query._predicate is not None:
-        plan_builder = plan_builder.with_filter(query._predicate)
+    query._apply_filters(plan_builder)
     plan_builder = plan_builder.with_projection(key_columns)
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
@@ -799,12 +794,11 @@ class _RowIdFetcher:
                 plan_projection = list(dict.fromkeys(
                     path[0] for path in projected_paths))
             plan_builder = plan_builder.with_projection(plan_projection)
-        if query._predicate is not None:
-            plan_builder = plan_builder.with_filter(query._predicate)
+        query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema = table._temporal.payload_read(
             query, plan_builder, projection, new_read, self._schema, visible_paths)
-        self._row_id_index = table._read_builder_type.row_id_index(splits)
+        self._row_id_index = table._row_id_index(splits)
 
     @property
     def schema(self):
@@ -817,7 +811,14 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        arrow = self._row_id_index.read(self._read, row_ids)
+        try:
+            arrow = self._read._read_row_ids(self._row_id_index, row_ids)
+        except KeyError as error:
+            # Temporal keys already came from this snapshot. A missing payload
+            # row is a consistency error, unlike an arbitrary point lookup.
+            if not error.args or not str(error.args[0]).startswith(("Row IDs not found:", "Row ID outside Dataset:")):
+                raise
+            raise RuntimeError("Row id disappeared during temporal lookup: %s" % error.args[0]) from error
         return pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,
@@ -836,10 +837,11 @@ def _arrow_rows(table):
 
 def _checked_plan(scan, expected_snapshot_id):
     plan = scan.plan()
-    if plan.snapshot_id != expected_snapshot_id:
+    snapshot_id = plan_snapshot_id(plan)
+    if snapshot_id != expected_snapshot_id:
         raise RuntimeError(
             "Temporal input changed from snapshot %r to %r during planning."
-            % (expected_snapshot_id, plan.snapshot_id)
+            % (expected_snapshot_id, snapshot_id)
         )
     return plan
 

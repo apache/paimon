@@ -24,13 +24,14 @@ from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 
+from pypaimon.utils import path_options
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 DatabaseNotExistException,
                                                 TableAlreadyExistException,
                                                 TableNotExistException)
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.schema_change import SchemaChange
@@ -285,6 +286,46 @@ class FileSystemCatalogTest(unittest.TestCase):
         table = catalog.get_table(identifier)
         self.assertEqual(len(table.fields), 2)
 
+    def test_alter_table_rejects_map_key_type_change(self):
+        options = {"warehouse": self.warehouse, "native.enabled": False}
+        catalog = CatalogFactory.create(options.copy())
+        catalog.create_database("db", False)
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([("m", pa.map_(pa.int32(), pa.int32()))]), options={"bucket": "-1"})
+        catalog.create_table("db.t", schema, False)
+
+        with self.assertRaisesRegex(RuntimeError, r"m\.key"):
+            catalog.alter_table("db.t", [SchemaChange.update_column_type(["m", "key"], AtomicType("BIGINT"))])
+        stored = CatalogFactory.create(options).get_table("db.t").table_schema
+        self.assertEqual(stored.id, 0)
+        self.assertEqual(stored.fields, schema.fields)
+
+        catalog.alter_table("db.t", [SchemaChange.update_column_type(["m", "value"], AtomicType("BIGINT"))])
+        updated = catalog.get_table("db.t").field_dict["m"].type
+        self.assertEqual(updated.key, AtomicType("INT", nullable=False))
+        self.assertEqual(updated.value, AtomicType("BIGINT"))
+
+    def test_alter_table_rejects_map_key_field_drop_in_array(self):
+        options = {"warehouse": self.warehouse, "native.enabled": False}
+        catalog = CatalogFactory.create(options.copy())
+        catalog.create_database("db", False)
+        key = pa.struct([("f", pa.int32())])
+        value = pa.struct([("key", pa.int32()), ("f", pa.int32())])
+        schema = Schema.from_pyarrow_schema(
+            pa.schema([("a", pa.list_(pa.map_(key, value)))]), options={"bucket": "-1"})
+        catalog.create_table("db.t", schema, False)
+
+        with self.assertRaisesRegex(RuntimeError, r"a\.element\.KeY\.f"):
+            catalog.alter_table("db.t", [SchemaChange.drop_column(["a", "element", "KeY", "f"])])
+        stored = CatalogFactory.create(options).get_table("db.t").table_schema
+        self.assertEqual(stored.id, 0)
+        self.assertEqual(stored.fields, schema.fields)
+
+        catalog.alter_table("db.t", [
+            SchemaChange.update_column_type(["a", "element", "placeholder", "key"], AtomicType("BIGINT"))])
+        updated = catalog.get_table("db.t").field_dict["a"].type.element
+        self.assertEqual(updated.value.fields[0].type, AtomicType("BIGINT"))
+
     def test_create_table_validates_merge_engine(self):
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("db", False)
@@ -426,7 +467,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         # (the default), not some other configured default
         from pypaimon.common.options import CoreOptions, Options
         self.assertEqual(
-            CoreOptions(Options(table.table_schema.options)).type(), "table")
+            Options(table.table_schema.options).get(CoreOptions.TYPE), "table")
 
         # mutable options can still be changed
         catalog.alter_table(
@@ -713,8 +754,6 @@ class FileSystemCatalogTest(unittest.TestCase):
     def test_list_partitions_null_values(self):
         from datetime import date
 
-        from pypaimon.common.options.core_options import CoreOptions
-
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("test_db", False)
         cases = [
@@ -744,7 +783,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                     finally:
                         writer.close()
                         committer.close()
-                    null_name = default_name or CoreOptions.PARTITION_DEFAULT_NAME.default_value()
+                    null_name = default_name or path_options.PARTITION_DEFAULT_NAME.default_value()
                     partitions = catalog.list_partitions_paged(identifier).elements
                     self.assertEqual(
                         {p.spec['dt']: p.record_count for p in partitions},
@@ -792,11 +831,10 @@ class FileSystemCatalogTest(unittest.TestCase):
     def test_list_partitions_preserves_colliding_specs(self):
         from pypaimon.execution.python.rest.rest_exception import NotImplementedException
         from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
-        from pypaimon.common.options.core_options import CoreOptions
 
         catalog = CatalogFactory.create({"warehouse": self.warehouse})
         catalog.create_database("test_db", False)
-        for default_name in [CoreOptions.PARTITION_DEFAULT_NAME.default_value(), "custom_null"]:
+        for default_name in [path_options.PARTITION_DEFAULT_NAME.default_value(), "custom_null"]:
             with self.subTest(default_name=default_name):
                 identifier = "test_db.collisions_" + default_name
                 pa_schema = pa.schema([('dt', pa.string()), ('value', pa.int32())])

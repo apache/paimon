@@ -409,7 +409,7 @@ class TestFormatMosaicReaderWriter:
 
     def test_write_mosaic_local_file_io(self):
         """Test write_mosaic via LocalFileIO."""
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         data = pa.table({
             "id": pa.array([1, 2, 3], type=pa.int32()),

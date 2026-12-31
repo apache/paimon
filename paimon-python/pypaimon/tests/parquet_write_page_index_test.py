@@ -48,7 +48,11 @@ def _data():
 
 
 def _table(tmp_path, mode, setting, file_format='parquet'):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog_options = {'warehouse': str(tmp_path)}
+    if mode == 'row_id':
+        # This case exercises the Python _RowIdUpdateFileWriter directly.
+        catalog_options['native.enabled'] = False
+    catalog = CatalogFactory.create(catalog_options)
     catalog.create_database('default', True)
     options = {'file.format': file_format}
     if setting is not None:

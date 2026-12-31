@@ -76,7 +76,7 @@ class CommitMessageSerializerTest(unittest.TestCase):
         file = DataFileMeta(
             'data.parquet', 100, 4, GenericRow([], []), GenericRow([], []),
             stats, stats, 1, 4, 2, 0, [], Timestamp(0), first_row_id=10,
-            write_cols_sequences=[4])
+            write_cols_sequences=[4], file_path='/local/data.parquet')
         index = IndexManifestEntry(
             0, GenericRow([], []), 3, IndexFileMeta('I', 'index', 9, 2))
         message = CommitMessage(
@@ -85,6 +85,8 @@ class CommitMessageSerializerTest(unittest.TestCase):
             compact_index_adds=[index])
         decoded = deserialize_commit_message(serialize_commit_message(message, []), [])
         self.assertEqual(decoded.new_files[0].file_name, 'data.parquet')
+        self.assertIsNone(decoded.new_files[0].file_path)
+        self.assertIsNone(decoded.new_files[0].external_path)
         self.assertEqual(decoded.new_files[0].first_row_id, 10)
         self.assertEqual(decoded.new_files[0].write_cols_sequences, [4])
         self.assertEqual(len(decoded.compact_before), 1)

@@ -51,7 +51,6 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
@@ -419,13 +418,14 @@ class JdbcCatalog(PythonCatalog):
             catalog_loader=JdbcCatalogLoader(self.context),
             supports_version_management=False
         )
-        return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        from pypaimon.execution.python.file_store_table import FileStoreTable
+        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         from pypaimon.common.options.options_utils import OptionsUtils
-        auto_create = schema.options.get(CoreOptions.AUTO_CREATE.key()) if schema.options else None
+        auto_create = schema.options.get(CoreOptions.AUTO_CREATE_KEY) if schema.options else None
         if auto_create is not None and OptionsUtils.convert_to_boolean(auto_create):
-            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE.key()} property should be False.")
+            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE_KEY} property should be False.")
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         check_not_branch(identifier, "create_table")

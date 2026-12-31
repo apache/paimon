@@ -67,11 +67,6 @@ table_write.close()
 table_commit.close()
 ```
 
-`new_batch_write_builder()` keeps postpone-bucket writes in `bucket-postpone`.
-Use `new_postpone_fixed_bucket_write_builder()` to write real buckets. New
-partitions are buffered until `prepare_commit()`; existing ones are incremental.
-This builder currently supports `bucket-function.type=default` only.
-
 ### Commit Identity
 
 Write builders generate a commit user by default. Use `with_commit_user()` before
@@ -90,101 +85,104 @@ the same method. Changing a builder affects only operations created afterward.
 
 ### Native Write and Commit
 
-On Python 3.10+, `native.enabled=true` defaults to Rust for supported writes and
-filesystem and REST snapshot publication. This includes fixed-bucket append writes and shredded
-VARIANT writes and updates. Set `native.enabled=false` when creating the catalog
-to use Python for both writing and committing.
+Native Parquet writes support ordinary append tables, primary-key tables
+and Data Evolution tables.
 
-For Data Evolution commits that retain row IDs, Rust validates written field
-IDs against the current schema on each snapshot attempt.
-Batch and stream writers retain the same
-prepare-and-commit lifecycle. Native commits also support overwrite,
-`truncate_table()`, `truncate_partitions()` and commit callbacks.
-Overwrite and truncate record an OVERWRITE snapshot even when no files match,
-and remove index metadata for the replaced partitions. Physical files remain
-available to historical snapshots. Changelog-only commits also publish a snapshot.
-For Parquet tables, both paths support `manifest.compression=null`, `deflate`,
-`snappy`, `zstd`, `bzip2` and `xz`, including manifests retained from earlier
-snapshots. Overwrite and truncate partition specs convert textual values to the
-declared partition type. `None` and the configured default partition name select
-NULL partitions; malformed values are rejected before publication.
+For append tables, call `with_write_type()` before writing to select columns.
+Arrow input can use the full schema or the selected columns in the specified
+order. Include any columns needed for partitioning or bucket assignment.
+Create a new writer to change the selection.
 
-Standard REST tables with `query-auth.enabled=true` can write and commit
-without requesting SELECT permission. The REST server still authorizes snapshot
-publication. Row filters and column masks continue to apply to explicit reads;
-internal sequence-number and HASH-index restoration reads manifest metadata.
-For query-authorized targets, Native row-ID updates, predicate updates/deletes,
-upserts, shard updates and MERGE require an unrestricted whole-table SELECT grant
-before reading target rows or evaluating assignments. A row filter, column mask
-or denied grant rejects the operation; ordinary writes still require no SELECT
-grant. MERGE table sources obtain their own grants independently from the target,
-including historical snapshots and branches.
-Query-authorized cross-partition index bootstrap remains unsupported.
+Call `prepare_commit()` once for a batch. For a stream, pass a signed 64-bit
+integer to `prepare_commit(identifier)` and use the same identifier when
+committing the messages.
 
-Whole-partition predicate deletes can use Native on primary-key tables configured
-with input changelogs. Native upserts also accept fully NULL source key columns
-with a different physical type, including selected NULL dictionary values.
+On REST tables with `query-auth.enabled=true`, ordinary writes do not require
+SELECT permission. Row-level updates, deletes, upserts and merges require
+unrestricted SELECT on the target. A merge also requires unrestricted access
+to the source table.
 
-Native selection checks the formats used by the operation. An unused
-`changelog-file.format` does not prevent Native Parquet writes when no INPUT
-changelog is produced, including batch overwrite. Likewise, `vector.file.format`
-does not prevent Native updates on tables without VECTOR fields. These operations
-continue to write Parquet/BLOB files; an active dedicated format must still be
-supported by the Native path.
+### Overwrite
 
-The same Native selection applies to direct construction of `TableWrite`,
-`BatchTableWrite`, `StreamTableWrite` and `PostponeFixedBucketBatchTableWrite`.
-Their public classes, constructor signatures and Arrow/Pandas batch overrides
-are preserved. An unsupported operation or a failed native write or commit raises
-an error. Select `native.enabled=false` when opening the catalog or table to use
-Python for the entire operation. A failed commit can already have published its
-snapshot. Check its outcome before retrying.
+Configure overwrite on a batch builder before creating the writer and
+committer. The `dynamic-partition-overwrite` table option controls the
+behavior for partitioned file-store tables. For Format tables, see
+[staged writes](./python-api#batch-writes).
 
-`write_ray()` uses the shared Python coordinator and lets workers select Native
-writers. For postpone fixed-bucket writes, overwrite plans use the new input
-unless an explicit bucket plan was supplied.
+- Dynamic overwrite replaces only partitions present in the messages. Empty
+  input leaves the table unchanged.
+- Static overwrite replaces partitions matching the spec, even for empty
+  input. An empty spec matches the whole table.
+- Empty input truncates an unpartitioned table. Static and unpartitioned
+  overwrites record a snapshot even when no files match.
 
-Append `with_write_type()` preserves the selected column order. Both the full
-table schema and the selected schema are accepted as Arrow input; only selected
-columns are written. Selected Arrow inputs can also carry partition, hash and
-configured row-kind columns used for routing and event handling. The selected
-columns must retain their declared order. Named Rows bind fields by name.
-Reads restore omitted partition columns from split metadata. Selected-schema
-inputs must include the routing columns they need; `write_arrow(data, bucket=...)`
-also accepts a bucket assigned upstream.
-
-For append tables, configure `with_write_type()` before the first effective
-write. Empty batches and ignored events do not lock the selection. Row-to-Arrow
-encoding failures before execution starts also leave it configurable. After
-writing, the same ordered selection can be set again, but changing its columns
-or their order is rejected, including after `prepare_commit()` or idle writer
-cleanup. Create a new writer to use a different write type.
-
-Changing `with_blob_consumer()` affects newly created partition/bucket writers.
-Active bucket writers retain their consumer across stream
-`prepare_commit(identifier)` calls. Unaware bucket writers retire on an idle
-prepare; fixed bucket writers also require a newer committed identifier from
-the same commit user. A reopened bucket uses the current consumer.
-
-Batch `prepare_commit()` accepts no arguments and can be called once. Stream
-`prepare_commit(identifier)` requires an integer-like value in the signed
-64-bit range. These call boundaries are the same for Python and Native writers.
-
-Native commits support standard filesystem and REST catalogs and tables
-opened with `Table.from_path()`. Set `native.enabled=false` for JDBC catalogs
-and custom Python FileIO implementations. Binary partition keys require `partition.legacy-name=false` for
-portable names across implementations.
-
-To replace data, configure overwrite on the write builder before creating the
-writer and commit object:
+Use `None` or the configured default partition name to match NULL partitions.
+To truncate a table or selected partitions, call `table_commit.truncate_table()`
+or `table_commit.truncate_partitions(partitions)`.
 
 ```python
-# overwrite whole table
+# Overwrite according to the table's dynamic-partition-overwrite setting
 write_builder = table.new_batch_write_builder().overwrite()
 
-# overwrite partition 'dt=2024-01-01'
+# Overwrite the partition dt=2024-01-01
 write_builder = table.new_batch_write_builder().overwrite({'dt': '2024-01-01'})
 ```
+
+### Handling commit failures
+
+After `prepare_commit()` succeeds, closing the writer leaves the prepared
+files in place. Pass the messages to the committer from the same builder.
+
+:::warning Unknown commit outcome
+
+A commit can succeed even if the client loses the response. Check the table
+before retrying. Aborting deletes the prepared files. Call
+`table_commit.abort(commit_messages)` only if you know the commit failed
+and you will never submit those messages.
+
+:::
+
+For concurrent writes to OSS with a filesystem catalog, use a bucket that
+has never had versioning enabled. If versioning is enabled or suspended,
+use a catalog that manages concurrent snapshot commits.
+
+On REST tables with `rest.commit.lock-enabled=true`, set
+`rest.commit.retry-acquire-lock=true` on the writer's table copy to acquire
+a lock on retries. The usual commit retry and timeout limits apply.
+
+### Primary-key writes
+
+To allow NULL keys, enable [nullable primary keys](../primary-key-table/#nullable-primary-keys)
+when creating the table. NULL keys compare equal for primary-key merges.
+In [`merge_into`](./merge-into#merge-into), NULL join keys never match.
+
+Choose a [bucket mode](../primary-key-table/data-distribution) before writing.
+
+- **Dynamic buckets (`bucket=-1`)** require one writer per bucket. Omit
+  `bucket-key`. If the primary key omits any partition column, use native
+  execution and a single writer for the entire table. Cross-partition writes
+  do not support index TTL or `sequence.field`. Initializing the cross-partition
+  index requires a table without query authorization.
+- **Postpone buckets (`bucket=-2`)** defer bucket assignment. Rows written
+  with `new_batch_write_builder()` become visible to normal scans only after
+  assignment. Native writes to pending buckets require Parquet, the deduplicate
+  merge engine and no BLOB columns.
+
+To assign buckets during a batch write, use
+`new_postpone_fixed_bucket_write_builder()` with `bucket-function.type=default`.
+Set `postpone.default-bucket-num` or supply a plan covering every input
+partition. This example assigns a different bucket count to each date.
+
+```python
+from pypaimon.write.postpone_bucket import PostponeBucketPlan
+
+plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
+builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+```
+
+Share the plan across workers and assign each partition and bucket pair
+to a single writer. Native writes with this builder do not support BLOB
+columns or deletion vectors.
 
 ### Sparse Updates on Primary-key Tables
 
@@ -205,12 +203,6 @@ For an existing key, an omitted column keeps its stored value. For a new key,
 an omitted column receives its scalar default or NULL. A supplied NULL sets a
 nullable column to NULL, even when the column has a default.
 
-The Python backend supports sparse updates with the Java file format. Python
-writes produce level-0 files. On deletion-vector tables, set
-`deletion-vectors.merge-on-read=true` to include those files before Java
-compaction. Python can read changelogs produced by Java `lookup` or
-`full-compaction` writers.
-
 ### Manifest Column Statistics
 
 `metadata.stats-mode` defaults to `truncate(16)` for ordinary data files. It
@@ -226,23 +218,9 @@ of each file, with explicit column overrides taking priority.
 
 ### Parquet Page Indexes
 
-Python Parquet writers write page indexes by default on PyArrow >= 13; older
-versions omit them. Set `parquet.write-page-index.enabled=false` to disable them,
-or `true` to require them. Explicit `true` on PyArrow < 13 fails before creating files.
-
-This affects new files only, independently of read-side filtering. When enabled,
-page-level statistics move from page headers into the index. Check reader
-compatibility when upgrading; PyArrow reads do not currently use these indexes.
-
-### Manifest Merging
-
-Python commits retain existing manifest files without merging or rewriting them,
-including during commit retries. Run manifest compaction through a centralized
-maintenance service, for example using the Java engines' `compact_manifest` procedure.
-
-The table options `manifest.merge-min-count`, `manifest.merge.skip-on-write-only`,
-and `write-only` do not enable manifest merging in Python.
-`manifest.target-file-size` still controls the size of newly written manifest files.
+Parquet writers include page indexes by default. Set
+`parquet.write-page-index.enabled=false` to disable them for new files.
+This setting is independent of [read-side filtering](./reading#parquet-page-index-reads).
 
 ### Commit Callback
 

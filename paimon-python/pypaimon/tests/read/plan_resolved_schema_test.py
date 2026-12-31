@@ -21,7 +21,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import is_native_split
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
@@ -96,7 +98,7 @@ def _read(table, native, predicate=None, projection=None):
     else:
         plan = scan.plan()
     if native:
-        assert all(getattr(split, '_native_split', None) is not None
+        assert all(is_native_split(split)
                    for split in plan.splits())
         read_guard = patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -105,7 +107,7 @@ def _read(table, native, predicate=None, projection=None):
         read_guard = ExitStack()
     with read_guard:
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
-    return plan.snapshot_id, sorted(rows, key=lambda row: row['id'])
+    return plan_snapshot_id(plan), sorted(rows, key=lambda row: row['id'])
 
 
 def _assert_parity(table, expected, snapshot_id, **kwargs):

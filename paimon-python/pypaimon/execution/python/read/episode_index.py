@@ -20,6 +20,7 @@
 from bisect import bisect_right
 from contextlib import closing
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTreeIndexReader
@@ -28,9 +29,8 @@ from pypaimon.execution.python.globalindex.index_freshness import key_indexes_ar
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, append_video_columns
 from pypaimon.multimodal.video_clip import VideoClipDescriptor
 from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
@@ -67,8 +67,10 @@ class EpisodeVideoIndex:
     def create(cls, table, dataset_id, names):
         options = table.options
         if (options.query_auth_enabled or not options.get(py_options.GLOBAL_INDEX_ENABLED)
-                or not options.data_evolution_enabled() or not options.row_tracking_enabled()
-                or options.deletion_vectors_enabled() or options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA)
+                or not options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+                or not options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                or options.get(CoreOptions.DELETION_VECTORS_ENABLED)
+                or options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA)
                 or not set(names).issubset(options.video_frame_fields())):
             return None
         fields = {f.name: f for f in table.fields}
@@ -87,7 +89,7 @@ class EpisodeVideoIndex:
             return (file.index_type == "btree" and meta and not meta.extra_field_ids
                     and meta.index_field_id in ids)
 
-        files = [e.index_file for e in IndexFileHandler(table).scan(snapshot, relevant)]
+        files = [e.index_file for e in table.metadata_reader().index_entries(snapshot, relevant)]
         if not files:
             return None
         predicate = table.new_read_builder().new_predicate_builder().equal("dataset_id", dataset_id)
@@ -109,7 +111,7 @@ class EpisodeVideoIndex:
         self.names = names
         self.rows = rows
         self.serializer = create_serializer(field.type)
-        self.path = table.path_factory().global_index_path_factory().index_path()
+        self.path = table.path_factory().index_path()
         self.shards = []
         for file in files:
             meta = file.global_index_meta

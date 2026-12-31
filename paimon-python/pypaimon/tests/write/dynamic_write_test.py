@@ -21,12 +21,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 SCHEMA = pa.schema([('id', pa.int64()), ('p', pa.string()), ('v', pa.string())])
 
@@ -48,17 +46,17 @@ def _batch(ids, p='a', value='v'):
 
 
 def _indexes(table):
-    return IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    return table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
 
 
 def _write(table, batch):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         writer.write_arrow_batch(batch)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         messages = writer.prepare_commit()
         commit.commit(messages)
         return messages
@@ -92,10 +90,10 @@ def test_python_commit_accepts_java_hash_replacement(tmp_path):
         builder = native.new_batch_write_builder()
         writer = builder.new_write()
         writer.write_arrow(_batch(ids))
-        messages = from_native_commit_messages(table, writer.prepare_commit())
+        messages = writer.prepare_commit()
         assert len(messages) == 1
-        assert len(messages[0].index_adds) == 1
-        assert messages[0].index_deletes == []
+        assert messages[0].added_index_count() == 1
+        assert messages[0].deleted_index_count() == 0
         table.new_batch_write_builder().new_commit().commit(messages)
         writer.close()
     assert len(_indexes(table)) == 1
@@ -115,7 +113,7 @@ def test_dynamic_cross_backend_restart(tmp_path, bucket_local, python_first):
     first, second = (python_table(table), table) if python_first else (table, python_table(table))
     for target, ids, value in [(first, [1, 2, 3], 'old'), (second, [2, 4], 'new'), (first, [1, 5], 'last')]:
         messages = _write(target, _batch(ids, 'a/b', value))
-        assert {m.bucket for m in messages} == {0}
+        assert {m.bucket for m in python_messages(messages)} == {0}
         indexes = _indexes(table)
         assert len(indexes) == 1
         assert indexes[0].index_file.external_path is None
@@ -133,13 +131,12 @@ def test_stream_dynamic_index_checkpoints(tmp_path, rest_client):
     table = _table(tmp_path, {'dynamic-bucket.max-buckets': '1'}, rest_client)
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for checkpoint, ids in enumerate(([1, 2], [2], [3]), 1):
             writer.write_arrow_batch(_batch(ids, value=str(checkpoint)))
             messages = writer.prepare_commit(checkpoint)
-            adds = [entry for m in messages for entry in m.index_adds]
-            assert len(adds) == (0 if checkpoint == 2 else 1)
+            assert sum(m.added_index_count() for m in messages) == (0 if checkpoint == 2 else 1)
             if isinstance(table, RustTable):
                 with patch('pypaimon.execution.python.write.file_store_commit.'
                            'FileStoreCommit.commit',
@@ -164,10 +161,10 @@ def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
     table = _table(tmp_path, {'index-file-in-data-file-dir': str(bucket_local).lower()})
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([1]))
     messages = writer.prepare_commit()
-    entry = messages[0].index_adds[0]
+    entry = python_message(messages[0]).index_adds[0]
     path = table.path_factory().bucket_index_path(('a',), entry.bucket, entry.index_file)
     assert table.file_io.exists(path)
     if commit_first:
@@ -175,7 +172,7 @@ def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
     writer.abort()
     assert table.file_io.exists(path)
     assert all(table.file_io.exists(f.file_path)
-               for m in messages for f in m.new_files)
+               for m in messages for f in message_files(m))
 
 
 def test_hash_index_requires_configured_directory(tmp_path):
@@ -202,14 +199,14 @@ def test_rejects_incomplete_hash_index(tmp_path, missing_all):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     writer.write_arrow_batch(_batch([1, 2]))
-    messages = writer.prepare_commit()
+    messages = python_messages(writer.prepare_commit())
     for message in messages:
         if missing_all or message.bucket == 1:
             message.index_adds.clear()
     builder.new_commit().commit(messages)
     writer.close()
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         with pytest.raises(Exception, match='complete HASH index'):
             writer.write_arrow_batch(_batch([2], value='update'))
@@ -231,7 +228,7 @@ def test_dynamic_overwrite_resets_only_replaced_indexes(
     previous_b = next(e.index_file.file_name for e in _indexes(table) if e.partition.values == ['b'])
     builder = table.new_batch_write_builder().overwrite({'p': 'a'})
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([4], 'a'))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()

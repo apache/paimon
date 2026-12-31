@@ -261,6 +261,12 @@ under the License.
             <td>Fields that are ignored for comparison while generating -U, +U changelog for the same record. This configuration is only valid for the changelog-producer.row-deduplicate is true.</td>
         </tr>
         <tr>
+            <td><h5>changelog.expire.limit</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>Integer</td>
+            <td>The maximum number of long-lived changelogs allowed to expire at a time. If not set, the value of 'snapshot.expire.limit' is used.</td>
+        </tr>
+        <tr>
             <td><h5>changelog.num-retained.max</h5></td>
             <td style="word-wrap: break-word;">(none)</td>
             <td>Integer</td>

@@ -15,19 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
-import pyarrow as pa
-
-from pypaimon.write.row_utils import require_columns
+from pypaimon.common.options.core_options import CoreOptions
 
 
 def _validate_predicate_update(
         self, assignments: Mapping[str, Any], read_columns: Optional[Sequence[str]],
         has_callable: bool, has_array: bool):
-    if not self.table.options.data_evolution_enabled():
+    if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("update_by_predicate requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
+    if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("update_by_predicate requires 'row-tracking.enabled' = 'true'.")
     if not assignments:
         raise ValueError('assignments must not be empty.')
@@ -49,55 +47,19 @@ def _validate_predicate_update(
             raise ValueError(f"update_by_predicate does not support updating partition column '{col}'.")
 
 
-def _validate_inputs(self, data: pa.Table, upsert_keys: List[str], update_cols: Optional[List[str]]):
-    """Validate inputs before processing."""
-    if not self.table.options.data_evolution_enabled():
+def validate_upsert(table, keys, columns):
+    """Validate operation-level arguments before opening the input iterator."""
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("upsert_by_key requires 'row-tracking.enabled' = 'true'.")
-    if not upsert_keys:
+    if not keys:
         raise ValueError('upsert_keys must not be empty.')
-    for key in upsert_keys:
-        if key not in self.table.field_names:
-            raise ValueError(f"upsert_key '{key}' is not in table schema fields: {self.table.field_names}")
-        if key not in data.column_names:
-            raise ValueError(f"upsert_key '{key}' is not in input data columns: {data.column_names}")
-    partition_keys = self.table.partition_keys
-    if partition_keys:
-        missing_in_data = [pk for pk in partition_keys if pk not in data.column_names]
-        if missing_in_data:
-            raise ValueError(
-                'For partitioned tables, input data must contain all partition key '
-                f'columns. Missing: {missing_in_data}')
-    if update_cols is not None:
-        for col in update_cols:
-            if col not in self.table.field_names:
-                raise ValueError(
-                    f"Column '{col}' in update_cols is not in table schema fields: {self.table.field_names}")
-    if data.num_rows == 0:
-        raise ValueError('Input data is empty.')
-
-
-def _validate_row_inputs(self, values_by_name: Dict[str, Any],
-                         upsert_keys: List[str], update_cols: Optional[List[str]]):
-    if not self.table.options.data_evolution_enabled():
-        raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.")
-    if not self.table.options.row_tracking_enabled():
-        raise ValueError("upsert_by_key requires 'row-tracking.enabled' = 'true'.")
-    if not upsert_keys:
-        raise ValueError('upsert_keys must not be empty.')
-    for key in upsert_keys:
-        if key not in self.table.field_names:
-            raise ValueError(f"upsert_key '{key}' is not in table schema fields: {self.table.field_names}")
-    unknown_fields = [field_name for field_name in values_by_name if field_name not in self.table.field_names]
-    if unknown_fields:
-        raise ValueError(
-            f'upsert_by_key got row field(s) {unknown_fields} '
-            f'that are not in table schema fields: {self.table.field_names}')
-    require_columns(values_by_name, upsert_keys, 'upsert_by_key')
-    require_columns(values_by_name, self.table.partition_keys, 'upsert_by_key')
-    if update_cols is not None:
-        for col in update_cols:
-            if col not in self.table.field_names:
-                raise ValueError(
-                    f"Column '{col}' in update_cols is not in table schema fields: {self.table.field_names}")
+    for key in keys:
+        if key not in table.field_dict:
+            raise ValueError(f"upsert_key '{key}' is not in table schema fields: {table.field_names}")
+    if not columns:
+        raise ValueError('column_names cannot be empty')
+    for col in columns:
+        if col not in table.field_dict:
+            raise ValueError(f"Column '{col}' in update_cols is not in table schema fields: {table.field_names}")

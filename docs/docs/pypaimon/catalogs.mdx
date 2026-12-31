@@ -48,7 +48,7 @@ catalog_options = {
 catalog = CatalogFactory.create(catalog_options)
 ```
 
-For an S3 warehouse, install `pypaimon[s3]` and pass S3 authentication options with the filesystem catalog options:
+For an S3 warehouse, pass the endpoint and credentials as catalog options.
 
 ```python
 from pypaimon import CatalogFactory
@@ -66,41 +66,17 @@ catalog_options = {
 catalog = CatalogFactory.create(catalog_options)
 ```
 
-For an HDFS warehouse with Kerberos authentication:
+For HDFS or ViewFS, set `warehouse` to an `hdfs://` or `viewfs://` URI.
+If your cluster uses Hadoop configuration files, point `hdfs.conf-dir` to
+the directory containing `core-site.xml` and `hdfs-site.xml`.
 
 ```python
 from pypaimon import CatalogFactory
 
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    # Keytab mode: automatic kinit
-    'security.kerberos.login.principal': 'user@YOUR.REALM',
-    'security.kerberos.login.keytab': '/path/to/user.keytab',
-}
-catalog = CatalogFactory.create(catalog_options)
-```
-
-If you have already run `kinit` externally, you can omit `principal` and `keytab`.
-PyPaimon will automatically pick up the ticket from `KRB5CCNAME` environment variable
-or the default `/tmp/krb5cc_<uid>`:
-
-```python
-from pypaimon import CatalogFactory
-
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    # Ticket cache mode: uses existing Kerberos ticket
-}
-catalog = CatalogFactory.create(catalog_options)
-```
-
-To disable ticket cache auto-detection and force SIMPLE authentication, set:
-
-```python
-catalog_options = {
-    'warehouse': 'hdfs://namenode:8020/path/to/warehouse',
-    'security.kerberos.login.use-ticket-cache': 'false',
-}
+catalog = CatalogFactory.create({
+    'warehouse': 'hdfs://ns1/warehouse',
+    'hdfs.conf-dir': '/etc/hadoop/conf',
+})
 ```
 
 </TabItem>
@@ -125,8 +101,8 @@ table = catalog.get_table('db.table')
 
 <TabItem value="jdbc-catalog" label="JDBC">
 
-Set `native.enabled` to `false` to use a JDBC catalog with Python DB-API drivers.
-Native execution rejects `metastore=jdbc`.
+The Rust backend supports SQLite, MySQL and PostgreSQL catalogs.
+Use a `jdbc:` URI. No JVM connector JARs are required.
 
 ```python
 from pypaimon import CatalogFactory
@@ -134,7 +110,6 @@ from pypaimon import CatalogFactory
 # Note that keys and values are all string
 catalog_options = {
   'metastore': 'jdbc',
-  'native.enabled': 'false',
   'warehouse': 'file:///path/to/warehouse',
   'uri': 'jdbc:sqlite:/path/to/catalog.db',
   # Optional. Defaults to 'jdbc'.
@@ -142,26 +117,6 @@ catalog_options = {
 }
 catalog = CatalogFactory.create(catalog_options)
 ```
-
-For MySQL or PostgreSQL, install the corresponding Python DB-API driver and use the same Paimon
-JDBC catalog options:
-
-```python
-catalog_options = {
-  'metastore': 'jdbc',
-  'native.enabled': 'false',
-  'warehouse': 's3://bucket/path/to/warehouse',
-  'uri': 'jdbc:mysql://<host>:<port>/<databaseName>',
-  'jdbc.user': '...',
-  'jdbc.password': '...',
-  'catalog-key': 'jdbc',
-}
-```
-
-Unlike Flink or Spark, PyPaimon does not use JVM JDBC drivers or load JDBC connector jars.
-It keeps the `metastore='jdbc'` and `jdbc:` URI format for compatibility with Paimon's
-JDBC catalog configuration, but the database connection is created through native Python DB-API
-drivers such as `pymysql`, `mysql-connector-python`, `psycopg2`, or `psycopg`.
 
 </TabItem>
 
@@ -188,24 +143,29 @@ token paths, and inline AK/STS credentials take precedence over this environment
 variable. The discovered file uses the existing local-file loader, including
 credential refresh according to its `Expiration` field.
 
+When listing permissions or policies, set `max_results` to an integer from
+1 to 1000 or omit it. Booleans and floats raise `ValueError`. Permission
+listings preserve the access string and expiration timestamp returned by the
+server. New grants still require millisecond precision.
+
+Use `ListPermissionsRequest.resource()` to access the target resource.
+Subclasses can implement it using the individual getters, which return the
+original constructor values. Both backends resolve the resource and validate
+the access filter before listing. Custom JSON field names on a
+`PermissionResource` subclass leave REST query parameter names unchanged.
+
+If you called `to_dict()` or `from_dict()` directly on `PermissionColumns`,
+`RowFilter`, or `ColumnMask`, switch to the enclosing `PermissionAssignment`
+or `DataPolicy`. For example,
+write a row filter with `policy.to_dict()["rowFilter"]` and read it from a
+complete policy response with `DataPolicy.from_dict(payload).get_row_filter()`.
+
 </TabItem>
 
 </Tabs>
 
-PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
-
-Use this catalog for the database and table operations below.
-
-## OSS and custom S3 checksums
-
-OSS rejects PyArrow 22+ optional checksum trailers (checksums sent after the data).
-For PyArrow-backed OSS and explicit S3 endpoints (including AWS), PyPaimon sets
-`AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED` to disable optional checksums.
-This also affects later AWS clients in the process. Explicit environment values take
-precedence; required checksums and older PyArrow versions are unchanged.
-
-Set `fs.s3.checksum-compatibility.auto-configure=false` on all relevant catalogs before
-creating clients to disable this setup. Existing process settings are not cleared.
+Use the catalog you created above for the following database and table
+operations. See [Catalog](../concepts/catalog) for more background.
 
 ## Create Database
 
@@ -348,3 +308,7 @@ catalog.alter_table(
 ```
 
 Other supported changes: `SchemaChange.rename_column`, `update_column_type`, `update_column_comment`, `set_option`, `remove_option`, `update_comment`.
+
+For a map column `m`, use `["m", "value"]` to change the value type. The filesystem catalog
+with `native.enabled=false` rejects changes to `["m", "key"]` without committing a new schema.
+If the value is a row with a field named `key`, use `["m", "value", "key"]` to change that field.

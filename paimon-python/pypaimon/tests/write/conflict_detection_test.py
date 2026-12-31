@@ -31,7 +31,7 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.table_paths import PythonTablePaths
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdColumnConflictChecker,
@@ -353,11 +353,13 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
         fields = [DataField(i, name, AtomicType(type_name))
                   for i, (name, type_name) in enumerate(field_types)]
         table = Mock()
-        table.path_factory.return_value = FileStorePathFactory(
-            root="/table", partition_keys=[f.name for f in fields],
-            partition_types=[f.type for f in fields], default_part_value="MISSING",
-            legacy_partition_name=legacy,
-            data_file_path_directory="data")
+        from pypaimon.common.options import CoreOptions
+        table.table_path = "/table"
+        table.partition_keys_fields = fields
+        table.options = CoreOptions.from_dict({
+            "partition.default-name": "MISSING", "partition.legacy-name": str(legacy).lower(),
+            "data-file.path-directory": "data"})
+        table.path_factory.return_value = PythonTablePaths(table)
 
         result = self._missing_file_conflict(table, fields, values)
 
@@ -369,7 +371,7 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
 
     def test_partition_formatting_failure_preserves_conflict(self):
         table = Mock()
-        table.path_factory.return_value._canonical_partition.side_effect = ValueError("invalid partition")
+        table.path_factory.return_value.partition_path_components.side_effect = ValueError("invalid partition")
 
         result = self._missing_file_conflict(
             table, [DataField(0, "dt", AtomicType("STRING"))], ["2026-10-26"])

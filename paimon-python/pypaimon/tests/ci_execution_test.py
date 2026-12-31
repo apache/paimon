@@ -25,7 +25,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_commit import BatchTableCommit
 
 
@@ -64,9 +63,49 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
         fixture.close()
 
 
-def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
+@pytest.mark.parametrize('stream,method,operation', [
+    (False, 'update_by_arrow_with_row_id', 'update.row_id'),
+    (True, 'update_by_arrow_with_row_id', 'update.row_id'),
+    (False, 'update_by_arrow_batches_with_row_id', 'update.grouped'),
+])
+def test_row_update_tracking_counts_only_nonempty_native_results(
+        monkeypatch, instrumentation, stream, method, operation):
+    from pypaimon.execution.native.write import builder
+    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
+    cls = StreamTableUpdate if stream else BatchTableUpdate
+    args = (7,) if stream else ()
+    monkeypatch.setattr(cls, method, lambda self, messages, *args: messages)
+    instrumentation._track_operations()
+    update = getattr(cls, method)
+    owner = SimpleNamespace(table=SimpleNamespace(_write=builder))
+    messages = [object()]
+    assert update(owner, messages, *args) is messages
+    assert update(owner, [], *args) == []
+    owner.table._write = object()
+    assert update(owner, messages, *args) is messages
+    assert instrumentation._counts == {operation: 1}
+
+
+def test_merge_tracking_forwards_owner(monkeypatch, instrumentation):
+    from pypaimon.execution.native.write import native_merge_into
+
+    request = object()
+    messages = [object()]
+
+    def merge(table, *, owner):
+        assert owner is request
+        return messages
+
+    monkeypatch.setattr(native_merge_into, 'create_native_merge_into', merge)
+    instrumentation._track_operations()
+    assert native_merge_into.create_native_merge_into(object(), owner=request) is messages
+    assert instrumentation._counts == {'update.merge': 1}
+
+
+def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):
+
+    from pypaimon_rust import BatchTableWrite
     calls = []
     result = object()
 
@@ -74,12 +113,12 @@ def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, ins
         calls.append((data, bucket))
         return result
 
-    monkeypatch.setattr(NativeTableWrite, 'write_arrow_batch', write_arrow_batch)
+    monkeypatch.setattr(BatchTableWrite, 'write_arrow_batch', write_arrow_batch)
     instrumentation._track_operations()
-    assert inspect.signature(NativeTableWrite.write_arrow_batch) == inspect.signature(write_arrow_batch)
+    assert inspect.signature(BatchTableWrite.write_arrow_batch) == inspect.signature(write_arrow_batch)
     data = SimpleNamespace(num_rows=1)
-    writer = SimpleNamespace(_native_writer=object())
-    assert NativeTableWrite.write_arrow_batch(writer, data, bucket=7) is result
+    writer = SimpleNamespace()
+    assert BatchTableWrite.write_arrow_batch(writer, data, bucket=7) is result
     assert calls == [(data, 7)]
     assert instrumentation._counts['write'] == 1
 
@@ -114,6 +153,6 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
         getattr(commit, operation)(*args)
     assert calls == [[]]
     assert instrumentation._counts['commit'] == 1
-    getattr(backend, operation).assert_called_once_with(*args, BATCH_COMMIT_IDENTIFIER)
+    getattr(backend, operation).assert_called_once_with(*args)
     commit._execution.truncate_table.assert_not_called()
     commit._execution.truncate_partitions.assert_not_called()

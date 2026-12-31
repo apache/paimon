@@ -20,23 +20,6 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, List, Optional
 
-import pyarrow
-
-from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
-
-
-_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
-if hasattr(pyarrow, "RunEndEncodedScalar"):
-    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
-
-
-def _unwrap_encoded_scalar(value):
-    # as_py() can turn a valid encoded timestamp into pandas.NaT.
-    # Custom extension scalar classes can give their storage a different meaning.
-    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
-        value = value.value
-    return value
-
 
 class TimeLiterals(list):
     """Preserve nanoseconds that datetime.time cannot represent."""
@@ -47,6 +30,8 @@ class TimeLiterals(list):
 
     @staticmethod
     def to_nanos(value):
+        import pyarrow
+
         if isinstance(value, pyarrow.Time64Scalar):
             # PyArrow 6 does not expose Time64Scalar.value.
             return value.value if hasattr(value, 'value') else value.cast(pyarrow.int64()).as_py()
@@ -124,6 +109,8 @@ class ArrayLiterals(list):
     """Validated array operands with the original element type."""
 
     def __init__(self, field, column_type, literals):
+        from pypaimon.schema.data_types import ArrayType, AtomicType, PyarrowFieldParser
+
         if not isinstance(column_type, ArrayType):
             raise ValueError("Expected an ARRAY field for {!r}, got {}".format(field, column_type))
         element = column_type.element
@@ -142,6 +129,8 @@ class ArrayLiterals(list):
 
     @staticmethod
     def _valid_literal(t, value):
+        import pyarrow
+
         if pyarrow.types.is_timestamp(t):
             if isinstance(value, pyarrow.TimestampScalar):
                 return value.is_valid and (value.type.tz is None) == (t.tz is None)
@@ -155,3 +144,12 @@ class ArrayLiterals(list):
         if isinstance(value, time):
             return pyarrow.types.is_time(t) and value.utcoffset() is None
         return isinstance(value, (bool, str, bytes, date)) and pyarrow.scalar(value).type == t
+
+
+def predicate_fields(predicate: Predicate) -> set:
+    if predicate.field is not None:
+        return {predicate.field}
+    fields = set()
+    for child in predicate.literals or []:
+        fields.update(predicate_fields(child))
+    return fields

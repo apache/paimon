@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.plan import Plan
-from pypaimon.table.object.object_split import ObjectSplit
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
 
 
 def plan(self) -> Plan:

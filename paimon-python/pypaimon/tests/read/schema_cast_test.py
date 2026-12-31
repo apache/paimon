@@ -23,6 +23,7 @@ import json
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataTypeParser,
                                         MapType, PyarrowFieldParser, RowType)
@@ -234,8 +235,7 @@ def test_read_results_write_back_with_not_null_constraints(rest_catalog, kind, v
     data = schema_evolution_cast_test._read(table, True)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())

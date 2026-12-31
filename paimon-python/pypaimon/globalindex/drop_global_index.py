@@ -20,9 +20,9 @@
 from typing import Dict, List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex.index_request import IndexRequest
+from pypaimon.globalindex.index_request import _IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 
 
 def drop_global_index(
@@ -46,22 +46,11 @@ def drop_global_index(
         partition_filter=partition_filter,
         partitions=partitions,
     )
-    messages = dropper.build()
-    dropped = sum(message._deleted_index_count() for message in messages)
-    if dry_run or not messages:
-        return dropped
-
-    write_builder = table.new_batch_write_builder()
-    commit = write_builder.new_commit()
-    try:
-        commit.commit(messages)
-    finally:
-        commit.close()
-    return dropped
+    return dropper._run(table._write.build_global_index_drop, execute=True, dry_run=dry_run)
 
 
-class GlobalIndexDropper(IndexRequest):
-    """Small Python dropper for global index manifest entries."""
+class GlobalIndexDropper(_IndexRequest):
+    """Prepare index deletions without committing them."""
 
     def __init__(
         self,
@@ -73,17 +62,5 @@ class GlobalIndexDropper(IndexRequest):
     ):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
-    def build(self) -> List[CommitMessage]:
-        partition_filter = self._resolve_partition_filter()
-        return build_global_index_drop(self, partition_filter)
-
-
-def build_global_index_drop(request, partition_filter):
-    if partition_filter is not None:
-        constant = partition_filter.constant_value()
-        if constant is False:
-            return []
-        if constant is True:
-            partition_filter = None
-
-    return request._table._write.build_global_index_drop(request, partition_filter)
+    def build(self) -> List[BatchCommitMessage]:
+        return self._run(self._table._write.build_global_index_drop)

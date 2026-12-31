@@ -39,7 +39,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType
 ])
 def test_align_zero_column_schema_preserves_rows_and_metadata(num_rows, num_columns, metadata):
     from pypaimon.execution.python.read.batches import _try_to_pad_batch_by_schema
-    from pypaimon.utils.arrow_utils import zero_column_batch
+    from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
     if num_columns:
         batch = pa.RecordBatch.from_arrays([pa.array(range(num_rows), type=pa.int64())], names=['id'])

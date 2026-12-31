@@ -156,6 +156,38 @@ class RESTPermissionManagementTest(unittest.TestCase):
             self.recorded["list_query"])
         self.assertEqual("Bearer secret", self.recorded["authorization"])
 
+    def test_list_uses_the_resource_and_keeps_legacy_accessors(self):
+        class Request(ListPermissionsRequest):
+            def get_resource_type(self):
+                raise AssertionError("REST should read the complete resource")
+
+        request = Request(ResourceType.VIEW, "sales", view="recent", max_results=10)
+        self.management.list_permissions(request.with_page_token("start"))
+        self.assertEqual({"resourceType": "VIEW", "database": "sales", "view": "recent",
+                          "maxResults": "10", "pageToken": "start"}, self.recorded["list_query"])
+        original = ListPermissionsRequest(ResourceType.FUNCTION, "sales", function="abc")
+        self.assertEqual((ResourceType.FUNCTION, "sales", None, "abc", None),
+                         (original.get_resource_type(), original.get_database(), original.get_table(),
+                          original.get_function(), original.get_view()))
+
+    def test_list_query_keys_are_independent_of_resource_json_fields(self):
+        class Resource(PermissionResource):
+            FIELD_TYPE = "kind"
+            FIELD_DATABASE = "dbName"
+            FIELD_TABLE = "tableName"
+
+        class Request(ListPermissionsRequest):
+            def resource(self):
+                return Resource(self.get_resource_type(), self.get_database(), self.get_table(),
+                                self.get_function(), self.get_view())
+
+        request = Request(ResourceType.TABLE, "sales", table="orders", access="select")
+        self.assertEqual({"kind": "TABLE", "dbName": "sales", "tableName": "orders"},
+                         request.resource().to_dict())
+        self.management.list_permissions(request)
+        self.assertEqual({"resourceType": "TABLE", "database": "sales", "table": "orders", "access": "SELECT"},
+                         self.recorded["list_query"])
+
     def test_list_sends_a_whitespace_page_token_verbatim(self):
         request = ListPermissionsRequest(ResourceType.CATALOG, page_token=" \t")
         self.management.list_permissions(request)

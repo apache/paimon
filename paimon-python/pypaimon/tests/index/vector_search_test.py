@@ -228,9 +228,9 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
     assert sorted(rows.column('id').to_pylist()) == sorted(_rows(classic, expected).column('id').to_pylist())
     assert len(result.splits) == len(expected.splits)
     for split in result.splits:
-        assert len(split.files) == 1
-        assert not split.raw_convertible
-        assert split.scores is not None
+        assert len(split.files()) == 1
+        assert not split.raw_convertible()
+        assert split.scores() is not None
 
 
 @pytest.mark.parametrize('batch', [False, True])

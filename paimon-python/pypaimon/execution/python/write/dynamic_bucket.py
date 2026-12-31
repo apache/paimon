@@ -25,16 +25,38 @@ from dataclasses import dataclass
 from typing import Dict, Iterator, List, Set, Tuple
 
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
-from pypaimon.index.dynamic_bucket import (
-    HASH_INDEX, MAX_DYNAMIC_BUCKETS, to_signed_int32, validate_bucket_id, validate_max_buckets,
-)
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import GenericRow
 
 _ADD = 0
 _SNAPSHOT_UNSET = object()
+
+
+HASH_INDEX = "HASH"
+MAX_DYNAMIC_BUCKETS = 1 << 15  # Bucket IDs are non-negative Java shorts.
+
+
+def to_signed_int32(value: int) -> int:
+    """Return the Java ``int`` representation of ``value``."""
+    value &= 0xFFFFFFFF
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+def validate_max_buckets(max_buckets_num: int) -> None:
+    if max_buckets_num != -1 and not 1 <= max_buckets_num <= MAX_DYNAMIC_BUCKETS:
+        raise ValueError(
+            "'dynamic-bucket.max-buckets' must be -1 or between 1 and "
+            f"{MAX_DYNAMIC_BUCKETS}, but was {max_buckets_num}."
+        )
+
+
+def validate_bucket_id(bucket: int) -> None:
+    if not 0 <= bucket < MAX_DYNAMIC_BUCKETS:
+        raise ValueError(
+            "Dynamic bucket id must be between 0 and "
+            f"{MAX_DYNAMIC_BUCKETS - 1}, but was {bucket}."
+        )
 
 
 def _java_remainder(value: int, divisor: int) -> int:
@@ -58,6 +80,15 @@ def compute_assigner(
 
 def is_my_bucket(bucket: int, num_assigners: int, assign_id: int) -> bool:
     return bucket % num_assigners == assign_id % num_assigners
+
+
+def _hash_entries(table, snapshot, partition, bucket=None):
+    return table.metadata_reader().index_entries(
+        snapshot,
+        lambda entry: entry.index_file.index_type == HASH_INDEX
+        and tuple(entry.partition.values) == partition
+        and (bucket is None or entry.bucket == bucket),
+    )
 
 
 def _iter_hashes(table, entry: IndexManifestEntry) -> Iterator[int]:
@@ -276,11 +307,7 @@ class DynamicBucketAssigner:
         snapshot = self.snapshot
         if snapshot is None:
             return _PartitionIndex({}, {}, self.target_bucket_row_number)
-        entries = IndexFileHandler(self.table).scan(
-            snapshot,
-            lambda entry: entry.index_file.index_type == HASH_INDEX
-            and tuple(entry.partition.values) == partition,
-        )
+        entries = _hash_entries(self.table, snapshot, partition)
         entries_by_bucket = {}
         for entry in entries:
             validate_bucket_id(entry.bucket)
@@ -338,11 +365,7 @@ class DynamicBucketAssigner:
         snapshot = self.snapshot
         if snapshot is None:
             return
-        entries = IndexFileHandler(self.table).scan(
-            snapshot,
-            lambda entry: entry.index_file.index_type == HASH_INDEX
-            and tuple(entry.partition.values) == partition,
-        )
+        entries = _hash_entries(self.table, snapshot, partition)
         remaining = set(requested_hashes)
         for entry in entries:
             validate_bucket_id(entry.bucket)
@@ -446,12 +469,7 @@ class DynamicBucketIndexMaintainer:
         snapshot = self.snapshot
         if snapshot is None:
             return set()
-        entries = IndexFileHandler(self.table).scan(
-            snapshot,
-            lambda entry: entry.index_file.index_type == HASH_INDEX
-            and tuple(entry.partition.values) == partition
-            and entry.bucket == bucket,
-        )
+        entries = _hash_entries(self.table, snapshot, partition, bucket)
         if len(entries) > 1:
             raise RuntimeError(
                 "Found multiple dynamic-bucket HASH indexes for partition "

@@ -28,13 +28,14 @@ import pytest
 from unittest.mock import patch
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.tests.split_utils import split_bucket
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
@@ -245,11 +246,11 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
     buckets = _bucket_cases(zone)
     values = [_value(ticks, zone) for ticks in buckets]
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.new_writer',
+                    'pypaimon.execution.python.write.builder.create_write_execution',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',
@@ -276,7 +277,7 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         for split in read.new_scan().plan().splits():
             result = read.new_read().to_arrow([split])
             for ticks, value in zip(result['key'].cast(pa.int64()).to_pylist(), result['value'].to_pylist()):
-                assert buckets[ticks] == split.bucket
+                assert buckets[ticks] == split_bucket(split)
                 assert ticks not in rows, 'One timestamp key was written to different LSM buckets'
                 rows[ticks] = value
         assert rows == {ticks: 'updated' if ticks == 1 else 'original' for ticks in buckets}

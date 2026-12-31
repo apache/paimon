@@ -19,6 +19,7 @@
 
 import logging
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 from pypaimon.execution.python.read.predicate import evaluate
@@ -37,13 +38,12 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
         is_supported_scalar_index,
     )
     from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-    from pypaimon.index.index_file_handler import IndexFileHandler
-    from pypaimon.read.push_down_utils import trim_and_transform_predicate
+    from pypaimon.common.predicate_utils import bind_key_predicate
 
     try:
         key_ids = {table.field_dict[key].id for key in match_keys}
-        partition_filter = trim_and_transform_predicate(
-            partition_predicate, table.field_names, table.partition_keys)
+        partition_filter = bind_key_predicate(
+            partition_predicate, table.partition_keys)
 
         def relevant_index(entry):
             meta = entry.index_file.global_index_meta
@@ -52,7 +52,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                         [meta.index_field_id] + (meta.extra_field_ids or [])))
                     and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
-        indexes = IndexFileHandler(table).scan(snapshot, relevant_index)
+        indexes = table.metadata_reader().index_entries(snapshot, relevant_index)
         if not indexes:
             return True
         baselines = []
@@ -109,7 +109,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                         or len(file.write_cols) != len(set(file.write_cols))):
                     return False
                 # Column names and sequence positions belong to the writer's schema.
-                fields = file_schema.data_file_fields(file.write_cols)
+                fields = data_file_fields(file_schema, file.write_cols)
                 sequences = file.write_cols_sequences
                 for position, field in enumerate(fields):
                     if field.id not in indexed_keys:

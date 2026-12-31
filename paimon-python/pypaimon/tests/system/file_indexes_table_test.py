@@ -24,8 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
 from pypaimon.schema.schema_change import SchemaChange
 
 
@@ -70,7 +71,7 @@ def _commit_file(catalog, overwrite=False, pt='a/b'):
     try:
         writer.write_arrow(pa.table({'id': pa.array([1, 2], pa.int32()), '列🙂': pa.array([3, 4], pa.int32()),
                                      'pt': [pt, pt]}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         yield messages[0].new_files[0]
         commit.commit(messages)
     finally:

@@ -15,24 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Direct streaming constructors and builders share backend selection."""
+"""The builder returns the selected backend scan directly."""
 
 import asyncio
-from contextlib import ExitStack
-from inspect import Parameter, signature
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan as NativeStreamScan
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
-from pypaimon.read.plan import Plan
-from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan, StreamTableScan
-
-
-pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -44,138 +37,74 @@ def table(tmp_path):
     return catalog.get_table('default.stream_facade')
 
 
-def _create(table, entrypoint):
-    if entrypoint == 'builder':
-        return table.new_stream_read_builder().new_streaming_scan()
-    return entrypoint(table)
+@pytest.mark.python_only
+def test_stream_authorization_keeps_captured_read_type(table):
+    fields = list(table.fields)
+    requested = []
+    with patch.object(table.catalog_environment, 'table_query_auth',
+                      return_value=requested.append):
+        scan = table.new_stream_read_builder().with_read_type(fields).new_streaming_scan()
+    fields.clear()
+    try:
+        assert scan.plan() is None
+        assert requested == [['id']]
+    finally:
+        scan.close()
 
 
-@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-def test_latest_delta_is_rejected_for_streaming_scans(table, entrypoint):
+def test_latest_delta_is_rejected_for_streaming_scans(table):
     with pytest.raises(ValueError, match="latest-delta"):
-        _create(table.copy({'scan.mode': 'latest-delta'}), entrypoint)
+        table.copy({'scan.mode': 'latest-delta'}).new_stream_read_builder().new_streaming_scan()
 
 
-@pytest.mark.parametrize('public,execution', [
-    (AsyncStreamingTableScan, PythonStreamScan), (StreamTableScan, NativeStreamScan),
-])
-def test_standard_constructor_arguments_and_defaults_remain_stable(public, execution):
-    def parameters(cls):
-        return [parameter.replace(annotation=Parameter.empty)
-                for parameter in signature(cls).parameters.values()
-                if parameter.name != 'follow_up_scanner']
-    assert parameters(public) == parameters(execution)
-
-
-@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
 @pytest.mark.execution_defaults
-def test_all_streaming_entrypoints_select_native_without_python_resources(table, entrypoint):
-    selected = table
-    core = Mock()
-    expected = Plan([], 7)
-    with ExitStack() as stack:
-        for resource in ('FileScanner', 'ManifestListManager', 'ManifestFileManager'):
-            target = 'pypaimon.execution.python.read.streaming_table_scan.' + resource
-            stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.read.streaming_table_scan._from_native_plan', return_value=expected))
-        scan = _create(selected, entrypoint)
+def test_native_builder_returns_sdk_scan_without_python_resources(table):
+    with patch('pypaimon.execution.python.read.streaming_table_scan.AsyncStreamingTableScan',
+               side_effect=AssertionError('Python cursor created')):
+        scan = table.new_stream_read_builder().new_streaming_scan()
         try:
-            assert isinstance(scan._execution, NativeStreamScan)
-            assert scan.plan() is expected
+            from pypaimon_rust import StreamTableScan
+            assert type(scan) is StreamTableScan
+            assert scan.plan() is None
         finally:
             scan.close()
-    core.plan.assert_called_once()
 
 
 @pytest.mark.python_only
-@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-def test_python_streaming_does_not_consult_native_runtime(table, entrypoint):
+def test_python_builder_returns_its_scan_without_consulting_native_runtime(table):
     with patch('pypaimon.execution.native.runtime.native_runtime_available') as runtime:
-        scan = _create(table, entrypoint)
+        scan = table.new_stream_read_builder().new_streaming_scan()
         try:
-            assert isinstance(scan._execution, PythonStreamScan)
+            assert isinstance(scan, PythonStreamScan)
             assert scan.plan() is None
         finally:
             scan.close()
     runtime.assert_not_called()
 
 
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-def test_setup_failure_does_not_switch_to_python(table, entrypoint):
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
-               side_effect=ImportError('optional runtime unavailable')):
-        with pytest.raises(ImportError, match='optional runtime unavailable'):
-            _create(table, entrypoint)
-
-
-@pytest.mark.parametrize('entrypoint', [AsyncStreamingTableScan, StreamTableScan, 'builder'])
-@pytest.mark.execution_defaults
-def test_planning_errors_never_switch_to_python(table, entrypoint):
-    failure = OSError('native frame unavailable')
-    core = Mock()
-    core.plan.side_effect = failure
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core), \
-            patch('pypaimon.execution.python.read.streaming_table_scan.AsyncStreamingTableScan',
-                  side_effect=AssertionError('late Python fallback')):
-        scan = _create(table, entrypoint)
-        try:
-            with pytest.raises(OSError) as caught:
-                scan.plan()
-            assert caught.value is failure
-        finally:
-            scan.close()
-    core.plan.assert_called_once()
-
-
-def test_public_streaming_does_not_expose_scanner_injection(table):
-    with pytest.raises(TypeError, match='follow_up_scanner'):
-        AsyncStreamingTableScan(table, follow_up_scanner=object())
-
-
-@pytest.mark.execution_defaults
-def test_python_constructor_controls_do_not_force_python_execution(table):
-    core = Mock()
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core):
-        scan = AsyncStreamingTableScan(
-            table, prefetch_enabled=False, diff_threshold=3)
-    try:
-        assert isinstance(scan._execution, NativeStreamScan)
-    finally:
-        scan.close()
-
-
-@pytest.mark.parametrize('public', [AsyncStreamingTableScan, StreamTableScan])
 @pytest.mark.parametrize('synchronous', [False, True])
-def test_polling_honors_public_control_overrides_and_cancellation(public, synchronous):
-    acknowledgements = []
-
-    class CustomScan(public):
-        position = 0
-
-        def plan(self):
-            self.position += 1
-            return Plan([], self.position)
-
-        def checkpoint(self):
-            return self.position
-
-        def notify_checkpoint_complete(self, next_snapshot):
-            acknowledgements.append(next_snapshot)
-
-    execution = Mock()
-    with patch('pypaimon.read.streaming_table_scan.create_streaming_scan', return_value=execution):
-        scan = CustomScan(object())
+def test_polling_acknowledges_on_resume_and_cancels_on_early_close(table, synchronous):
+    builder = table.new_batch_write_builder()
+    for value in (1, 2):
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.table({'id': pa.array([value], pa.int32())}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    scan = (table.new_stream_read_builder().with_consumer_id('job')
+            .with_poll_interval_ms(10).new_streaming_scan())
+    assert scan.poll_interval == 0.01
+    scan.restore(1)
+    consumers = table.consumer_manager()
 
     async def consume():
         iterator = scan.stream()
         try:
-            assert (await iterator.__anext__()).snapshot_id == 1
-            assert acknowledgements == []
-            assert (await iterator.__anext__()).snapshot_id == 2
+            assert plan_snapshot_id(await iterator.__anext__()) == 1
+            assert consumers.consumer('job') is None
+            assert plan_snapshot_id(await iterator.__anext__()) == 2
         finally:
             await iterator.aclose()
 
@@ -183,19 +112,16 @@ def test_polling_honors_public_control_overrides_and_cancellation(public, synchr
         if synchronous:
             iterator = scan.stream_sync()
             try:
-                assert next(iterator).snapshot_id == 1
-                assert acknowledgements == []
-                assert next(iterator).snapshot_id == 2
+                assert plan_snapshot_id(next(iterator)) == 1
+                assert consumers.consumer('job') is None
+                assert plan_snapshot_id(next(iterator)) == 2
             finally:
                 iterator.close()
         else:
             asyncio.run(consume())
-        assert acknowledgements == [1]
-        assert scan._pending_consumer_snapshot is None
-        execution.plan.assert_not_called()
-        execution.checkpoint.assert_not_called()
-        execution.notify_checkpoint_complete.assert_not_called()
-        execution.cancel_prefetch.assert_called_once()
+        assert scan.checkpoint() == 3
+        assert consumers.consumer('job').next_snapshot == 2
+        if isinstance(scan, PythonStreamScan):
+            assert scan._prefetch_future is None
     finally:
         scan.close()
-    execution.close.assert_called_once()

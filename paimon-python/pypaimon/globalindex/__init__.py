@@ -18,6 +18,11 @@
 import importlib
 import sys
 
+# Bind functions with the same name as their submodules before Python can
+# publish a module in place of the package-level function.
+from pypaimon.globalindex.create_global_index import GlobalIndexBuilder, create_global_index
+from pypaimon.globalindex.drop_global_index import GlobalIndexDropper, drop_global_index
+
 if sys.version_info[:2] < (3, 7):
     # Module-level __getattr__ is unavailable before Python 3.7.
     from pypaimon.globalindex.global_index_result import GlobalIndexResult
@@ -31,14 +36,6 @@ if sys.version_info[:2] < (3, 7):
     )
     from pypaimon.globalindex.global_index_meta import GlobalIndexMeta, GlobalIndexIOMeta
     from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
-    from pypaimon.globalindex.create_global_index import (
-        GlobalIndexBuilder,
-        create_global_index,
-    )
-    from pypaimon.globalindex.drop_global_index import (
-        GlobalIndexDropper,
-        drop_global_index,
-    )
     from pypaimon.utils.range import Range
 
 __all__ = [
@@ -72,17 +69,10 @@ _MODULE_BY_EXPORT = {
     'GlobalIndexMeta': 'pypaimon.globalindex.global_index_meta',
     'GlobalIndexIOMeta': 'pypaimon.globalindex.global_index_meta',
     'SortedIndexFileMeta': 'pypaimon.globalindex.sorted_index_file_meta',
-    'GlobalIndexBuilder': 'pypaimon.globalindex.create_global_index',
-    'create_global_index': 'pypaimon.globalindex.create_global_index',
-    'GlobalIndexDropper': 'pypaimon.globalindex.drop_global_index',
-    'drop_global_index': 'pypaimon.globalindex.drop_global_index',
     'Range': 'pypaimon.utils.range',
 }
 
 
-# Lazy resolution breaks the eager cycle where index_file_meta initializes
-# this package while create_global_index imports it back. Python's own
-# module locks make this thread-safe; an extra lock here would deadlock.
 def __getattr__(name):
     module_name = _MODULE_BY_EXPORT.get(name)
     if module_name is None:

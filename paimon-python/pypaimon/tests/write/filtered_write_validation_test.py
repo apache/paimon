@@ -20,9 +20,9 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _payload(mode, value):
@@ -56,11 +56,11 @@ def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, mode, ignored_kind
     ], schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         writer.write_arrow(data, bucket)
         messages = writer.prepare_commit()
-        assert sum(file.row_count for message in messages for file in message.new_files) == 1
+        assert sum(file.row_count for message in messages for file in message.written_files()) == 1
         commit.commit(messages)
     finally:
         writer.close()
@@ -76,7 +76,7 @@ def test_surviving_nested_nulls_are_rejected(tmp_path, mode):
     _, invalid = _payload(mode, None)
     data = pa.Table.from_pylist([{'id': 1, 'op': '+I', 'payload': invalid}], schema=schema)
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
             writer.write_arrow(data)

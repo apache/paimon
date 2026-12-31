@@ -17,21 +17,20 @@
 
 from concurrent.futures import wait
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.read.search.full_text_read import (
     DataEvolutionFullTextRead, _search_raw_full_text)
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScanPlan
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     _active_file_names, _allowed, _deleted_positions, _live_positions,
     _localize, _position_allowed)
-from pypaimon.read.split import DataSplit
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.common.options.core_options import (
-    CoreOptions, GlobalIndexSearchMode)
-from pypaimon.common.options.options import Options
+from pypaimon.table.source.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.common.options.core_options import GlobalIndexSearchMode
 
 
 class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
@@ -39,7 +38,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
 
     def __init__(self, table, limit, text_column, query, definition,
                  partition_filter=None):
-        mode = py_options.full_text_index_search_mode(CoreOptions(Options(dict(table.table_schema.options))))
+        mode = py_options.full_text_index_search_mode(table.options)
         if mode != GlobalIndexSearchMode.FAST:
             raise NotImplementedError(
                 "Primary-key full-text search only supports the FAST "
@@ -53,6 +52,7 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyFullTextScanPlan):
             raise ValueError("Primary-key full-text read requires a PrimaryKeyFullTextScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         futures = []
         contexts = []
         for split in plan.splits():

@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -32,7 +33,6 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 _SCHEMA = pa.schema([('pt', pa.int32()), ('id', pa.int32()), ('value', pa.int32())])
 
@@ -61,7 +61,7 @@ def _table(catalog, name, bucket, engine='deduplicate', primary_key=True, extra=
 def _write(table, rows, stream=False, identifier=1, row_input=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         if row_input:
             for row in rows:
@@ -71,7 +71,7 @@ def _write(table, rows, stream=False, identifier=1, row_input=False):
                       for index, field in enumerate(_SCHEMA)]
             writer.write_arrow(pa.Table.from_arrays(arrays, schema=_SCHEMA))
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
         commit.commit(messages, identifier) if stream else commit.commit(messages)
         return messages
@@ -182,13 +182,13 @@ def test_nullable_scalar_key_distinguishes_null_from_default_value(rest_catalog,
         target = rust_table(table) if native else python_table(table)
         builder = target.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite) == native
+        assert is_native_writer(writer) == native
         try:
             if native:
                 writer.write_arrow(pa.Table.from_arrays([
                     pa.array([row[index] for row in values], type=field.type)
                     for index, field in enumerate(input_schema)], schema=input_schema))
-                assert writer._native_writer is not None
+                assert is_native_writer(writer)
             else:
                 for row in values:
                     writer.write_row(GenericRow(list(row), table.fields))
@@ -219,10 +219,10 @@ def test_null_key_restores_nonzero_dynamic_bucket(rest_catalog, first_native):
     table = _table(rest_catalog[0], 'nonzero_null_key', -1,
                    extra={'dynamic-bucket.target-row-num': '1'})
     initial = _write(rust_table(table) if first_native else python_table(table), [(None, 0, 100), (None, None, 10)])
-    assert {message.bucket for message in initial} == {0, 1}
+    assert {message.bucket for message in python_messages(initial)} == {0, 1}
     for native, value in [(not first_native, 20), (first_native, 30)]:
         messages = _write(rust_table(table) if native else python_table(table), [(None, None, value)])
-        assert {message.bucket for message in messages} == {1}
+        assert {message.bucket for message in python_messages(messages)} == {1}
     assert _read(table) == [(None, None, 30), (None, 0, 100)]
 
 

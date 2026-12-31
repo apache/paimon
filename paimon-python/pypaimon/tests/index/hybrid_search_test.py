@@ -494,9 +494,10 @@ def test_multimodal_empty_view_does_not_observe_later_commit(rest_catalog):
     catalog, server = rest_catalog
     table = _table(catalog)
     # Model a commit landing after _for_execution resolved an empty view.
-    with patch.object(type(table), 'resolve_snapshot', return_value=None), _core_only(), \
-            patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
-        rows = _multimodal_query(table, catalog).to_arrow()
+    empty = table.copy_with_snapshot(None)
+    with _core_only(), patch.object(server, '_table_snapshot_handle',
+                                    side_effect=AssertionError('Re-resolved empty view')):
+        rows = _multimodal_query(empty, catalog).to_arrow()
     assert rows.num_rows == 0
     assert rows.column_names == ['id', '_score']
     assert indexes._ids(table) == list(range(8))

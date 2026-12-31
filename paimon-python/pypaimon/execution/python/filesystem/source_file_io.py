@@ -24,6 +24,7 @@ class SourceFileIO:
 
     def __init__(self, options):
         self._resolver = ResolvingFileIO(options)
+        self._cache = None
 
     def _resolve(self, path):
         file_io = self._resolver._get_fileio(path)
@@ -47,5 +48,12 @@ class SourceFileIO:
     def to_filesystem_path(self, path):
         return self._resolve(path)[1]
 
+    def new_cached_input_stream(self, path, file_size, capacity, block_size):
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
+        if self._cache is None:
+            self._cache = LocalMemoryCacheManager(capacity, block_size)
+        return CachingInputStream(self, path, self._cache, file_size=file_size)
+
     def close(self):
+        self._cache = None
         self._resolver.close()

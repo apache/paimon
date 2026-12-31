@@ -38,6 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.table.source.split import split_files
 from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
@@ -1055,7 +1056,7 @@ class LeRobotValidationTest(unittest.TestCase):
             stream.seek.assert_called_once_with(0)
 
     def test_table_option_limits_video_decoders(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         info = {
             "codebase_version": "v3.0", "fps": 10,
@@ -3510,7 +3511,7 @@ class LeRobotValidationTest(unittest.TestCase):
             files = {
                 file.file_name: file
                 for split in raw_table.new_read_builder().new_scan().plan().splits()
-                for file in split.files
+                for file in split_files(split)
             }.values()
             self.assertEqual(
                 [2, 3],
@@ -4510,7 +4511,7 @@ class LeRobotImportTest(unittest.TestCase):
         files = {
             file.file_name
             for split in table.new_read_builder().new_scan().plan().splits()
-            for file in split.files
+            for file in split_files(split)
         }
         self.assertEqual(1, len(files))
 
@@ -4883,8 +4884,7 @@ class LeRobotImportTest(unittest.TestCase):
         # reader reuses the file index captured when the dataset was opened.
         if is_rust_table(table.raw_table):
             self.assertEqual(1, len(scan_calls))
-            self.assertIsNotNone(scan_calls[0].predicate)
-            self.assertIsNone(dataset.reader._frame_locator)
+            self.assertIsNotNone(scan_calls[0]._request.read_predicate)
         else:
             self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)

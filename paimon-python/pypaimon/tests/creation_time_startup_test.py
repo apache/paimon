@@ -25,7 +25,10 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
 
@@ -66,7 +69,7 @@ def _write(catalog, rows, creation_millis):
     files = []
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=SCHEMA))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         for message in messages:
             message.new_files = [
                 replace(file, creation_time=Timestamp.from_epoch_millis(creation_millis))
@@ -96,9 +99,8 @@ def _read(catalog, options):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
-        assert scan.file_scanner.plan_files() is not None
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -171,7 +173,7 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
     })
 
     assert rows == [{'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']
 
 
 @pytest.mark.parametrize('key', ['scan.file-creation-time-millis', 'scan.creation-time-millis'])
@@ -195,7 +197,7 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(data)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # Both timestamps predate the first snapshot. Only the BLOB and
         # vector files meet the inclusive cutoff, as in Java's file filter.
         for message in messages:
@@ -212,11 +214,11 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
         ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
     scan = reader.new_scan()
     splits = scan.plan().splits()
-    assert all(is_dedicated(f) for split in splits for f in split.files)
+    assert all(is_dedicated(f) for split in splits for f in split_files(split))
     if native_plan:
         from pypaimon.execution.python.read import table_read
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
         monkeypatch.setattr(table_read, 'PythonTableRead', lambda *_: pytest.fail('Python reader ran'))
     assert reader.new_read().to_arrow(splits).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
@@ -239,7 +241,7 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
     with closing(builder.new_commit()) as commit:
         messages = builder.new_update().new_update_by_row_id().update_columns(
             pa.table({'_ROW_ID': [0, 1], 'v': ['x', 'y']}), ['v'])
-        cutoff = messages[0].new_files[0].creation_time_epoch_millis()
+        cutoff = message_files(messages[0])[0].creation_time_epoch_millis()
         commit.commit(messages)
     if delete:
         builder = table.new_batch_write_builder()
@@ -266,8 +268,8 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
         reader.with_filter(reader.new_predicate_builder().is_null('id'))
         scan = reader.new_scan()
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == rows
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):
@@ -291,7 +293,7 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
         'scan.creation-time-millis': str(staged['first_snapshot_time']),
     })
     assert rows == [{'id': 1, 'v': 'first'}]
-    assert plan.snapshot_id == staged['first_id']
+    assert plan_snapshot_id(plan) == staged['first_id']
 
     plan, rows = _read(catalog, {
         'scan.mode': 'from-creation-timestamp',
@@ -299,11 +301,11 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
             (staged['first_snapshot_time'] + staged['second_snapshot_time']) // 2),
     })
     assert rows == [{'id': 1, 'v': 'first'}, {'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']
 
 
 def test_creation_time_option_selects_a_new_read_view(catalog):
-    from pypaimon.write.merge_inputs import _has_selected_read_view
+    from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 
     table = catalog.get_table('default.t')
     table._read_snapshot = table.snapshot_manager().get_latest_snapshot()
@@ -322,4 +324,4 @@ def test_from_creation_timestamp_falls_back_to_file_creation_time(catalog, stage
         'scan.creation-time-millis': str(threshold),
     })
     assert rows == [{'id': 2, 'v': 'second'}]
-    assert plan.snapshot_id == staged['second_id']
+    assert plan_snapshot_id(plan) == staged['second_id']

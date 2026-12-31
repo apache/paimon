@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Dict, Optional, Union
 
 from pypaimon.table.source import TableScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.table.format.format_table import FormatTable
 
 

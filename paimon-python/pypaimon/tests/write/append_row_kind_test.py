@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
@@ -223,7 +224,7 @@ def test_generated_primary_key_kinds_preserve_input_changelog(tmp_path, native, 
     try:
         writer.write_arrow(pa.Table.from_pylist(values, schema=schema))
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
-        logs = [file for message in messages for file in message.changelog_files]
+        logs = [file for message in python_messages(messages) for file in message.changelog_files]
         assert len(logs) == 1
         assert logs[0].row_count == 4
         assert logs[0].delete_row_count == 2

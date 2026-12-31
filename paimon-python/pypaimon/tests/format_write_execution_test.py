@@ -36,6 +36,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.format.format_table_commit import FormatTableCommit
 from pypaimon.execution.python.table.format.format_table_write import FormatTableWrite
@@ -90,7 +91,7 @@ def test_removed_lance_format_cannot_publish_data(tmp_path, format_option):
 def test_public_format_types_do_not_load_python_execution():
     code = """
 import sys
-from pypaimon.table.format import Format, FormatDataSplit
+from pypaimon.table.format import Format
 if sys.version_info >= (3, 7):
     assert not any(name.startswith('pypaimon.execution.python.table.format') for name in sys.modules)
 """
@@ -190,6 +191,7 @@ def test_format_overwrite_multiple_keys_and_null(tmp_path, only_value):
     reader = table.new_read_builder()
     splits = reader.new_scan().plan().splits()
     assert len(splits) == 3
+    assert all(isinstance(s, FormatDataSplit) for s in splits)
     assert {'pt': None, 'region': 'x'} in [split.partition for split in splits]
     assert sorted(reader.new_read().to_arrow(splits)['id'].to_pylist()) == [2, 3, 4]
     table.new_batch_write_builder().overwrite({'pt': None, 'region': 'x'}).new_commit().commit([])
@@ -258,6 +260,23 @@ def test_legacy_text_marker_is_a_literal_in_python_writer_files(tmp_path):
     for value, expected in [('unknown', ['legacy']), (None, ['new'])]:
         reader = table.new_read_builder().with_partition_filter({'pt': value}).with_projection(['data'])
         assert reader.new_read().to_arrow(reader.new_scan().plan().splits())['data'].to_pylist() == expected
+
+
+def test_binary_partition_equality_keeps_both_directory_encodings(tmp_path):
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.binary())])
+    table = _table(tmp_path, pa_schema=schema)
+    directory = Path(table.location()) / 'pt=abc'
+    directory.mkdir(parents=True)
+    pq.write_table(pa.table({'id': pa.array([1], pa.int32())}), directory / 'data.parquet')
+
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(pa.table({'id': [2, 3], 'pt': [b'abc', b'xyz']}, schema=schema))
+    writer.close()
+
+    predicate = parse_where_clause("pt = 'abc'", table.fields)
+    reader = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    splits = reader.new_scan().plan().splits()
+    assert sorted(reader.new_read().to_arrow(splits)['id'].to_pylist()) == [1, 2]
 
 
 @pytest.mark.parametrize('dtype,value', [(pa.binary(), b'abc'), (pa.time64('ns'), 123456789)])

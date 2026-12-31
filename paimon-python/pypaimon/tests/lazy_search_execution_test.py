@@ -150,7 +150,7 @@ def test_vector_query_options_preserve_explicit_metric_scope(search_table, famil
             actual = core.with_options.call_args[0][0]
     assert actual == original
     assert bridge.call_args[0][0] is table
-    assert table.options.options.to_map()['fields.embedding.distance.metric'] == 'l2'
+    assert table.options.to_map()['fields.embedding.distance.metric'] == 'l2'
     assert query_options == original
 
 
@@ -346,7 +346,7 @@ def _factories(builder, family):
 
 def _native_builder(family):
     plan = SimpleNamespace(snapshot=lambda: None, splits=lambda: [], scalar_prefilter_ranges=lambda: [])
-    result = SimpleNamespace(row_ids=lambda: {7: 0.5})
+    result = pytest.importorskip('pypaimon_rust').GlobalIndexResult.from_scored_row_ids({7: 0.5})
     reader = SimpleNamespace(read_plan=Mock(return_value=result), read_batch_plan=Mock(return_value=[result, result]))
     scan = SimpleNamespace(scan=Mock(return_value=plan))
     builder = Mock()
@@ -393,14 +393,14 @@ def test_search_prepares_plain_plans_and_transports_readers_without_python(searc
         scan, reader = scan_factory(), read_factory()
         plan = scan.scan()
         assert type(plan) is (FullTextScanPlan if family == 'text' else VectorSearchScanPlan)
-        assert plan._native_plan is core_scan.scan.return_value
+        assert plan._splits.plan is core_scan.scan.return_value
         results = reader.read_batch_plan(plan) if family == 'batch' else [reader.read_plan(plan)]
         assert [list(result.results()) for result in results] == [[7]] * (2 if family == 'batch' else 1)
         # The transported reader reconstructs only the selected Native backend.
         transported = pickle.loads(pickle.dumps(reader))
         assert transported._native is None
         assert plan.splits() == []
-        assert not hasattr(plan, '_native_plan')
+        assert isinstance(plan._splits, list)
         copied_plan = pickle.loads(pickle.dumps(plan))
         copied_results = (transported.read_batch_plan(copied_plan) if family == 'batch'
                           else [transported.read_plan(copied_plan)])
@@ -614,9 +614,13 @@ def _typed_native_sdk():
             return self.values[2]
 
     class RawVectorSplit:
-        def __init__(self, ranges, scalar=(), index_type=None):
+        def __init__(self, ranges, scalar=(), index_type=None, *, scalar_only_ranges=()):
             assert all(isinstance(value, tuple) and len(value) == 2 for value in ranges)
             self.values = list(ranges), list(scalar), index_type
+            self.scalar = list(scalar_only_ranges)
+
+        def scalar_only_ranges(self):
+            return self.scalar
 
         def row_ranges(self):
             return self.values[0]
@@ -660,8 +664,7 @@ def _typed_native_sdk():
         pass
 
     class Plan:
-        def __init__(self, splits, snapshot=None, *, scalar_prefilter_ranges=()):
-            self.scalar_prefilter_ranges = lambda: scalar_prefilter_ranges
+        def __init__(self, splits, snapshot=None):
             assert isinstance(splits, (list, tuple))
             assert snapshot is None or isinstance(snapshot, NativeSnapshot)
             assert all(type(split) in self.split_types for split in splits)
@@ -692,7 +695,7 @@ def _typed_native_sdk():
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
-def test_python_source_metadata_round_trips_through_public_native_plan_constructor(search_table, family):
+def test_python_source_metadata_round_trips_through_public_native_plan_constructor(family):
     from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.snapshot.snapshot import Snapshot
@@ -712,9 +715,9 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
     source = (FullTextScanPlan if full_text else VectorSearchScanPlan)(splits, snapshot)
     with patch.dict('sys.modules', {'pypaimon_rust': sdk, 'pypaimon_rust.datafusion': datafusion}):
         native = _plan_to_native(source, full_text)
-        restored = _plan_from_native(search_table, native, full_text, False)
+        restored = _plan_from_native(native, full_text, False)
         assert _plan_to_native(restored, full_text) is native
-        assert restored.splits()
+        assert restored.splits()[1].row_ranges == [Range(4, 9)]
         copied = _plan_to_native(restored, full_text)
         assert all(a is b for a, b in zip(copied.splits(), native.splits()))
         assert copied.snapshot() is native.snapshot()
@@ -722,6 +725,9 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
         changed = replace(restored.splits()[1], row_ranges=[Range(5, 6)])
         edited = _plan_to_native(type(restored)([changed], restored.snapshot()), full_text)
         assert edited.splits()[0].row_ranges() == [(5, 6)]
+        mutable = _plan_from_native(native, full_text, False)
+        mutable.splits()[1].row_ranges[0] = Range(6, 8)
+        assert _plan_to_native(mutable, full_text).splits()[1].row_ranges() == [(6, 8)]
         assert native.splits()[1].row_ranges() == [(4, 9)]
         empty = _plan_to_native(_ordinary_plan(family), full_text)
     assert json.loads(native.snapshot()._to_json())['schemaId'] == 2
@@ -739,7 +745,7 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
     assert [astuple(split) for split in restored.splits()] == [astuple(split) for split in source.splits()]
     assert empty.snapshot() is None and empty.splits() == []
     assert not hasattr(native, 'metadata') and not hasattr(native, 'snapshot_id')
-    assert not hasattr(restored, '_native_plan')
+    assert isinstance(restored._splits, list)
 
 
 @pytest.mark.parametrize('full_text', [False, True])
@@ -799,13 +805,13 @@ def test_missing_primary_key_plan_snapshot_does_not_fall_back_to_latest(full_tex
 
 @pytest.mark.parametrize('full_text', [False, True])
 @pytest.mark.parametrize('split_snapshot', [None, 7])
-def test_primary_key_sources_round_trip_as_typed_splits(search_table, full_text, split_snapshot):
+def test_primary_key_sources_round_trip_as_typed_splits(full_text, split_snapshot):
     from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
-    from pypaimon.read.split import DataSplit
-    from pypaimon.read.split_serializer import serialize_split_v1
+    from pypaimon.table.source.split import DataSplit
+    from pypaimon.common.split_serializer import serialize_split_v1
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.table.source.deletion_file import DeletionFile
@@ -830,8 +836,8 @@ def test_primary_key_sources_round_trip_as_typed_splits(search_table, full_text,
     source = source_class(7, [source_split], snapshot)
     with patch.dict('sys.modules', {'pypaimon_rust': sdk, 'pypaimon_rust.datafusion': datafusion}):
         native = _plan_to_native(pickle.loads(pickle.dumps(source)), full_text)
-        restored = _plan_from_native(search_table, native, full_text, True)
-        assert restored.splits()
+        restored = _plan_from_native(native, full_text, True)
+        assert '_layout' not in vars(restored.splits()[0])
     expected_type = datafusion.PrimaryKeyFullTextSearchSplit if full_text else datafusion.PrimaryKeyVectorSearchSplit
     assert type(native.splits()[0]) is expected_type
     assert type(native.splits()[0].data_split()) is datafusion.Split
@@ -848,7 +854,7 @@ def test_primary_key_sources_round_trip_as_typed_splits(search_table, full_text,
 
 @pytest.mark.parametrize('full_text', [False, True])
 @pytest.mark.parametrize('indexed', [False, True])
-def test_search_plan_conversion_rejects_splits_from_the_other_search_family(search_table, full_text, indexed):
+def test_search_plan_conversion_rejects_splits_from_the_other_search_family(full_text, indexed):
     from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
     from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
     from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
@@ -869,7 +875,7 @@ def test_search_plan_conversion_rejects_splits_from_the_other_search_family(sear
         with pytest.raises(TypeError, match='search split'):
             _plan_to_native(source, full_text)
         with pytest.raises(TypeError, match='search split'):
-            _plan_from_native(search_table, native, full_text, False).splits()
+            _plan_from_native(native, full_text, False).splits()
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
@@ -900,7 +906,7 @@ def test_reader_propagates_missing_plan_api(search_table, family):
 def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
     from pypaimon.execution.native.read import native_full_text_search, native_hybrid_search, native_vector_search
 
-    expected = SimpleNamespace(row_ids=lambda: {7: 0.75})
+    expected = pytest.importorskip('pypaimon_rust').GlobalIndexResult.from_scored_row_ids({7: 0.75})
     error = OSError('Native execution started')
 
     class ExecuteOnlyBuilder:

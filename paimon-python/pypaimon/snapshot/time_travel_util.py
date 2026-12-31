@@ -22,15 +22,27 @@ from typing import Optional
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.snapshot.snapshot import Snapshot
 
-SCAN_KEYS = CoreOptions.TIME_TRAVEL_KEYS + [
-    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
+INCREMENTAL_BETWEEN = "incremental-between"
+INCREMENTAL_BETWEEN_TIMESTAMP = "incremental-between-timestamp"
+INCREMENTAL_TO_AUTO_TAG = "incremental-to-auto-tag"
+SCAN_VERSION = "scan.version"
+SCAN_TIMESTAMP_MILLIS = "scan.timestamp-millis"
+SCAN_TIMESTAMP = "scan.timestamp"
+SCAN_WATERMARK = "scan.watermark"
+SCAN_FILE_CREATION_TIME_MILLIS = "scan.file-creation-time-millis"
+SCAN_CREATION_TIME_MILLIS = "scan.creation-time-millis"
+
+INCREMENTAL_SCAN_KEYS = [INCREMENTAL_BETWEEN, INCREMENTAL_BETWEEN_TIMESTAMP, INCREMENTAL_TO_AUTO_TAG]
+TIME_TRAVEL_KEYS = [
+    SCAN_VERSION, CoreOptions.SCAN_SNAPSHOT_ID.key(), CoreOptions.SCAN_TAG_NAME.key(),
+    SCAN_WATERMARK, SCAN_TIMESTAMP, SCAN_TIMESTAMP_MILLIS,
 ]
+SCAN_KEYS = TIME_TRAVEL_KEYS + [SCAN_FILE_CREATION_TIME_MILLIS, SCAN_CREATION_TIME_MILLIS]
 
 
 def full_snapshot_options(options: dict, snapshot: Optional[Snapshot]) -> dict:
     """Select a complete snapshot in place of any startup window."""
-    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
+    selectors = SCAN_KEYS + INCREMENTAL_SCAN_KEYS
     changes = {key: None for key in selectors if key in options}
     changes[CoreOptions.SCAN_MODE.key()] = "from-snapshot" if snapshot is not None else "default"
     if snapshot is not None:

@@ -20,11 +20,13 @@
 import json as _json
 from dataclasses import replace
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
-from pypaimon.read.push_down_utils import exclude_predicate_with_fields, predicate_field_names
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
+from pypaimon.common.predicate_utils import predicate_field_names
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -94,13 +96,9 @@ def validate_auth_rules(table, auth_result, latest_fields=None):
 
 def _authorization_fields(table):
     fields = table.fields
-    if table.options.row_tracking_enabled():
+    if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         fields = SpecialFields.row_type_with_row_tracking(fields)
     return {field.name for field in fields}
-
-
-def authorization_columns(table, read_type, predicate=None, partition_predicate=None):
-    return query_auth_columns(read_type, predicate, partition_predicate, _authorization_fields(table))
 
 
 def authorize(table, query_auth_fn, read_type, predicate=None, partition_predicate=None):

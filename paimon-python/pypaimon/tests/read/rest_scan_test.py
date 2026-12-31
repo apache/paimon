@@ -20,7 +20,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
@@ -108,7 +110,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
         plan = native_plan(branch)
         load.assert_called()
         assert all(call.args[2] == 'dev' for call in load.call_args_list)
-    assert plan.snapshot_id == (1 if from_tag else None)
+    assert plan_snapshot_id(plan) == (1 if from_tag else None)
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('native read fell back')):
         rows = branch.new_read_builder().new_read().to_arrow(plan.splits()).to_pylist()
@@ -159,12 +161,12 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
                   side_effect=AssertionError('unexpected Python token request')):
         table = CatalogFactory.create(options).get_table(source.identifier)
         for _ in range(2):
-            assert table.new_read_builder().new_scan().plan().snapshot_id == 2
+            assert plan_snapshot_id(table.new_read_builder().new_scan().plan()) == 2
         assert load.call_count == 1
 
         # Like Java RESTTokenFileIO, transfer the valid token but recreate the client.
         worker = pickle.loads(pickle.dumps(table))
-        assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
+        assert plan_snapshot_id(worker.new_read_builder().new_scan().plan()) == 2
         assert load.call_count == 1
         root = worker.table_path + '/schema'
         path = root + '/schema-0'
@@ -239,7 +241,7 @@ def test_rest_blob_view_limit_filters_before_resolving_unselected_view(rest_cata
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
             side_effect=AssertionError('native view plan fell back')):
         plan = scan.plan()
-    assert all(getattr(split, '_native_split', None) is not None
+    assert all(is_native_split(split)
                for split in plan.splits())
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('native view read fell back')):
@@ -332,7 +334,7 @@ def test_repeated_plans_reuse_remote_file_sizes(rest_source, rest_catalog, tmp_p
         assert all(initial['GET', path] > 0 for path in manifest_lists), initial
         head_requests = {path: n for (method, path), n in initial.items() if method == 'HEAD'}
         assert head_requests == ({} if recorded_sizes else dict.fromkeys(manifest_lists, 1))
-        assert second.snapshot_id == first.snapshot_id == 2
+        assert second.snapshot_id() == first.snapshot_id() == 2
         assert len(second.splits()) == len(first.splits()) > 0
         assert requests == initial
     finally:

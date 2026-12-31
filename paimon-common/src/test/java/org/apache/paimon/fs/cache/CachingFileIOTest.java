@@ -27,6 +27,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.apache.paimon.fs.VectoredReadUtils;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
@@ -189,6 +190,25 @@ class CachingFileIOTest {
         assertThat(cachingIO.tryToWriteAtomic(target, "content")).isTrue();
         verify(delegate).tryToWriteAtomic(target, "content");
         // the interface default would have written a temp file and renamed it instead
+        verify(delegate, never()).rename(any(), any());
+    }
+
+    @Test
+    void testNewTwoPhaseOutputStreamReachesDelegateOverride() throws IOException {
+        FileIO delegate = mock(FileIO.class);
+        CachingFileIO cachingIO =
+                newCachingFileIO(
+                        delegate,
+                        new LocalMemoryCacheManager(1024, 64),
+                        EnumSet.of(FileType.DATA),
+                        64);
+        Path target = new Path("oss://bucket/table/bucket-0/data-0.parquet");
+        TwoPhaseOutputStream stream = mock(TwoPhaseOutputStream.class);
+        when(delegate.newTwoPhaseOutputStream(target, false)).thenReturn(stream);
+
+        assertThat(cachingIO.newTwoPhaseOutputStream(target, false)).isSameAs(stream);
+        verify(delegate).newTwoPhaseOutputStream(target, false);
+        // the interface default would have renamed a temp file on the caching wrapper instead
         verify(delegate, never()).rename(any(), any());
     }
 

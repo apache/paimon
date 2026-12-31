@@ -41,7 +41,7 @@ def _control_columns(table):
 
 def plan_episode_spans(table, predicate, names):
     builder = table.new_read_builder().with_filter(predicate).with_projection(_control_columns(table) + list(names))
-    return builder.new_scan().plan().splits()
+    return builder.new_scan().plan()
 
 
 def append_video_columns(metadata, spans, names, columns):

@@ -31,14 +31,14 @@ from pathlib import Path
 
 class RejectExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust', 'pypaimon.common.predicate_json_parser')):
+        if fullname.startswith(('pypaimon.execution', 'pypaimon_rust', 'pypaimon.common.auth_transform')):
             raise AssertionError('Authorization metadata loaded ' + fullname)
 
 guard = RejectExecution()
 sys.meta_path.insert(0, guard)
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType, DataField
 
 frame = Path(sys.argv[1]).read_bytes()

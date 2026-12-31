@@ -255,7 +255,6 @@ def _write_table(
         make_group_write_udf,
     )
     from pypaimon.table.bucket_mode import BucketMode
-    from pypaimon.index.dynamic_bucket import SHORT_MAX_VALUE
 
     if not table.is_primary_key_table:
         return df.write_sink(PaimonDataSink(table, mode))
@@ -311,7 +310,7 @@ def _write_table(
         max_buckets = table.options.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS)
         # Bucket ids are stored as Java shorts and Paimon allocates ids in
         # [0, Short.MAX_VALUE), so every assigner must own at least one id.
-        num_assigners = min(max(1, input_partitions), SHORT_MAX_VALUE)
+        num_assigners = min(max(1, input_partitions), 32767)
         if max_buckets > 0:
             num_assigners = min(num_assigners, max_buckets)
         num_channels = num_assigners

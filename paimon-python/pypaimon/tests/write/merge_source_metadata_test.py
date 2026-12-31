@@ -97,6 +97,8 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
+            stack.enter_context(patch.object(source, 'new_read_builder',
+                                             side_effect=AssertionError('Python source schema lookup')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
@@ -121,6 +123,15 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
     assert sorted(_rows(target, ['_ROW_ID']), key=lambda row: row['_ROW_ID']) == expected
 
 
+@pytest.mark.parametrize('metadata', ['_ROW_ID', '_SEQUENCE_NUMBER'])
+def test_table_source_set_cannot_expose_unselected_metadata(rest_client, metadata):
+    source = _new_table(rest_client, 'default.metadata_source', evolution=False)
+    target = _new_table(rest_client, 'default.metadata_target')
+    with pytest.raises(ValueError, match=metadata):
+        target.new_batch_write_builder().new_update().merge_into(
+            source, on=['key'], when_matched=[WhenMatched.update({'value': source_col(metadata)})])
+
+
 @pytest.mark.parametrize('table_source', [False, True], ids=['arrow-source', 'table-source'])
 @pytest.mark.execution_defaults
 def test_condition_transport_does_not_load_python_datafusion(rest_client, monkeypatch, table_source):
@@ -132,7 +143,7 @@ def test_condition_transport_does_not_load_python_datafusion(rest_client, monkey
     native_table, native_source = Mock(), Mock()
     core = native_table.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     core.merge_into.return_value = []
-    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
+    with patch('pypaimon.execution.native.write.native_update._native_table',
                return_value=native_table), \
             patch(
                 'pypaimon.execution.native.write.native_merge_into._native_read_builder',

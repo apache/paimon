@@ -21,11 +21,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRowDeserializer
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -74,7 +74,7 @@ def test_merge_engines_within_and_across_commits(tmp_path, stream, engine, expec
     table = _table(tmp_path, schema, True, options)
     builder = (table.new_stream_write_builder() if stream else table.new_batch_write_builder())
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for row in [{'id': 1, 'a': 1, 'b': 'first'}, {'id': 1, 'a': 2, 'b': 'second'}]:
             writer.write_arrow(pa.Table.from_pylist([row], schema=schema))
@@ -86,7 +86,7 @@ def test_merge_engines_within_and_across_commits(tmp_path, stream, engine, expec
             commit.close()
             builder = table.new_batch_write_builder()
             writer, commit = builder.new_write(), builder.new_commit()
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'a': 3, 'b': None}], schema=schema))
         if stream:
             commit.commit(writer.prepare_commit(2), 2)
@@ -111,7 +111,7 @@ def test_append_row_rolling_and_checkpoints(tmp_path, stream, data_evolution):
     })
     builder = (table.new_stream_write_builder() if stream else table.new_batch_write_builder())
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     expected = []
     try:
         for checkpoint in range(2 if stream else 1):
@@ -120,7 +120,7 @@ def test_append_row_rolling_and_checkpoints(tmp_path, stream, data_evolution):
                 expected.extend(rows)
                 writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
             messages = writer.prepare_commit(checkpoint) if stream else writer.prepare_commit()
-            counts = sorted(file.row_count for message in messages for file in message.new_files)
+            counts = sorted(file.row_count for message in messages for file in message.written_files())
             # Java bundled writes may cross the limit by one input batch.
             assert sum(counts) == 5
             assert len(counts) >= 2
@@ -156,11 +156,11 @@ def test_nested_and_fixed_binary_input(tmp_path, primary_key):
     ]
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         # A sliced batch checks offsets and null parents in nested Arrow input.
         writer.write_arrow(pa.Table.from_pylist(rows, schema=input_schema).slice(1))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         # Fixed binary must also work after native data has already been written.
         writer.write_arrow(pa.Table.from_pylist(rows[:1], schema=input_schema))
         commit.commit(writer.prepare_commit())
@@ -178,11 +178,11 @@ def test_primary_key_value_stats(tmp_path, mode):
     rows = [{'id': 1, 'value': 'abcdef'}, {'id': 2, 'value': None}]
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert len(files) == 1
         stats = files[0].value_stats
         assert stats.null_counts == [0, 1]
@@ -217,7 +217,7 @@ def test_partial_update_sequence_group_aggregation(tmp_path, separate_commits):
     for group in groups:
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             for row in group:
                 writer.write_arrow(pa.Table.from_pylist([row], schema=schema))
@@ -239,7 +239,7 @@ def test_ignore_delete_filters_retractions(tmp_path, engine):
     table = _table(tmp_path, schema, True, options)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist([
             {'id': 1, 'value': 10, 'op': '+I'}, {'id': 1, 'value': 99, 'op': '-D'},
@@ -262,7 +262,7 @@ def test_data_evolution_partitioned_append_delete_and_time_travel(tmp_path, chun
     rows = [{'id': 1, 'p': 'a/b'}, {'id': 2, 'p': 'b'}, {'id': 3, 'p': 'a/b'}]
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         commit.commit(writer.prepare_commit())

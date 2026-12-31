@@ -23,7 +23,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.python.write.merge_transform import for_inserts
-from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
+from pypaimon.execution.python.write.merge_transform import build_delete_schema
+from pypaimon.execution.common.merge_arrow import build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
 pytestmark = pytest.mark.python_only
@@ -107,9 +108,9 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
             patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
-            patch('pypaimon.execution.native.write.native_update.create_native_row_id_delete',
-                  side_effect=AssertionError('Python MERGE tried to select Native delete')) as select_delete, \
-            patch('pypaimon.execution.native.write.native_write.create_native_write',
+            patch('pypaimon.execution.native.write.native_update.create_native_update',
+                  side_effect=AssertionError('Python MERGE tried to create a Rust updater')) as create_update, \
+            patch('pypaimon.execution.native.write.builder.create_writer',
                   side_effect=AssertionError('Python MERGE tried to select Native insert')) as select_insert:
         try:
             update = builder.new_update()
@@ -124,7 +125,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
             commit.close()
         select.assert_not_called()
         select_update.assert_not_called()
-        select_delete.assert_not_called()
+        create_update.assert_not_called()
         select_insert.assert_not_called()
 
     read = table.new_read_builder()

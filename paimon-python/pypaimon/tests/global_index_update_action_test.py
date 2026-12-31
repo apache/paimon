@@ -19,6 +19,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
+from pypaimon.tests.commit_utils import python_message
 from pypaimon.common.options.core_options import (
     CoreOptions,
     GlobalIndexColumnUpdateAction,
@@ -93,7 +94,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             "DROP_PARTITION_INDEX",
-            options.options.to_map()[
+            options.to_map()[
                 CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION.key()
             ],
         )
@@ -190,12 +191,12 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
             )
 
         self.assertEqual(1, len(messages))
-        self.assertEqual(("2026-06-17",), messages[0].partition)
+        self.assertEqual(("2026-06-17",), python_message(messages[0]).partition)
         self.assertEqual(
             ["idx-name-p0"],
-            [d.index_file.file_name for d in messages[0].index_deletes],
+            [d.index_file.file_name for d in python_message(messages[0]).index_deletes],
         )
-        self.assertEqual([1], [d.kind for d in messages[0].index_deletes])
+        self.assertEqual([1], [d.kind for d in python_message(messages[0]).index_deletes])
 
     def test_drop_partition_index_builds_deletes_for_extra_column_update(self):
         options = CoreOptions.from_dict({
@@ -224,7 +225,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             ["idx-name-age-p0"],
-            [d.index_file.file_name for d in messages[0].index_deletes],
+            [d.index_file.file_name for d in python_message(messages[0]).index_deletes],
         )
 
 

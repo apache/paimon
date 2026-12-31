@@ -29,6 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.schema_change import SchemaChange
@@ -64,13 +65,48 @@ def _read(table):
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
     splits = plan.splits()
-    assert splits and all(getattr(s, '_native_split', None) is not None for s in splits)
+    assert splits and all(is_native_split(s) for s in splits)
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                side_effect=AssertionError('unexpected Python read')):
         return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())
 
 
-def test_native_catalog_delegates_unsupported_metastores_to_rust(tmp_path):
+def test_native_jdbc_catalog_round_trip(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    options = {'metastore': 'jdbc', 'native.enabled': True, 'warehouse': str(tmp_path / 'warehouse'),
+               'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')}
+    catalog = CatalogFactory.create(options)
+    assert isinstance(catalog, RustCatalog)
+    catalog.create_database('default', True)
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    assert isinstance(table, RustTable)
+    _write(table, [{'id': 1}, {'id': 2}])
+    reopened = CatalogFactory.create(options).get_table('default.t')
+    assert _read(reopened) == [1, 2]
+
+
+@pytest.mark.parametrize('native_writer', [False, True])
+def test_jdbc_catalog_shares_table_metadata_between_backends(tmp_path, native_writer):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    options = {'metastore': 'jdbc', 'warehouse': str(tmp_path / 'warehouse'),
+               'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')}
+    python = CatalogFactory.create(dict(options, **{'native.enabled': False}))
+    native = CatalogFactory.create(dict(options, **{'native.enabled': True}))
+    writer, reader = (native, python) if native_writer else (python, native)
+    try:
+        writer.create_database('default', True)
+        _create(writer)
+        _write(writer.get_table('default.t'), [{'id': 7}])
+        table = reader.get_table('default.t')
+        assert isinstance(table, RustTable) != native_writer
+        builder = table.new_read_builder()
+        assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pydict() == {'id': [7]}
+    finally:
+        python.close()
+
+
+def test_native_catalog_delegates_unknown_metastores_to_rust(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     with pytest.raises(ValueError, match="Unknown metastore type: 'unknown'"):
         CatalogFactory.create({'metastore': 'unknown', 'native.enabled': True, 'warehouse': str(tmp_path)})
