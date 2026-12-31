@@ -38,6 +38,8 @@ class TextFileFormatTest {
     void testValidateDataFields() {
         assertThatCode(() -> format.validateDataFields(RowType.of(DataTypes.STRING())))
                 .doesNotThrowAnyException();
+        assertThatCode(() -> format.validateDataFields(RowType.of(DataTypes.STRING().notNull())))
+                .doesNotThrowAnyException();
 
         assertInvalidSchema(RowType.of(DataTypes.STRING(), DataTypes.INT()));
         assertInvalidSchema(RowType.of(DataTypes.INT()));
