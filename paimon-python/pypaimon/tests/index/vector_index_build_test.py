@@ -28,9 +28,7 @@ from pypaimon.execution.python.globalindex.create_global_index import PythonGlob
 from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
 )
-from pypaimon.globalindex.vindex_options import (
-    VINDEX_IDENTIFIERS,
-)
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.tests.index import generic_index_build_test as generic
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.execution.native.table import (_native_table)

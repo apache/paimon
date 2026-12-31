@@ -151,7 +151,9 @@ class PrimaryKeyVectorSearchSplit(SearchSplit):
 
 class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
     @classmethod
-    def _from_splits(cls, splits):
+    def _from_splits(cls, splits, snapshot=None):
+        if snapshot is not None:
+            return cls(snapshot.id, splits, snapshot)
         # Only an empty result is independent of the captured vector scan.
         if splits:
             raise ValueError("Primary-key vector search requires a captured plan. "

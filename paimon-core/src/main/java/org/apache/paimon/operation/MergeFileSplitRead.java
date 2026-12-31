@@ -41,6 +41,7 @@ import org.apache.paimon.mergetree.compact.LookupMergeFunction;
 import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.mergetree.compact.ReducerMergeFunctionWrapper;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -383,14 +384,15 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         }
 
         // Clustered files are ordered by the clustering columns instead of the primary key.
+        // Only spill when the caller provides an IO manager, regardless of write buffer settings.
         SortBufferWriteBuffer buffer =
                 new SortBufferWriteBuffer(
                         keyType,
                         mergeSorter.valueType(),
                         null,
                         mergeSorter.memoryPool(),
-                        options.writeBufferSpillable(),
-                        options.writeBufferSpillDiskSize(),
+                        ioManager != null,
+                        MemorySize.MAX_VALUE,
                         options.localSortMaxNumFileHandles(),
                         options.spillCompressOptions(),
                         ioManager);
@@ -407,15 +409,23 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                 record.key(),
                                 record.value())) {
                             throw new IOException(
-                                    "Sort buffer for clustered files is full. Enable write-buffer-spillable or increase sort-spill-buffer-size.");
+                                    "Sort buffer for clustered files is full. Provide an IO manager "
+                                            + "via withIOManager or increase sort-spill-buffer-size.");
                         }
                     }
                 } finally {
                     batch.releaseBatch();
                 }
             }
-            // Spill the rest, as the other side of a diff sorts with the same memory pool.
-            buffer.flushMemory();
+            // Even an empty in-memory iterator would reserve pages needed by the other side.
+            if (buffer.isEmpty()) {
+                buffer.clear();
+                return new EmptyRecordReader<>();
+            }
+            // Both sides of the diff sort with the same memory pool.
+            if (ioManager != null) {
+                buffer.flushMemory();
+            }
             return buffer.createReader(
                     keyComparator, unwrapLookup(mfFactory).create(actualReadType()));
         } catch (IOException | RuntimeException e) {

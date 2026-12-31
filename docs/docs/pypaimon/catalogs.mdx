@@ -154,6 +154,12 @@ original constructor values. Both backends resolve the resource and validate
 the access filter before listing. Custom JSON field names on a
 `PermissionResource` subclass leave REST query parameter names unchanged.
 
+When sending permission JSON, use an array of column names for
+`columnNames` or `excludedColumnNames`, for example
+`{"columns": {"columnNames": ["id", "region"]}}`. Python now rejects
+objects and strings in these fields. The Python `PermissionColumns`
+constructor still accepts iterables of names.
+
 If you called `to_dict()` or `from_dict()` directly on `PermissionColumns`,
 `RowFilter`, or `ColumnMask`, switch to the enclosing `PermissionAssignment`
 or `DataPolicy`. For example,

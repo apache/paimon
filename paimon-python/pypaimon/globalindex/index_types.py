@@ -17,9 +17,8 @@
 
 """Global index identifiers shared by execution backends."""
 
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-
+FULL_TEXT_IDENTIFIER = "full-text"
+VINDEX_IDENTIFIERS = ("ivf-flat", "ivf-pq", "ivf-sq", "ivf-rq", "diskann")
 BTREE_IDENTIFIER = "btree"
 BITMAP_IDENTIFIER = "bitmap"
 LUMINA_IDENTIFIER = "lumina"
