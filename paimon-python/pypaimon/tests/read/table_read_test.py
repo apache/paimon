@@ -25,15 +25,15 @@ import pytest
 
 from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.projection import extract_array, reader_adapter
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.object.object_split import ObjectSplit
-from pypaimon.read.read_type import OutputProjection, project_read_type
-from pypaimon.read.variant_read_type import with_variant_extractions
+from pypaimon.common.read_projection import OutputProjection, project_read_type
+from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 

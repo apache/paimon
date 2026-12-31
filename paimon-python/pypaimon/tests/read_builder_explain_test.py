@@ -30,10 +30,10 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.explain import ExplainResult
-from pypaimon.read.explain_render import render_predicate
+from pypaimon.diagnostics.explain import ExplainResult
+from pypaimon.diagnostics.explain_render import render_predicate
 
 
 def _write(table, rows: List[Dict], pa_schema: pa.Schema) -> None:
@@ -283,7 +283,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
         self.assertTrue(result.has_auth)
 
         plan_splits = rb.new_scan().plan().splits()
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
         self.assertTrue(all(isinstance(s, QueryAuthSplit) for s in plan_splits))
 
     # ---- 9. pretty-print smoke -----------------------------------------

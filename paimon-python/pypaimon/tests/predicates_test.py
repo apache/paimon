@@ -32,7 +32,7 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import split_files, split_partition
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.execution.python.read.predicate import (
     AlwaysFalse, AlwaysTrue, TESTERS, evaluate, matches_stats, predicate_to_arrow)
 from pypaimon.common.predicate import Predicate
@@ -145,7 +145,7 @@ def _random_format():
 
 @pytest.mark.parametrize('value', [True, False])
 def test_constant_predicate(value):
-    from pypaimon.read.push_down_utils import predicate_field_names
+    from pypaimon.common.predicate_utils import predicate_field_names
 
     pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
     assert isinstance(TESTERS[pred.method], AlwaysTrue if value else AlwaysFalse)

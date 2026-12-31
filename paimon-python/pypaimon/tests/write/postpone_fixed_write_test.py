@@ -583,7 +583,8 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
 
 @pytest.mark.python_only
 def test_reused_python_committer_drops_prior_fixed_bucket_baseline(tmp_path):
-    table = _table(tmp_path, {})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    table = _table(tmp_path, catalog=catalog)
     first = table.new_postpone_fixed_bucket_write_builder()
     writer = first.new_write()
     try:

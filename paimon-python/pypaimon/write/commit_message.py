@@ -49,6 +49,10 @@ class CommitMessage(BatchCommitMessage):
     def deleted_index_count(self):
         return len(self.index_deletes)
 
+    def new_files_row_count(self):
+        from pypaimon.execution.common.commit import new_files_row_count
+        return new_files_row_count(self)
+
     def written_files(self) -> List[WrittenFile]:
         return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self.new_files]
 

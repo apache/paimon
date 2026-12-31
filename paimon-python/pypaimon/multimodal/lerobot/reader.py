@@ -17,10 +17,10 @@
 
 """Indexed frame-row reader used by :class:`PaimonDatasetReader`."""
 
-from pypaimon.read.plan import plan_snapshot_id, policy_splits
+from pypaimon.table.source.plan import plan_snapshot_id, policy_splits
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.query_auth_split import QueryAuthSplit, split_auth
+from pypaimon.table.source.split import is_native_split
 
 
 _MISSING_FRAME_INDEX = (
@@ -70,7 +70,7 @@ class _PaimonTableFrameReader:
         builder = builder.with_filter(predicate)
         plan = builder.new_scan().plan()
         if self._require_index:
-            from pypaimon.globalindex.indexed_split import IndexedSplit
+            from pypaimon.table.source.indexed_split import IndexedSplit
             if any(split.row_ranges() is None if is_native_split(split) else
                    not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
                    for split in plan.splits()):

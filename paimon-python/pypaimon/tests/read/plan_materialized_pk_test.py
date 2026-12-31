@@ -15,9 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions, split_raw
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId

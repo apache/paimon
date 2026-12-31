@@ -18,7 +18,6 @@
 """Native row-ID updates for data-evolution tables."""
 
 import json
-from copy import copy
 
 import pyarrow as pa
 
@@ -27,38 +26,18 @@ from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import AtomicType, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.common.row_input import row_to_named_values, upsert_input
+from pypaimon.execution.common.row_input import row_to_named_values
 
 
-def _new_writer(native, commit_user, stream):
-    builder = native.new_stream_write_builder() if stream else native.new_batch_write_builder()
-    return builder.with_commit_user(commit_user).new_update()
-
-
-class ConfiguredUpdate:
-    """Keep the Rust projection independent of each operation's read view and Blob inputs."""
-
-    def __init__(self, owner, columns):
-        self.native = _native_table(owner.table)
-        self.commit_user = owner.commit_user
-        self.writer = _new_writer(self.native, self.commit_user, owner._stream).with_update_type(list(columns))
-        self.columns = self.writer.update_columns
-
-    def __reduce__(self):
-        # Only the public column names travel to workers.
-        return type(None), ()
-
-
-def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, configured=None):
-    """Bind one Rust updater to the selected snapshot or captured file groups."""
+def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
+    """Derive each operation from the original SDK builder, or restore it after transport."""
+    from pypaimon.execution.native.write.builder import _WriteContext
     native = _native_table(table)
-    if (configured is not None and native is configured.native and commit_user == configured.commit_user
-            and columns == configured.columns):
-        update = copy(configured.writer)
-    else:
-        update = _new_writer(native, commit_user, stream)
-        if columns is not None:
-            update.with_update_type(columns)
+    context = getattr(owner, '_write_context', None)
+    if (context is None or context.native is not native or context.user != commit_user
+            or context.stream != stream):
+        context = _WriteContext(native, stream, commit_user)
+    update = context.builder.new_update(update_cols=columns)
     if plan is None:
         return _with_snapshot(table, update)
     from pypaimon_rust import Plan, RowIdPlan
@@ -68,10 +47,11 @@ def create_native_update(table, commit_user, columns=None, *, stream=False, plan
     return update
 
 
-def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None):
+def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None, *, stream=None, owner=None):
     """Create a core updater sharing one snapshot across incremental calls."""
-    stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
-    update = create_native_update(table, commit_user, stream=stream, plan=plan)
+    if stream is None:
+        stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
+    update = create_native_update(table, commit_user, stream=stream, plan=plan, owner=owner)
     from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
     encoder = NativeBlobRows.update_encoder(table)
     if stream:
@@ -90,9 +70,9 @@ def _simple_projection(table, names):
 
 
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
-                                stream=False, plan=None, configured=None):
+                                stream=False, plan=None, owner=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
-    update = create_native_update(table, commit_user, columns, stream=stream, plan=plan, configured=configured)
+    update = create_native_update(table, commit_user, columns, stream=stream, plan=plan, owner=owner)
     names = table.field_names if projection is None else projection
     if _simple_projection(table, names):
         return update.new_shard_updator(shard, shard_count, projection=names).with_pyarrow_reader()
@@ -107,46 +87,37 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
         shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
 
 
-def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None):
-    first, data = upsert_input(data, columns)
-    writer = create_native_update(table, commit_user, columns, configured=configured)
-    return NativeTableUpsert(table, writer, keys, data, first)
+def upsert_by_key(table, commit_user, data, keys, columns, *, owner=None, stream=False):
+    """The SDK validates keys before inspecting an iterator or invoking the row adapter."""
+    from pypaimon.table.row.internal_row import InternalRow
+
+    writer = create_native_update(table, commit_user, columns, owner=owner, stream=stream)
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        return writer.upsert_by_key(data, keys)
+    if isinstance(data, InternalRow):
+        data = (data,)
+    fields = [f for f in table.fields if is_blob_file_field(f) and f.name not in keys]
+    if not fields:
+        if isinstance(data, dict):
+            return writer.upsert_by_key(data, keys)
+        return writer.upsert_by_key(data, keys, row_adapter=lambda row: row_to_named_values(row, table.fields))
+
+    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
+    blobs = NativeBlobRows(table.file_io)
+    encode = blobs.row_encoder(table, fields)
+
+    def adapt(row):
+        return encode(row.copy() if isinstance(row, dict) else row_to_named_values(row, table.fields))
+
+    writer.with_blob_uri_reader_factory(blobs)
+    try:
+        return writer.upsert_by_key(data, keys, row_adapter=adapt)
+    finally:
+        writer.with_blob_uri_reader_factory(None)
+        blobs.clear()
 
 
-def create_native_predicate_update(table, commit_user, predicate, *, stream=False):
+def create_native_predicate_update(table, commit_user, predicate, *, stream=False, owner=None):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    return create_native_update(table, commit_user, stream=stream), native_predicate
-
-
-class NativeTableUpsert:
-    """Submit Arrow tables or row-shape batches to the core Rust upsert writer."""
-
-    def __init__(self, table, writer, keys, data, first):
-        self.first = first
-        self.table = table
-        self.writer = writer
-        self.keys = keys
-        self.data = data
-
-    def upsert(self):
-        from pypaimon.execution.native.write.builder import prepare_native
-        from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        data = self.data
-        blobs = None
-        if not isinstance(self.first, (pa.Table, pa.RecordBatch)):
-            fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
-            if not isinstance(self.first, dict):
-                data = (row_to_named_values(row, self.table.fields) for row in data)
-            elif fields:
-                data = (row.copy() for row in data)
-            if fields:
-                blobs = NativeBlobRows(self.table.file_io)
-                data = map(blobs.row_encoder(self.table, fields), data)
-                self.writer.with_blob_uri_reader_factory(blobs)
-        try:
-            return prepare_native(self.writer.upsert_by_key, data, self.keys)
-        finally:
-            if blobs is not None:
-                self.writer.with_blob_uri_reader_factory(None)
-                blobs.clear()
+    return create_native_update(table, commit_user, stream=stream, owner=owner), native_predicate

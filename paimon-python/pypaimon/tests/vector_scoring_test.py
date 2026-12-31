@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     _score_block_size,
     _score_rows,
 )
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.tests.vector_search_filter_test import _StubTable, _field
 from pypaimon.utils.range import Range

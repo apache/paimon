@@ -29,10 +29,10 @@ from typing import List, Optional
 from pypaimon.common.binary_io import BinaryReader, BinaryWriter
 from pypaimon.common.data_file_meta_serializer import (
     DATA_FILE_ARITY, deserialize_data_file_meta, serialize_data_file_meta, serialize_row)
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit, PlannedSplit, Split, is_native_split
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import DataSplit, PlannedSplit, Split, is_native_split
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.table.source.deletion_file import DeletionFile

@@ -18,16 +18,16 @@
 """Subset captured Python splits by absolute row ID."""
 
 import bisect
-from functools import cached_property
 from itertools import accumulate
 from typing import List
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import Split
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import Split
 from pypaimon.utils.range import Range
 
 

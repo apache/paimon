@@ -239,3 +239,14 @@ def predicate_matches_physical_names(predicate: Optional[Predicate]) -> bool:
     if predicate.method in ('and', 'or'):
         return all(predicate_matches_physical_names(child) for child in predicate.literals or [])
     return not predicate.field_path or predicate.field_path == [predicate.field]
+
+
+def partition_selector(table, selector):
+    """Keep partition specs unbound until the receiving scanner is known."""
+    if isinstance(selector, dict):
+        return dict(selector) or None
+    if selector is not None and (
+            not table.partition_keys or not predicate_matches_physical_names(selector)
+            or not predicate_field_names(selector).issubset(table.partition_keys)):
+        raise ValueError('Partition filter must reference only partition keys of a partitioned table')
+    return normalize_scalar_literals(selector)

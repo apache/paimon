@@ -34,8 +34,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.datasource.torch_dataset import TorchDataset
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.torch.dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
 

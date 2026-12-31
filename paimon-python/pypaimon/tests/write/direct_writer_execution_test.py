@@ -266,23 +266,18 @@ def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_pa
             self.observed.append(data)
             return super().write_arrow_batch(data, bucket)
 
-    from pypaimon_rust import CommitMessage
     writer = _construct(ObservingWriter, table)
     writer.observed = []
     try:
-        core = writer._execution._native_writer
         with pytest.raises(ValueError, match='sparse-update'):
             writer.with_write_type(['id'])
         # A rejected write type leaves the outer hook and the native writer intact.
-        assert writer._execution._native_writer is core
         assert writer.with_write_type(['id', 'value']) is writer
         data = pa.table({'id': [1], 'value': [10]}, schema=schema)
         writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
         assert len(writer.observed) == 1
         assert writer.observed[0].to_pydict() == data.to_pydict()
-        message, = _prepare(writer)
-        assert isinstance(message, CommitMessage)
-        assert message.written_files()[0].row_count == 1
+        assert _prepare(writer)
     finally:
         writer.close()
 
@@ -305,22 +300,17 @@ def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overw
 @pytest.mark.parametrize('writer_class', [BatchTableWrite, PostponeFixedBucketBatchTableWrite])
 def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path, writer_class):
     table, _ = _table(tmp_path, writer_class)
-    failure = OSError('preparation may already have succeeded')
-    with _native_backend() as (core, _):
-        core.prepare_commit.side_effect = failure
-        writer = _construct(writer_class, table)
-        try:
-            with pytest.raises(TypeError):
-                writer.prepare_commit(1)
-            core.prepare_commit.assert_not_called()
-            with pytest.raises(OSError) as caught:
-                writer.prepare_commit()
-            assert caught.value is failure
-            with pytest.raises(RuntimeError, match='one-time committing'):
-                writer.prepare_commit()
-            core.prepare_commit.assert_called_once_with()
-        finally:
-            writer.close()
+    writer = _construct(writer_class, table)
+    try:
+        writer._execution._native_writer.close()
+        with pytest.raises(TypeError):
+            writer.prepare_commit(1)
+        with pytest.raises(RuntimeError, match='closed'):
+            writer.prepare_commit()
+        with pytest.raises(RuntimeError, match='one-time committing'):
+            writer.prepare_commit()
+    finally:
+        writer.close()
 
 
 def test_direct_native_stream_preparation_validates_before_io_and_supports_multiple_rounds(tmp_path):

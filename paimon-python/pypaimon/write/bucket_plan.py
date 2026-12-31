@@ -28,7 +28,7 @@ class PostponeBucketPlan:
 
     def to_arrow(self, table) -> pa.RecordBatch:
         """Encode resolved per-partition bucket counts as Arrow transport."""
-        from pypaimon.execution.native.write.postpone_bucket import bucket_plan_batch
+        from pypaimon.execution.common.bucket_plan import bucket_plan_batch
         return bucket_plan_batch(table, self._num_buckets)
 
     def contains(self, partition: Tuple) -> bool:

@@ -19,11 +19,11 @@
 
 from collections import Counter
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.diagnostics.explain import ExplainResult, ExplainSplitInfo
 from pypaimon.diagnostics.explain_render import render_predicate
-from pypaimon.read.split import is_native_split, split_files, split_partition
+from pypaimon.table.source.split import is_native_split, split_files, split_partition
 from pypaimon.table.bucket_mode import BucketMode
 
 

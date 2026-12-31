@@ -18,7 +18,7 @@
 """Python-planned file slices remain selectors when read with Native."""
 
 from pypaimon.tests.split_utils import split_raw
-from pypaimon.read.split import DataSplit, split_files, split_partition
+from pypaimon.table.source.split import DataSplit, split_files, split_partition
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -35,15 +35,15 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.native.read.split_adapter import plan_split, read_split
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
@@ -127,7 +127,7 @@ def _read(table, splits, projection, limit=2, predicate=None):
 @pytest.mark.parametrize('indexed_outside', [False, True])
 @pytest.mark.parametrize('deleted', [False, True], ids=['ordinary', 'dv'])
 def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog, tracked, indexed_outside, deleted):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     catalog, _ = rest_catalog
     table = _table(catalog, tracked, deleted)
@@ -148,7 +148,7 @@ def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog,
 @pytest.mark.parametrize("tracked", [False, True], ids=["positions", "row-ids"])
 @pytest.mark.parametrize("kind", ["index", "slice", "mixed"])
 def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tracked, kind):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     table = _table(rest_catalog[0], tracked)
     [sliced] = _plan(table, 'slice')
@@ -174,7 +174,7 @@ def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tra
 
 
 def test_nested_selection_does_not_apply_split_positions_to_each_primary_key_run(rest_catalog):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     catalog, _ = rest_catalog
     catalog.create_table('default.sliced', Schema.from_pyarrow_schema(
@@ -437,3 +437,17 @@ def test_assigning_row_metadata_preserves_empty_batches_and_schema(count):
     assert result.schema.equals(schema, check_metadata=True)
     assert result.column('_ROW_ID').to_pylist() == list(range(100, 100 + count))
     assert result.column('_SEQUENCE_NUMBER').to_pylist() == [7] * count
+
+
+@pytest.mark.parametrize('outer', ['slice', 'index'])
+def test_equivalent_nested_selectors_are_the_same_dictionary_key(outer):
+    data = _data_split()
+
+    def select(start):
+        inner = SlicedSplit(data, {'first.parquet': (0, 4)})
+        if outer == 'slice':
+            return SlicedSplit(inner, {'first.parquet': (start, 3)})
+        return IndexedSplit(inner, [Range(start, 2)], [0.5] * (3 - start))
+
+    assert {select(1): 'first', select(1): 'last', select(2): 'other'} == {
+        select(1): 'last', select(2): 'other'}

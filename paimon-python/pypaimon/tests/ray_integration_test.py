@@ -206,8 +206,8 @@ class RayIntegrationTest(unittest.TestCase):
 
     def test_ray_named_variant_projection_uses_resolved_read_type(self):
         from pypaimon.data.generic_variant import GenericVariant
-        from pypaimon.read.datasource.ray_datasource import RayDatasource
-        from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+        from pypaimon.ray.datasource import RayDatasource
+        from pypaimon.ray.split_provider import CatalogSplitProvider
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.ray import read_paimon
 
@@ -276,10 +276,10 @@ class RayIntegrationTest(unittest.TestCase):
                     self.assertEqual(sorted(row['id'] for row in ds.take_all()), expected_ids)
 
     def test_ray_datasource_logical_row_count_metadata(self):
-        from pypaimon.read.datasource.ray_datasource import RayDatasource
-        from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
-        from pypaimon.read.query_auth_split import QueryAuthSplit
-        from pypaimon.read.split import DataSplit
+        from pypaimon.ray.datasource import RayDatasource
+        from pypaimon.ray.split_provider import PreResolvedSplitProvider
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.split import DataSplit
 
         identifier = self._create_and_populate_table(
             'test_count_metadata', pa.schema([('id', pa.int64()), ('part', pa.string())]),

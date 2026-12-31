@@ -45,3 +45,16 @@ def row_values_to_arrow_table(table, values, columns):
     schema = PyarrowFieldParser.from_paimon_schema(fields)
     data = {field.name: [value_for_arrow(values[field.name], field)] for field in fields}
     return pa.Table.from_pydict(data, schema=schema)
+
+
+def validate_write_columns(write_cols):
+    """Validate field selections before changing a live writer's configuration."""
+    names = list(write_cols)
+    if not names:
+        raise ValueError('write columns must not be empty')
+    seen = set()
+    for name in names:
+        if name in seen:
+            raise ValueError("Duplicate write column '%s'" % name)
+        seen.add(name)
+    return names

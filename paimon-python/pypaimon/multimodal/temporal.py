@@ -27,7 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery

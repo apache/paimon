@@ -27,7 +27,7 @@ from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.read import query_auth_test
 

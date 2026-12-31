@@ -26,9 +26,9 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.tests.table_utils import python_table
-from pypaimon.read.datasource.split_provider import (
+from pypaimon.ray.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider)
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder

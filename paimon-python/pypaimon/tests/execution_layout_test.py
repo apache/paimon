@@ -47,8 +47,8 @@ class RejectExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectExecution())
 modules = [
-    'pypaimon.read.table_read', 'pypaimon.read.read_support',
-    'pypaimon.read.read_explain', 'pypaimon.table.source.vector_search_builder',
+    'pypaimon.read.table_read', 'pypaimon.common.read_support',
+    'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
     'pypaimon.write.write_builder',
     'pypaimon.write.table_update', 'pypaimon.write.input_adapter',
     'pypaimon.write.merge_transform',
@@ -67,7 +67,7 @@ modules = [
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.table.paths',
-    'pypaimon.read.predicate_json_parser',
+    'pypaimon.common.auth_transform',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',
     'pypaimon.common.file_io',

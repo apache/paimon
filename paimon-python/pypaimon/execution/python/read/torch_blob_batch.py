@@ -22,9 +22,9 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
@@ -190,7 +190,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
-    from pypaimon.read.read_type import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     blobs = blob_field_indices(fields)
     if len(blobs) != 1 or len(fields) < 2:
         return None
@@ -230,7 +230,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
 def preload_torch_descriptors(dataset, max_bytes):
     """Store one path per managed file and one compact location per Dataset position."""
     import pyarrow as pa
-    from pypaimon.read.read_type import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
 
     read = dataset.table_read

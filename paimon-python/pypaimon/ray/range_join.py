@@ -23,7 +23,7 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table,

@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock
 
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 from pypaimon.schema.data_types import AtomicType, DataField
 
 

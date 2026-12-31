@@ -107,7 +107,7 @@ def _split_key_range(split, field_id, key_type, manifest_stats):
 
 def _range_stats_trusted(table, splits, range_col):
     """Whether stored bounds still enclose the read value."""
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
     masked = any(isinstance(s, QueryAuthSplit) and s.auth_result.column_masking
                  and range_col in s.auth_result.column_masking for s in splits)

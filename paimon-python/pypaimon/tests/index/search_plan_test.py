@@ -26,7 +26,7 @@ import pytest
 import pyarrow as pa
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan

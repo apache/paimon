@@ -33,8 +33,8 @@ from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
 
-@pytest.mark.parametrize('stream', [False, True])
-def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream):
+@pytest.fixture
+def row_update_table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('label', pa.string())])
@@ -49,7 +49,57 @@ def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream):
     finally:
         writer.close()
         commit.close()
+    return table
 
+
+@pytest.mark.parametrize('projection', [['label'], ['label', 'v', 'id']])
+def test_projected_iterator_can_feed_row_id_updates(row_update_table, projection):
+    table = row_update_table
+    builder = table.new_batch_write_builder()
+    updater = builder.new_update().new_update_by_row_id()
+    read = table.new_read_builder().with_projection(projection)
+    rows = read.new_read().to_iterator(read.new_scan().plan().splits())
+    messages = updater.update_rows_columns(rows, [[2], [], [0]], ['label'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    read = table.new_read_builder()
+    result = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+    assert result.column('label').to_pylist() == ['c', 'b', 'a']
+
+
+def test_reused_dict_and_duplicate_row_metadata(row_update_table):
+    table = row_update_table
+    builder = table.new_batch_write_builder()
+    updater = builder.new_update().new_update_by_row_id()
+    duplicate = GenericRow([3, 4], [table.field_dict['v']] * 2)
+    with pytest.raises(ValueError, match='duplicate.*v'):
+        updater.update_row_columns(duplicate, [0], ['v'])
+    assert updater.commit_messages == []
+
+    def rows():
+        shared = {'v': 10}
+        yield shared
+        yield object()
+        shared['v'] = 30
+        yield shared
+
+    messages = updater.update_rows_columns(rows(), [[0, 2], [], [1]], ['v'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    read = table.new_read_builder()
+    result = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+    assert result.column('v').to_pylist() == [10, 30, 10]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream, row_update_table):
+    table = row_update_table
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update()
     updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
@@ -189,7 +239,12 @@ class Execution:
         assert row_ids == [3]
         return self.commit_messages
 
-native_update.create_native_update_by_row_id = lambda *args: Execution()
+def create_update(table, user, identifier, plan, *, stream, owner):
+    assert user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
+    assert plan is None and stream is None and owner is None
+    return Execution()
+
+native_update.create_native_update_by_row_id = create_update
 native_update.create_native_update = lambda table, commit_user, plan: Execution()
 from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, options={}, identifier=object(),

@@ -83,7 +83,7 @@ def _track_operations():
     from pypaimon.execution.native.read.table_read import NativeTableRead
     import pypaimon_rust as sdk
     from pypaimon.execution.native.write.native_write import NativeTableWrite
-    from pypaimon.execution.native.write import builder
+    from pypaimon.execution.native.write import builder, native_merge_into
     from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
     def prepared(owner, result, *args, **kwargs):
@@ -98,7 +98,7 @@ def _track_operations():
     def native_row_update(owner, messages, *args, **kwargs):
         return messages and owner.table._write is builder
 
-    def updated(owner, messages, *args, **kwargs):
+    def updated(_receiver, messages, *args, **kwargs):
         return messages
 
     _track(NativeTableScan, '_plan', 'plan', prepared)
@@ -111,8 +111,8 @@ def _track_operations():
     _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
     for cls in (sdk.BatchTableUpdate, sdk.StreamTableUpdate):
         _track(cls, 'update_by_predicate', 'update.predicate', updated)
-        _track(cls, 'upsert_by_key', 'update.upsert', updated)
-        _track(cls, 'merge_into', 'update.merge', updated)
+    _track(builder, 'upsert', 'update.upsert', updated)
+    _track(native_merge_into, 'create_native_merge_into', 'update.merge', updated)
     _track(sdk.TableUpdateByRowId, 'update_columns', 'update.incremental', updated)
     _track(sdk.ShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 

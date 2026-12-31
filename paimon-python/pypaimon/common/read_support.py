@@ -17,12 +17,14 @@
 
 """Shared reader ownership, row selection and read options."""
 
-from typing import List, Optional
+from typing import Optional
 
 import pyarrow
 
-from pypaimon.read.constants import ROW_KIND_COLUMN
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
+
+
+MAX_TOTAL_BLOB_WORKERS = 64
 
 
 def restore_state(obj, state):
@@ -58,11 +60,3 @@ def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
     if runtime < 1:
         raise ValueError(f"blob_parallelism must be >= 1, got {runtime}")
     return runtime
-
-
-def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
-    if not schema:
-        return zero_column_batch(len(row_tuples), schema.metadata)
-    arrays = [pyarrow.array([row[i] for row in row_tuples], type=field.type)
-              for i, field in enumerate(schema)]
-    return pyarrow.RecordBatch.from_arrays(arrays, schema=schema)

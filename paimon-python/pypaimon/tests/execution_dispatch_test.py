@@ -96,13 +96,17 @@ def test_merge_failure_never_replays_python(phase):
 
     failure = RuntimeError('source input may already have been consumed')
     from pypaimon.execution.native.write import builder
-    table = SimpleNamespace(_write=builder)
-    native = SimpleNamespace(prepare_commit=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into',
+    from pypaimon.write.merge_types import WhenMatched
+    import pyarrow as pa
+
+    table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
+    native = SimpleNamespace(merge_into=Mock(side_effect=failure))
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \
             patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:
-            merge_into(table, object(), on=['id'], commit_user='writer')
+            merge_into(table, pa.table({'id': [1]}), on=['id'], commit_user='writer',
+                       when_matched=[WhenMatched.update('*')])
     assert caught.value is failure
     python_merge.assert_not_called()
 
@@ -163,17 +167,20 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Shared request loaded an executor: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.table_scan import TableScan
 from pypaimon.write.update_validation import check_update_access
 
-request = ScanRequest().with_shard(1, 3)
+table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
+scan = TableScan(table, None, None)
+request = scan.with_shard(1, 3)._scan_request()
 assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 try:
-    ScanRequest().with_shard(3, 3)
+    scan.file_scanner.with_shard(3, 3)
 except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
+assert scan._scan_request() == request
 table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
 assert check_update_access(table) is table
 '''

@@ -321,12 +321,13 @@ def test_scanner_hook_never_bypasses_authorization(search_table, method):
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
 @pytest.mark.parametrize('mutation', ['endpoint', 'append', 'clear'])
-def test_python_plan_refreshes_mutable_ranges_without_selecting_native(search_table, method, mutation):
+def test_python_plan_captures_reconfigured_ranges_without_selecting_native(search_table, method, mutation):
     from pypaimon.utils.range import Range
 
     table = search_table.copy_without_time_travel({})
     builder = table.new_read_builder().with_projection(['id'])
-    scan = builder.new_scan().with_row_ranges([Range(0, 0 if mutation == 'append' else 1)])
+    ranges = [Range(0, 0 if mutation == 'append' else 1)]
+    scan = builder.new_scan().with_row_ranges(ranges)
 
     def plan():
         result = getattr(scan, method)()
@@ -336,7 +337,6 @@ def test_python_plan_refreshes_mutable_ranges_without_selecting_native(search_ta
     assert builder.new_read().to_arrow(before.splits())['id'].to_pylist() == (
         [1] if mutation == 'append' else [1, 2])
     execution = scan._execution
-    ranges = scan.file_scanner._row_ranges
     if mutation == 'endpoint':
         ranges[0].to = 0
         expected = [1]
@@ -347,6 +347,8 @@ def test_python_plan_refreshes_mutable_ranges_without_selecting_native(search_ta
         ranges.clear()
         expected = []
     with _forbid_native():
+        assert builder.new_read().to_arrow(plan().splits()).equals(builder.new_read().to_arrow(before.splits()))
+        scan.file_scanner.with_row_ranges(ranges)
         after = plan()
         actual = builder.new_read().to_arrow(after.splits())
     assert actual['id'].to_pylist() == expected

@@ -21,7 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta

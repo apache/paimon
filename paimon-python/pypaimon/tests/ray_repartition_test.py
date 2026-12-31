@@ -50,7 +50,7 @@ import unittest
 import pyarrow as pa
 import ray
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 

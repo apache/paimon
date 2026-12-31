@@ -17,6 +17,7 @@
 
 import bisect
 import uuid
+from itertools import zip_longest
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -29,7 +30,7 @@ from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.options import map_storage_layout
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
@@ -62,14 +63,19 @@ def _row_update_values(table, rows, row_ids_by_row, column_names):
     """Keep one named value map per source row, independent of its target count."""
     if not column_names:
         raise ValueError("column_names cannot be empty")
-    if len(rows) != len(row_ids_by_row):
-        raise ValueError(
-            f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
     selected = set(column_names)
-    values = [row if isinstance(row, dict) else row_to_named_values(row, table.fields, selected)
-              for row in rows]
-    for row in values:
-        require_columns(row, column_names, "update_rows_columns")
+    missing = object()
+    values = []
+    for row, targets in zip_longest(rows, row_ids_by_row, fillvalue=missing):
+        if row is missing or targets is missing:
+            raise ValueError("rows and row_ids_by_row must have the same length")
+        if not targets:
+            values.append({})
+            continue
+        current = ({name: row[name] for name in selected if name in row} if isinstance(row, dict)
+                   else row_to_named_values(row, table.fields, selected))
+        require_columns(current, column_names, "update_rows_columns")
+        values.append(current)
     return values
 
 

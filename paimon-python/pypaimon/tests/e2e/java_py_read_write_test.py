@@ -26,8 +26,8 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import split_files
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory

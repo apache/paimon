@@ -151,7 +151,7 @@ def test_update_of_normal_columns_keeps_packed_video_frames(tmp_path, rest_clien
 def test_video_placeholder_preserves_older_frames_but_null_stops_them(tmp_path):
     from dataclasses import replace
     from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
 
     table = _table(tmp_path, False)
     builder = table.new_read_builder()
