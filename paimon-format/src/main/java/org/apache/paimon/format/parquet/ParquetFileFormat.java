@@ -97,21 +97,9 @@ public class ParquetFileFormat extends FileFormat implements SupportsFieldMetada
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new ParquetReaderFactory(options, projectedRowType, readBatchSize, filters);
-    }
-
-    @Override
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
-            RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        if (getClass() != ParquetFileFormat.class) {
-            return super.createReaderFactoryWithLazyDataSchema(
-                    dataSchemaRowType, projectedRowType, filters);
-        }
         return new ParquetReaderFactory(options, projectedRowType, readBatchSize, filters);
     }
 

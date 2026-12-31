@@ -102,21 +102,9 @@ public class BlobFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType);
-    }
-
-    @Override
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
-            RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        if (getClass() != BlobFileFormat.class) {
-            return super.createReaderFactoryWithLazyDataSchema(
-                    dataSchemaRowType, projectedRowType, filters);
-        }
         return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType);
     }
 

@@ -108,7 +108,7 @@ class MosaicReaderWriterTest {
         LocalFileIO fileIO = new LocalFileIO();
         MosaicFileFormat format = createFormat();
         try (RecordReader<InternalRow> reader =
-                        format.createReaderFactory(rowType, rowType, null)
+                        format.createReaderFactory(() -> rowType, rowType, null)
                                 .createReader(
                                         new FormatReaderContext(
                                                 fileIO,
@@ -209,7 +209,7 @@ class MosaicReaderWriterTest {
                         null,
                         null);
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, null)
+                format.createReaderFactory(() -> rowType, rowType, null)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO,
@@ -386,7 +386,8 @@ class MosaicReaderWriterTest {
                 GenericRow.of(3, BinaryString.fromString("c")));
 
         MosaicFileFormat format = createFormat();
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         LocalFileIO fileIO = new LocalFileIO();
         RecordReader<InternalRow> reader =
                 readerFactory.createReader(
@@ -419,7 +420,8 @@ class MosaicReaderWriterTest {
                 GenericRow.of(2, BinaryString.fromString("b")));
 
         MosaicFileFormat format = createFormat();
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         LocalFileIO fileIO = new LocalFileIO();
         try (RecordReader<InternalRow> reader =
                 readerFactory.createReader(
@@ -446,7 +448,8 @@ class MosaicReaderWriterTest {
                 GenericRow.of(3, BinaryString.fromString("c")));
 
         MosaicFileFormat format = createFormat();
-        FormatReaderFactory readerFactory = format.createReaderFactory(rowType, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         LocalFileIO fileIO = new LocalFileIO();
         RoaringBitmap32 selection = RoaringBitmap32.bitmapOf(1);
         FileRecordReader<InternalRow> mosaicReader =
@@ -751,7 +754,7 @@ class MosaicReaderWriterTest {
             throws IOException {
         MosaicFileFormat format = createFormat();
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(dataType, readType, predicates);
+                format.createReaderFactory(() -> dataType, readType, predicates);
         LocalFileIO fileIO = new LocalFileIO();
         RecordReader<InternalRow> reader =
                 readerFactory.createReader(

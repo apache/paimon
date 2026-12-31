@@ -74,21 +74,9 @@ public class VideoFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new VideoFormatReaderFactory(projectedRowType);
-    }
-
-    @Override
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
-            RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        if (getClass() != VideoFileFormat.class) {
-            return super.createReaderFactoryWithLazyDataSchema(
-                    dataSchemaRowType, projectedRowType, filters);
-        }
         return new VideoFormatReaderFactory(projectedRowType);
     }
 

@@ -18,30 +18,12 @@
 
 package org.apache.paimon.format.parquet;
 
-import org.apache.paimon.data.GenericRow;
-import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatFactory.FormatContext;
-import org.apache.paimon.format.FormatReaderContext;
-import org.apache.paimon.format.FormatReaderFactory;
-import org.apache.paimon.format.FormatWriter;
-import org.apache.paimon.format.avro.AvroFileFormat;
-import org.apache.paimon.format.blob.BlobFileFormat;
-import org.apache.paimon.format.blob.VideoFileFormat;
-import org.apache.paimon.format.json.JsonFileFormat;
-import org.apache.paimon.format.orc.OrcFileFormat;
 import org.apache.paimon.format.parquet.writer.RowDataParquetBuilder;
-import org.apache.paimon.format.text.TextFileFormat;
-import org.apache.paimon.fs.FileIO;
-import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.PositionOutputStream;
-import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.ConfigOptions;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.predicate.Predicate;
-import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -49,23 +31,14 @@ import org.apache.paimon.types.RowType;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.hadoop.ParquetOutputFormat;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
-import javax.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link ParquetFileFormatFactory}. */
 public class ParquetFileFormatTest {
-
-    @TempDir java.nio.file.Path tempDir;
 
     @Test
     public void testConfiguration() {
@@ -120,228 +93,5 @@ public class ParquetFileFormatTest {
         dataFields.add(new DataField(index++, "date_type", DataTypes.DATE()));
         dataFields.add(new DataField(index++, "decimal_type", DataTypes.DECIMAL(10, 3)));
         parquet.validateDataFields(new RowType(dataFields));
-    }
-
-    @Test
-    public void testLazyDataSchemaSkipsSupplierForBuiltInsAndPreservesSubclassDispatch()
-            throws Exception {
-        FormatContext context = new FormatContext(new Options(), 1024, 1024);
-        RowType scalarProjected = DataTypes.ROW(DataTypes.FIELD(0, "a", DataTypes.STRING()));
-        RowType blobProjected = DataTypes.ROW(DataTypes.FIELD(0, "b", DataTypes.BLOB()));
-        Supplier<RowType> throwingSupplier =
-                () -> {
-                    throw new AssertionError("dataSchemaRowType must not be materialized");
-                };
-
-        // Exact built-in instances skip the dataSchemaRowType supplier completely.
-        assertThat(
-                        new ParquetFileFormat(context)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, scalarProjected, null))
-                .isNotNull();
-        assertThat(
-                        new OrcFileFormat(context)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, scalarProjected, null))
-                .isNotNull();
-        assertThat(
-                        new AvroFileFormat(context)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, scalarProjected, null))
-                .isNotNull();
-        assertThat(
-                        new JsonFileFormat(context)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, scalarProjected, null))
-                .isNotNull();
-        assertThat(
-                        new TextFileFormat(context)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, scalarProjected, null))
-                .isNotNull();
-        assertThat(
-                        new BlobFileFormat(false, 1024)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, blobProjected, null))
-                .isNotNull();
-        assertThat(
-                        new VideoFileFormat(1024)
-                                .createReaderFactoryWithLazyDataSchema(
-                                        throwingSupplier, blobProjected, null))
-                .isNotNull();
-
-        // Subclasses overriding only createReaderFactory(RowType, RowType, List) retain virtual
-        // dispatch and receive the materialized dataSchemaRowType for all 7 built-in formats.
-        AtomicInteger subclassCalls = new AtomicInteger();
-        AtomicInteger supplierCalls = new AtomicInteger();
-        Supplier<RowType> countingSupplier =
-                () -> {
-                    supplierCalls.incrementAndGet();
-                    return scalarProjected;
-                };
-        Supplier<RowType> blobSupplier =
-                () -> {
-                    supplierCalls.incrementAndGet();
-                    return blobProjected;
-                };
-
-        List<FileFormat> scalarSubclasses =
-                Arrays.asList(
-                        new ParquetFileFormat(context) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(scalarProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        },
-                        new OrcFileFormat(context) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(scalarProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        },
-                        new AvroFileFormat(context) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(scalarProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        },
-                        new JsonFileFormat(context) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(scalarProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        },
-                        new TextFileFormat(context) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(scalarProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        });
-        for (FileFormat subclass : scalarSubclasses) {
-            subclass.createReaderFactoryWithLazyDataSchema(countingSupplier, scalarProjected, null);
-        }
-
-        List<FileFormat> blobSubclasses =
-                Arrays.asList(
-                        new BlobFileFormat(false, 1024) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(blobProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        },
-                        new VideoFileFormat(1024) {
-                            @Override
-                            public FormatReaderFactory createReaderFactory(
-                                    RowType dataSchemaRowType,
-                                    RowType projectedRowType,
-                                    @Nullable List<Predicate> filters) {
-                                subclassCalls.incrementAndGet();
-                                assertThat(dataSchemaRowType).isSameAs(blobProjected);
-                                return super.createReaderFactory(
-                                        dataSchemaRowType, projectedRowType, filters);
-                            }
-                        });
-        for (FileFormat subclass : blobSubclasses) {
-            subclass.createReaderFactoryWithLazyDataSchema(blobSupplier, blobProjected, null);
-        }
-        assertThat(subclassCalls.get()).isEqualTo(7);
-        assertThat(supplierCalls.get()).isEqualTo(7);
-
-        // End-to-end regression: a ParquetFileFormat subclass using dataSchemaRowType to map a
-        // logical column name ("amount") to its physical Parquet column name ("stored_2") must
-        // keep returning the physical value (42) rather than NULL.
-        RowType physicalType =
-                DataTypes.ROW(
-                        DataTypes.FIELD(0, "id", DataTypes.INT()),
-                        DataTypes.FIELD(2, "stored_2", DataTypes.INT()));
-        RowType logicalType =
-                DataTypes.ROW(
-                        DataTypes.FIELD(0, "id", DataTypes.INT()),
-                        DataTypes.FIELD(2, "amount", DataTypes.INT()));
-        FileIO fileIO = LocalFileIO.create();
-        Path file = new Path(tempDir.toUri().toString(), UUID.randomUUID() + ".parquet");
-        ParquetFileFormat writerFormat = new ParquetFileFormat(context);
-        try (PositionOutputStream out = fileIO.newOutputStream(file, false)) {
-            FormatWriter writer =
-                    writerFormat.createWriterFactory(physicalType).create(out, "zstd");
-            writer.addElement(GenericRow.of(1, 42));
-            writer.close();
-        }
-
-        AtomicInteger mappingOverrideCalls = new AtomicInteger();
-        ParquetFileFormat remappingSubclass =
-                new ParquetFileFormat(context) {
-                    @Override
-                    public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
-                            RowType projectedRowType,
-                            @Nullable List<Predicate> filters) {
-                        mappingOverrideCalls.incrementAndGet();
-                        List<DataField> remapped = new ArrayList<>();
-                        for (DataField field : projectedRowType.getFields()) {
-                            int id = dataSchemaRowType.getField(field.name()).id();
-                            remapped.add(
-                                    "amount".equals(field.name())
-                                            ? field.newName("stored_" + id)
-                                            : field);
-                        }
-                        return super.createReaderFactory(
-                                dataSchemaRowType, new RowType(remapped), filters);
-                    }
-                };
-        FormatReaderFactory readerFactory =
-                remappingSubclass.createReaderFactoryWithLazyDataSchema(
-                        () -> logicalType, logicalType, null);
-        assertThat(mappingOverrideCalls.get()).isEqualTo(1);
-        List<int[]> rows = new ArrayList<>();
-        try (RecordReader<InternalRow> reader =
-                readerFactory.createReader(
-                        new FormatReaderContext(
-                                fileIO, file, fileIO.getFileSize(file), null, null))) {
-            reader.forEachRemaining(
-                    row ->
-                            rows.add(
-                                    new int[] {
-                                        row.getInt(0), row.isNullAt(1) ? -1 : row.getInt(1)
-                                    }));
-        }
-        assertThat(rows).hasSize(1);
-        assertThat(rows.get(0)).containsExactly(1, 42);
     }
 }

@@ -123,26 +123,9 @@ public class OrcFileFormat extends FileFormat implements SupportsFieldMetadata {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return createReaderFactory(projectedRowType, filters);
-    }
-
-    @Override
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
-            RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        if (getClass() != OrcFileFormat.class) {
-            return super.createReaderFactoryWithLazyDataSchema(
-                    dataSchemaRowType, projectedRowType, filters);
-        }
-        return createReaderFactory(projectedRowType, filters);
-    }
-
-    private FormatReaderFactory createReaderFactory(
-            RowType projectedRowType, @Nullable List<Predicate> filters) {
         List<OrcFilters.Predicate> orcPredicates = new ArrayList<>();
         if (filters != null) {
             for (Predicate pred : filters) {

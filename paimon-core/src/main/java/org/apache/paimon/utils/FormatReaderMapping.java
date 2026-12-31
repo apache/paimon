@@ -341,7 +341,7 @@ public class FormatReaderMapping {
                     partitionMapping,
                     formatDiscover
                             .discover(formatIdentifier)
-                            .createReaderFactoryWithLazyDataSchema(
+                            .createReaderFactory(
                                     () -> new RowType(allDataFieldsInFile),
                                     actualReadRowType,
                                     readFilters),

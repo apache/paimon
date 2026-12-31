@@ -535,7 +535,7 @@ class DataEvolutionSplitReadTest {
         CountingFileIO fullScanFileIO = new CountingFileIO(fileIO, rowSidecarPath);
         RecordReader<InternalRow> fullScanReader =
                 FileFormat.fromIdentifier("row", rowFormatOptions)
-                        .createReaderFactory(rowType, rowType, null)
+                        .createReaderFactory(() -> rowType, rowType, null)
                         .createReader(
                                 new FormatReaderContext(
                                         fullScanFileIO, rowSidecarPath, sidecarSize, null, null));

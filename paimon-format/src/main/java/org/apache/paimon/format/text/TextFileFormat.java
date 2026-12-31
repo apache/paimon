@@ -51,23 +51,11 @@ public class TextFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
         // For text format, since it only has one string column, the projectedRowType will typically
         // be a RowType with a single string field or empty (for example, when count *).
-        return new TextReaderFactory(projectedRowType, options);
-    }
-
-    @Override
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
-            RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        if (getClass() != TextFileFormat.class) {
-            return super.createReaderFactoryWithLazyDataSchema(
-                    dataSchemaRowType, projectedRowType, filters);
-        }
         return new TextReaderFactory(projectedRowType, options);
     }
 

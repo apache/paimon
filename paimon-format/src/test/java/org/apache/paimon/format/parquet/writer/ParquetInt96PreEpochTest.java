@@ -282,7 +282,7 @@ public class ParquetInt96PreEpochTest {
         FileIO fileIO = LocalFileIO.create();
         List<Timestamp> result = new ArrayList<>();
         try (RecordReader<org.apache.paimon.data.InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, Collections.emptyList())
+                format.createReaderFactory(() -> rowType, rowType, Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {

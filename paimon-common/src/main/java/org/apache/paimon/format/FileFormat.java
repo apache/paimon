@@ -57,26 +57,15 @@ public abstract class FileFormat {
     /**
      * Create a {@link FormatReaderFactory} from the type, with projection pushed down.
      *
-     * @param dataSchemaRowType The full table schema type.
+     * @param dataSchemaSupplier Supplies the full table schema. Only call {@link Supplier#get()} if
+     *     the format needs the full schema to resolve the projection.
      * @param projectedRowType Type with projection.
      * @param filters A list of filters in conjunctive form for filtering on a best-effort basis.
      */
     public abstract FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType, RowType projectedRowType, @Nullable List<Predicate> filters);
-
-    /**
-     * Create a {@link FormatReaderFactory} from the type, with projection pushed down.
-     *
-     * <p>Formats that do not inspect {@code dataSchemaRowType} can override this method to avoid
-     * constructing and validating the full-width {@link RowType} when only a subset of fields is
-     * projected.
-     */
-    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-            Supplier<RowType> dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
-            @Nullable List<Predicate> filters) {
-        return createReaderFactory(dataSchemaRowType.get(), projectedRowType, filters);
-    }
+            @Nullable List<Predicate> filters);
 
     /** Create a {@link FormatWriterFactory} from the type. */
     public abstract FormatWriterFactory createWriterFactory(RowType type);

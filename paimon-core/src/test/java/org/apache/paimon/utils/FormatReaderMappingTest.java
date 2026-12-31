@@ -25,11 +25,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatDiscover;
-import org.apache.paimon.format.FileFormatFactory.FormatContext;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.FormatWriterFactory;
-import org.apache.paimon.format.parquet.ParquetFileFormat;
-import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.schema.IndexCastMapping;
 import org.apache.paimon.schema.SchemaEvolutionUtil;
@@ -52,7 +49,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /** Test for {@link FormatReaderMapping.Builder}. */
@@ -501,26 +497,16 @@ public class FormatReaderMappingTest {
                                 prunedStruct,
                                 DataTypes.FIELD(10, "c10_renamed", DataTypes.INT())));
 
-        AtomicInteger lazySupplierCalls = new AtomicInteger();
-        AtomicInteger eagerDataSchemaCalls = new AtomicInteger();
         List<RowType> capturedProjected = new ArrayList<>();
-
-        FileFormat lazyFormat =
-                new FileFormat("lazy") {
+        FileFormat format =
+                new FileFormat("test") {
                     @Override
                     public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
+                            Supplier<RowType> dataSchemaSupplier,
                             RowType projectedRowType,
                             @Nullable List<Predicate> filters) {
-                        eagerDataSchemaCalls.incrementAndGet();
-                        return context -> null;
-                    }
-
-                    @Override
-                    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
-                            Supplier<RowType> dataSchemaRowType,
-                            RowType projectedRowType,
-                            @Nullable List<Predicate> filters) {
+                        Assertions.assertThat(dataSchemaSupplier.get().getFieldCount())
+                                .isEqualTo(numCols + 3);
                         capturedProjected.add(projectedRowType);
                         return context -> null;
                     }
@@ -534,33 +520,9 @@ public class FormatReaderMappingTest {
                     public void validateDataFields(RowType rowType) {}
                 };
 
-        FileFormat eagerFormat =
-                new FileFormat("eager") {
-                    @Override
-                    public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
-                            RowType projectedRowType,
-                            @Nullable List<Predicate> filters) {
-                        lazySupplierCalls.incrementAndGet();
-                        Assertions.assertThat(dataSchemaRowType.getFieldCount())
-                                .isEqualTo(numCols + 3);
-                        return context -> null;
-                    }
-
-                    @Override
-                    public FormatWriterFactory createWriterFactory(RowType type) {
-                        throw new UnsupportedOperationException();
-                    }
-
-                    @Override
-                    public void validateDataFields(RowType rowType) {}
-                };
-
-        FileFormatDiscover discover =
-                identifier -> "lazy".equals(identifier) ? lazyFormat : eagerFormat;
         FormatReaderMapping.Builder builder =
                 new FormatReaderMapping.Builder(
-                        discover,
+                        identifier -> format,
                         expectedFields,
                         schema ->
                                 KeyValue.createKeyValueFields(
@@ -569,8 +531,7 @@ public class FormatReaderMappingTest {
                         null,
                         null);
 
-        FormatReaderMapping lazyMapping = builder.build("lazy", tableSchema, dataSchema);
-        Assertions.assertThat(eagerDataSchemaCalls.get()).isEqualTo(0);
+        FormatReaderMapping mapping = builder.build("test", tableSchema, dataSchema);
         // Physical read order after trimming _KEY_c1 -> c1 (deduped with value c1):
         // [c1(0), _SEQ(1), _VK(2), c10(3), c20(4), struct_col(5)]
         Assertions.assertThat(capturedProjected).hasSize(1);
@@ -580,14 +541,9 @@ public class FormatReaderMappingTest {
         RowType projectedStruct = (RowType) capturedProjected.get(0).getTypeAt(5);
         Assertions.assertThat(projectedStruct.getFieldNames()).containsExactly("x");
         // Expected order: [_KEY_c1, _SEQ, _VK, c20, added_col, c1, struct_col, c10_renamed]
-        Assertions.assertThat(lazyMapping.getIndexMapping())
-                .containsExactly(0, 1, 2, 4, -1, 0, 5, 3);
-        Assertions.assertThat(lazyMapping.getCastMapping()).isNotNull();
-        Assertions.assertThat(lazyMapping.getPartitionPair()).isNull();
-
-        // Eager format (like CSV/Row) still materializes dataSchemaRowType through the default.
-        builder.build("eager", tableSchema, dataSchema);
-        Assertions.assertThat(lazySupplierCalls.get()).isEqualTo(1);
+        Assertions.assertThat(mapping.getIndexMapping()).containsExactly(0, 1, 2, 4, -1, 0, 5, 3);
+        Assertions.assertThat(mapping.getCastMapping()).isNotNull();
+        Assertions.assertThat(mapping.getPartitionPair()).isNull();
     }
 
     @Test
@@ -640,52 +596,6 @@ public class FormatReaderMappingTest {
         Assertions.assertThat(result).hasSize(1);
         Assertions.assertThat(((RowType) result.get(0).type()).getFieldNames())
                 .containsExactly("x");
-    }
-
-    @Test
-    public void testBuiltInLazyFactorySkipsSupplierAndSubclassOverrideIsInvoked() {
-        RowType projected = DataTypes.ROW(DataTypes.FIELD(0, "c0", DataTypes.INT()));
-        ParquetFileFormat builtInParquet =
-                new ParquetFileFormat(new FormatContext(new Options(), 1024, 1024));
-        Assertions.assertThat(
-                        builtInParquet.createReaderFactoryWithLazyDataSchema(
-                                () -> {
-                                    throw new AssertionError(
-                                            "dataSchemaRowType supplier must not be invoked");
-                                },
-                                projected,
-                                null))
-                .isNotNull();
-
-        AtomicInteger subclassCalls = new AtomicInteger();
-        ParquetFileFormat parquetSubclass =
-                new ParquetFileFormat(new FormatContext(new Options(), 1024, 1024)) {
-                    @Override
-                    public FormatReaderFactory createReaderFactory(
-                            RowType dataSchemaRowType,
-                            RowType projectedRowType,
-                            @Nullable List<Predicate> filters) {
-                        subclassCalls.incrementAndGet();
-                        Assertions.assertThat(dataSchemaRowType.getFieldCount()).isEqualTo(2);
-                        return super.createReaderFactory(
-                                dataSchemaRowType, projectedRowType, filters);
-                    }
-                };
-        List<DataField> fields =
-                Arrays.asList(
-                        DataTypes.FIELD(0, "c0", DataTypes.INT()),
-                        DataTypes.FIELD(1, "c1", DataTypes.STRING()));
-        TableSchema schema = tableSchema(fields, Collections.emptyMap());
-        FormatReaderMapping.Builder builder =
-                new FormatReaderMapping.Builder(
-                        id -> parquetSubclass,
-                        Collections.singletonList(fields.get(0)),
-                        TableSchema::fields,
-                        null,
-                        null,
-                        null);
-        builder.build("parquet", schema, schema);
-        Assertions.assertThat(subclassCalls.get()).isEqualTo(1);
     }
 
     @Test
