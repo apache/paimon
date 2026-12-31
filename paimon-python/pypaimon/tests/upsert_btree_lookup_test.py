@@ -296,7 +296,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                 # still-fresh index can establish absence without a data read.
                 self.assertEqual(self._counted_lookup(table, ['id'], {(11,)}), ({}, []))
 
-    def test_untrusted_index_source_falls_back_only_for_ignore(self):
+    def test_untrusted_index_source_respects_key_schema_and_update_action(self):
         table = self._create_table()
         self._write_arrow(table, pa.table({
             'id': list(range(0, 32, 2)), 'payload': ['old'] * 16,
@@ -305,12 +305,19 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = IndexManifestFile(table).read_snapshot(snapshot)
         self.assertTrue(entries)
-        sources = [None, b'unknown', b'DEIX',
-                   DataEvolutionIndexSourceMeta(snapshot.id + 1).serialize()]
+        # Malformed DEIX and legacy DEIX without a build schema cannot be used
+        # for sorted lookups, even when updates cannot leave stale keys.
+        sources = [
+            (None, True),
+            (b'unknown', True),
+            (b'DEIX', False),
+            (DataEvolutionIndexSourceMeta(snapshot.id).serialize(), False),
+            (DataEvolutionIndexSourceMeta(snapshot.id + 1, table.table_schema.id).serialize(), True),
+        ]
         for action in ('IGNORE', 'THROW_ERROR', 'DROP_PARTITION_INDEX'):
             scan_table = table.copy({'global-index.column-update-action': action})
-            expected_row_ids = list(range(16)) if action == 'IGNORE' else [5]
-            for source in sources:
+            for source, compatible in sources:
+                expected_row_ids = [5] if compatible and action != 'IGNORE' else list(range(16))
                 with self.subTest(action=action, source=source):
                     untrusted_entries = [replace(
                         entry,
@@ -319,7 +326,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                             global_index_meta=replace(
                                 entry.index_file.global_index_meta, source_meta=source)))
                         for entry in entries]
-                    with mock.patch.object(IndexManifestFile, 'read_snapshot', return_value=untrusted_entries):
+                    with mock.patch.object(IndexManifestFile, 'read', return_value=untrusted_entries):
                         self.assertEqual(self._counted_lookup(scan_table, ['id'], {(10,)}), (
                             {(10,): [5]}, expected_row_ids))
 
