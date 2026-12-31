@@ -313,8 +313,8 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
     from pypaimon.execution.python.write.merge_transform import MergeActions
     actions = MergeActions(schema, [('_ROW_ID', '_ROW_ID')], clauses, self_merge=True)
-    projection = actions.plan().updates
-    plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
+    merge = actions.plan()
+    plan = build_self_merge_update_plan(table=table, transform=merge.self_merge_execution, projection=merge.updates)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups()}
@@ -323,6 +323,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     submitted = []
 
     def submit(context, captured):
+        assert context.transform is merge.self_merge_execution
         assert not hasattr(context, 'row_id_plan'), 'shared context includes whole-table metadata'
         assert isinstance(captured, PythonRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))

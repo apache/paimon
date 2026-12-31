@@ -94,23 +94,50 @@ def test_self_merge_requires_a_full_read_of_the_same_table(tmp_path, backend):
     assert not resolve(None).self_merge
 
 
-def test_prepared_self_merge_callback_preserves_read_columns_after_pickle(tmp_path):
+@pytest.mark.parametrize('backend', ['native', 'python'])
+def test_prepared_self_merge_callback_preserves_read_columns_after_pickle(tmp_path, backend):
+    import cloudpickle
     from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     schema = pa.schema([('value', pa.int64())])
-    table = _table(tmp_path, schema)
-    actions = transforms.resolve_merge(
+    table = _table(tmp_path, schema, backend)
+    actions = table._write.merge_transforms().resolve_merge(
         table, iter(['_ROW_ID']), [WhenMatched.update({'value': _project_value})], [],
         source_table=table, read_columns=['value'])
     plan = actions.plan()
-    transform = transforms.for_matched(
-        actions.matched, actions.source_to_target, plan.updates.output_schema,
-        callable_input_columns=[*actions.read_columns, '_ROW_ID'])
-    worker = pickle.loads(pickle.dumps(transform))
-    batch = pa.table({'t._ROW_ID': [7], 't.value': [88]})
+    worker = cloudpickle.loads(cloudpickle.dumps(plan.self_merge_execution))
+    batch = pa.record_batch({'_ROW_ID': [7], 'value': [88]})
     updates, deletes = worker(batch)
     assert updates.to_pydict() == {'_ROW_ID': [7], 'value': [88]}
     assert len(deletes) == 0
+
+
+@pytest.mark.parametrize('backend', ['native', 'python'])
+def test_local_self_merge_preserves_qualified_aliases_without_read_columns(tmp_path, backend):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+
+    if backend == 'python':
+        pytest.importorskip('datafusion')
+    table = _table(tmp_path, pa.schema([('id', pa.int64()), ('value', pa.int64())]), backend)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 2], 'value': [5, 6]}))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    def copy_id(rows):
+        assert rows.column_names == ['s._ROW_ID', 's.id', 's.value', 't._ROW_ID', 't.id', 't.value']
+        assert rows['s._ROW_ID'].equals(rows['t._ROW_ID'])
+        return rows['s.id']
+
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().merge_into(table, on=['_ROW_ID'], when_matched=[
+        WhenMatched.delete('s.id = 2'), WhenMatched.update({'value': copy_id})])
+    builder.new_commit().commit(messages)
+    reader = table.new_read_builder()
+    assert reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist() == [{'id': 1, 'value': 1}]
 
 
 def test_worker_uses_prepared_projection_for_identity_assignment(tmp_path):
@@ -226,24 +253,35 @@ def test_worker_transform_is_serializable_after_compilation():
     assert restored(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
 
 
-def test_self_update_callable_keeps_explicit_unqualified_projection():
+@pytest.mark.parametrize('backend', ['native', 'python'])
+def test_self_update_callable_keeps_explicit_unqualified_projection(tmp_path, backend):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+
+    if backend == 'python':
+        pytest.importorskip('datafusion')
     calls = []
 
     def assignment(rows):
         calls.append(rows.column_names)
-        assert rows.schema == pa.schema([('value', pa.int32()), ('id', pa.int64())])
+        assert rows['id'].to_pylist() == [2]
+        assert rows['_ROW_ID'].to_pylist() == [1]
         return rows.column('value')
 
-    schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    clauses = [_update({'value': assignment}, condition='s.id > 1')]
-    transform = transforms.for_updates(
-        clauses, [('id', 'id')], schema, callable_input_columns=['value', 'id'],
-    )
+    schema = pa.schema([('id', pa.int64()), ('flag', pa.int64()), ('value', pa.int32()), ('unused', pa.string())])
+    table = _table(tmp_path, schema, backend)
+    actions = table._write.merge_transforms().resolve_merge(
+        table, ['_ROW_ID'], [WhenMatched.delete('s.flag < 0'),
+                             WhenMatched.update({'value': assignment}, condition='t.flag > 0')], [],
+        source_table=table, read_columns=['value', 'id', 'value'])
+    plan = actions.plan()
+    assert plan.updates.target_columns == ['_ROW_ID', 'id', 'flag', 'value']
     assert not calls
-    batch = pa.table({'t._ROW_ID': [0, 1], 't.id': [1, 2],
-                      't.value': pa.array([3, 4], type=pa.int32())})
-    assert transform(batch).to_pylist() == [{'_ROW_ID': 1, 'value': 4}]
-    assert calls == [['value', 'id']]
+    batch = pa.table({'_ROW_ID': [0, 1, 2], 'id': [1, 2, 3], 'flag': [0, 1, -1],
+                      'value': pa.array([3, 4, 5], type=pa.int32())})
+    updates, deletes = plan.self_merge_execution(batch)
+    assert updates.to_pylist() == [{'_ROW_ID': 1, 'value': 4}]
+    assert deletes.to_pylist() == [2]
+    assert calls == [['value', 'id', '_ROW_ID']]
 
 
 @pytest.mark.parametrize('backend', ['native', 'python'])

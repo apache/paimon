@@ -40,7 +40,7 @@ def native_protocol(monkeypatch, request):
 
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs, callable_input_columns):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             assert all(isinstance(clause, WhenMatched) for clause in when_matched)
             return cls((input_schema, output_schema, when_matched, 'update'), on_pairs)
 
@@ -140,7 +140,7 @@ def test_update_passes_the_original_callable_and_preserves_result_chunks(native_
 
 @pytest.mark.execution_defaults
 def test_self_update_keeps_explicit_callable_read_order():
-    from pypaimon_rust.datafusion import WhenMatched
+    from pypaimon_rust.datafusion import MergePlan, WhenMatched
 
     observed = []
 
@@ -149,12 +149,13 @@ def test_self_update_keeps_explicit_callable_read_order():
         return view['value']
 
     clause = WhenMatched.update(transforms._adapt_spec({'value': values}))
-    transform = transforms.for_updates(
-        [clause], [('source_id', 'id')], _update_schema(), ['value', '_ROW_ID', 'id'],
-    )
-    batch = _joined_batch()
-    assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 10}, {'_ROW_ID': 8, 'value': 20}]
-    assert observed[0].column_names == ['value', '_ROW_ID', 'id']
+    batch = _joined_batch().select(['t._ROW_ID', 't.id', 't.value']).rename_columns(['_ROW_ID', 'id', 'value'])
+    plan = MergePlan.for_self_merge(batch.schema, [clause], read_columns=['value', 'id'])
+    assert not observed
+    updates, deletes = plan.self_merge_execution(batch)
+    assert updates.to_pylist() == [{'_ROW_ID': 7, 'value': 10}, {'_ROW_ID': 8, 'value': 20}]
+    assert len(deletes) == 0
+    assert observed[0].column_names == ['value', 'id', '_ROW_ID']
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete'])
@@ -359,8 +360,9 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
         target='default.t', table=table, source_ds=object(), base_snapshot=SimpleNamespace(id=3, total_record_count=1),
         actions=MergeActions(_update_schema(), [('id', 'source_id')], matched,
                              [_NormalizedClause({'value': LiteralValue(2)})],
-                             self_merge=self_merge, read_columns=('value',)),
-        plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object()),
+                             self_merge=self_merge),
+        plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object(),
+                             self_merge_execution=object()),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
     )
     names = (['build_self_merge_update_plan', 'build_self_merge_delete_ds'] if self_merge else
@@ -374,7 +376,8 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
         builder = builders['build_self_merge_update_plan']
         builder.assert_called_once()
         assert builder.call_args.kwargs['table'] is table
-        assert builder.call_args.kwargs['clauses'] is matched
+        assert builder.call_args.kwargs['transform'] is ctx.plan.self_merge_execution
+        transforms.for_matched.assert_not_called()
     else:
         builder = builders['build_matched_ds']
         builder.assert_called_once()
@@ -434,7 +437,10 @@ def test_ray_preparation_does_not_require_python_datafusion(
             assert builder.new_read().to_arrow(plan).num_rows == 0
     else:
         assert ctx.self_merge_scan_predicate is None
-    if operation == 'update':
+    if self_merge:
+        transform = ctx.plan.self_merge_execution
+        output_schema = (ctx.plan.updates or ctx.plan.deletes).output_schema
+    elif operation == 'update':
         output_schema = ctx.plan.updates.output_schema
         transform = transforms.for_updates(matched, ctx.actions.source_to_target, output_schema)
     elif operation == 'delete':
@@ -447,7 +453,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
              else _joined_batch().drop(['s.value']))
     batch = batch.append_column('s.value', pa.array([10, -1], pa.int32()))
     transform = pickle.loads(pickle.dumps(transform))
+    if self_merge:
+        batch = batch.select(['t._ROW_ID', 's.value']).rename_columns(['_ROW_ID', 'value'])
     result = transform(batch)
+    if self_merge and operation == 'update':
+        result, deletes = result
+        assert len(deletes) == 0
     assert result.schema == output_schema
     assert result.num_rows == 1
     if operation != 'insert':
@@ -502,7 +513,7 @@ sys.meta_path.insert(0, RejectOtherBackend())
 if native:
     class MergeBatchExecution:
         @classmethod
-        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs, callable_input_columns):
+        def for_updates(cls, input_schema, output_schema, when_matched, *, on_pairs):
             return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema

@@ -17,7 +17,7 @@
 ################################################################################
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
@@ -84,9 +84,8 @@ class _SelfMergeUpdateContext:
     scan_table: Any
     predicate: Any
     read_type: list
-    clauses: Sequence[Any]
+    transform: Callable
     update_schema: pa.Schema
-    callable_input_columns: Optional[List[str]]
 
 
 @dataclass(frozen=True)
@@ -100,11 +99,10 @@ class _SelfMergeUpdatePlan:
 def build_self_merge_update_plan(
     *,
     table,
-    clauses: Sequence[Any],
+    transform: Callable,
     projection,
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
-    read_columns: Sequence[str] = (),
 ) -> _SelfMergeUpdatePlan:
     from pypaimon.common.options.core_options import (
         CoreOptions, GlobalIndexSearchMode,
@@ -134,23 +132,10 @@ def build_self_merge_update_plan(
         scan_table=scan_table,
         predicate=scan_predicate,
         read_type=read_builder.read_type(),
-        clauses=clauses,
+        transform=transform,
         update_schema=projection.output_schema,
-        callable_input_columns=list(read_columns) + [projection.output_schema.names[0]] if read_columns else None,
     )
     return _SelfMergeUpdatePlan(context, row_id_plan)
-
-
-def _self_merge_aliases(batch: pa.Table, row_id_name: str) -> pa.Table:
-    columns = []
-    names = []
-    for name, column in zip(batch.schema.names, batch.columns):
-        columns.append(column)
-        names.append(f"t.{name}")
-        if name != row_id_name:
-            columns.append(column)
-            names.append(f"s.{name}")
-    return pa.table(columns, names=names)
 
 
 def _delete_rows(ids):
@@ -169,20 +154,12 @@ def _apply_self_merge_update_group(context, group_plan):
         update_read=True,
     )
     row_id_name, *update_columns = context.update_schema.names
-    transforms = context.table._write.merge_transforms()
-    transform = transforms.for_matched(
-        context.clauses,
-        [(row_id_name, row_id_name)],
-        context.update_schema,
-        callable_input_columns=context.callable_input_columns,
-    )
     update_parts, delete_parts = [], []
     with table_read._to_managed_arrow_batch_reader(group_plan.plan()) as batch_reader:
         for batch in batch_reader:
             if batch.num_rows == 0:
                 continue
-            matched = pa.Table.from_batches([batch])
-            updates, ids = transform(_self_merge_aliases(matched, row_id_name))
+            updates, ids = context.transform(batch)
             if len(ids):
                 delete_parts.append(ids)
             if updates.num_rows > 0:
@@ -271,18 +248,14 @@ def distributed_self_merge_update_apply(
 def build_self_merge_delete_ds(
     *,
     target_identifier: str,
-    clauses: Sequence[Any],
+    transform: Callable,
     projection,
     catalog_options: Dict[str, str],
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
     ray_remote_args: Optional[Dict[str, Any]] = None,
-    transforms,
-) -> Tuple:
+):
     from pypaimon.ray.ray_paimon import read_paimon
-    from pypaimon.table.special_fields import SpecialFields
-
-    row_id_name = SpecialFields.ROW_ID.name
     read_kwargs = {}
     if scan_predicate is not None:
         from pypaimon.common.options.core_options import (
@@ -300,32 +273,7 @@ def build_self_merge_delete_ds(
         **read_kwargs,
     )
 
-    orig_names = target_ds.schema().names
-    target_renamed = target_ds.rename_columns(
-        {c: f"t.{c}" for c in orig_names}
-    )
-
-    def _add_source_aliases(batch: pa.Table) -> pa.Table:
-        columns = list(batch.columns)
-        names = list(batch.schema.names)
-        for orig in orig_names:
-            if orig == row_id_name:
-                continue
-            t_col_name = f"t.{orig}"
-            if t_col_name in names:
-                idx = names.index(t_col_name)
-                columns.append(columns[idx])
-                names.append(f"s.{orig}")
-        return pa.table(columns, names=names)
-
-    aliased = target_renamed.map_batches(
-        _add_source_aliases, **_map_kwargs(ray_remote_args),
-    )
-
-    _transform = transforms.for_deletes(
-        clauses, [(row_id_name, row_id_name)], projection.output_schema,
-    )
-    return aliased.map_batches(_transform, **_map_kwargs(ray_remote_args))
+    return target_ds.map_batches(transform, **_map_kwargs(ray_remote_args))
 
 
 @dataclass(frozen=True)

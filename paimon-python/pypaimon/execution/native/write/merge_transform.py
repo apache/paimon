@@ -67,16 +67,14 @@ def scan_predicate(plan, fields):
     return plan.scan_predicate
 
 
-def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
+def for_matched(clauses, on_pairs, output_schema):
     from pypaimon_rust.datafusion import MergeBatchExecution
-    return MergeBatchExecution.for_matched(
-        None, output_schema, clauses, on_pairs=on_pairs, callable_input_columns=callable_input_columns or ())
+    return MergeBatchExecution.for_matched(None, output_schema, clauses, on_pairs=on_pairs)
 
 
-def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
+def for_updates(clauses, on_pairs, output_schema):
     from pypaimon_rust.datafusion import MergeBatchExecution
-    return MergeBatchExecution.for_updates(
-        None, output_schema, clauses, on_pairs=on_pairs, callable_input_columns=callable_input_columns or ())
+    return MergeBatchExecution.for_updates(None, output_schema, clauses, on_pairs=on_pairs)
 
 
 def for_deletes(clauses, on_pairs, output_schema):

@@ -3324,30 +3324,17 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
         context = plan.context
         batch_sizes = []
-        transforms = context.table._write.merge_transforms()
-        real_build_transform = transforms.for_matched
 
-        def tracked_build_transform(*args, **kwargs):
-            real_transform = real_build_transform(*args, **kwargs)
-
-            def tracked_transform(batch):
-                batch_sizes.append(batch.num_rows)
-                return real_transform(batch)
-
-            return tracked_transform
+        def tracked_transform(batch):
+            batch_sizes.append(batch.num_rows)
+            self.assertEqual(batch.schema.names, ['_ROW_ID', 'id', 'age'])
+            return context.transform(batch)
 
         messages = []
         try:
-            with patch.object(
-                    transforms,
-                    'for_matched',
-                    side_effect=tracked_build_transform,
-            ):
-                messages, count, deletes = (
-                    join_module._apply_self_merge_update_group(
-                        context, plan.row_id_plan.for_group(0),
-                    )
-                )
+            messages, count, deletes = join_module._apply_self_merge_update_group(
+                replace(context, transform=tracked_transform), plan.row_id_plan.for_group(0),
+            )
 
             self.assertEqual(batch_sizes, [2, 2, 2])
             self.assertEqual(count, 3)
@@ -3457,7 +3444,6 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [field.name for field in plan.context.read_type],
             ['_ROW_ID', 'id', 'age'],
         )
-        self.assertEqual(plan.context.callable_input_columns, ['age', '_ROW_ID'])
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_callable_updates_variant_path(self):
@@ -3547,7 +3533,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [WhenMatched.update({'age': lambda rows: rows['t.age']})],
             [], ['_ROW_ID'],
         )
-        self.assertEqual(ctx.actions.read_columns, ())
+        self.assertEqual(ctx.plan.updates.target_columns, ['_ROW_ID', 'id', 'name', 'age'])
 
         with self.assertRaisesRegex(
                 ValueError, 'read_columns requires a callable SET value'):

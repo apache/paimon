@@ -19,7 +19,7 @@
 """Select the first matching MERGE action for each Python input row."""
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import pyarrow as pa
 
@@ -79,6 +79,7 @@ class _MergePlan:
     inserts: Optional[_MergeProjection]
     source_projection: List[str]
     matched_conditions: List[Optional[str]]
+    self_merge_execution: Optional[Callable]
 
 
 def resolve_merge(table, on, matched, inserts, *, source_table=None, read_columns=()):
@@ -114,6 +115,7 @@ def resolve_merge(table, on, matched, inserts, *, source_table=None, read_column
         and 'scan.bucket' not in table.options() and 'scan.bucket' not in source_table.options()
     )
     updates, appends = _prepare_clauses(table, matched, inserts, dict(pairs), self_merge)
+    read_columns = tuple(dict.fromkeys(read_columns))
     if read_columns:
         if not any(callable(value) and not isinstance(value, type)
                    for clause in updates for value in clause.spec.values()):
@@ -125,7 +127,7 @@ def resolve_merge(table, on, matched, inserts, *, source_table=None, read_column
                 )
 
     from pypaimon.common.read_projection import table_arrow_schema
-    return MergeActions(table_arrow_schema(table), pairs, updates, appends, self_merge, tuple(read_columns))
+    return MergeActions(table_arrow_schema(table), pairs, updates, appends, self_merge, read_columns)
 
 
 @dataclass(frozen=True)
@@ -207,15 +209,23 @@ class MergeActions:
         assignments(updates, target, source)
         insert_source.update(self.source_keys)
         assignments(inserts, set(), insert_source)
+        update = _MergeProjection(
+            target_projection(target, source), source_projection(source),
+            build_update_schema(target_schema, outputs, row_id),
+        ) if outputs else None
+        delete = _MergeProjection(
+            target_projection(delete_target, delete_source), source_projection(delete_source),
+            build_delete_schema(row_id),
+        ) if any(c.delete for c in matched) else None
+        projection = update or delete
+        execution = None
+        if self_merge and projection:
+            execution = _matched(matched, [], projection.output_schema,
+                                 updates=bool(update), deletes=True, scan=self)
         return _MergePlan(
-            updates=_MergeProjection(
-                target_projection(target, source), source_projection(source),
-                build_update_schema(target_schema, outputs, row_id),
-            ) if outputs else None,
-            deletes=_MergeProjection(
-                target_projection(delete_target, delete_source), source_projection(delete_source),
-                build_delete_schema(row_id),
-            ) if any(c.delete for c in matched) else None,
+            updates=update,
+            deletes=delete,
+            self_merge_execution=execution,
             inserts=_MergeProjection(
                 self.target_keys, source_projection(insert_source), target_schema,
             ) if inserts else None,
@@ -241,9 +251,11 @@ def _matched(
     clauses: List[_NormalizedClause],
     on_pairs: List[Tuple[str, str]],
     output_schema: pa.Schema,
-    callable_input_columns=None, *, updates, deletes,
+    *, updates, deletes, scan: Optional[MergeActions] = None,
 ):
     row_id_name, *update_cols = output_schema.names
+    self_merge = scan is not None
+    requested = [*scan.read_columns, row_id_name] if self_merge and scan.read_columns else []
     prepared_clauses = []
     for clause in clauses:
         rewritten = None
@@ -254,8 +266,12 @@ def _matched(
     if any(r is not None for _, r, _ in prepared_clauses):
         _load_datafusion()
 
-    def _transform(batch: pa.Table) -> pa.Table:
-        remaining = restore_join_keys(batch, on_pairs)
+    def _transform(batch):
+        if self_merge:
+            names = [f"{side}.{name}" for side in ("t", "s") for name in batch.column_names]
+            remaining = pa.Table.from_arrays(batch.columns * 2, names=names)
+        else:
+            remaining = restore_join_keys(batch, on_pairs)
         parts, deleted = [], []
         for spec, rewritten, is_delete in prepared_clauses:
             if remaining.num_rows == 0:
@@ -267,14 +283,8 @@ def _matched(
                 deleted.extend(matched.column(f"t.{row_id_name}").chunks)
             if not is_delete and updates:
                 callable_input = None
-                if (callable_input_columns is not None
-                        and any(callable(value) and not isinstance(value, type)
-                                for value in spec.values())):
-                    callable_input = pa.Table.from_arrays(
-                        [matched.column(f"t.{col}")
-                         for col in callable_input_columns],
-                        names=list(callable_input_columns),
-                    )
+                if requested and any(callable(v) and not isinstance(v, type) for v in spec.values()):
+                    callable_input = matched.select([f"t.{col}" for col in requested]).rename_columns(requested)
                 parts.append(vectorized_matched_transform(
                     matched, spec, on_pairs,
                     update_cols, row_id_name,
@@ -296,12 +306,12 @@ def _matched(
     return _transform
 
 
-def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
-    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=True)
+def for_matched(clauses, on_pairs, output_schema):
+    return _matched(clauses, on_pairs, output_schema, updates=True, deletes=True)
 
 
-def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
-    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=False)
+def for_updates(clauses, on_pairs, output_schema):
+    return _matched(clauses, on_pairs, output_schema, updates=True, deletes=False)
 
 
 def for_deletes(clauses, on_pairs, output_schema):

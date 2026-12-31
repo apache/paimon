@@ -109,22 +109,28 @@ def _build_tables(target_table, source_table, clauses: MergeActions, plan: _Merg
     target = None
     if not target_empty and (actions or inserts or (matched and not clauses.self_merge)):
         target = _read_table(target_table, projection=columns)
+    if clauses.self_merge:
+        if target is None or not target.num_rows:
+            return None, None, None
+        if not updates:
+            return None, plan.self_merge_execution(target), None
+        updated, ids = plan.self_merge_execution(target)
+        deleted = pa.Table.from_arrays([ids], schema=deletes.output_schema) if deletes else None
+        return updated, deleted, None
+
     target_keys = ["t." + name for name in clauses.target_keys]
     source_keys = ["s." + name for name in clauses.source_keys]
     target = _rename_with_prefix(target, "t.") if target is not None and target.num_rows else None
     update_table = delete_table = insert_table = None
     if matched and target is not None:
         on_pairs = clauses.source_to_target
-        if clauses.self_merge:
-            joined = _add_self_merge_source_aliases(target, columns, SpecialFields.ROW_ID.name)
-        else:
-            # An identity UPDATE still requires a cardinality check.
-            source_columns = actions.source_columns if actions else clauses.source_keys
-            unconditional_delete = len(matched) == 1 and matched[0].delete and matched[0].condition is None
-            joined = _join_with_row_indices(
-                target, _rename_with_prefix(source_table.select(source_columns), "s."),
-                target_keys, source_keys, "inner", check_cardinality=not unconditional_delete,
-                deduplicate_left=unconditional_delete)
+        # An identity UPDATE still requires a cardinality check.
+        source_columns = actions.source_columns if actions else clauses.source_keys
+        unconditional_delete = len(matched) == 1 and matched[0].delete and matched[0].condition is None
+        joined = _join_with_row_indices(
+            target, _rename_with_prefix(source_table.select(source_columns), "s."),
+            target_keys, source_keys, "inner", check_cardinality=not unconditional_delete,
+            deduplicate_left=unconditional_delete)
         if updates and deletes:
             update_table, ids = for_matched(matched, on_pairs, updates.output_schema)(joined)
             delete_table = pa.Table.from_arrays([ids], schema=deletes.output_schema)
@@ -253,19 +259,3 @@ def _rename_with_prefix(table: pa.Table, prefix: str) -> pa.Table:
     return table.rename_columns(
         ["{}{}".format(prefix, name) for name in table.schema.names]
     )
-
-
-def _add_self_merge_source_aliases(
-    target_renamed: pa.Table, orig_names: Sequence[str], row_id_name: str
-) -> pa.Table:
-    columns = list(target_renamed.columns)
-    names = list(target_renamed.schema.names)
-    for orig in orig_names:
-        if orig == row_id_name:
-            continue
-        target_name = "t.{}".format(orig)
-        if target_name in names:
-            idx = names.index(target_name)
-            columns.append(columns[idx])
-            names.append("s.{}".format(orig))
-    return pa.table(columns, names=names)
