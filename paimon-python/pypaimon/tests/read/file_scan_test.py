@@ -186,20 +186,16 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     messages = _append(table, [{'id': 1, 'pt': '甲🙂'}])
     written, = message_files(messages[0])
     scan = table.new_read_builder().new_scan()
+    split, = scan.plan().splits()
+    file, = split_files(split)
+    partition, = scan.list_partition_entries()
+    assert split_partition(split).values == ['甲🙂']
+    assert partition.total_buckets == table.total_buckets
+    assert file.file_name == written.file_name
+    assert file.max_sequence_number == written.max_sequence_number
+    assert file.schema_id == written.schema_id
     if isinstance(table, RustTable):
-        entry, = scan._execution.plan_files().files()
-        split, = scan.plan().splits()
-        partition = split_partition(split)
-        file, = split_files(split)
-        assert file.file_name == entry.file.file_name
         assert file.file_path == written.file_path
-    else:
-        entry, = scan._execution.plan_files()
-        partition = entry.partition
-    assert partition.values == ['甲🙂'] and entry.total_buckets == table.total_buckets
-    assert entry.file.file_name == written.file_name
-    assert entry.file.max_sequence_number == written.max_sequence_number
-    assert entry.file.schema_id == written.schema_id
 
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):

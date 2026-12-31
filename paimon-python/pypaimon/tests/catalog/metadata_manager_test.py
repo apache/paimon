@@ -57,13 +57,6 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
-def _planned_files(table):
-    from pypaimon.execution.native.file_metadata import data_file
-
-    entries = table._native_table().new_read_builder().new_scan().plan_files().files()
-    return [data_file(entry.file) for entry in entries]
-
-
 def test_callback_preserves_logical_uri_after_commit_close(tmp_path):
     callback = Mock()
     table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}),
@@ -139,10 +132,12 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
         convert.assert_called_once()
 
 
-def test_file_plan_preserves_readable_key_stats(tmp_path):
+def test_split_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
-    stats = _planned_files(table)[0].key_stats
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split_files(split)
+    stats = file.key_stats
     assert [field.name for field in stats.min_values.fields] == ["id"]
     assert stats.min_values.get_field(0) == 10
     assert stats.max_values.get_field(0) == 20
@@ -154,9 +149,9 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     table = _write_table(tmp_path, data, options={
         "row-tracking.enabled": "true", "data-evolution.enabled": "true",
         "data-evolution.write-cols-optimization.enabled": "true"})
-    values = next(file for file in _planned_files(table) if file.write_cols is None)
-    assert values.physical_columns == ["id"]
     split, = table.new_read_builder().new_scan().plan().splits()
+    values = next(file for file in split_files(split) if file.write_cols is None)
+    assert values.physical_columns == ["id"]
     base = next(file for file in split.data_files() if file.write_cols is None)
     assert base.physical_columns == ["id"]
     assert values.value_stats_cols == base.value_stats_cols
@@ -212,8 +207,8 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     current = catalog.get_table("db.t")
     assert current.schema().id != original.schema().id
     with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
-        planned, = _planned_files(current)
         split, = current.new_read_builder().new_scan().plan().splits()
+        planned, = split_files(split)
         restored = pickle.loads(pickle.dumps(split))
         file, = split_files(restored)
     for metadata in (planned, file):
@@ -228,7 +223,8 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
                          options={"bucket": "1", "merge-engine": "sparse-update"})
     assert table.field_names == ["id", "v"]
-    file, = _planned_files(table)
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split_files(split)
     assert file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
     assert file.write_cols is None
 
