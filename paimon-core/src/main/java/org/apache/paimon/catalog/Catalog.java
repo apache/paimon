@@ -342,6 +342,40 @@ public interface Catalog extends AutoCloseable {
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException;
 
     /**
+     * Modify an existing table from {@link SchemaChange}s, but only if the table is still at the
+     * expected schema version.
+     *
+     * <p>The changes are generated against the expected schema version and are published only if no
+     * other writer has published a newer version in the meantime. A caller can therefore validate
+     * the resulting schema against that version and rely on the outcome.
+     *
+     * <p>NOTE: Catalogs which cannot validate and commit a schema version atomically do not support
+     * this method.
+     *
+     * <p>LIMITATION: the expected schema version identifies a state of the table, not the table
+     * itself. Schema versions can be reused when the table is dropped and created again, or when
+     * newer versions are rolled back, so changes which were validated against an earlier table with
+     * the same version can be applied to a different table. This method only guarantees correctness
+     * against concurrent ALTERs of the same table; covering table recreation or schema rollback
+     * requires a table identity which is not reused, or a lock which those operations honor as
+     * well.
+     *
+     * @param identifier path of the table to be modified
+     * @param expectedSchemaId the schema version the changes were validated against
+     * @param changes the schema changes
+     * @return true if the changes were applied, false if the table is no longer at the expected
+     *     schema version and nothing was applied
+     * @throws TableNotExistException if the table does not exist
+     * @throws UnsupportedOperationException if this catalog cannot apply changes conditionally
+     */
+    default boolean alterTableIfSchemaIdMatches(
+            Identifier identifier, long expectedSchemaId, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        throw new UnsupportedOperationException(
+                "Conditional ALTER is not supported by " + getClass().getName());
+    }
+
+    /**
      * Invalidate cached table metadata for an {@link Identifier identifier}.
      *
      * <p>If the table is already loaded or cached, drop cached data. If the table does not exist or

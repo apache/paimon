@@ -161,7 +161,7 @@ public class FileSystemCatalog extends AbstractCatalog {
         }
     }
 
-    private SchemaManager schemaManager(Identifier identifier) {
+    private FileSystemSchemaManager schemaManager(Identifier identifier) {
         Path path = getTableLocation(identifier);
         return new FileSystemSchemaManager(fileIO, path, identifier.getBranchNameOrDefault());
     }
@@ -182,6 +182,29 @@ public class FileSystemCatalog extends AbstractCatalog {
         SchemaManager schemaManager = schemaManager(identifier);
         try {
             runWithLock(identifier, () -> schemaManager.commitChanges(changes));
+        } catch (TableNotExistException
+                | ColumnAlreadyExistException
+                | ColumnNotExistException
+                | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public boolean alterTableIfSchemaIdMatches(
+            Identifier identifier, long expectedSchemaId, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        CatalogUtils.checkNotSystemTable(identifier, "alterTableIfSchemaIdMatches");
+        FileSystemSchemaManager schemaManager = schemaManager(identifier);
+        try {
+            return runWithLock(
+                    identifier,
+                    () ->
+                            schemaManager
+                                    .commitChangesIfSchemaIdMatches(changes, expectedSchemaId)
+                                    .isPresent());
         } catch (TableNotExistException
                 | ColumnAlreadyExistException
                 | ColumnNotExistException

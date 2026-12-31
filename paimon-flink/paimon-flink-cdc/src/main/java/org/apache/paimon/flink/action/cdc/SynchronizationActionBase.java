@@ -217,14 +217,18 @@ public abstract class SynchronizationActionBase extends ActionBase {
         return alterTableOptions(identifier, table, tableConfig);
     }
 
-    protected FileStoreTable alterTableOptions(
-            Identifier identifier, FileStoreTable table, Map<String, String> options) {
-        // doesn't support altering bucket here
+    /**
+     * Returns the options which have to be applied to a table whose current options are {@code
+     * currentOptions}. Bucket, immutable options and options which already have the wanted value
+     * are left out.
+     */
+    public static Map<String, String> dynamicOptionsToAlter(
+            Map<String, String> options, Map<String, String> currentOptions) {
         Map<String, String> dynamicOptions = new HashMap<>(options);
+        // doesn't support altering bucket here
         dynamicOptions.remove(CoreOptions.BUCKET.key());
 
         // remove immutable options and options with equal values
-        Map<String, String> oldOptions = table.options();
         Set<String> immutableOptionKeys = CoreOptions.IMMUTABLE_OPTIONS;
         dynamicOptions
                 .entrySet()
@@ -232,7 +236,14 @@ public abstract class SynchronizationActionBase extends ActionBase {
                         entry ->
                                 immutableOptionKeys.contains(entry.getKey())
                                         || Objects.equals(
-                                                oldOptions.get(entry.getKey()), entry.getValue()));
+                                                currentOptions.get(entry.getKey()),
+                                                entry.getValue()));
+        return dynamicOptions;
+    }
+
+    protected FileStoreTable alterTableOptions(
+            Identifier identifier, FileStoreTable table, Map<String, String> options) {
+        Map<String, String> dynamicOptions = dynamicOptionsToAlter(options, table.options());
 
         if (dynamicOptions.isEmpty()) {
             return table;
