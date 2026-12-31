@@ -94,10 +94,12 @@ class RustTable(Table):
         from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
         from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+        from pypaimon.execution.common.preserve_delete_boundary import check_preserve_delete_boundary_override
         from pypaimon.table.simple_table import validate_simple_table_read
 
         if options.get('branch') is not None:
             self._require_file_store("branches")
+        check_preserve_delete_boundary_override(self.table_schema.options, options)
         applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])

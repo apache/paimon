@@ -292,3 +292,19 @@ An older update or a group with all-null ordering fields cannot restore the row.
 
 `partial-update.remove-record-on-delete` cannot be combined with sequence groups. Neither
 whole-row removal option can be combined with `ignore-delete`.
+
+A record written after a removing delete of the same key starts a new row when it is merged
+together with the delete. However, once the delete has been merged away, for example in the write
+buffer or by a minor compaction, the record may still inherit the deleted values in its null
+fields when it is later merged with older data. To always start a new row, also enable
+`partial-update.preserve-delete-boundary`. The reset is carried by an internal `UPDATE_AFTER`
+marker in the data files, so the result does not depend on whether the records are merged in the
+write buffer, by a minor compaction, or at read time; user written `UPDATE_AFTER` records are
+treated as ordinary partial updates and the marker is never returned to readers. `UPDATE_BEFORE`
+(`-U`) records are dropped by the writer, as with `ignore-update-before`. It cannot be changed
+once the table has snapshots, because existing files may contain ordinary `UPDATE_AFTER` records.
+It does not support `sequence.field`, `sequence.snapshot-ordering`, postpone bucket
+(`bucket = -2`), deletion vectors, lookup, `record-level.expire-time`, or a changelog producer
+other than `none`, local merge is disabled, and all clients of the table must be upgraded before
+using it, because older versions treat the marker as an ordinary partial update. PyPaimon does not
+support reading or writing such tables yet.

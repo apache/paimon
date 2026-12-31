@@ -253,6 +253,7 @@ IMMUTABLE_OPTIONS: frozenset = frozenset([
     "sequence.snapshot-ordering",
     "aggregation.remove-record-on-delete",
     "partial-update.remove-record-on-sequence-group",
+    "partial-update.preserve-delete-boundary",
     "rowkind.field",
     "primary-key",
     "primary-key.nullable",

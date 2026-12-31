@@ -1609,6 +1609,28 @@ public class PartialUpdateMergeFunctionTest {
         validate(function, 1, 30, 200);
     }
 
+    @Test
+    public void testRemoveRecordOnDeleteStartsWithPreserveDeleteBoundary() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("partial-update.preserve-delete-boundary", "true");
+        MergeFunction<KeyValue> function =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+        function.reset();
+        add(function, 1, 10, 100);
+        add(function, RowKind.DELETE, 1, 10, 100);
+        add(function, 1, null, 200);
+        validate(function, 1, null, 200);
+
+        // user written UPDATE_AFTER is normalized to INSERT before reaching this merge function
+        add(function, RowKind.INSERT, 1, 30, null);
+        validate(function, 1, 30, 200);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"", "otherValue,id"})
     public void testSequenceGroupDeleteStateWithProjectedCompositeSequence(String selectedFields) {
@@ -1703,6 +1725,72 @@ public class PartialUpdateMergeFunctionTest {
         assertThat(function.getResult().valueKind())
                 .as("delete record %s", deleted)
                 .isEqualTo(expectedKind);
+    }
+
+    @Test
+    public void testPreserveDeleteBoundaryStartsNewRowAfterDelete() {
+        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT());
+        for (boolean preserveDeleteBoundary : new boolean[] {true, false}) {
+            Options options = new Options();
+            options.set("partial-update.remove-record-on-delete", "true");
+            options.set(
+                    "partial-update.preserve-delete-boundary",
+                    String.valueOf(preserveDeleteBoundary));
+            MergeFunction<KeyValue> func =
+                    PartialUpdateMergeFunction.factory(options, rowType, ImmutableList.of("f0"))
+                            .create();
+            func.reset();
+
+            add(func, RowKind.INSERT, 1, 1, 1);
+            add(func, RowKind.DELETE, 1, 2, 2);
+            add(func, RowKind.INSERT, 1, 3, null);
+
+            // the row always starts from empty after the -D record within one merge, but only
+            // with the option is it marked with an internal UPDATE_AFTER for later merges
+            assertThat(func.getResult().valueKind())
+                    .isEqualTo(preserveDeleteBoundary ? RowKind.UPDATE_AFTER : RowKind.INSERT);
+            validate(func, 1, 3, null);
+        }
+    }
+
+    @Test
+    public void testResetMarkerClearsOlderData() {
+        Options options = new Options();
+        options.set("partial-update.remove-record-on-delete", "true");
+        options.set("partial-update.preserve-delete-boundary", "true");
+        MergeFunction<KeyValue> func =
+                PartialUpdateMergeFunction.factory(
+                                options,
+                                RowType.of(DataTypes.INT(), DataTypes.INT(), DataTypes.INT()),
+                                ImmutableList.of("f0"))
+                        .create();
+
+        // the -D and +I were merged into a reset marker first, then meet the old (1, 10, 10)
+        func.reset();
+        add(func, RowKind.DELETE, 1, 10, 10);
+        add(func, RowKind.INSERT, 1, 20, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 20, null);
+
+        func.reset();
+        add(func, RowKind.INSERT, 1, 10, 10);
+        add(func, RowKind.UPDATE_AFTER, 1, 20, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 20, null);
+
+        // a later patch keeps the marker so that an even older file is reset too
+        func.reset();
+        add(func, RowKind.UPDATE_AFTER, 1, 20, null);
+        add(func, RowKind.INSERT, 1, 30, null);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.UPDATE_AFTER);
+        validate(func, 1, 30, null);
+
+        // an ordinary insert does not reset
+        func.reset();
+        add(func, RowKind.INSERT, 1, 10, 10);
+        add(func, RowKind.INSERT, 1, 20, null);
+        validate(func, 1, 20, 10);
+        assertThat(func.getResult().valueKind()).isEqualTo(RowKind.INSERT);
     }
 
     private void add(MergeFunction<KeyValue> function, Integer... f) {

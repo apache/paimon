@@ -565,6 +565,15 @@ class JavaPyReadWriteTest(unittest.TestCase):
         expected_names = {'Apple', 'Banana', 'Carrot', 'Broccoli', 'Chicken', 'Beef'}
         self.assertEqual(set(result.column('name').to_pylist()), expected_names)
 
+    def test_read_preserve_delete_boundary_rejected(self):
+        """Python rejects a partial-update.preserve-delete-boundary table written by Java."""
+        table = self.catalog.get_table('default.mixed_test_preserve_delete_boundary_tablej')
+        message = "'partial-update.preserve-delete-boundary' is not supported by pypaimon yet"
+        with self.assertRaisesRegex(NotImplementedError, message):
+            table.new_read_builder().new_read()
+        with self.assertRaisesRegex(NotImplementedError, message):
+            table.new_batch_write_builder().new_write()
+
     def test_pk_dv_read(self):
         pa_schema = pa.schema([
             pa.field('pt', pa.int32(), nullable=False),

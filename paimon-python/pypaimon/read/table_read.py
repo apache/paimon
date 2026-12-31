@@ -49,6 +49,10 @@ class TableRead(TorchReadMixin, source.TableRead):
     limit: Optional[int] = None
     update_read: bool = False
 
+    def __post_init__(self):
+        from pypaimon.execution.common.preserve_delete_boundary import check_preserve_delete_boundary_unsupported
+        check_preserve_delete_boundary_unsupported(self.table)
+
     @cached_property
     def _execution(self):
         return self.table._read.prepare_read(self)

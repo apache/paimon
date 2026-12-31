@@ -94,7 +94,9 @@ def prepare_native(factory, *args, **kwargs):
 
 
 def create_write_execution(owner, restore_snapshot_id, context):
+    from pypaimon.execution.common.preserve_delete_boundary import check_preserve_delete_boundary_unsupported
     from pypaimon.execution.native.table import _native_table
+    check_preserve_delete_boundary_unsupported(owner.table)
     if context is None:
         context = _WriteContext(_native_table(owner.table), owner._stream, owner.commit_user, owner.static_partition,
                                 restore_snapshot_id, fixed_bucket=owner._fixed_bucket)

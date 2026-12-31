@@ -1589,6 +1589,61 @@ public class JavaPyE2ETest {
         LOG.info("testJavaWriteRowAppendTable: wrote and read back {} ROW-format rows", res.size());
     }
 
+    /**
+     * Java writes a partial-update table with 'partial-update.preserve-delete-boundary', which
+     * PyPaimon must reject (Java→Python E2E).
+     */
+    @Test
+    @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")
+    public void testJavaWritePreserveDeleteBoundaryTable() throws Exception {
+        Identifier identifier = identifier("mixed_test_preserve_delete_boundary_tablej");
+        catalog.dropTable(identifier, true);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("op", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("partial-update.remove-record-on-delete", "true")
+                        .option("partial-update.preserve-delete-boundary", "true")
+                        .option("rowkind.field", "op")
+                        .build();
+        catalog.createTable(identifier, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        // id 1: a user UPDATE_AFTER is an ordinary patch, id 2: a delete then an insert
+        writeRows(
+                table,
+                GenericRow.of(1, 10, 10, BinaryString.fromString("+I")),
+                GenericRow.of(2, 10, 10, BinaryString.fromString("+I")));
+        writeRows(
+                table,
+                GenericRow.of(1, 20, null, BinaryString.fromString("+U")),
+                GenericRow.of(2, 10, 10, BinaryString.fromString("-D")),
+                GenericRow.of(2, 20, null, BinaryString.fromString("+I")));
+
+        List<String> res =
+                getResult(
+                        table.newRead(),
+                        new ArrayList<>(table.newSnapshotReader().read().dataSplits()),
+                        row -> DataFormatTestUtil.toStringNoRowKind(row, table.rowType()));
+        assertThat(res).containsExactlyInAnyOrder("1, 20, 10, +U", "2, 20, NULL, +I");
+    }
+
+    private void writeRows(FileStoreTable table, GenericRow... rows) throws Exception {
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
     /** Java reads a ROW-format append-only table written by Python (Python→Java E2E). */
     @Test
     @EnabledIfSystemProperty(named = "run.e2e.tests", matches = "true")

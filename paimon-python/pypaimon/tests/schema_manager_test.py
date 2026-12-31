@@ -867,6 +867,7 @@ class TestAlterTableOptions(unittest.TestCase):
             ({"data-evolution.nested-field.enabled": "true"}, "data-evolution.nested-field.enabled", "false"),
             ({"pk-clustering-override": "true", "clustering.columns": "id"}, "clustering.columns", "name"),
             ({"bucket-function.provider": "old"}, "bucket-function.provider", "new"),
+            ({"partial-update.preserve-delete-boundary": "true"}, "partial-update.preserve-delete-boundary", "false"),
         ]:
             with self.subTest(key=key):
                 self.assertEqual(self._alter(options, [SetOption(key, value)], False)[key], value)

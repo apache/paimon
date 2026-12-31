@@ -160,6 +160,23 @@ public class WriterChainingStrategyTest {
         assertThat(vertex.toString()).contains("Source");
     }
 
+    @Test
+    public void testLocalMergeDisabledWithPreserveDeleteBoundary() throws Exception {
+        tEnv.executeSql(
+                        String.format(
+                                "CREATE TABLE %s (id INT, data STRING, dt STRING, PRIMARY KEY (id) NOT ENFORCED) "
+                                        + "WITH ('bucket' = '1', 'bucket-key'='id', 'write-only' = 'true', "
+                                        + "'local-merge-buffer-size' = '1MB', 'merge-engine' = 'partial-update', "
+                                        + "'partial-update.remove-record-on-delete' = 'true', "
+                                        + "'partial-update.preserve-delete-boundary' = 'true')",
+                                TABLE_NAME))
+                .await();
+
+        // local merge would normalize the reset marker away before the writer sees it
+        List<JobVertex> vertices = verifyChaining(false, true);
+        assertThat(vertices).noneMatch(vertex -> vertex.toString().contains("local merge"));
+    }
+
     private List<JobVertex> verifyChaining(
             boolean isWriterChainedWithUpstream, boolean isWriterChainedWithDownStream) {
         CompiledPlan plan =
