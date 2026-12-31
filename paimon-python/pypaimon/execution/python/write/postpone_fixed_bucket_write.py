@@ -188,8 +188,9 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
         return super()._prepare_commit(commit_identifier)
 
     def _distributed_write_options(self, *, overwrite=False) -> Dict[str, Any]:
+        if self._planner is None:
+            return {"postpone_bucket_plan": self._bucket_plan}
         planner = self._planner
-        if planner is None or overwrite:
-            planner = self.table._write.create_postpone_bucket_planner(
-                self.table, self._bucket_plan if planner is None else None, overwrite=overwrite)
+        if overwrite:
+            planner = self.table._write.create_postpone_bucket_planner(self.table, overwrite=True)
         return {"postpone_bucket_planner": planner}

@@ -57,6 +57,7 @@ def write_paimon_dataset(
     ray_remote_args: Optional[Dict[str, Any]] = None,
     hash_fixed_precluster: str = "auto",
     postpone_bucket_planner=None,
+    postpone_bucket_plan=None,
 ) -> Optional["PaimonWriteResult"]:
     """Write a Ray Dataset through the safe path for the table's bucket mode."""
     from pypaimon.ray.shuffle import (
@@ -71,7 +72,7 @@ def write_paimon_dataset(
     validate_precluster_mode(hash_fixed_precluster)
     mode = BucketMode.from_table(table)
     postpone = mode == BucketMode.POSTPONE_MODE and (
-        postpone_bucket_planner is not None or (
+        postpone_bucket_plan is not None or postpone_bucket_planner is not None or (
             table.options.get(POSTPONE_BATCH_WRITE_FIXED_BUCKET)
             and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF))
     group_keys = (mode == BucketMode.HASH_FIXED and getattr(table, "is_primary_key_table", False)
@@ -79,14 +80,18 @@ def write_paimon_dataset(
     if postpone or group_keys:
         options = {}
         if postpone:
-            planner = postpone_bucket_planner
-            if planner is None:
-                planner = table._write.create_postpone_bucket_planner(
-                    table, overwrite=overwrite or static_partition is not None)
-            plan = planner.current_plan()
-            if table.partition_keys or not len(plan):
-                dataset, stats = _collect_partition_stats(dataset, planner, table)
-                plan = planner.plan(stats)
+            # A caller-supplied plan is complete, including when it is empty.
+            # The router rejects missing partitions just like a local writer.
+            plan = postpone_bucket_plan
+            if plan is None:
+                planner = postpone_bucket_planner
+                if planner is None:
+                    planner = table._write.create_postpone_bucket_planner(
+                        table, overwrite=overwrite or static_partition is not None)
+                plan = planner.current_plan()
+                if table.partition_keys or not len(plan):
+                    dataset, stats = _collect_partition_stats(dataset, planner, table)
+                    plan = planner.plan(stats)
             options = dict(bucket_router=table._write.create_input_router(table, plan), postpone_bucket_plan=plan)
         return _write_primary_key_groups(
             dataset, table, overwrite=overwrite, static_partition=static_partition,

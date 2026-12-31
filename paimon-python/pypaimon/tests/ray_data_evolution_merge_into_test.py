@@ -345,14 +345,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         source_ds = Mock(context=source_context)
         update_ds = Mock(context=target_context)
         delete_ds = Mock(context=target_context)
-        ctx = Mock(is_self_merge=False)
         snapshot = Mock(total_record_count=1)
         table = Mock()
-        table.latest_snapshot.return_value = snapshot
+        ctx = Mock(is_self_merge=False, table=table, source_ds=source_ds, base_snapshot=snapshot)
 
         with patch.object(
                 m, '_prepare',
-                return_value=(table, source_ds, [], [], ctx),
+                return_value=ctx,
         ), patch.object(
                 m, '_estimate_merge_input_size_bytes', return_value=512,
         ), patch.object(
@@ -372,7 +371,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 on=['id'],
                 when_matched=[WhenMatched.update('*')],
             )
-            default_source_partitions = build_datasets.call_args.args[7]
+            default_source_partitions = build_datasets.call_args.args[1]
             default_update_partitions = (
                 update_apply.call_args.kwargs['num_partitions']
             )
@@ -398,7 +397,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(default_update_partitions, 4)
         self.assertEqual(default_delete_partitions, 4)
         # An explicit value still applies to every branch and execution stage.
-        self.assertEqual(build_datasets.call_args.args[7], 11)
+        self.assertEqual(build_datasets.call_args.args[1], 11)
         self.assertEqual(
             build_datasets.call_args.kwargs['requested_num_partitions'], 11
         )
@@ -3296,7 +3295,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         clauses = [WhenMatched.update(
             {'age': lit(99)}, condition='t.age = t.id',
         )]
-        table, source_ds, matched, not_matched, ctx = merge_module._prepare(
+        ctx = merge_module._prepare(
             target,
             target,
             self.catalog_options,
@@ -3304,18 +3303,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [],
             ['_ROW_ID'],
         )
-        snapshot = table.snapshot_manager().get_latest_snapshot()
-        plan, _, _ = merge_module._build_datasets(
-            table,
-            target,
-            source_ds,
-            matched,
-            not_matched,
-            ctx,
-            snapshot,
-            _TEST_NUM_PARTITIONS,
-            None,
-        )
+        plan, _, _ = merge_module._build_datasets(ctx, _TEST_NUM_PARTITIONS, None)
         self.assertIsNone(plan.context.predicate)
         self.assertEqual(len(plan.row_id_plan), 1)
 
@@ -3368,7 +3356,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self._write(target, self._source(ids=(1, 2)))
         self._write(target, self._source(ids=(3, 4)))
 
-        table, source_ds, matched, not_matched, ctx = merge_module._prepare(
+        ctx = merge_module._prepare(
             target,
             target,
             self.catalog_options,
@@ -3376,18 +3364,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [],
             ['_ROW_ID'],
         )
-        snapshot = table.snapshot_manager().get_latest_snapshot()
-        plan, _, _ = merge_module._build_datasets(
-            table,
-            target,
-            source_ds,
-            matched,
-            not_matched,
-            ctx,
-            snapshot,
-            _TEST_NUM_PARTITIONS,
-            None,
-        )
+        plan, _, _ = merge_module._build_datasets(ctx, _TEST_NUM_PARTITIONS, None)
         self.assertGreaterEqual(len(plan.row_id_plan), 2)
 
         before = set()
@@ -3550,12 +3527,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         target = self._create_table()
 
         from pypaimon.ray.data_evolution_merge_into import _prepare
-        _, _, _, _, ctx = _prepare(
+        ctx = _prepare(
             target, target, self.catalog_options,
             [WhenMatched.update({'age': lambda rows: rows['t.age']})],
             [], ['_ROW_ID'],
         )
-        self.assertEqual(ctx.read_columns, ())
+        self.assertEqual(ctx.actions.read_columns, ())
 
         with self.assertRaisesRegex(
                 ValueError, 'read_columns requires a callable SET value'):
@@ -4558,12 +4535,16 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
         return _NormalizedClause(spec=spec, condition=condition)
 
+    def _actions(self, clause, key='id', *, insert=False):
+        from pypaimon.execution.common.merge_inputs import MergeActions
+        return MergeActions([('id', key)], inserts=[clause]) if insert else MergeActions([('id', key)], [clause])
+
     def test_unconditional_set_excludes_target_update_col(self):
         from pypaimon.execution.python.write.merge_transform import plan_merge
         from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
-        plan = plan_merge(self._schema(['id', 'feature', 'image']), ['id', 'feature'], {'id': 'id'},
-                          [self._clause({'feature': SourceColumnRef('feature')})], [])
+        plan = plan_merge(self._schema(['id', 'feature', 'image']), ['id', 'feature'],
+                          self._actions(self._clause({'feature': SourceColumnRef('feature')})))
         self.assertEqual(['_ROW_ID', 'id'], plan.updates.target_columns)
 
     def test_condition_adds_referenced_target_cols(self):
@@ -4572,7 +4553,7 @@ class TargetProjectionTest(unittest.TestCase):
 
         fields = ['id', 'feature', 'age', 'image']
         clause = self._clause({'feature': SourceColumnRef('feature')}, condition='s.age > t.age')
-        plan = plan_merge(self._schema(fields), fields, {'id': 'id'}, [clause], [])
+        plan = plan_merge(self._schema(fields), fields, self._actions(clause))
         self.assertEqual(['_ROW_ID', 'id', 'age'], plan.updates.target_columns)
 
     def test_matched_source_projection_prunes_unneeded_cols(self):
@@ -4585,7 +4566,7 @@ class TargetProjectionTest(unittest.TestCase):
         )
         plan = plan_merge(self._schema(['id', 'age', 'name', 'note', 'score']),
                           ['uid', 'id', 'name', 'status', 'score', 'payload'],
-                          {'id': 'uid'}, [clause], [])
+                          self._actions(clause, 'uid'))
         self.assertEqual(['uid', 'id', 'status', 'score'], plan.updates.source_columns)
 
     def test_literal_update_source_projection_keeps_only_join_key(self):
@@ -4593,8 +4574,8 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.table.data_evolution_merge_into import LiteralValue
 
         fields = ['id', 'name', 'age', 'payload']
-        plan = plan_merge(self._schema(fields), fields, {'id': 'id'},
-                          [self._clause({'name': LiteralValue('updated')})], [])
+        plan = plan_merge(self._schema(fields), fields,
+                          self._actions(self._clause({'name': LiteralValue('updated')})))
         self.assertEqual(['id'], plan.updates.source_columns)
 
     def test_matched_update_selects_needed_source_cols(self):
@@ -4636,8 +4617,8 @@ class TargetProjectionTest(unittest.TestCase):
                 target_on=['id'],
                 source_on=['id'],
                 projection=merge_transform.plan_merge(
-                    self._schema(['id', 'name']), ['id', 'name'], {'id': 'id'},
-                    [self._clause({'name': SourceColumnRef('name')})], [],
+                    self._schema(['id', 'name']), ['id', 'name'],
+                    self._actions(self._clause({'name': SourceColumnRef('name')})),
                 ).updates,
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=1,
@@ -4704,8 +4685,8 @@ class TargetProjectionTest(unittest.TestCase):
                 target_on=['id'],
                 source_on=['id'],
                 projection=merge_transform.plan_merge(
-                    self._schema(['id', 'name']), ['id', 'name'], {'id': 'id'},
-                    [self._clause({'name': SourceColumnRef('name')})], [],
+                    self._schema(['id', 'name']), ['id', 'name'],
+                    self._actions(self._clause({'name': SourceColumnRef('name')})),
                 ).updates,
                 catalog_options={'warehouse': '/tmp/warehouse'},
                 num_partitions=None,
@@ -4745,8 +4726,8 @@ class TargetProjectionTest(unittest.TestCase):
             source_on=['id'],
             clauses=[self._clause({'name': SourceColumnRef('name')})],
             projection=merge_transform.plan_merge(
-                pa.schema([('id', pa.int32()), ('name', pa.string())]), ['id', 'name'], {'id': 'id'},
-                [], [self._clause({'name': SourceColumnRef('name')})],
+                pa.schema([('id', pa.int32()), ('name', pa.string())]), ['id', 'name'],
+                self._actions(self._clause({'name': SourceColumnRef('name')}), insert=True),
             ).inserts,
             catalog_options={'warehouse': '/tmp/warehouse'},
             num_partitions=1,

@@ -41,7 +41,7 @@ def _table(tmp_path, native=True, postpone=False):
 
 @pytest.mark.python_only
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_explicit_python_postpone_only_builds_planner_for_distributed_input(tmp_path, overwrite):
+def test_explicit_python_postpone_reuses_plan_for_distributed_input(tmp_path, overwrite):
     table, _ = _table(tmp_path, native=False, postpone=True)
     with patch('pypaimon.execution.python.write.postpone_bucket.PythonPostponeBucketPlanner._load_bucket_metadata',
                side_effect=AssertionError('worker reloaded table metadata')):
@@ -49,7 +49,7 @@ def test_explicit_python_postpone_only_builds_planner_for_distributed_input(tmp_
         try:
             assert writer._planner is None
             options = writer._distributed_write_options(overwrite=overwrite)
-            assert options['postpone_bucket_planner'].current_plan() == {(): 2}
+            assert options == {'postpone_bucket_plan': {(): 2}}
         finally:
             writer.close()
 

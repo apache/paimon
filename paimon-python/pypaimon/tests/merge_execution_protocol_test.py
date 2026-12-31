@@ -258,24 +258,18 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     assert args[0] is source
     assert kwargs['on'] == {'id': 'source_id'}
     assert 'commit_identifier' not in kwargs
-    from pypaimon.tests.merge_sdk_test_support import MergePlan
-    plan = MergePlan.prepare(table.field_names, kwargs['on'], kwargs['when_matched'], kwargs['when_not_matched'],
-                             partition_keys=[], source_columns=None, same_view=kwargs['same_view'])
-    matched = plan.matched
-    assert all(isinstance(clause, WhenMatched) for clause in matched)
-    assert [clause.action for clause in matched] == ['delete', 'update', 'update']
-    assert [clause.condition for clause in matched] == ['s.value < 0', 's.source_id > 0', None]
-    assert matched[2].assignments == {
+    assert not kwargs['same_view']
+    matched = kwargs['when_matched']
+    assert [condition for condition, _ in matched] == ['s.value < 0', 's.source_id > 0', None]
+    assert matched[0][1] is None
+    assert matched[2][1] == {
         'value': MergeAssignment.source_column('value'), 'other': MergeAssignment.target_column('value'),
     }
-    inserted = plan.inserts
-    assert all(isinstance(clause, WhenNotMatched) for clause in inserted)
-    assert inserted[0].condition == 's.value > 0'
-    assert inserted[0].assignments == {
+    assert kwargs['when_not_matched'] == [('s.value > 0', {
         'id': MergeAssignment.source_column('source_id'), 'value': MergeAssignment.literal(5),
-    }
+    })]
     joined = pa.table({'t.id': [1], 't.value': [3], 't.other': [4], 's.source_id': [1], 's.value': [11]})
-    assert matched[1].assignments['value'].value(joined).to_pylist() == [11]
+    assert matched[1][1]['value'].value(joined).to_pylist() == [11]
     assert callback.call_args[0][0].column_names == ['s.source_id', 's.value', 't.id', 't.other', 't.value']
 
 
@@ -371,22 +365,19 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     table = SimpleNamespace(_write=SimpleNamespace(merge_transforms=lambda: transforms))
     updates = SimpleNamespace(output_schema=_update_schema())
     deletes = SimpleNamespace(output_schema=pa.schema([('_ROW_ID', pa.int64())]))
-    ctx = SimpleNamespace(
-        is_self_merge=self_merge,
-        target_on_cols=['id'], source_on_cols=['source_id'],
+    matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
+    ctx = merge._PrepareCtx(
+        target='default.t', table=table, source_ds=object(), base_snapshot=SimpleNamespace(id=3, total_record_count=1),
+        actions=merge.MergeActions([('id', 'source_id')], matched, [_NormalizedClause({'value': LiteralValue(2)})],
+                                   self_merge=self_merge, read_columns=('value',)),
         plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object()),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
-        read_columns=('value',),
     )
     names = (['build_self_merge_update_plan', 'build_self_merge_delete_ds'] if self_merge else
              ['build_matched_ds', 'build_not_matched_insert_ds'])
     builders = {name: Mock(return_value=object()) for name in names}
-    matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
     with patch.multiple(merge, **builders):
-        update_plan, delete_plan, _ = merge._build_datasets(
-            table, 'default.t', object(), matched, [_NormalizedClause({'value': LiteralValue(2)})],
-            ctx, SimpleNamespace(id=3, total_record_count=1), 2, None,
-        )
+        update_plan, delete_plan, _ = merge._build_datasets(ctx, 2, None)
     assert delete_plan is None
     if self_merge:
         builders['build_self_merge_delete_ds'].assert_not_called()
@@ -434,10 +425,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
                [WhenMatched.update({'value': 5}, condition)] if operation == 'update' else [])
     not_matched = ([WhenNotMatched({'value': 5}, condition)] if operation == 'insert' else [])
     with patch.object(merge, '_normalize_source', return_value=source):
-        table, _, matched, not_matched, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.t' if self_merge else object(), catalog_options,
             matched, not_matched, ['_ROW_ID'] if self_merge else ['id'],
         )
+    table = ctx.table
+    matched, not_matched = ctx.actions.matched, ctx.actions.inserts
     assert is_rust_table(table)
     transforms = table._write.merge_transforms()
     assert ctx.is_self_merge is self_merge
@@ -453,7 +446,7 @@ def test_ray_preparation_does_not_require_python_datafusion(
         assert ctx.self_merge_scan_predicate is None
     if operation == 'update':
         output_schema = ctx.plan.updates.output_schema
-        transform = transforms.for_updates(matched, list(zip(ctx.source_on_cols, ctx.target_on_cols)), output_schema)
+        transform = transforms.for_updates(matched, ctx.actions.source_to_target, output_schema)
     elif operation == 'delete':
         output_schema = ctx.plan.deletes.output_schema
         transform = transforms.for_deletes(matched, [], output_schema)
@@ -564,7 +557,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     source = Mock()
     source.schema.return_value = pa.schema([('key', pa.int32()), ('flag', pa.int32())])
     with patch.object(merge, '_normalize_source', return_value=source) as load:
-        _, _, matched, _, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
@@ -590,7 +583,7 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
         }), False)
 
     with patch.object(merge, '_normalize_source') as load:
-        _, _, _, _, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
              WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
@@ -618,8 +611,13 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'data-evolution.merge-into.file-pruning': 'false',
     }), False)
+    catalog.create_table('default.no_dv', Schema.from_pyarrow_schema(schema, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+    }), False)
     action = WhenMatched.delete('s.value = 1')
     with patch.object(merge, '_normalize_source', side_effect=AssertionError('loaded source')):
+        with pytest.raises(ValueError, match='deletion-vectors.enabled'):
+            merge._prepare('default.no_dv', object(), options, [action, WhenMatched.update('*')], [], ['id'])
         for clauses, error in [
             ([], 'At least one'),
             ([WhenMatched.update({'unknown': 3})], 'unknown target column'),
@@ -629,7 +627,7 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
                 merge._prepare('default.t', object(), options, clauses, [], ['id'])
         with pytest.raises(ValueError, match='read_columns'):
             merge._prepare('default.t', object(), options, [action], [], ['id'], ['value'])
-        *_, ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
+        ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
         assert ctx.self_merge_scan_predicate is None
 
 

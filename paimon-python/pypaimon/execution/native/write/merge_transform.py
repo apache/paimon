@@ -61,37 +61,30 @@ def _adapt_spec(spec, callable_input_columns=None):
     return values
 
 
-def distributed_keys(table, on, same_table, has_delete):
+def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
     from pypaimon_rust.datafusion import MergePlan
+    from pypaimon.execution.common.merge_inputs import MergeActions
     from pypaimon.execution.native.table import _native_table
-    return MergePlan.distributed_keys(_native_table(table), on, same_table, has_delete)
-
-
-def validate_source_columns(table, names, keys, required):
-    from pypaimon_rust.datafusion import MergePlan
-    MergePlan.validate_source_columns(table.field_names if names is None else names, keys, required,
-                                      table_source=names is None)
-
-
-def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge, read_columns=()):
-    """Resolve assignments once, before the driver chooses the join projection."""
-    from pypaimon_rust.datafusion import MergePlan
     from pypaimon.table.special_fields import SpecialFields
 
-    columns = list(read_columns) + [SpecialFields.ROW_ID.name] if self_merge and read_columns else None
-    return MergePlan.prepare_clauses(
-        table.field_names, dict(zip(target_keys, source_keys)),
+    binding = MergePlan._bind(_native_table(table), on, same_view=same_view)
+    columns = list(read_columns) + [SpecialFields.ROW_ID.name] if binding.self_merge and read_columns else None
+    updates, appends, required = binding.resolve(
         [(c.condition, _adapt_spec(c.update, columns)) for c in matched],
         [(c.condition, _adapt_spec(c.insert)) for c in inserts],
-        partition_keys=table.partition_keys, self_merge=self_merge, read_columns=read_columns)
+        read_columns=read_columns)
+    return MergeActions(binding.on, updates, appends, required, binding.self_merge, tuple(read_columns))
 
 
-def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
+def plan_merge(target_schema, source_columns, actions):
     from pypaimon_rust.datafusion import MergePlan
 
-    if source_columns is None:
-        return MergePlan.for_self_merge(target_schema, matched, read_columns)
-    return MergePlan.for_join(target_schema, source_columns, on, matched, inserts)
+    MergePlan.validate_source_columns(
+        target_schema.names if actions.self_merge else source_columns, actions.source_keys,
+        actions.required, table_source=actions.self_merge)
+    if actions.self_merge:
+        return MergePlan.for_self_merge(target_schema, actions.matched, actions.read_columns)
+    return MergePlan.for_join(target_schema, source_columns, dict(actions.on), actions.matched, actions.inserts)
 
 
 def scan_predicate(plan, fields):

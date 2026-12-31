@@ -18,13 +18,11 @@
 
 """Single-process Python execution for data-evolution MERGE INTO."""
 
-from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.write.merge_transform import (
     _MergePlan,
     for_deletes,
@@ -32,7 +30,7 @@ from pypaimon.execution.python.write.merge_transform import (
     for_inserts,
     for_updates,
     plan_merge,
-    prepare_clauses,
+    resolve_merge,
 )
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
@@ -41,23 +39,12 @@ from pypaimon.execution.common.merge_arrow import _normalize_memory_source
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.execution.common.merge_inputs import (
-    _is_self_merge,
+    MergeActions,
+    _same_read_view,
     _is_table_like,
-)
-from pypaimon.execution.python.write.merge_inputs import (
-    _normalize_on,
-    _validate_source_columns,
 )
 from pypaimon.table.data_evolution_merge_into import (
     OnSpec, WhenMatched, WhenNotMatched)
-
-
-@dataclass(frozen=True)
-class _PrepareCtx:
-    target_on_cols: List[str]
-    source_on_cols: List[str]
-    plan: _MergePlan
-    is_self_merge: bool = False
 
 
 class PythonTableMergeInto:
@@ -103,64 +90,42 @@ class PythonTableMergeInto:
                for clauses in (when_matched, when_not_matched) for clause in clauses):
             from pypaimon.execution.python.write.merge_condition import _load_datafusion
             _load_datafusion()
-        if not target_table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            raise ValueError(
-                "merge_into requires 'data-evolution.enabled' = 'true' on target table."
-            )
-        if not target_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-            raise ValueError(
-                "merge_into requires 'row-tracking.enabled' = 'true' on target table."
-            )
-        if any(c.delete for c in when_matched) and not (
-            target_table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
-        ):
-            raise ValueError(
-                "merge_into DELETE requires 'deletion-vectors.enabled' = "
-                "'true' on target table."
-            )
-
-        target_on, source_on = _normalize_on(on)
-        self_merge = _is_self_merge(target_table, source, target_on, source_on)
+        actions = resolve_merge(target_table, on, when_matched, when_not_matched,
+                                same_view=_same_read_view(target_table, source))
         base_snapshot = target_table.resolve_snapshot()
         target_table = target_table._copy_with_snapshot(base_snapshot)
-        matched_specs, not_matched_specs, required = prepare_clauses(
-            target_table, when_matched, when_not_matched, target_on, source_on, self_merge)
-        source_table = None if self_merge else _normalize_source(source, source_on)
-        source_names = None if self_merge else source_table.schema.names
-        _validate_source_columns(target_table, source_names, source_on, required)
+        source_table = None if actions.self_merge else _normalize_source(source, actions.source_keys)
+        source_names = None if actions.self_merge else source_table.schema.names
         from pypaimon.schema.data_types import PyarrowFieldParser
         schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
-        plan = plan_merge(schema, source_names,
-                          dict(zip(target_on, source_on)), matched_specs, not_matched_specs)
-        ctx = _PrepareCtx(target_on, source_on, plan, self_merge)
-
-        tables = _build_tables(target_table, source_table, matched_specs, not_matched_specs, ctx,
-                               target_empty=base_snapshot is None)
+        plan = plan_merge(schema, source_names, actions)
+        tables = _build_tables(target_table, source_table, actions, plan, target_empty=base_snapshot is None)
         return _prepare_commit_messages(target_table, *tables, commit_user, commit_identifier)
 
 
-def _build_tables(target_table, source_table, matched, not_matched, ctx: _PrepareCtx, *, target_empty):
-    if not ctx.is_self_merge and not source_table.num_rows:
+def _build_tables(target_table, source_table, clauses: MergeActions, plan: _MergePlan, *, target_empty):
+    matched = clauses.matched
+    if not clauses.self_merge and not source_table.num_rows:
         return None, None, None
-    updates, deletes, inserts = ctx.plan.updates, ctx.plan.deletes, ctx.plan.inserts
+    updates, deletes, inserts = plan.updates, plan.deletes, plan.inserts
     # UPDATE includes the conditions of every matched clause. Its input also
     # covers DELETE, and every non-self projection includes the join keys.
     actions = updates or deletes
-    columns = actions.target_columns if actions else ctx.target_on_cols
+    columns = actions.target_columns if actions else clauses.target_keys
     target = None
-    if not target_empty and (actions or inserts or (matched and not ctx.is_self_merge)):
+    if not target_empty and (actions or inserts or (matched and not clauses.self_merge)):
         target = _read_table(target_table, projection=columns)
-    target_keys = ["t." + name for name in ctx.target_on_cols]
-    source_keys = ["s." + name for name in ctx.source_on_cols]
+    target_keys = ["t." + name for name in clauses.target_keys]
+    source_keys = ["s." + name for name in clauses.source_keys]
     target = _rename_with_prefix(target, "t.") if target is not None and target.num_rows else None
     update_table = delete_table = insert_table = None
     if matched and target is not None:
-        on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
-        if ctx.is_self_merge:
+        on_pairs = clauses.source_to_target
+        if clauses.self_merge:
             joined = _add_self_merge_source_aliases(target, columns, SpecialFields.ROW_ID.name)
         else:
             # An identity UPDATE still requires a cardinality check.
-            source_columns = actions.source_columns if actions else ctx.source_on_cols
+            source_columns = actions.source_columns if actions else clauses.source_keys
             unconditional_delete = len(matched) == 1 and matched[0].delete and matched[0].condition is None
             joined = _join_with_row_indices(
                 target, _rename_with_prefix(source_table.select(source_columns), "s."),
@@ -177,7 +142,7 @@ def _build_tables(target_table, source_table, matched, not_matched, ctx: _Prepar
         unmatched = _rename_with_prefix(source_table.select(inserts.source_columns), "s.")
         if target is not None and unmatched.num_rows:
             unmatched = _join_with_row_indices(unmatched, target, source_keys, target_keys, "left anti")
-        insert_table = for_inserts(not_matched, inserts.output_schema)(unmatched)
+        insert_table = for_inserts(clauses.inserts, inserts.output_schema)(unmatched)
     return update_table, delete_table, insert_table
 
 

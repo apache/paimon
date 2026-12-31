@@ -180,7 +180,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     underlying.close.assert_not_called()
 
 
-@pytest.mark.parametrize('plan', [None, {('a',): 4}])
+@pytest.mark.parametrize('plan', [None, {}, {('a',): 4}])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
     table = _writer_table(tmp_path, 'postpone')
@@ -190,8 +190,11 @@ def test_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
     with patch('pypaimon.ray.write.write_paimon_dataset') as write_dataset:
         writer.write_ray(object(), hash_fixed_precluster='off')
     options = write_dataset.call_args[1]
-    planner = options['postpone_bucket_planner']
-    assert plan_counts(planner.current_plan()) == ({} if plan is None else {('a',): 4})
+    if plan is None:
+        assert plan_counts(options['postpone_bucket_planner'].current_plan()) == {}
+    else:
+        assert options['postpone_bucket_plan'] is plan
+        assert 'postpone_bucket_planner' not in options
     assert options['static_partition'] == ({} if overwrite else None)
     assert writer._execution is not None
 
@@ -214,10 +217,14 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_pla
                 {'pt': 'a'} if mode == 'call-partition' else {} if mode == 'call-empty' else None))
         finally:
             writer.close()
-    actual = write_dataset.call_args[1]['postpone_bucket_planner'].current_plan()
-    assert plan_counts(actual) == ({('a',): 8} if explicit_plan else {})
-    if isinstance(table, RustTable):
-        planner.assert_called_once_with(table, plan, overwrite=mode != 'append')
+    options = write_dataset.call_args[1]
+    if explicit_plan:
+        planner.assert_not_called()
+        assert plan_counts(options['postpone_bucket_plan']) == {('a',): 8}
+    else:
+        assert plan_counts(options['postpone_bucket_planner'].current_plan()) == {}
+        if isinstance(table, RustTable):
+            planner.assert_called_once_with(table, overwrite=mode != 'append')
 
 
 @pytest.mark.parametrize('mode', ['append', 'fixed', 'data-evolution'])

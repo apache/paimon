@@ -384,6 +384,7 @@ class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
         self._bucket_plan = bucket_plan
 
     def _distributed_write_options(self, *, overwrite=False):
-        planner = self.table._write.create_postpone_bucket_planner(
-            self.table, self._bucket_plan, overwrite=overwrite)
+        if self._bucket_plan is not None:
+            return {'postpone_bucket_plan': self._bucket_plan}
+        planner = self.table._write.create_postpone_bucket_planner(self.table, overwrite=overwrite)
         return {'postpone_bucket_planner': planner}

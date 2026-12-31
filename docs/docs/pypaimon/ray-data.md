@@ -304,9 +304,11 @@ append-only partitions should use the default mode or
 For non-HASH_FIXED append-only tables, the dataset is written as-is.
 Postpone-bucket tables (`bucket = -2`) follow
 `postpone.batch-write-fixed-bucket` (default: `true`). Existing partitions
-reuse their bucket count; new partitions infer one from the configured target
-row count or size. Ray materializes the input for this global plan, then groups
-by partition and bucket. Each complete group is written by one writer inside
+reuse their bucket count on append. For new or overwritten partitions, the
+writer uses `postpone.default-bucket-num` when set or estimates a count from
+the target rows or size per bucket. When the writer needs partition statistics,
+Ray materializes the input before grouping by partition and bucket. Each
+complete group is written by one writer inside
 `map_groups()`, including when its input spans multiple Ray blocks. Each group
 must fit in memory on one node. Set
 `hash_fixed_precluster="off"` to retain `bucket-postpone` writes. Fixed-bucket
@@ -373,7 +375,10 @@ table_write.close()
 ```
 
 An explicit `new_postpone_fixed_bucket_write_builder()` also enables the
-real-bucket path without setting `hash_fixed_precluster`.
+real-bucket path without setting `hash_fixed_precluster`. If the builder
+receives a complete plan through `with_bucket_plan()`, Ray routes rows with
+those counts and skips the statistics pass. An input partition missing from
+the plan fails the write before commit.
 
 ### Overwrite
 

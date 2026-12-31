@@ -18,7 +18,9 @@
 
 """Shared MERGE input validation and normalization without table execution."""
 
-from pypaimon.table.special_fields import SpecialFields
+from dataclasses import dataclass, field
+from typing import Any, List, Set, Tuple
+
 from pypaimon.table.table import Table
 
 
@@ -28,9 +30,27 @@ def check_merge_backend(table, source):
         raise ValueError('MERGE source and target tables must use the same execution backend')
 
 
-def _is_self_merge(target_table, source, target_on, source_on) -> bool:
-    row_id_name = SpecialFields.ROW_ID.name
-    return target_on == [row_id_name] and source_on == [row_id_name] and _same_read_view(target_table, source)
+@dataclass(frozen=True)
+class MergeActions:
+    """Ordered join keys and resolved clauses, before reading the source."""
+    on: List[Tuple[str, str]]
+    matched: List[Any] = field(default_factory=list)
+    inserts: List[Any] = field(default_factory=list)
+    required: Set[str] = field(default_factory=set)
+    self_merge: bool = False
+    read_columns: Tuple[str, ...] = ()
+
+    @property
+    def target_keys(self):
+        return [target for target, _ in self.on]
+
+    @property
+    def source_keys(self):
+        return [source for _, source in self.on]
+
+    @property
+    def source_to_target(self):
+        return [(source, target) for target, source in self.on]
 
 
 def _same_read_view(target_table, source):

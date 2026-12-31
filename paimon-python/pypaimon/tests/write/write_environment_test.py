@@ -328,14 +328,16 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
+    from pypaimon.execution.common.merge_inputs import MergeActions
     from pypaimon.execution.python.write.merge_transform import plan_merge
     from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])
-    plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
+    actions = MergeActions([('_ROW_ID', '_ROW_ID')], clauses, self_merge=True, read_columns=('value',))
+    plan = plan_merge(schema, None, actions)
     assert plan.updates.target_columns == ['_ROW_ID', 'value']
-    plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
+    plan = plan_merge(schema, fields, MergeActions([('id', 'id')], clauses))
     assert plan.updates.target_columns == ['_ROW_ID'] + fields
 
 

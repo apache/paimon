@@ -311,8 +311,9 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
     clauses = [_NormalizedClause({'v': TargetColumnRef('v')})]
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
-    projection = table._write.merge_transforms().plan_merge(
-        schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, []).updates
+    from pypaimon.execution.common.merge_inputs import MergeActions
+    actions = MergeActions([('_ROW_ID', '_ROW_ID')], clauses, self_merge=True)
+    projection = table._write.merge_transforms().plan_merge(schema, None, actions).updates
     plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
