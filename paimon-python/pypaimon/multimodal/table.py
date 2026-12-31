@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
@@ -42,7 +41,7 @@ from pypaimon.table.data_evolution_merge_into import (
     source_col as _source_col,
 )
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.common.predicate import predicate_fields
 
 
 _ALL_SOURCE_COLUMNS = object()
@@ -234,7 +233,8 @@ class MultimodalTable:
                         if constants is not None:
                             repeated = constants.take(pa.array([0] * (end - start), type=pa.int32()))
                             values.update({name: repeated[name] for name in repeated.column_names})
-                        yield _video_frame_table(video, pa.table(values), column, start, schema)
+                        yield _video_frame_table(
+                            self.raw_table.file_io, video, pa.table(values), column, start, schema)
                     # Check again before commit.
                     check_source()
 
@@ -337,7 +337,7 @@ class MultimodalTable:
                             row_count=frame_table.num_rows,
                         )
                     yield _video_frame_table_from_prepared(
-                        payload,
+                        self.raw_table.file_io, payload,
                         frame_table,
                         column,
                         first_frame,
@@ -453,7 +453,7 @@ class MultimodalTable:
                     "replace_video() with a complete encoded video."
                     % sorted(assigned_video_columns)[0]
                 )
-        if isinstance(where, str) and self.raw_table.options.row_tracking_enabled():
+        if isinstance(where, str) and self.raw_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             predicate = parse_where_clause(where, SpecialFields.row_type_with_row_id(self.raw_table.fields))
         else:
             predicate = self.scan().where(where)._predicate
@@ -495,11 +495,10 @@ class MultimodalTable:
             .where(where)
             .select([])
             .with_row_id()
-            .to_arrow()[SpecialFields.ROW_ID.name]
-            .to_pylist()
+            .to_arrow()
+            .sort_by(SpecialFields.ROW_ID.name)[SpecialFields.ROW_ID.name]
         )
-        row_ids.sort()
-        if not row_ids:
+        if not len(row_ids):
             return self
 
         with _RawVideoRemuxSession(self.raw_table) as remux_session:
@@ -507,11 +506,11 @@ class MultimodalTable:
                 payload, first_frame=first_frame, row_count=len(row_ids)
             )
             descriptors = _video_frame_descriptors(
-                payload, len(row_ids), first_frame)
+                self.raw_table.file_io, payload, len(row_ids), first_frame)
             update_data = pa.Table.from_arrays(
                 [
-                    pa.array(row_ids, type=pa.int64()),
-                    pa.array(descriptors, type=target_schema.field(column).type),
+                    row_ids,
+                    descriptors.cast(target_schema.field(column).type),
                 ],
                 names=[SpecialFields.ROW_ID.name, column],
             )
@@ -648,6 +647,7 @@ class MultimodalTable:
             fn,
             file_io=self.raw_table.file_io,
             all_blob_columns=_blob_columns(self.raw_table),
+            descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
             map_blob_columns=[field.name for field in self.raw_table.fields
                               if is_map_blob_type(field.type)],
             array_blob_columns=[field.name for field in self.raw_table.fields
@@ -663,6 +663,13 @@ class MultimodalTable:
         return ScanQuery(_time_travel_table(
             self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name))
 
+    def _row_id_table(self, snapshot_id, tag_name):
+        read_table = _time_travel_table(
+            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
+        if not read_table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
+            raise ValueError("Row ID reads require row-tracking.enabled=true.")
+        return read_table
+
     def take_row_ids(
             self,
             row_ids,
@@ -675,19 +682,8 @@ class MultimodalTable:
         Missing or deleted IDs are omitted. Use ``take_batch`` for ordered
         sampling with replacement.
         """
-        row_ids = _coerce_row_ids(row_ids)
-        read_table = _time_travel_table(
-            self.raw_table, snapshot_id=snapshot_id, tag_name=tag_name)
-        if not read_table.options.row_tracking_enabled():
-            raise ValueError("Row ID reads require row-tracking.enabled=true.")
-        read_builder = read_table.new_read_builder().with_projection(
-            [field.name for field in read_table.fields]
-            + [SpecialFields.ROW_ID.name]
-        )
-        predicate = read_builder.new_predicate_builder().is_in(
-            SpecialFields.ROW_ID.name, row_ids)
-        query = ScanQuery(read_table)
-        query._predicate = predicate
+        query = ScanQuery(self._row_id_table(snapshot_id, tag_name))
+        query._row_ids = _row_id_array(row_ids)
         return query
 
     def take_batch(
@@ -710,19 +706,21 @@ class MultimodalTable:
         indices. Pass the source snapshot or tag when sampling a saved manifest.
         BLOB columns follow the table's read options, as in ``scan()``.
         """
-        row_ids = _coerce_row_ids(row_ids)
-        query = self.take_row_ids(
-            row_ids, snapshot_id=snapshot_id, tag_name=tag_name)
+        requested = _row_id_array(row_ids)
+        table = self._row_id_table(snapshot_id, tag_name)
         if columns is None:
-            columns = [field.name for field in query._table.fields]
+            columns = [field.name for field in table.fields]
         elif isinstance(columns, str):
             columns = [columns]
         else:
             columns = list(columns)
 
         row_id_name = SpecialFields.ROW_ID.name
-        read_columns = list(dict.fromkeys(columns + [row_id_name]))
-        batch = query.select(read_columns).to_arrow()
+        # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
+        read_columns = list(dict.fromkeys([row_id_name, *columns]))
+        builder = table.new_read_builder().with_projection(read_columns)
+        plan = builder._with_row_ids(requested).new_scan().plan()
+        batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
         # names by position before looking up _ROW_ID or repeating columns.
@@ -730,12 +728,7 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-
-        requested = pa.array(row_ids, type=pa.int64())
-        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
-        if positions.null_count:
-            missing = requested.filter(pc.is_null(positions)).to_pylist()
-            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
+        positions = builder.take_indices(batch.column(0), requested)
         return batch.take(positions).select(columns)
 
     def video_clip(self, frames):
@@ -1067,6 +1060,14 @@ def _serialize_blob_value(value, arrow_type):
     return value
 
 
+def _row_id_array(row_ids):
+    if (isinstance(row_ids, (pa.Array, pa.ChunkedArray))
+            and pa.types.is_integer(row_ids.type) and not row_ids.null_count):
+        from pypaimon.utils.arrow_utils import as_array
+        return as_array(row_ids.cast(pa.int64()))
+    return pa.array(_coerce_row_ids(row_ids), type=pa.int64())
+
+
 def _coerce_row_ids(row_ids):
     if row_ids is None or isinstance(row_ids, (str, bytes)):
         raise ValueError("row_ids must be an iterable of row id integers.")
@@ -1144,34 +1145,31 @@ def _video_payload(video, first_frame):
     return payload, first_frame
 
 
-def _video_frame_descriptors(payload, count, first_frame):
-    from pypaimon.table.row.blob import VideoFrameDescriptor
+def _video_frame_descriptors(file_io, payload, count, first_frame):
+    import numpy as np
 
-    return [
-        VideoFrameDescriptor(
-            payload.uri,
-            payload.offset,
-            payload.length,
-            first_frame + index,
-        ).serialize()
-        for index in range(count)
-    ]
+    indices = pa.array(np.arange(count, dtype=np.int64))
+    if count and first_frame:
+        import pyarrow.compute as pc
+        indices = pc.add_checked(indices, first_frame)
+    return file_io._blob_codec().video_frame_descriptors(
+        payload.uri, payload.offset, payload.length, indices)
 
 
 def _video_frame_table_from_prepared(
-        payload, frame_table, video_column, first_frame, target_schema):
+        file_io, payload, frame_table, video_column, first_frame, target_schema):
     descriptor_values = _video_frame_descriptors(
-        payload, frame_table.num_rows, first_frame)
+        file_io, payload, frame_table.num_rows, first_frame)
     arrays = []
     for field in target_schema:
         if field.name == video_column:
-            arrays.append(pa.array(descriptor_values, type=field.type))
+            arrays.append(descriptor_values.cast(field.type))
         else:
             arrays.append(frame_table[field.name])
     return pa.Table.from_arrays(arrays, schema=target_schema)
 
 
-def _video_frame_table(video, frames, video_column, first_frame, target_schema):
+def _video_frame_table(file_io, video, frames, video_column, first_frame, target_schema):
     payload, first_frame = _video_payload(video, first_frame)
 
     non_video_schema = pa.schema([
@@ -1179,7 +1177,7 @@ def _video_frame_table(video, frames, video_column, first_frame, target_schema):
     ])
     frame_table = _to_arrow_table(frames, non_video_schema)
     return _video_frame_table_from_prepared(
-        payload, frame_table, video_column, first_frame, target_schema)
+        file_io, payload, frame_table, video_column, first_frame, target_schema)
 
 
 def _align_to_schema(

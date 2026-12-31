@@ -21,8 +21,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional
 
+from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 
@@ -38,7 +39,7 @@ class _SearchScanPlan:
         # type: () -> list
         if callable(self._splits):
             self._splits = self._splits()
-            del self._native_plan
+            self.snapshot()  # Release the captured plan once its mutable view is exposed.
         return self._splits
 
     def __copy__(self):
@@ -49,6 +50,8 @@ class _SearchScanPlan:
         return other
 
     def snapshot(self):
+        if callable(self._snapshot):
+            self._snapshot = self._snapshot()
         return self._snapshot
 
 
@@ -139,8 +142,8 @@ class FullTextRead(ABC):
 
 
 @dataclass(frozen=True)
-class PrimaryKeyVectorSearchSplit:
-    data_split: DataSplit
+class PrimaryKeyVectorSearchSplit(SearchSplit):
+    data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
     row_ranges_by_file: dict
@@ -155,8 +158,8 @@ class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
 
 
 @dataclass(frozen=True)
-class PrimaryKeyFullTextSearchSplit:
-    data_split: DataSplit
+class PrimaryKeyFullTextSearchSplit(SearchSplit):
+    data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
     row_ranges_by_file: dict

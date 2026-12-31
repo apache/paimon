@@ -19,6 +19,7 @@ import logging
 from typing import Callable, Dict, List, Optional, Union
 
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.rest.api_request import (
     AlterDatabaseRequest, AlterFunctionRequest, AlterTableRequest, CommitLockRequest, CommitTableRequest,
     CreateBranchRequest, CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest,
@@ -42,10 +43,9 @@ from pypaimon.execution.python.rest.rest_exception import NoSuchResourceExceptio
 from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.execution.python.rest.semantic_view import UpsertSemanticViewRequest
 from pypaimon.execution.python.rest.typedef import T
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.catalog.catalog_utils import check_function_name, is_valid_function_name
 from pypaimon.common.identifier import Identifier
 from pypaimon.management.data_policy import DataPolicy
@@ -285,7 +285,7 @@ class RESTApi:
         if not schema:
             raise ValueError("Schema cannot be None")
         for key in schema.options:
-            CoreOptions.validate_schema_option(key)
+            py_options.validate_schema_option(key)
 
         request = CreateTableRequest(identifier, schema)
         return self.client.post(
@@ -347,7 +347,7 @@ class RESTApi:
             if not isinstance(change, SchemaChange):
                 raise TypeError("Each table change must be a SchemaChange")
             if isinstance(change, SetOption):
-                CoreOptions.validate_schema_option(change.key)
+                py_options.validate_schema_option(change.key)
         request = AlterTableRequest(changes)
         return self.client.post(
             self.resource_paths.table(database_name, table_name),
@@ -856,17 +856,11 @@ class RESTApi:
         )
 
     def list_permissions(self, request: ListPermissionsRequest) -> ListPermissionsResponse:
-        query_params = {}
-        RESTApi._put_query_parameter(query_params, "resourceType", request.get_resource_type().name)
-        RESTApi._put_query_parameter(query_params, "database", request.get_database())
-        RESTApi._put_query_parameter(query_params, "table", request.get_table())
-        RESTApi._put_query_parameter(query_params, "function", request.get_function())
-        RESTApi._put_query_parameter(query_params, "view", request.get_view())
-        RESTApi._put_query_parameter(query_params, "principal", request.get_principal())
-        RESTApi._put_query_parameter(query_params, "access", request.get_access())
-        if request.get_max_results() is not None:
-            query_params[RESTApi.MAX_RESULTS] = str(request.get_max_results())
-        RESTApi._put_query_parameter(query_params, RESTApi.PAGE_TOKEN, request.get_page_token())
+        resource, access = request._resolve_target()
+        query_params = self._management_query(
+            request, resourceType=resource.get_type().name, database=resource.get_database(),
+            table=resource.get_table(), function=resource.get_function(), view=resource.get_view(),
+            access=access)
         return self.client.get_with_params(
             self.resource_paths.permissions(),
             query_params,
@@ -889,14 +883,9 @@ class RESTApi:
         )
 
     def list_policies(self, request: ListPoliciesRequest) -> ListPoliciesResponse:
-        query_params = {}
-        if request.get_type() is not None:
-            RESTApi._put_query_parameter(query_params, "type", request.get_type().name)
-        RESTApi._put_query_parameter(query_params, "principal", request.get_principal())
-        RESTApi._put_query_parameter(query_params, "column", request.get_column())
-        if request.get_max_results() is not None:
-            query_params[RESTApi.MAX_RESULTS] = str(request.get_max_results())
-        RESTApi._put_query_parameter(query_params, RESTApi.PAGE_TOKEN, request.get_page_token())
+        kind = request.get_type()
+        query_params = self._management_query(
+            request, type=kind.name if kind is not None else None, column=request.get_column())
         return self.client.get_with_params(
             self.resource_paths.policies(request.get_resource()),
             query_params,
@@ -927,10 +916,14 @@ class RESTApi:
                 raise
 
     @staticmethod
-    def _put_query_parameter(query_params: Dict[str, str], name: str, value: Optional[str]):
-        # Java isNotEmpty: unlike __build_paged_query_params, a whitespace value is sent.
-        if value:
-            query_params[name] = value
+    def _management_query(request, **filters) -> Dict[str, str]:
+        filters["principal"] = request.get_principal()
+        filters[RESTApi.PAGE_TOKEN] = request.get_page_token()
+        max_results = request.get_max_results()
+        if max_results is not None:
+            filters[RESTApi.MAX_RESULTS] = str(max_results)
+        # Java isNotEmpty preserves whitespace, including in opaque page tokens.
+        return {name: value for name, value in filters.items() if value}
 
     @staticmethod
     def __validate_identifier(identifier: Identifier):

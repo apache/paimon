@@ -34,7 +34,7 @@ from pypaimon.execution.python.merge_engine_dispatch import (
     partial_update_unsupported_options,
     remove_record_on_delete_enabled,
 )
-from pypaimon.common.options.core_options import MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.execution.python.read.reader.partial_update_merge_function import (PartialUpdateMergeFunction)
 
 

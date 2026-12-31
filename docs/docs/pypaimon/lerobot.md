@@ -831,15 +831,11 @@ MP4 videos use timestamp seeks verified against their sample table and returned 
 Decoder replicas share read-only timelines; uniform timing is stored compactly.
 Unsupported timelines or mismatched timestamps fall back to TorchCodec exact mode.
 
-LeRobot uses the table's execution backend for frame lookup and reads.
-To use Python, open the catalog with `native.enabled=false`. Reads stay on the
-selected snapshot.
+Frame lookups and reads use the selected table snapshot.
 
 Set `table = table.copy({"read.video.max-open-decoders": "8"})` before
 constructing the dataset to limit cached decoders per camera per worker (default: 16).
 Each open decoder uses memory and a file handle, so usage grows with cameras and workers.
-`read.video.max-cached-files` limits pooled Arrow S3/OSS file handles per camera and
-worker (default: 0).
 `read.video.decode-parallelism` limits concurrent video decodes across all cameras in each
 Dataset worker (default: 16). Set it to 1 for serial decoding. Parallel decoding
 applies to video windows without `image_transforms` and uses more CPU and memory.

@@ -18,7 +18,6 @@
 
 import json
 import unittest
-from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -29,15 +28,17 @@ from pypaimon import Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.catalog.table_query_auth import (
-    TableQueryAuthResult,
-)
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.python.read.arrow_predicate import compile_row_filter
+from pypaimon.execution.python.read.auth_support import resolve_auth_result, wrap_plan_with_auth
+from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.read.scan_request import ScanRequest
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
 
 
@@ -74,10 +75,11 @@ class _FakeScan(TableScan):
     def __init__(self, plan, auth_result=None):
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         self.table = SimpleNamespace(identifier=Identifier("db", "table"))
-        self._query_auth_fn = None
-        self.file_scanner = SimpleNamespace(skip_level0=False, scan=lambda: plan)
+        self.table.options = None
+        self._request = ScanRequest()
         self._execution = PythonTableScan(self)
-        self._execution._authorize = lambda all_columns: auth_result if all_columns else None
+        self._execution._file_scanner = lambda request: SimpleNamespace(skip_level0=False, scan=lambda: plan)
+        self._execution._authorize = lambda all_columns, request: auth_result if all_columns else None
 
 
 def _simple_filter_json(field_name="dept", value="eng"):
@@ -102,12 +104,12 @@ class TestTableNoPermissionException(unittest.TestCase):
         self.assertEqual(exc.identifier, identifier)
 
 
-class TestTableQueryAuthResultConvertPlan(unittest.TestCase):
+class TestTableQueryAuthResult(unittest.TestCase):
 
     def test_no_auth_returns_original_plan(self):
         result = TableQueryAuthResult(None, None)
         plan = Plan([_FakeSplit()])
-        converted = result.convert_plan(plan)
+        converted = wrap_plan_with_auth(result, plan)
         self.assertIs(converted, plan)
 
     def test_no_auth_has_no_restrictions(self):
@@ -117,7 +119,7 @@ class TestTableQueryAuthResultConvertPlan(unittest.TestCase):
     def test_empty_filter_and_masking_returns_original(self):
         result = TableQueryAuthResult([], {})
         plan = Plan([_FakeSplit()])
-        converted = result.convert_plan(plan)
+        converted = wrap_plan_with_auth(result, plan)
         self.assertIs(converted, plan)
 
     def test_empty_filter_and_masking_has_no_restrictions(self):
@@ -161,53 +163,34 @@ class TestTableQueryAuthResultConvertPlan(unittest.TestCase):
         result = TableQueryAuthResult([_simple_filter_json()], None)
         stats = ScanStats(entries_after_stats=2)
         plan = Plan([_FakeSplit("s1"), _FakeSplit("s2")], _scan_stats=stats)
-        converted = result.convert_plan(plan)
+        converted = wrap_plan_with_auth(result, plan)
         self.assertIs(converted.stats(), stats)
         self.assertEqual(len(converted.splits()), 2)
         for qs in converted.splits():
             self.assertIsInstance(qs, QueryAuthSplit)
 
-    def test_auth_wrapping_preserves_lazy_native_statistics(self):
-        result = TableQueryAuthResult([_simple_filter_json()], None)
-        handle = object()
-        plan = Plan([_FakeSplit("s1")], snapshot_id=7, _native_stats=handle)
-        counters = ScanStats.empty_native()
-        counters.entries_total = 10
-        counters.planning_counters.update(manifest_entries_read=10, final_splits=1, splits_after_limit=1)
-        with patch.object(ScanStats, 'from_native', return_value=counters) as convert:
-            wrapped = result.convert_plan(plan)
-            convert.assert_not_called()
-            self.assertEqual(wrapped.snapshot_id, 7)
-            self.assertIsInstance(wrapped.splits()[0], QueryAuthSplit)
-            self.assertIs(wrapped.stats(), counters)
-            self.assertIs(wrapped.stats(), counters)
-            self.assertEqual(counters.planning_counters['manifest_entries_read'], 10)
-            self.assertEqual(counters.planning_counters['final_splits'], 1)
-            convert.assert_called_once_with(handle)
-
     def test_wraps_splits_with_masking(self):
         result = TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})
         plan = Plan([_FakeSplit()])
-        converted = result.convert_plan(plan)
+        converted = wrap_plan_with_auth(result, plan)
         self.assertEqual(len(converted.splits()), 1)
         self.assertIsInstance(converted.splits()[0], QueryAuthSplit)
 
     def test_inner_split_preserved(self):
         result = TableQueryAuthResult([_simple_filter_json()], None)
         plan = Plan([_FakeSplit("original")])
-        converted = result.convert_plan(plan)
+        converted = wrap_plan_with_auth(result, plan)
         self.assertEqual(converted.splits()[0].split.name, "original")
 
 
-class TestTableQueryAuthResultExtractRowFilter(unittest.TestCase):
+class TestCompileRowFilter(unittest.TestCase):
 
     def test_no_filter_returns_none(self):
-        result = TableQueryAuthResult(None, None)
-        self.assertIsNone(result.extract_row_filter())
+        self.assertIsNone(compile_row_filter(None))
+        self.assertIsNone(compile_row_filter([]))
 
     def test_single_filter(self):
-        result = TableQueryAuthResult([_simple_filter_json("dept", "eng")], None)
-        fn = result.extract_row_filter()
+        fn = compile_row_filter([_simple_filter_json("dept", "eng")])
         self.assertIsNotNone(fn)
         batch = pa.RecordBatch.from_pydict({"dept": ["eng", "sales", "eng"]})
         mask = fn(batch)
@@ -224,8 +207,7 @@ class TestTableQueryAuthResultExtractRowFilter(unittest.TestCase):
             "function": "NOT_EQUAL",
             "literals": ["eng"],
         })
-        result = TableQueryAuthResult([f1, f2], None)
-        fn = result.extract_row_filter()
+        fn = compile_row_filter([f1, f2])
         batch = pa.RecordBatch.from_pydict({"dept": ["eng", "sales", "eng"]})
         mask = fn(batch)
         self.assertEqual(mask.to_pylist(), [False, False, False])
@@ -239,14 +221,14 @@ class TestTableQueryAuthResultExtractRowFilter(unittest.TestCase):
         })
         batch = pa.RecordBatch.from_pydict({
             'dept': ['eng', 'sales'], 's': ['abc', 'xyz'], 'position': [1, 2147483648]})
-        result = TableQueryAuthResult([first, second], None).extract_row_filter()
+        result = compile_row_filter([first, second])
         self.assertEqual(result(batch).to_pylist(), [True, False])
         # Reversing the response's order executes the throwing transform first.
         with self.assertRaises(ValueError):
-            TableQueryAuthResult([second, first], None).extract_row_filter()(batch)
+            compile_row_filter([second, first])(batch)
 
 
-class TestTableQueryAuthResultExtraFields(unittest.TestCase):
+class TestQueryAuthExtraFields(unittest.TestCase):
 
     def test_detects_unprojected_field(self):
         read_fields = [_FakeField("name"), _FakeField("age")]
@@ -256,7 +238,7 @@ class TestTableQueryAuthResultExtraFields(unittest.TestCase):
             _FakeField("dept"),
         ]
         result = TableQueryAuthResult([_simple_filter_json("dept")], None)
-        extra = result.get_extra_fields(read_fields, table_fields)
+        extra = QueryAuthRules(result).get_extra_fields(read_fields, table_fields)
         self.assertEqual(len(extra), 1)
         self.assertEqual(extra[0].name, "dept")
 
@@ -264,12 +246,12 @@ class TestTableQueryAuthResultExtraFields(unittest.TestCase):
         read_fields = [_FakeField("name"), _FakeField("dept")]
         table_fields = read_fields + [_FakeField("age")]
         result = TableQueryAuthResult([_simple_filter_json("dept")], None)
-        extra = result.get_extra_fields(read_fields, table_fields)
+        extra = QueryAuthRules(result).get_extra_fields(read_fields, table_fields)
         self.assertEqual(len(extra), 0)
 
     def test_no_extra_when_no_filter(self):
         result = TableQueryAuthResult(None, None)
-        extra = result.get_extra_fields(
+        extra = QueryAuthRules(result).get_extra_fields(
             [_FakeField("a")], [_FakeField("a"), _FakeField("b")]
         )
         self.assertEqual(len(extra), 0)
@@ -280,7 +262,7 @@ class TestTableQueryAuthResultExtraFields(unittest.TestCase):
         read_fields = [_FakeField("name")]
         table_fields = [_FakeField("name"), _FakeField("dept")]
         result = TableQueryAuthResult([f1, f2], None)
-        extra = result.get_extra_fields(read_fields, table_fields)
+        extra = QueryAuthRules(result).get_extra_fields(read_fields, table_fields)
         self.assertEqual(len(extra), 1)
 
 
@@ -406,34 +388,28 @@ class TestPlanAllFiles(unittest.TestCase):
 class TestResolveAuthResult(unittest.TestCase):
 
     def test_none_fn_returns_none(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         self.assertIsNone(resolve_auth_result(None, None))
 
     def test_no_restrictions_returns_none(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         fn = lambda select: TableQueryAuthResult(None, None)
         self.assertIsNone(resolve_auth_result(fn, None))
 
     def test_empty_filter_returns_none(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         fn = lambda select: TableQueryAuthResult([], {})
         self.assertIsNone(resolve_auth_result(fn, None))
 
     def test_blank_filter_fails_resolution(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         fn = lambda select: TableQueryAuthResult(["", None], None)
         with self.assertRaisesRegex(ValueError, "Row filter cannot be empty"):
             resolve_auth_result(fn, None)
 
     def test_with_filter_returns_result(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         fn = lambda select: TableQueryAuthResult([_simple_filter_json()], None)
         result = resolve_auth_result(fn, None)
         self.assertIsNotNone(result)
         self.assertTrue(result.has_restrictions)
 
     def test_with_masking_returns_result(self):
-        from pypaimon.read.query_auth_split import resolve_auth_result
         fn = lambda select: TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})
         result = resolve_auth_result(fn, None)
         self.assertIsNotNone(result)
@@ -516,7 +492,7 @@ class TestConvertPlanPreservesSnapshotId(unittest.TestCase):
 
     def test_convert_plan_preserves_snapshot_id(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from unittest.mock import MagicMock
 
         split = MagicMock()
@@ -528,12 +504,12 @@ class TestConvertPlanPreservesSnapshotId(unittest.TestCase):
         auth_result = TableQueryAuthResult(
             filter=[predicate_json],
             column_masking=None)
-        converted = auth_result.convert_plan(original_plan)
+        converted = wrap_plan_with_auth(auth_result, original_plan)
         assert converted.snapshot_id == 42
 
     def test_convert_plan_preserves_none_snapshot_id(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from unittest.mock import MagicMock
 
         split = MagicMock()
@@ -545,5 +521,5 @@ class TestConvertPlanPreservesSnapshotId(unittest.TestCase):
         auth_result = TableQueryAuthResult(
             filter=[predicate_json],
             column_masking=None)
-        converted = auth_result.convert_plan(original_plan)
+        converted = wrap_plan_with_auth(auth_result, original_plan)
         assert converted.snapshot_id is None

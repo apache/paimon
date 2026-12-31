@@ -20,14 +20,56 @@
 import os
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import datetime
 from unittest.mock import patch
 
+from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.schema.data_types import AtomicType
+
+
+def test_legacy_byte_ordered_dictionary(tmp_path):
+    serializer = create_serializer(AtomicType('INT'))
+    file_io = LocalFileIO()
+
+    def byte_order(a, b):
+        left, right = serializer.serialize(a), serializer.serialize(b)
+        return (left > right) - (left < right)
+
+    # Reproduce the original Python layout, including blocks whose first
+    # keys are not in numeric order. Read with the standard INT comparator.
+    for block_size in (1, 16384):
+        with patch.object(serializer, 'create_comparator', return_value=byte_order):
+            writer = BitmapIndexWriter(file_io, str(tmp_path), serializer, dictionary_block_size=block_size)
+            for row_id, key in enumerate([256, 1, 2, 256]):
+                writer.write(key, row_id)
+            entry = writer.finish()[0]
+        meta = GlobalIndexIOMeta(entry.file_name, (tmp_path / entry.file_name).stat().st_size, entry.meta)
+        with closing(BitmapIndexReader(serializer, file_io, str(tmp_path), meta)) as reader:
+            assert reader.visit_equal(256).results().to_list() == [0, 3]
+            assert reader.visit_equal(1).results().to_list() == [1]
+            assert reader.visit_in([2, 256, 257]).results().to_list() == [0, 2, 3]
+            assert reader.visit_less_than(2).results().to_list() == [1]
+
+
+def test_timestamp_dictionary_preserves_nanoseconds_across_blocks(tmp_path):
+    serializer = create_serializer(AtomicType('TIMESTAMP(9)'))
+    file_io = LocalFileIO()
+    writer = BitmapIndexWriter(file_io, str(tmp_path), serializer, dictionary_block_size=1)
+    for row_id, key in enumerate([Timestamp(255), Timestamp(255, 1), Timestamp(256), Timestamp(257), Timestamp(258)]):
+        writer.write(key, row_id)
+    entry = writer.finish()[0]
+    meta = GlobalIndexIOMeta(entry.file_name, (tmp_path / entry.file_name).stat().st_size, entry.meta)
+    with closing(BitmapIndexReader(serializer, file_io, str(tmp_path), meta)) as reader:
+        exact = datetime(1970, 1, 1, microsecond=255000)
+        assert reader.visit_equal(exact).results().to_list() == [0]
+        assert reader.visit_equal(Timestamp(255, 1)).results().to_list() == [1]
+        assert reader.visit_less_or_equal(exact).results().to_list() == [0]
 
 
 class BitmapIndexReaderTest(unittest.TestCase):

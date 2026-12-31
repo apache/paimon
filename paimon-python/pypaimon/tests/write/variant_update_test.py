@@ -17,7 +17,8 @@
 
 """Native preferences retain Java-compatible shredded VARIANT files."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer, message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import json
 from contextlib import ExitStack, contextmanager
@@ -31,8 +32,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
@@ -69,7 +69,7 @@ def _table(tmp_path, key, enabled):
                      'unchanged': _variants(unchanged), 'value': [10, 11, 12, 13]}, schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         # Rolling occurs at batch boundaries. Keep the two incremental calls
         # in distinct file groups, as required by the public updater contract.
@@ -145,7 +145,7 @@ def test_variant_partial_updates(tmp_path, stream, key, enabled, operation):
                         else update.update_by_arrow_with_row_id(data))
         elif operation == 'incremental':
             updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-            assert isinstance(updater, NativeTableUpdateByRowId)
+            assert isinstance(updater, RustTableUpdateByRowId)
             updater.update_columns(data.slice(0, 1), ['payload'])
             updater.update_columns(data.slice(1), ['payload'])
             messages = updater.commit_messages
@@ -172,7 +172,7 @@ def test_variant_partial_updates(tmp_path, stream, key, enabled, operation):
                         else update.upsert_by_key(source, ['id']))
     assert messages
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             physical = pq.read_schema(file.file_path)
             if 'payload' in physical.names:
                 names = [field.name for field in physical.field('payload').type]
@@ -215,7 +215,7 @@ def test_scalar_updates_with_unmatched_inserts_keep_variant_field_ids(tmp_path, 
             messages = update.merge_into(source, on=['id'], when_matched=[
                 WhenMatched.update({'value': source_col('value')})], when_not_matched=[WhenNotMatched('*')])
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             physical = pq.read_schema(file.file_path)
             if 'payload' in physical.names:
                 assert all(field.metadata and b'PARQUET:field_id' in field.metadata

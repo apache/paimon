@@ -91,6 +91,14 @@ class RayReadByRowIdTest(unittest.TestCase):
     def _rows_by_id(self, ds):
         return {r["id"]: r for r in ds.take_all()}
 
+    def test_row_id_identity_is_checked_before_casting(self):
+        target = self._create()
+        self._write(target, pa.table({"id": [1], "name": ["one"], "age": [37]}, schema=self.pa_schema))
+        for value in ["0", False, 0.0]:
+            source = pa.table({"_ROW_ID": [value], "age": [99]})
+            with self.subTest(value=value), self.assertRaisesRegex(Exception, "integer Arrow array"):
+                read_by_row_id(target, source, self.catalog_options, projection=["id"], num_partitions=1).take_all()
+
     def test_read_by_row_id_basic(self):
         target = self._create()
         self._write(target, pa.Table.from_pydict(

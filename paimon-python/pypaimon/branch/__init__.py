@@ -15,19 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import sys
-
 from .branch_manager import BranchManager, DEFAULT_MAIN_BRANCH
-from .catalog_branch_manager import CatalogBranchManager
 
-__all__ = ['BranchManager', 'DEFAULT_MAIN_BRANCH', 'CatalogBranchManager', 'FileSystemBranchManager']
-
-if sys.version_info[:2] < (3, 7):
-    from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
-
-
-def __getattr__(name):
-    if name == 'FileSystemBranchManager':
-        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
-        return FileSystemBranchManager
-    raise AttributeError(name)
+__all__ = ['BranchManager', 'DEFAULT_MAIN_BRANCH']

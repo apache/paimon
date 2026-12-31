@@ -30,7 +30,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     DataEvolutionVectorRead,
     _raw_search_metric,
 )
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.tests.vector_search_filter_test import (
     _StubTable, _entry, _field, _install_raw_vector_read_builder)
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
@@ -292,9 +292,9 @@ class VectorMetricResolutionTest(unittest.TestCase):
                         options = {'pk-vector.index.columns': 'embedding',
                                    'fields.embedding.pk-vector.index.type': 'ivf-flat',
                                    'fields.embedding.pk-vector.index.options': json.dumps({key: 'COSINE'})}
-                        self.table.options.options.to_map().clear()
+                        self.table.options.to_map().clear()
                         if scope == 'table':
-                            self.table.options.options.to_map().update(options)
+                            self.table.options.to_map().update(options)
                         reader = self._reader(options if scope == 'query' else {}, batch)
                         results = reader.read_batch([split]) if batch else [reader.read([split])]
                         self.assertEqual([{0: 1.0}], [_scores(result) for result in results])
@@ -314,7 +314,7 @@ class VectorMetricResolutionTest(unittest.TestCase):
         from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
         from pypaimon.table.row.generic_row import GenericRow
 
-        self.table.options.options.to_map().update({
+        self.table.options.to_map().update({
             'pk-vector.index.columns': 'embedding',
             'fields.embedding.pk-vector.index.type': 'ivf-flat',
             'fields.embedding.pk-vector.index.options': '{"metric":"cosine"}',
@@ -342,7 +342,7 @@ class VectorMetricResolutionTest(unittest.TestCase):
     def test_known_families_ignore_other_columns_metric(self):
         for kind in ('ivf-flat', 'lumina', 'lumina-vector-ann'):
             with self.subTest(index_type=kind):
-                self.table.options.options.to_map()['fields.other.metric'] = 'l2'
+                self.table.options.to_map()['fields.other.metric'] = 'l2'
                 self.assertEqual('inner_product', _raw_search_metric(
                     self.table, self.column, {'fields.other.metric': 'cosine'}, kind))
                 self.assertEqual('cosine', _raw_search_metric(

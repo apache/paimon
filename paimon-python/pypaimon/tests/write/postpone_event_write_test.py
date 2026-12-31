@@ -22,6 +22,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 
+from pypaimon.tests.commit_utils import message_files
+
 
 def make_table(tmp_path, options=None, partition_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -38,7 +40,7 @@ def make_table(tmp_path, options=None, partition_keys=None):
 def stored_rows(table, messages):
     rows = []
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             with table.file_io.new_input_stream(file.file_path) as source:
                 rows.extend(pq.ParquetFile(source).read().to_pylist())
     return rows

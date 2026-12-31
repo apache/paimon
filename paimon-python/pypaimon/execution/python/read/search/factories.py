@@ -20,7 +20,39 @@
 from copy import copy
 from typing import NamedTuple
 
-from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.index_options import IndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
+    PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily,
+)
+from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
+
+
+def _is_primary_key_vector_search(request):
+    if request._vector_column is None or not request._table.primary_keys:
+        return False
+    return request._vector_column.name in VectorIndexOptions.columns(request._table.options)
+
+
+def _primary_key_full_text_definition(request):
+    text_column = request._text_columns()[0]
+    core = request._table.options
+    indexes = IndexOptions(core)
+    if (not request._table.primary_keys or core.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            or not indexes.full_text_index_columns()):
+        return None
+    definitions = PrimaryKeyIndexDefinitions.from_fields(request._table.fields, indexes)
+    for definition in definitions.definitions:
+        if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
+                and definition.field_id == text_column.id):
+            # Check the original fields before folding NULL comparisons
+            # can turn a mixed predicate into a partition-only predicate.
+            if request._filter is not None:
+                raise NotImplementedError(
+                    "Primary-key full-text search does not support non-partition filters yet.")
+            return definition
+    return None
 
 
 class _VectorSearchTypes(NamedTuple):
@@ -30,11 +62,14 @@ class _VectorSearchTypes(NamedTuple):
 
 
 def _vector_search_types(request):
-    if (getattr(request, '_multi_vector', None) is not None
-            or is_multi_vector_type(getattr(request._vector_column, 'type', None))):
+    matrix = getattr(request, '_multi_vector', None) is not None
+    multi_vector = is_multi_vector_type(getattr(request._vector_column, 'type', None))
+    if matrix and (not multi_vector or not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
+        raise ValueError("A query matrix requires a MultiVector column on a Data Evolution table.")
+    if multi_vector:
         raise NotImplementedError(
             'MultiVector search requires native.enabled and a supported pypaimon-rust runtime and table.')
-    if request._is_primary_key_vector_search():
+    if _is_primary_key_vector_search(request):
         from pypaimon.execution.python.read.search.primary_key_vector_scan import PrimaryKeyVectorScan
         from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
         from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
@@ -46,9 +81,19 @@ def _vector_search_types(request):
     return _VectorSearchTypes(DataEvolutionVectorScan, DataEvolutionVectorRead, BatchVectorSearchReadImpl)
 
 
+def _vector_options(request):
+    # None clears a query override, leaving the table's prefilter mode in effect.
+    from pypaimon.execution.python.common.table_options import SCALAR_INDEX_PREFILTER_SEARCH_MODE
+    options = dict(request._options)
+    key = SCALAR_INDEX_PREFILTER_SEARCH_MODE.key()
+    if options.get(key) is None:
+        options.pop(key, None)
+    return options
+
+
 def new_vector_scan(request):
     request = copy(request)
-    request._options = dict(request._options)
+    request._options = _vector_options(request)
     return _vector_search_types(request).scan(
         request._table,
         request._vector_column,
@@ -60,14 +105,14 @@ def new_vector_scan(request):
 
 def new_vector_read(request):
     request = copy(request)
-    request._options = dict(request._options)
+    request._options = _vector_options(request)
     request._query_vector = copy(request._query_vector)
     return _new_vector_reader(request, _vector_search_types(request).read, request._query_vector)
 
 
 def new_batch_vector_read(request):
     request = copy(request)
-    request._options = dict(request._options)
+    request._options = _vector_options(request)
     request._query_vectors = [copy(vector) for vector in request._query_vectors]
     return _new_vector_reader(request, _vector_search_types(request).batch_read, request._query_vectors)
 
@@ -86,7 +131,7 @@ def _new_vector_reader(request, read_class, queries):
 
 def new_full_text_scan(request):
     request = copy(request)
-    definition = request._primary_key_full_text_definition()
+    definition = _primary_key_full_text_definition(request)
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScan
         return PrimaryKeyFullTextScan(
@@ -102,12 +147,14 @@ def new_full_text_scan(request):
 
 def new_full_text_read(request):
     request = copy(request)
-    definition = request._primary_key_full_text_definition()
+    definition = _primary_key_full_text_definition(request)
     if definition is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
             definition=definition, partition_filter=request._partition_filter)
+    if request._filter is not None and not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+        raise NotImplementedError("Full-text row filters require a data-evolution table")
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
     return DataEvolutionFullTextRead(
         request._table,

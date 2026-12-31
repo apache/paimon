@@ -47,6 +47,16 @@ def table_resource():
 
 class PolicyManagementJsonTest(unittest.TestCase):
 
+    def test_policy_json_owns_nested_filter_and_mask_fields(self):
+        for field, value, wire in (
+                ("rowFilter", RowFilter(PREDICATE_JSON), {"predicate": PREDICATE_JSON}),
+                ("columnMask", ColumnMask("email", TRANSFORM_JSON),
+                 {"onColumn": "email", "transform": TRANSFORM_JSON})):
+            self.assertFalse(hasattr(value, "to_dict"))
+            self.assertFalse(hasattr(type(value), "from_dict"))
+            data = {"resource": table_resource().to_dict(), field: wire, "principal": "analyst"}
+            self.assertEqual(data, DataPolicy.from_dict(data).to_dict())
+
     def test_policy_definitions_round_trip(self):
         policy = DataPolicy.column_mask(
             table_resource(), ColumnMask("email", TRANSFORM_JSON), "analyst")
@@ -104,7 +114,15 @@ class PolicyManagementJsonTest(unittest.TestCase):
         request = ListPoliciesRequest(
             table_resource(), PolicyType.COLUMN_MASKING, "analyst", "email", None, 25)
 
-        self.assertEqual(" \t", request.with_page_token(" \t").get_page_token())
+        page = request.with_page_token(" \t")
+        self.assertIs(type(page), type(request))
+        self.assertEqual(" \t", page.get_page_token())
+        self.assertEqual(25, page.get_max_results())
+        self.assertIsNone(request.get_page_token())
+        self.assertEqual(request.get_resource(), page.get_resource())
+        self.assertEqual(PolicyType.COLUMN_MASKING, page.get_type())
+        self.assertEqual("email", page.get_column())
+        self.assertEqual("analyst", page.get_principal())
         with self.assertRaisesRegex(ValueError, "COLUMN_MASKING"):
             ListPoliciesRequest(table_resource(), None, None, "email", None, 25)
         with self.assertRaisesRegex(ValueError, "at most 1000"):

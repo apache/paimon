@@ -25,8 +25,9 @@ from typing import Callable, Collection, Dict, List, Optional
 
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader, FieldRef, _completed_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.globalindex.global_index_evaluation import GlobalIndexEvaluation
-from pypaimon.execution.python.globalindex.key_serializer import create_serializer
+from pypaimon.execution.python.globalindex.global_index_evaluation import GlobalIndexEvaluation
+from pypaimon.execution.python.globalindex.key_serializer import (
+    INTEGER_KEY_BITS, create_serializer, integer_literal_supported)
 from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -79,7 +80,7 @@ class GlobalIndexEvaluator:
             f.set_result(None)
             return f
 
-        if not self._decimal_literals_supported(field, predicate):
+        if not self._literals_supported(field, predicate):
             return _completed_future(None)
 
         field_id = field.id
@@ -122,9 +123,14 @@ class GlobalIndexEvaluator:
         return all_done
 
     @staticmethod
-    def _decimal_literals_supported(field: DataField, predicate: Predicate) -> bool:
-        if not (isinstance(field.type, AtomicType)
-                and field.type.type.upper().startswith(('DECIMAL', 'NUMERIC'))):
+    def _literals_supported(field: DataField, predicate: Predicate) -> bool:
+        if not isinstance(field.type, AtomicType):
+            return True
+        type_name = field.type.type.upper()
+        if type_name in INTEGER_KEY_BITS:
+            return all(literal is None or integer_literal_supported(type_name, literal)
+                       for literal in predicate.literals or ())
+        if not type_name.startswith(('DECIMAL', 'NUMERIC')):
             return True
         # Like Native, decline a physical index lookup if conversion would
         # round a comparison literal. The original predicate must then filter

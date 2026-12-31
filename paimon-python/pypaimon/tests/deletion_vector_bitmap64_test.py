@@ -29,7 +29,7 @@ from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import Bit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.read.search.primary_key_vector_scan import _live_positions
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
@@ -86,6 +86,18 @@ def test_read_java_32_bit_deletion_vector(tmp_path):
     dv = _read_java(tmp_path, 'f32')
     assert isinstance(dv, BitmapDeletionVector)
     assert list(dv.bit_map()) == [1, 4]
+
+
+def test_merge_preserves_inclusive_32_bit_positions(tmp_path):
+    dv = _read_java(tmp_path, 'f32')
+    other = BitmapDeletionVector()
+    other.delete(4)
+    other.delete(5)
+    dv.merge(other)
+    assert dv.bit_map().range_cardinality(1, 5) == 3
+    assert list(other.bit_map()) == [4, 5]
+    restored = BitmapDeletionVector.deserialize_from_bytes(dv.serialize()[8:-4])
+    assert list(restored.bit_map()) == [1, 4, 5]
 
 
 @requires_bitmap64

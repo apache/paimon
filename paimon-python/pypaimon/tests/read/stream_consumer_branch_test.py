@@ -24,11 +24,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.identifier import Identifier
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.read.streaming_table_scan import StreamTableScan
 
 
 def _append(table, value):
@@ -60,12 +60,14 @@ def _tables(catalog, branch_snapshot):
 def _read_and_acknowledge(table):
     builder = table.new_stream_read_builder().with_consumer_id('job').with_poll_interval_ms(1)
     scan = builder.new_streaming_scan()
-    assert isinstance(scan, StreamTableScan)
-    if not isinstance(table, RustTable):
+    if isinstance(table, RustTable):
+        from pypaimon_rust import StreamTableScan
+        assert isinstance(scan, StreamTableScan)
+    else:
         # Keep this regression independent of the optional prefetch worker.
-        scan._execution._prefetch_executor.shutdown(wait=True)
-        scan._execution._prefetch_executor = None
-        scan._execution._prefetch_enabled = False
+        scan._prefetch_executor.shutdown(wait=True)
+        scan._prefetch_executor = None
+        scan._prefetch_enabled = False
 
     async def consume():
         iterator = scan.stream()
@@ -82,7 +84,7 @@ def _read_and_acknowledge(table):
             # Resuming acknowledges the preceding plan before polling for data.
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(iterator.__anext__(), timeout=0.02)
-            return plan.snapshot_id, rows, scan.next_snapshot_id
+            return plan_snapshot_id(plan), rows, scan.next_snapshot_id
         finally:
             await iterator.aclose()
 

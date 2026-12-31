@@ -47,8 +47,10 @@ class RustFileIO(FileIO):
             return str(local_path(path))
         return path
 
-    def _open_blob(self, descriptor, table_root=None):
+    def open_blob(self, descriptor, table_root=None):
         return self._io.open_blob(descriptor.serialize())
+
+    _open_blob = open_blob
 
     def _open_video(self, descriptor, cache=None):
         return self._open_blob(descriptor)
@@ -58,8 +60,8 @@ class RustFileIO(FileIO):
         from pypaimon_rust import data
         return data
 
-    def _read_blob_batch(self, inputs, parallelism):
-        return self._io.read_blobs(inputs, parallelism=parallelism)
+    def _read_blob_batch(self, inputs, parallelism, **kwargs):
+        return self._io.read_blobs(inputs, parallelism=parallelism, **kwargs)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
@@ -88,6 +90,9 @@ class RustFileIO(FileIO):
             for (index, _), value in zip(items, values):
                 results[index] = value
         return results
+
+    def _read_arrow_ranges(self, ranges, parallelism):
+        return self._io.read_ranges(ranges, parallelism=parallelism)
 
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         return [None if view is None else bytes(view)
@@ -138,3 +143,59 @@ class RustFileIO(FileIO):
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
         return self._io.create_temporary_presigned_blob(
             str(table_root), descriptor.serialize(), validity, **options)
+
+
+class RustSourceFileIO:
+    """Resolve each source filesystem once without using the destination's storage."""
+
+    def __init__(self, options):
+        self._options = options
+        self._filesystems = {}
+        self._cached = None
+
+    @staticmethod
+    def to_filesystem_path(path):
+        from urllib.parse import unquote
+        from pypaimon.common.uri_utils import local_path
+        return str(local_path(path)) if path.startswith("file:") else unquote(path)
+
+    def _resolve(self, path):
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(path)
+        key = parts.scheme, parts.netloc
+        if parts.netloc and not parts.path and parts.scheme in ('s3', 's3a', 'oss', 'gs', 'gcs', 'cos', 'cosn', 'obs'):
+            path = parts._replace(path='/').geturl()
+        path = self.to_filesystem_path(path)
+        if key not in self._filesystems:
+            from pypaimon_rust import FileIO
+            self._filesystems[key] = FileIO.from_path(path, options=self._options)
+        return self._filesystems[key], path
+
+    def get_file_status(self, path):
+        io, path = self._resolve(path)
+        return io.get_file_status(path)
+
+    def list_status(self, path):
+        io, path = self._resolve(path)
+        return io.list_status(path)
+
+    def new_input_stream(self, path):
+        io, path = self._resolve(path)
+        return io.new_input_stream(path)
+
+    def new_cached_input_stream(self, path, file_size, capacity, block_size):
+        if self._cached is None:
+            self._cached = RustSourceFileIO({
+                **self._options,
+                "local-cache.enabled": "true",
+                "local-cache.max-size": str(capacity),
+                "local-cache.block-size": str(block_size),
+                "local-cache.whitelist": "data",
+            })
+        io, path = self._cached._resolve(path)
+        return io.new_input_stream(path, file_size=file_size)
+
+    def close(self):
+        self._cached = None
+        self._filesystems.clear()

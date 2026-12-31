@@ -42,7 +42,7 @@ from pypaimon.catalog.model import (
     ModelField,
     ProviderModelDefinition,
 )
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 
@@ -120,6 +120,21 @@ class ModelTest(unittest.TestCase):
         empty = JSON.from_json("{}", ListModelsResponse)
         self.assertEqual([], empty.data())
         self.assertEqual([], json.loads(JSON.to_json(empty))["models"])
+
+    def test_wire_round_trip_preserves_metadata_and_option_keys(self):
+        definition = _definition([ModelField("text", "STRING", "text")])
+        definition.options.update({"provider_model": "custom", "dataType": "opaque"})
+        metadata = definition.to_dict()
+        payload = CreateModelRequest("classifier", metadata).to_dict()
+        encoded = payload["definition"]
+        self.assertEqual(encoded["providerModel"], definition.provider_model)
+        self.assertNotIn("provider_model", encoded)
+        self.assertEqual(encoded["outputs"], [
+            {"name": "text", "dataType": "STRING", "modality": "text"}])
+        self.assertEqual(encoded["options"], definition.options)
+        self.assertEqual(GetModelResponse.from_dict(payload).definition, definition)
+        self.assertEqual(metadata, definition.to_dict())
+        self.assertEqual(payload, CreateModelRequest.from_dict(payload).to_dict())
 
     def test_validation(self):
         invalid_definitions = [

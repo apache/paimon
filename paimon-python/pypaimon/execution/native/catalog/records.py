@@ -33,7 +33,7 @@ from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.row_filter import RowFilter
-from pypaimon.schema.data_types import DataField, DataTypeParser
+from pypaimon.execution.native.schema import data_fields
 
 if TYPE_CHECKING:
     import pypaimon_rust as rust
@@ -90,9 +90,7 @@ def native_function(database: str, value: Function) -> 'rust.Function':
 
 def function(value: 'rust.Function') -> FunctionImpl:
     def fields(params):
-        return None if params is None else [
-            DataField(f.id(), f.name(), DataTypeParser.parse_data_type(f.data_type()),
-                      f.description(), f.default_value()) for f in params]
+        return None if params is None else data_fields(params)
 
     return FunctionImpl(
         identifier(value.identifier), fields(value.input_params), fields(value.return_params),
@@ -170,7 +168,8 @@ def assignment(value: 'rust.PermissionAssignment') -> PermissionAssignment:
     columns = value.columns
     if columns is not None:
         columns = PermissionColumns(columns.column_names, columns.excluded_column_names)
-    return PermissionAssignment(_resource(value.resource), value.access, value.principal, columns, value.expire_time)
+    return PermissionAssignment._from_response_fields(
+        _resource(value.resource), value.access, value.principal, columns, value.expire_time)
 
 
 def native_policy(value: DataPolicy) -> 'rust.DataPolicy':

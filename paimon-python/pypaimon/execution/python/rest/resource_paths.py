@@ -19,9 +19,9 @@ import urllib.parse
 from typing import Optional
 
 from pypaimon.execution.python.rest.rest_util import RESTUtil
+from pypaimon.common.java_string import is_blank
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
-from pypaimon.management.java_string import is_blank
+from pypaimon.execution.python.common.options import CatalogOptions
 
 
 class ResourcePaths:

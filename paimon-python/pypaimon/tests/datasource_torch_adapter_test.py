@@ -30,7 +30,8 @@ import pytest
 
 pytest.importorskip("torch")
 
-from pypaimon.read.datasource.torch_dataset import (  # noqa: E402
+from pypaimon.execution.python.file_store_table import FileStoreTable  # noqa: E402
+from pypaimon.torch.dataset import (  # noqa: E402
     TorchBatchIterDataset, TorchIterDataset, TorchShuffledIterDataset)
 
 
@@ -72,6 +73,7 @@ class _RetainedBatches:
 
 
 class _Reader:
+    table = FileStoreTable
     limit = None
 
     def __init__(self, rows=None, batches=None):
@@ -109,7 +111,7 @@ def test_torch_adapters_preserve_public_identity_pickle_and_runtime_hooks():
     restored = pickle.loads(pickle.dumps(dataset))
 
     assert isinstance(restored, TorchBatchIterDataset)
-    assert TorchBatchIterDataset.__module__ == 'pypaimon.read.datasource.torch_dataset'
+    assert TorchBatchIterDataset.__module__ == 'pypaimon.torch.dataset'
     assert [batch.column(0).to_pylist() for batch in restored] == [[7], [11]]
     assert restored.events == [
         ('splits', 'public state'), ('prepare', 0), ('read', ['selected'])]
@@ -179,8 +181,8 @@ def test_torch_prefetch_cancellation_closes_all_retained_sources():
             return sources[splits[0]]
 
     dataset = TorchIterDataset(Reader(), [0, 1], prefetch_concurrency=2)
-    with patch('pypaimon.read.datasource.torch_dataset.queue.Queue', TrackingQueue), \
-            patch('pypaimon.read.datasource.torch_dataset.threading.Thread', producer_thread):
+    with patch('pypaimon.torch.dataset.queue.Queue', TrackingQueue), \
+            patch('pypaimon.torch.dataset.threading.Thread', producer_thread):
         rows = iter(dataset)
         try:
             assert next(rows) == {'id': 7}
@@ -231,7 +233,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                         raise AssertionError('Unexpected backend import: ' + fullname)
 
             sys.meta_path.insert(0, BlockBackends())
-            from pypaimon.read.datasource.torch_dataset import (
+            from pypaimon.torch.dataset import (
                 TorchDataset, TorchIterDataset, TorchBatchIterDataset,
                 TorchShuffledIterDataset, TorchShuffledBatchIterDataset)
 
@@ -240,11 +242,16 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                     return 7
 
             class Reader:
+                batches = SimpleNamespace(
+                    rebatch=lambda batches, size: (
+                        b.slice(i, size) for b in batches for i in range(0, len(b), size)),
+                    shuffle_rows=lambda rows, *args: rows,
+                    shuffle_batches=lambda batches, *args, **kwargs: batches)
                 limit = None
                 include_row_kind = False
                 nested_name_paths = None
-                table = SimpleNamespace(options=SimpleNamespace(
-                    row_tracking_enabled=lambda: False))
+                table = SimpleNamespace(options=SimpleNamespace(get=lambda key: False),
+                                        _read=SimpleNamespace(batches=lambda: Reader.batches, supports_prefetch=False))
                 def _output_arrow_schema(self):
                     return pa.schema([pa.field('id', pa.int64())])
                 def to_arrow(self, splits):
@@ -267,7 +274,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
             shuffled_batches = TorchShuffledBatchIterDataset(
                 reader, [1], batch_format='pyarrow', batch_size=1)
             assert sum(batch.num_rows for batch in shuffled_batches) == 2
-            assert TorchIterDataset.__module__ == 'pypaimon.read.datasource.torch_dataset'
+            assert TorchIterDataset.__module__ == 'pypaimon.torch.dataset'
             assert not any(name == 'pypaimon_rust'
                 or name.startswith('pypaimon.execution.python')
                 or name.startswith('pypaimon.execution.native')

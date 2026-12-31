@@ -22,7 +22,7 @@ from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
 from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
 from pypaimon.execution.python.rest.token_loader import DLFToken, DLFTokenLoaderFactory
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 
 
 class DLFAuthProviderFactory:

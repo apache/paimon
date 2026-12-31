@@ -22,13 +22,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog import Catalog as InnerCatalog
 from pypaimon.catalog.catalog_exception import (
     DatabaseNotExistException,
     TableNotExistException,
 )
 from pypaimon.catalog.catalog_utils import get_table_if_exists
-from pypaimon.common.native_support import is_native_catalog_error
+from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.table.table import Table as InnerTable
 
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table
@@ -210,7 +211,7 @@ class PaimonTable(Table):
 
     @property
     def bucket_count(self) -> int:
-        return self._inner.options.bucket()
+        return self._inner.options.get(CoreOptions.BUCKET)
 
     @property
     def table_options(self) -> dict[str, str]:

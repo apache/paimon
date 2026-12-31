@@ -24,12 +24,12 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.globalindex.index_freshness import _FileRangeIndex, key_indexes_are_fresh
-from pypaimon.read.plan import Plan
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.schema_change import SchemaChange
@@ -37,7 +37,6 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
 class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
@@ -51,8 +50,8 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
     }
 
     def _lookup(self, table, keys, key_set, partition=None):
-        return PythonTableUpsert(TableUpsertByKey(table, 'lookup', 1))._build_key_to_row_ids_map(
-            keys, partition or {}, key_set)
+        update = table.new_stream_write_builder().new_update()
+        return PythonTableUpsert(update, commit_identifier=1)._build_key_to_row_ids_map(keys, partition or {}, key_set)
 
     def _counted_lookup(self, table, keys, key_set):
         read_batches = TableRead.to_arrow_batch_reader
@@ -274,7 +273,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                 }, schema=self.pa_schema))
                 source_snapshot = table.snapshot_manager().get_latest_snapshot()
                 self.assertGreater(table.create_global_index('id', index_type='btree'), 0)
-                for entry in IndexFileHandler(table).scan(None):
+                for entry in table.metadata_reader().index_entries():
                     self.assertEqual(DataEvolutionIndexSourceMeta.deserialize(
                         entry.index_file.global_index_meta.source_meta).scan_snapshot_id,
                         source_snapshot.id)
@@ -304,7 +303,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         }, schema=self.pa_schema))
         self.assertGreater(table.create_global_index('id', index_type='btree'), 0)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = IndexFileHandler(table).scan(snapshot)
+        entries = table.metadata_reader().index_entries(snapshot)
         self.assertTrue(entries)
         sources = [None, b'unknown', b'DEIX',
                    DataEvolutionIndexSourceMeta(snapshot.id + 1).serialize()]
@@ -320,7 +319,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                             global_index_meta=replace(
                                 entry.index_file.global_index_meta, source_meta=source)))
                         for entry in entries]
-                    with mock.patch.object(IndexFileHandler, 'scan', return_value=untrusted_entries):
+                    with mock.patch.object(TableMetadataReader, 'index_entries', return_value=untrusted_entries):
                         self.assertEqual(self._counted_lookup(scan_table, ['id'], {(10,)}), (
                             {(10,): [5]}, expected_row_ids))
 
@@ -368,7 +367,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
         snapshot = table.snapshot_manager().get_latest_snapshot()
         table = table._copy_with_snapshot(snapshot)
         split = table.new_read_builder().new_scan().plan_all().splits()[0]
-        index = IndexFileHandler(table).scan(snapshot)[0]
+        index = table.metadata_reader().index_entries(snapshot)[0]
         return table, snapshot, split, index
 
     def test_ignore_freshness_extracts_each_file_range_once(self):
@@ -392,7 +391,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             calls += 1
             return original_row_range(file)
 
-        with mock.patch.object(IndexFileHandler, 'scan', return_value=indexes), \
+        with mock.patch.object(TableMetadataReader, 'index_entries', return_value=indexes), \
                 mock.patch.object(TableScan, 'plan_all', return_value=plan), \
                 mock.patch.object(DataFileMeta, 'row_id_range', counted_row_range):
             self.assertTrue(key_indexes_are_fresh(table, snapshot, ['id'], None))
@@ -412,7 +411,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                     mock.patch.object(table, 'table_schema', current_schema), \
                     mock.patch.object(table.schema_manager, 'get_schema', return_value=historical_schema), \
                     mock.patch.object(TableScan, 'plan_all', return_value=plan), \
-                    mock.patch.object(IndexFileHandler, 'scan', return_value=[original_index]):
+                    mock.patch.object(TableMetadataReader, 'index_entries', return_value=[original_index]):
                 self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 
     def test_python_lookup_ignores_composite_indexes(self):
@@ -473,7 +472,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             with self.subTest(first_row_id=file.first_row_id, bucket=bucket):
                 plan = Plan([DataSplit(disjoint + [outer], split.partition, split.bucket),
                              DataSplit([file], split.partition, bucket)], snapshot.id)
-                with mock.patch.object(IndexFileHandler, 'scan', return_value=[index]), \
+                with mock.patch.object(TableMetadataReader, 'index_entries', return_value=[index]), \
                         mock.patch.object(TableScan, 'plan_all', return_value=plan):
                     self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 

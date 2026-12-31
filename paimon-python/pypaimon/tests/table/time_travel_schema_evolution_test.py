@@ -23,8 +23,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
@@ -402,12 +402,13 @@ class TestTimeTravelSchemaEvolution:
         assert switched.fields == direct.fields
         assert switched.table_schema.options['path'] == direct.table_schema.options['path']
         assert switched.file_io is main.file_io
-        assert switched.catalog_environment.identifier == direct.identifier
-        assert switched.catalog_environment.uuid is None
+        assert switched.identifier == direct.identifier
         if isinstance(catalog, RustCatalog):
             assert switched._native.branch() == 'dev'
-            assert switched._native.uuid() == direct._native.uuid()
+            assert switched.uuid() == direct.uuid()
         else:
+            assert switched.catalog_environment.identifier == direct.identifier
+            assert switched.catalog_environment.uuid is None
             assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
     def test_branch_copy_rejects_relocated_rest_table(self, rest_client):
@@ -555,7 +556,7 @@ class TestTimeTravelSchemaEvolution:
         source.write_bytes(payload)
         messages = self._write(original, {'id': 1, 'payload': BlobDescriptor(
             source.as_uri(), 0, len(payload)).serialize()})
-        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.new_files)
+        assert all(f.file_name.endswith('.parquet') for msg in messages for f in msg.written_files())
         self.catalog.alter_table('test.t', [
             SchemaChange.drop_column('payload'),
             SchemaChange.add_column('reference', AtomicType('BYTES'), '__BLOB_DESCRIPTOR_FIELD'),

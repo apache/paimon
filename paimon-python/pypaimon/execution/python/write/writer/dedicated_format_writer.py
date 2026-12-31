@@ -20,9 +20,11 @@ from typing import Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.schema.arrow_schema import project_arrow_batch
+from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.schema.data_types import (
     PyarrowFieldParser,
     VectorType,
@@ -33,12 +35,8 @@ from pypaimon.table.row.blob import (
     BlobConsumer,
     video_payload_descriptor,
 )
-from pypaimon.write.row_utils import (
-    inline_blob_value,
-    require_columns,
-    row_to_named_values,
-    row_values_to_arrow_table,
-)
+from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values
+from pypaimon.execution.python.write.row_utils import row_values_to_arrow_table
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
 
@@ -103,7 +101,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         full_vector_column_names = self._get_vector_columns_from_schema()
         full_vector_set = set(full_vector_column_names)
         # Only split vector columns when vector.file.format is configured.
-        has_dedicated_vector = bool(full_vector_column_names) and options.with_vector_format()
+        has_dedicated_vector = (bool(full_vector_column_names)
+                                and options.contains(CoreOptions.VECTOR_FILE_FORMAT))
         dedicated_set = full_blob_file_set | (full_vector_set if has_dedicated_vector else set())
 
         # Narrow columns when TableWrite.with_write_type(...) supplies a partial column list.
@@ -134,8 +133,8 @@ class DedicatedFormatWriter(CompositeDataWriter):
         ]
         self.write_cols = (
             None
-            if options.data_evolution_enabled(False)
-            and options.data_evolution_write_cols_optimization_enabled(False)
+            if options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            and options.get(py_options.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
             and self.normal_column_names == all_normal_column_names
             else self.normal_column_names
         )
@@ -172,7 +171,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 bucket=self.bucket,
                 max_seq_number=max_seq_number,
                 vector_columns=self.vector_write_columns,
-                vector_file_format=options.vector_file_format(),
+                vector_file_format=py_options.vector_file_format(options),
                 options=options,
                 rolling_managed_by_parent=bool(self.video_frame_columns),
             )
@@ -255,10 +254,11 @@ class DedicatedFormatWriter(CompositeDataWriter):
             self._roll_or_defer_for_video_group()
 
     def write_row(self, row):
+        self.write_named_row(row_to_named_values(row, self.table.table_schema.fields))
+
+    def write_named_row(self, values_by_name):
         self._require_finished_flush()
         try:
-            values_by_name = row_to_named_values(
-                row, self.table.table_schema.fields)
             required_columns = (
                 list(self.normal_column_names)
                 + list(self.blob_file_column_names)
@@ -281,10 +281,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                         self._normal_row_value(field_name, normal_values[field_name])
                     )
                 normal_data = row_values_to_arrow_table(
-                    normal_values,
-                    self.table.table_schema.fields,
-                    self.normal_column_names,
-                ).to_batches()[0]
+                    self.table, normal_values, self.normal_column_names).to_batches()[0]
                 self._validate_inline_stored_fields_input(normal_data)
                 processed_normal = self._process_normal_data(normal_data)
                 if processed_normal is not None:
@@ -298,10 +295,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
             if self.vector_writer is not None and self.vector_write_columns:
                 vector_data = row_values_to_arrow_table(
-                    values_by_name,
-                    self.table.table_schema.fields,
-                    self.vector_write_columns,
-                ).to_batches()[0]
+                    self.table, values_by_name, self.vector_write_columns).to_batches()[0]
                 self.vector_writer.write(vector_data)
 
             self.record_count += 1

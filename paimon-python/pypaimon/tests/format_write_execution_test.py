@@ -35,7 +35,11 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.table.format import Format, FormatTable, FormatTableCommit, FormatTableWrite
+from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.format.format_table_commit import FormatTableCommit
+from pypaimon.execution.python.table.format.format_table_write import FormatTableWrite
 
 
 def _table(tmp_path, options=None, pa_schema=None, schema=None):
@@ -84,21 +88,19 @@ def test_removed_lance_format_cannot_publish_data(tmp_path, format_option):
         assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-def test_public_format_import_does_not_import_python_execution():
+def test_public_format_types_do_not_load_python_execution():
     code = """
 import sys
-from pypaimon.table.format import FormatTableWrite, FormatTableCommit
-assert FormatTableWrite.__module__ == 'pypaimon.table.format.format_table_write'
-assert FormatTableCommit.__module__ == 'pypaimon.table.format.format_table_commit'
-for name in ('format_table_write', 'format_table_commit'):
-    assert 'pypaimon.execution.python.write.' + name not in sys.modules
+from pypaimon.table.format import Format
+if sys.version_info >= (3, 7):
+    assert not any(name.startswith('pypaimon.execution.python.table.format') for name in sys.modules)
 """
     subprocess.run([sys.executable, '-c', code], check=True)
 
 
 @pytest.mark.parametrize('only_value', [False, True])
 def test_format_partition_entries_include_empty_directories(tmp_path, only_value):
-    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+    from pypaimon.execution.python.catalog.catalog import list_partitions_from_file_system
 
     table = _table(tmp_path, {'format-table.partition-path-only-value': str(only_value).lower()})
     for value in ('a', 'b'):
@@ -189,6 +191,7 @@ def test_format_overwrite_multiple_keys_and_null(tmp_path, only_value):
     reader = table.new_read_builder()
     splits = reader.new_scan().plan().splits()
     assert len(splits) == 3
+    assert all(isinstance(s, FormatDataSplit) for s in splits)
     assert {'pt': None, 'region': 'x'} in [split.partition for split in splits]
     assert sorted(reader.new_read().to_arrow(splits)['id'].to_pylist()) == [2, 3, 4]
     table.new_batch_write_builder().overwrite({'pt': None, 'region': 'x'}).new_commit().commit([])

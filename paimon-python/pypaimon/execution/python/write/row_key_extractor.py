@@ -23,9 +23,12 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS, validate_max_buckets
-from pypaimon.execution.python.write.dynamic_bucket import is_my_bucket
+from pypaimon.execution.python.write.bucket_metadata import resolve_bucket_snapshot
+from pypaimon.execution.python.write.dynamic_bucket import (
+    MAX_DYNAMIC_BUCKETS, is_my_bucket, to_signed_int32, validate_max_buckets,
+)
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.python.write.input_routing import (
@@ -323,8 +326,8 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
         opts = CoreOptions.from_dict(table_schema.options)
         self._table = table
         self.base_snapshot_id = 0
-        target_bucket_row_number = opts.dynamic_bucket_target_row_num()
-        max_buckets_num = opts.dynamic_bucket_max_buckets()
+        target_bucket_row_number = opts.get(py_options.DYNAMIC_BUCKET_TARGET_ROW_NUM)
+        max_buckets_num = opts.get(CoreOptions.DYNAMIC_BUCKET_MAX_BUCKETS)
 
         if table is None:
             self._assigner = SimpleDynamicBucketAssigner(
@@ -339,7 +342,6 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
                 DynamicBucketAssigner, DynamicBucketIndexMaintainer,
             )
 
-            from pypaimon.index.dynamic_bucket import resolve_bucket_snapshot
             snapshot = resolve_bucket_snapshot(table, base_snapshot_id)
             self.base_snapshot_id = snapshot.id if snapshot is not None else 0
             self._assigner = DynamicBucketAssigner(
@@ -377,7 +379,6 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
         self, data: pa.RecordBatch, key_hashes: List[int]
     ) -> Tuple[List[Tuple], List[int], List[bool]]:
         """Assign carried hashes and report whether each mapping is new."""
-        from pypaimon.index.dynamic_bucket import to_signed_int32
 
         if len(key_hashes) != data.num_rows:
             raise ValueError(
@@ -473,7 +474,6 @@ class DynamicBucketRowKeyExtractor(DynamicBucketInputRouter, RowKeyExtractor):
         self, data: pa.RecordBatch, bucket: int
     ) -> Optional[Tuple]:
         """Maintain HASH indexes for every row in an upstream bucket."""
-        from pypaimon.index.dynamic_bucket import to_signed_int32
 
         if self._index_maintainer is None:
             raise RuntimeError('Precomputed dynamic buckets require a persistent table extractor')

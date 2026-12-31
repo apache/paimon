@@ -22,17 +22,17 @@ from itertools import chain
 
 import pyarrow as pa
 
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     PrimaryKeyVectorRead, _indexed_payloads, _localized_candidates, _top_k,
 )
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,
 )
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key,
-)
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes, _position_key
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.table.source.search_types import (
     BatchVectorSearchRead, PrimaryKeyVectorScanPlan,
 )
@@ -65,10 +65,11 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
             return self._with_executor(executor).read_batch_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(
-            self._table.options.options, None, self._vector_column.name, default_metric=False).index_type
+            self._table.options, None, self._vector_column.name, default_metric=False).index_type
         indexed_limit = self._indexed_search_limit(index_type)
         if indexed_limit > 2147483647:
             raise ValueError("Vector search limit overflow: limit=%d" % self._limit)
@@ -115,7 +116,7 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         candidates = [[] for _ in self._query_vectors]
         metric = self._search_metric(
             VectorIndexOptions.resolve(
-                self._table.options.options, None, self._vector_column.name, default_metric=False).index_type)
+                self._table.options, None, self._vector_column.name, default_metric=False).index_type)
         queries = [self._scoring_query(q, metric) for q in self._query_vectors]
         for split, data_file, positions, vectors in self._raw_batches(plan):
             partition = _partition_bytes(split.data_split.partition)

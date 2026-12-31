@@ -26,8 +26,8 @@ import pyarrow as pa
 import pyarrow.types as pa_types
 import ray
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
@@ -605,7 +605,7 @@ class RayDataTest(unittest.TestCase):
             primary_keys=['id'],
             options={
                 'bucket': '2',
-                CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '1b'
+                py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '1b'
             }
         )
         self.catalog.create_table('default.test_ray_pk_multi_split', schema, False)

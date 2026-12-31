@@ -20,6 +20,7 @@ from typing import List, Optional, TYPE_CHECKING
 
 import fastavro
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.reader import ManifestListReader
 
 from pypaimon.execution.python.filesystem.caching_file_io import (
@@ -45,7 +46,7 @@ class ManifestListManager(ManifestListReader):
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"
         self.file_io = self.table.file_io
-        self._codec = avro_codec(table.options.manifest_compression())
+        self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_all(self, snapshot: Optional[Snapshot]) -> List[ManifestFileMeta]:
         """Read base + delta manifest lists for full file state."""

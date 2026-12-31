@@ -28,12 +28,14 @@ import pytest
 from unittest.mock import patch
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.tests.split_utils import split_bucket
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
@@ -96,7 +98,7 @@ def test_nanosecond_membership_literals_preserve_sql_null_semantics(zone, method
     data = pa.table({'key': pa.array([-1, 0, 1, 2, None], pa.int64()).cast(data_type)})
     values = [_value(1, zone)] + ([None] if with_null else [])
     predicate = Predicate(method=method, field='key', index=0, literals=values)
-    result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+    result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
     expected = [1] if method == 'in' else [] if with_null else [-1, 0, 2]
     assert result['key'].cast(pa.int64()).to_pylist() == expected
 
@@ -112,7 +114,7 @@ def test_nanosecond_membership_accepts_mixed_timestamp_resolutions(zone, method,
             if plain_datetime else _value(0, zone))
     values = [_value(1, zone), zero] + ([None] if with_null else [])
     predicate = Predicate(method=method, field='key', index=0, literals=values)
-    result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+    result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
     expected = [0, 1] if method == 'in' else [] if with_null else [-1, 2]
     assert result['key'].cast(pa.int64()).to_pylist() == expected
     assert all(not isinstance(value, pa.Scalar) for value in predicate.literals)
@@ -124,7 +126,7 @@ def test_nanosecond_ranges_accept_zero_tail_literals_in_another_timezone(zone, m
     data_type = pa.timestamp('ns', tz='UTC' if zone is not None else None)
     data = pa.table({'key': pa.array([-1, 0, 1, 2, None], pa.int64()).cast(data_type)})
     predicate = Predicate(method=method, field='key', index=0, literals=[_value(0, zone), _value(1, zone)])
-    result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+    result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
     expected = [0, 1] if method == 'between' else [-1, 2]
     assert result['key'].cast(pa.int64()).to_pylist() == expected
 
@@ -137,7 +139,7 @@ def test_nanosecond_literal_normalization_keeps_timezone_awareness_validation(zo
     values = [_value(1, 'UTC' if zone is None else None), _value(2, zone)]
     predicate = Predicate(method=method, field='key', index=0, literals=values)
     with pytest.raises((pa.ArrowException, TypeError)):
-        ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+        ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
 
 
 @pytest.mark.parametrize('zone', [None, 'UTC'])
@@ -147,7 +149,7 @@ def test_ordinary_datetime_literals_keep_their_wider_microsecond_range(zone, met
     values = [datetime(1, 1, 1, tzinfo=tzinfo), datetime(9999, 12, 31, tzinfo=tzinfo)]
     data = pa.table({'key': values}, schema=pa.schema([('key', pa.timestamp('us', tz=zone))]))
     predicate = Predicate(method=method, field='key', index=0, literals=values)
-    result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+    result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
     assert result['key'].to_pylist() == (values[:1] if method == 'equal' else values)
 
 
@@ -169,7 +171,7 @@ def test_nanosecond_comparisons_do_not_overflow_wider_timestamp_columns(unit, zo
     }
     for method, rows in expected.items():
         predicate = Predicate(method=method, field='key', index=0, literals=[literal])
-        result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+        result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
         assert result['key'].to_pylist() == rows, method
 
 
@@ -183,13 +185,13 @@ def test_nanosecond_sets_and_ranges_accept_wide_companion_literals(unit, zone, w
     values = [_value(1, zone), far] + ([None] if with_null else [])
     for method in ['in', 'notIn']:
         predicate = Predicate(method=method, field='key', index=0, literals=values)
-        result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+        result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
         expected = ([1] if unit == 'ns' else []) if method == 'in' else (
             [] if with_null else [-1, 0] if unit == 'ns' else [-1, 0, 1])
         assert result['key'].cast(pa.int64()).to_pylist() == expected, method
     for method, expected in [('between', [1]), ('notBetween', [-1, 0])]:
         predicate = Predicate(method=method, field='key', index=0, literals=values[:2])
-        result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+        result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
         assert result['key'].cast(pa.int64()).to_pylist() == expected, method
 
 
@@ -225,7 +227,7 @@ def test_nanosecond_literals_are_not_truncated_to_a_lower_precision_field(unit, 
     data = pa.table({'key': pa.array([-1, 0, 1], pa.int64()).cast(data_type)})
     for method, expected in [('equal', []), ('lessThan', [-multiplier, 0]), ('greaterThan', [multiplier])]:
         predicate = Predicate(method=method, field='key', index=0, literals=[_value(1, zone)])
-        result = ds.dataset(data).to_table(filter=predicate.to_arrow(data.schema))
+        result = ds.dataset(data).to_table(filter=predicate_to_arrow(predicate, data.schema))
         assert result['key'].cast(pa.timestamp('ns', tz=data_type.tz)).cast(pa.int64()).to_pylist() == expected
 
 
@@ -244,11 +246,11 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
     buckets = _bucket_cases(zone)
     values = [_value(ticks, zone) for ticks in buckets]
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.new_writer',
+                    'pypaimon.execution.python.write.builder.create_write_execution',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',
@@ -275,7 +277,7 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         for split in read.new_scan().plan().splits():
             result = read.new_read().to_arrow([split])
             for ticks, value in zip(result['key'].cast(pa.int64()).to_pylist(), result['value'].to_pylist()):
-                assert buckets[ticks] == split.bucket
+                assert buckets[ticks] == split_bucket(split)
                 assert ticks not in rows, 'One timestamp key was written to different LSM buckets'
                 rows[ticks] = value
         assert rows == {ticks: 'updated' if ticks == 1 else 'original' for ticks in buckets}

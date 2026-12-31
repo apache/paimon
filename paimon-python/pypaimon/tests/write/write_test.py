@@ -24,9 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 requires_native = pytest.mark.execution_defaults
@@ -66,16 +66,12 @@ def test_write_is_default_and_can_be_disabled():
 
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
-def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
+def test_native_writer_validates_dynamic_sequence_fields(tmp_path, streaming, sequence):
     table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
-    # A usable native backend must not bypass validation. This also runs when
-    # the optional Rust extension is absent.
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=object()) as native:
-        with pytest.raises(ValueError):
-            builder.new_write()
-        native.assert_not_called()
+    with pytest.raises(ValueError, match="Sequence field"):
+        builder.new_write()
 
 
 @pytest.mark.parametrize('type_,order,supported', [
@@ -85,20 +81,14 @@ def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequ
     (pa.float64(), 'ascending', True),
 ])
 def test_sequence_write_capabilities(tmp_path, type_, order, supported):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as RawNativeWrite, create_native_write
-
     table = _table(tmp_path, primary_key=True, id_type=type_, table_options={
         'sequence.field': 'id', 'sequence.field.sort-order': order,
     })
-    with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as native:
-        writer = create_native_write(table, 'test')
-        if supported:
-            assert isinstance(writer, RawNativeWrite)
-            native.assert_called_once()
-            writer.close()
-        else:
-            assert writer is None
-            native.assert_not_called()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert is_native_writer(writer) == supported
+    finally:
+        writer.close()
 
 
 @requires_native
@@ -108,15 +98,15 @@ def test_batch_native_write_commits_through_both_committers(
     table = _table(tmp_path, primary_key)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([1], ['a']))
         writer.write_arrow(pa.Table.from_batches([_batch([2], ['b'])]))
         messages = writer.prepare_commit()
         assert messages and sum(file.row_count for msg in messages
-                                for file in msg.new_files) == 2
+                                for file in msg.written_files()) == 2
         assert all(file.file_path and table.file_io.exists(file.file_path)
-                   for msg in messages for file in msg.new_files)
+                   for msg in messages for file in message_files(msg))
         commit = builder.new_commit()
         try:
             commit.commit(messages)
@@ -155,9 +145,8 @@ def test_vector_write_preserves_slices_and_nulls(
         {'id': 2, 'embedding': None}, {'id': 3, 'embedding': [4.0, None]},
     ], schema=schema).slice(1)
     try:
-        assert isinstance(writer, NativeTableWrite)
-        assert writer._native_writer is not None
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        assert is_native_writer(writer)
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Vector fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -180,13 +169,13 @@ def test_vortex_vector_write(rest_client, streaming):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Vortex fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
-        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.written_files())
         commit = builder.new_commit()
         try:
             commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -213,11 +202,11 @@ def test_escaped_partition_file_path_and_abort(tmp_path, rest_client, directory)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([1], ['a/b']))
         messages = writer.prepare_commit()
-        file = messages[0].new_files[0]
+        file = message_files(messages[0])[0]
         assert 'pt=a%2Fb/bucket-0' in file.file_path
         assert table.file_io.exists(file.file_path)
 
@@ -259,7 +248,7 @@ def test_rest_native_write_and_commit(tmp_path, rest_client):
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     commit = builder.new_commit()
     try:
         writer.write_arrow_batch(_batch([1, 2], ['a', 'b']))
@@ -285,7 +274,7 @@ def test_stream_native_write_reuses_writer_across_checkpoints(tmp_path):
     table = _table(tmp_path)
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for identifier in (7, 8):
             writer.write_arrow_batch(_batch([identifier], ['a']))
@@ -310,7 +299,7 @@ def test_overwrite_and_empty_overwrite(tmp_path):
 
     overwrite = table.new_batch_write_builder().overwrite({'pt': 'a'})
     writer = overwrite.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([3], ['a']))
     overwrite.new_commit().commit(writer.prepare_commit())
     writer.close()
@@ -319,7 +308,7 @@ def test_overwrite_and_empty_overwrite(tmp_path):
     static_table = table.copy({'dynamic-partition-overwrite': 'false'})
     empty = static_table.new_batch_write_builder().overwrite({'pt': 'a'})
     empty_writer = empty.new_write()
-    assert isinstance(empty_writer, NativeTableWrite)
+    assert is_native_writer(empty_writer)
     empty.new_commit().commit(empty_writer.prepare_commit())
     empty_writer.close()
     assert _rows(table) == [{'id': 2, 'pt': 'b'}]
@@ -334,7 +323,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1, 2], ['a', 'b']))
         messages = writer.prepare_commit()
         prepared = commit._prepare(messages)
@@ -361,7 +350,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
         proxy.commit.assert_called_once()
         writer.abort()
         assert all(table.file_io.exists(file.file_path)
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message_files(message))
         if failure != 'before-publication':
             assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
         else:
@@ -392,11 +381,11 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
     writer = builder.new_write()
     try:
         assert writer.with_write_type(['pt', 'id']) is writer
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         partial = pa.schema([PyarrowFieldParser.from_paimon_schema(table.fields).field(name)
                              for name in ['pt', 'id']])
         data = pa.table({'pt': ['b', 'a', None], 'id': [1, 2, 3]}, schema=partial)
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Partial write fallback')):
             if input_kind == 'arrow':
                 writer.write_arrow(data)
@@ -414,7 +403,7 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
                 for row in data.to_pylist():
                     writer.write_row(GenericRow([row[field.name] for field in fields], fields))
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
-        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message.new_files)
+        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message_files(message))
         commit = builder.new_commit()
         try:
             commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -478,13 +467,13 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
         writer.close()
     writer = builder.new_write().with_write_type(['payload'])
     try:
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Blob-only write fallback')):
             writer.write_arrow(pa.table(
                 {'payload': [b'first', None, b'third']},
                 schema=pa.schema([schema.field('payload')]),
             ))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         files = [file for message in messages for file in message.new_files]
         assert len(files) == 1 and files[0].file_name.endswith('.blob')
         assert files[0].row_count == 3 and files[0].write_cols == ['payload']
@@ -504,7 +493,7 @@ def test_primary_key_full_write_type_keeps_native_writer(tmp_path, streaming):
     writer = builder.new_write()
     try:
         assert writer.with_write_type(table.field_names) is writer
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1], ['a']))
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
         commit = builder.new_commit()
@@ -522,9 +511,9 @@ def test_uri_reader_factory_none_keeps_native_and_rejects_late_change(tmp_path):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     assert writer.with_blob_uri_reader_factory(None) is writer
-    assert writer._native_writer is not None
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([1], ['a']))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
@@ -546,13 +535,13 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
         'data-file.prefix': 'custom-'})
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([1], ['a']))
         messages = writer.prepare_commit()
         assert messages
         assert all(file.file_name.startswith('custom-')
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message.written_files())
         builder.new_commit().commit(messages)
     finally:
         writer.close()
@@ -565,7 +554,7 @@ def test_write_with_external_data_paths(tmp_path):
         'data-file.external-paths': 'file://' + str(tmp_path / 'external')})
     writer = table.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1], ['a']))
         assert writer.prepare_commit()
     finally:
@@ -577,7 +566,7 @@ def test_write_with_unused_changelog_format(tmp_path):
     table = _table(tmp_path, primary_key=True).copy({'changelog-file.format': 'orc'})
     writer = table.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1], ['a']))
         assert writer.prepare_commit()
     finally:
@@ -588,7 +577,7 @@ def test_write_with_unused_changelog_format(tmp_path):
 def test_write_validates_input_schema_before_writing(tmp_path):
     table = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     wrong = pa.record_batch([pa.array([1], pa.int32()), pa.array(['a'])],
                             names=['id', 'pt'])
     with pytest.raises(ValueError, match="Input schema isn't consistent"):
@@ -606,7 +595,7 @@ def test_write_with_deletion_vectors_and_merge_engine(tmp_path, engine):
         'deletion-vectors.enabled': 'true', 'merge-engine': engine})
     writer = table.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1], ['a']))
         assert writer.prepare_commit()
     finally:
@@ -620,7 +609,7 @@ def test_write_with_data_evolution_row_sidecar(tmp_path):
         'data-evolution.row-sidecar.enabled': 'true'})
     writer = table.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow_batch(_batch([1], ['a']))
         assert writer.prepare_commit()
     finally:

@@ -27,7 +27,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
+from pypaimon.tests.table_utils import python_table
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
 from pypaimon.tests.index import vector_search_test as vectors
@@ -52,7 +52,7 @@ def source(rest_catalog, golden_catalog):
         shutil.copytree(str(Path(golden.table_path) / directory), str(destination / directory))
     table = catalog.get_table('default.pk_text')
     assert table.table_path == destination.as_uri()
-    assert table.catalog_environment.catalog_loader is not None
+    assert table.catalog_loader is not None
     return table, server
 
 
@@ -79,7 +79,7 @@ def _compare(table, text='Paimon', limit=10):
     assert [p.score for p in actual.positions] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
     assert len(actual.splits) == len(expected.splits)
     for actual_split, expected_split in zip(actual.splits, expected.splits):
-        assert len(actual_split.files) == 1
+        assert len(actual_split.files()) == 1
         assert actual_split.row_ranges() == expected_split.row_ranges()
         assert actual_split.scores() == pytest.approx(expected_split.scores(), abs=1e-6)
     rows = vectors._rows(native, actual)
@@ -149,7 +149,7 @@ def test_search_returns_metadata_without_opening_user_parquet_files(source):
             result.new_read_builder().with_projection(['id']).read()
 
 
-@pytest.mark.parametrize('case', ['family', 'filter', 'kind', 'column'])
+@pytest.mark.parametrize('case', ['family', 'kind', 'column'])
 def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
     table, _ = source
     plan = _native(table).new_full_text_scan().scan()
@@ -157,12 +157,6 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
         from pypaimon_rust.datafusion import FullTextScanPlan, RawVectorSearchSplit
         with pytest.raises(TypeError):
             FullTextScanPlan([RawVectorSearchSplit([(0, 1)])], plan.snapshot())
-    elif case == 'filter':
-        reader = _native(table)
-        reader.with_filter(_predicate_to_native(table.new_read_builder().new_predicate_builder().equal('id', 1)))
-        with pytest.raises(NotImplementedError,
-                           match='[Ff]ull-text row filters require a row-tracked append table'):
-            reader.new_full_text_read()
     elif case == 'kind':
         changed = table.copy({'pk-full-text.index.columns': ''})
         reader = _native(changed).new_full_text_read()
@@ -191,3 +185,32 @@ def test_pk_search_failure_does_not_retry_python(source):
                          side_effect=AssertionError('Python search retried')):
         with pytest.raises(Exception, match='snapshot unavailable'):
             _builder(table).execute_local()
+
+
+@pytest.mark.parametrize('method', ['execute_local', 'new_full_text_scan', 'new_full_text_read'])
+@pytest.mark.parametrize('literal', [1, None])
+def test_primary_key_full_text_rejects_data_predicates(source, method, literal):
+    table, _ = source
+    for view in (table, python_table(table)):
+        predicate = view.new_read_builder().new_predicate_builder().equal('id', literal)
+        builder = _builder(view).with_filter(predicate)
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            getattr(builder, method)()
+
+
+def test_primary_key_full_text_checks_fields_before_folding(rest_catalog):
+    import pyarrow as pa
+    catalog, _ = rest_catalog
+    schema = pa.schema([('pt', pa.string()), ('id', pa.int32()), ('content', pa.string())])
+    catalog.create_table('default.partitioned_text', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], primary_keys=['pt', 'id'],
+        options={'bucket': '1', 'deletion-vectors.enabled': 'true',
+                 'pk-full-text.index.columns': 'content'}), False)
+    table = catalog.get_table('default.partitioned_text')
+    for view in (table, python_table(table)):
+        pb = view.new_read_builder().new_predicate_builder()
+        partition = pb.equal('pt', 'a')
+        _builder(view).with_filter(partition).new_full_text_read()
+        mixed = pb.or_predicates([pb.equal('id', None), partition])
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            _builder(view).with_filter(mixed).new_full_text_read()

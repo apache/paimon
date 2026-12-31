@@ -19,8 +19,6 @@ import logging
 import os
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pyarrow.fs as pafs
@@ -41,27 +39,6 @@ def _is_local_path(path):
     # urlparse treats a Windows drive letter as a URI scheme.
     return not uri.scheme or uri.scheme == "file" or (
         os.name == "nt" and len(uri.scheme) == 1 and not uri.netloc)
-
-
-def normalize_naive_datetimes(value):
-    """Recursively attach UTC to naive datetimes, including ones nested inside
-    ROW (dict) and ARRAY/MAP (list/tuple) values.
-
-    fastavro converts a naive datetime using the host timezone, which corrupts
-    the stored instant on a non-UTC host; Paimon timestamps are UTC-based. The
-    Avro ``write_avro`` paths must normalize nested timestamps, not just
-    top-level column values, so a naive datetime inside a struct or list is not
-    written shifted by the host offset.
-    """
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
-    if isinstance(value, dict):
-        return {key: normalize_naive_datetimes(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(normalize_naive_datetimes(val) for val in value)
-    return value
 
 
 def supports_pread(stream) -> bool:
@@ -217,101 +194,23 @@ class FileIO(ABC):
             stream.close()
 
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
-        """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
-        bytes in the same order. Same-file nearby ranges are merged into one read
-        to cut round trips, then sliced. Each worker lane reuses one exclusive
-        stream for consecutive spans of the same path. Known-length ranges
-        must be read in full. Negative length (read to EOF) is read on its
-        own, never merged.
-
-        A failed read propagates and aborts the whole batch (unlike a per-row
-        ``file.open()`` loop that fails one row at a time).
-        """
-        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
-        if _session is not None and _session.auto_oss:
-            from pypaimon.common.options.config import FileIOOptions
-            if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_GAP):
-                # Avoid fetching large gaps between sparse, small payloads.
-                sizes = [r[2] for r in ranges if r is not None and None not in r and r[2] > 0]
-                if sizes:
-                    max_gap = min(max_gap, sum(sizes) // len(sizes))
-        from pypaimon.execution.python.file_io import _read_ranges_coalesced
-        return _read_ranges_coalesced(
-            self, ranges, parallelism, max_gap, max_span, lane_limit,
-            max_retained_amplification=0, return_views=False, session=_session)
+        """Read ranges in input order, returning bytes for each non-null range."""
+        raise NotImplementedError
 
     def read_ranges_coalesced_views(self, ranges, parallelism, *,
-                                    max_retained_amplification=(
-                                        _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION)):
-        """Read coalesced ranges as zero-copy ``memoryview`` slices.
-
-        Member ranges from the same merged span share the span's backing buffer
-        instead of allocating one ``bytes`` object per member. Callers must
-        accept the Python buffer protocol. Use :meth:`read_ranges_coalesced`
-        when concrete ``bytes`` results are required. Each view keeps its backing
-        buffer alive. Sparse spans use independent views so they do not retain
-        excessive gap bytes; set ``max_retained_amplification`` to a non-positive
-        value to always share the merged buffer.
-        """
-        max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
-        from pypaimon.execution.python.file_io import _read_ranges_coalesced
-        return _read_ranges_coalesced(
-            self, ranges, parallelism, max_gap, max_span, lane_limit, max_retained_amplification,
-            return_views=True)
-
-    def _resolve_coalesce_limits(self):
-        from pypaimon.common.options.config import FileIOOptions
-        properties = getattr(self, "properties", None)
-        if not isinstance(properties, Options):
-            properties = Options({})
-        lane_limit = properties.get(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH)
-        if lane_limit < 1:
-            raise ValueError("file-io.read-coalesce.max-lanes-per-path must be positive")
-        return (
-            properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
-            properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
-            lane_limit,
-        )
-
-    def _open_blob(self, descriptor, table_root=None):
-        from pypaimon.multimodal.blob_store import _resolve_blob_ref
-        return _resolve_blob_ref(self, table_root, descriptor).new_input_stream()
-
-    def _open_video(self, descriptor, cache=None):
-        from pypaimon.execution.python.video import open_video
-        return open_video(self, descriptor, cache)
-
-    @staticmethod
-    def _blob_codec():
-        from pypaimon.execution.python.read import blob_batch
-        return blob_batch
-
-    def _read_blob_batch(self, arrays, parallelism):
-        from pypaimon.execution.python.read.blob_batch import read_batch
-        return read_batch(self, arrays, parallelism)
+                                    max_retained_amplification=_COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION):
+        """Read ranges as buffer views."""
+        raise NotImplementedError
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
-        from pypaimon.execution.python.file_io import read_blobs_concurrent
-        return read_blobs_concurrent(self, blobs, parallelism, _session=_session)
+        raise NotImplementedError
 
     def read_file_utf8(self, path: str) -> str:
         with self.new_input_stream(path) as input_stream:
             return input_stream.read().decode('utf-8')
 
     def try_to_write_atomic(self, path: str, content: str) -> bool:
-        if self.exists(path):
-            if self.is_dir(path):
-                return False
-
-        temp_path = create_temp_path(path)
-        success = False
-        try:
-            self.write_file(temp_path, content, False)
-            success = self.rename(temp_path, path)
-        finally:
-            if not success:
-                self.delete_quietly(temp_path)
-        return success
+        raise NotImplementedError
 
     def write_file(self, path: str, content: str, overwrite: bool = False):
         if not overwrite and self.exists(path):
@@ -325,18 +224,7 @@ class FileIO(ABC):
             output_stream.write(content.encode('utf-8'))
 
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
-        if not overwrite and self.exists(target_path):
-            raise FileExistsError(f"Target file {target_path} already exists and overwrite=False")
-
-        target_str = self.to_filesystem_path(target_path)
-        target_parent = Path(target_str).parent
-
-        if str(target_parent) and not self.exists(str(target_parent)):
-            self.mkdirs(str(target_parent))
-
-        with self.new_input_stream(source_path) as input_stream:
-            with self.new_output_stream(target_path) as output_stream:
-                output_stream.write(input_stream.read())
+        raise NotImplementedError
 
     def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
         file_infos = self.list_status(source_directory)
@@ -371,64 +259,8 @@ class FileIO(ABC):
         raise NotImplementedError(
             "{} does not support temporary presigned blobs.".format(type(self).__name__))
 
-    def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
-        retry_number = 0
-        exception = None
-        while retry_number < 5:
-            try:
-                return self.read_file_utf8(path)
-            except FileNotFoundError:
-                return None
-            except Exception as e:
-                if not self.exists(path):
-                    return None
-
-                if (str(type(e).__name__).endswith("RemoteFileChangedException") or
-                        (str(e) and "Blocklist for" in str(e) and "has changed" in str(e))):
-                    exception = e
-                    retry_number += 1
-                else:
-                    raise e
-
-        if exception:
-            if isinstance(exception, Exception):
-                raise exception
-            else:
-                raise RuntimeError(exception)
-
-        return None
-
     def to_filesystem_path(self, path: str) -> str:
         return path
-
-    def parse_location(self, location: str):
-        import os
-        from urllib.parse import urlparse
-
-        uri = urlparse(location)
-        if not uri.scheme:
-            return "file", uri.netloc, os.path.abspath(location)
-        elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
-        else:
-            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
-
-    def write_parquet(self, path: str, data, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_parquet must be implemented by FileIO subclasses")
-
-    @staticmethod
-    def _cast_time_columns_for_orc(data):
-        from pypaimon.execution.python.file_io import _cast_time_columns_for_orc
-        return _cast_time_columns_for_orc(data)
-
-    def write_orc(self, path: str, data, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_orc must be implemented by FileIO subclasses")
-
-    def write_avro(self, path: str, data, avro_schema=None,
-                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        raise NotImplementedError("write_avro must be implemented by FileIO subclasses")
 
     def close(self):
         pass

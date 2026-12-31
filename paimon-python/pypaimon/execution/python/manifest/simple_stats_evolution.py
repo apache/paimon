@@ -21,7 +21,7 @@ import threading
 from pypaimon.schema.data_types import DataField
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.row.projected_row import ProjectedRow
+from pypaimon.execution.python.table.row.projected_row import ProjectedRow
 
 
 class SimpleStatsEvolution:

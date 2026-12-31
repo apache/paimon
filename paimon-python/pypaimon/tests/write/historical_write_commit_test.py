@@ -24,10 +24,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer, message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('value', pa.int32())])
@@ -50,7 +50,7 @@ def _write(table, rows, overwrite=False):
         builder = builder.overwrite({'pt': '1'})
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         schema = _LATEST_SCHEMA if 'extra' in table.field_names else _SCHEMA
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         return writer.prepare_commit()
@@ -124,7 +124,7 @@ def test_historical_write_and_commit_use_latest_state(rest_catalog, mode, operat
         if current_input:
             row['extra'] = 300
         messages = _write(latest if current_input else historical, [row], operation == 'overwrite')
-        assert all(file.schema_id == int(current_input) for message in messages for file in message.new_files)
+        assert all(file.schema_id == int(current_input) for message in messages for file in message_files(message))
         _commit(historical, messages, operation == 'overwrite')
         if operation == 'overwrite':
             expected = [row for row in expected if row['pt'] != 1]

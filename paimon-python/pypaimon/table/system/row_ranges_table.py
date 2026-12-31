@@ -19,6 +19,7 @@
 
 from typing import List
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -37,7 +38,7 @@ class RowRangesTable(SystemTable):
     """The smallest independently rewritable row ID ranges in a Data Evolution snapshot."""
 
     def __init__(self, base_table):
-        if not base_table.options.data_evolution_enabled():
+        if not base_table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise ValueError("System table 'row_ranges' requires a Data Evolution table.")
         super().__init__(base_table)
 

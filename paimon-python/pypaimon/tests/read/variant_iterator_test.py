@@ -23,12 +23,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults,
@@ -70,14 +71,14 @@ def variant_table(tmp_path, request):
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
             writer.write_arrow(data.slice(offset, 2))
             commit.commit(writer.prepare_commit())
         finally:
             writer.close()
             commit.close()
     with patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python fallback')), \
-            patch.object(PythonTableRead, 'arrow_batches', side_effect=AssertionError('Python fallback')):
+            patch.object(PythonTableRead, '_arrow_reader', side_effect=AssertionError('Python fallback')):
         yield table
 
 
@@ -144,7 +145,7 @@ def variant_read_failure(failure):
         return patch('pypaimon.execution.native.read.builder._native_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch('pypaimon.execution.native.read.table_read.native_read',
+        return patch('pypaimon.execution.native.read.split_adapter.read_split',
                      side_effect=RuntimeError('Unsupported native split'))
     raise ValueError(failure)
 
@@ -210,7 +211,7 @@ def test_variant_iterator_preserves_row_kinds(variant_builder):
     builder, _ = variant_builder
     read = builder.new_read()
     kinds = ['+I', '-U', '+U', '-D']
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     batch = pa.RecordBatch.from_pylist([
         {'rowkind': kind, 'score': 1.25, 'identifier': index + 1,
          'score_copy': 1.25, 'good': 2.5, 'identifier_copy': index + 1}

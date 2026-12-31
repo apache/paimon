@@ -23,10 +23,14 @@ from collections import deque
 
 import pyarrow as pa
 
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.options import field_option, map_storage_layout
+from pypaimon.execution.python.schema.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
 )
+from pypaimon.execution.python.schema.nested_types import contains_type, is_variant
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -34,6 +38,7 @@ from pypaimon.schema.data_types import (
     MultisetType,
     RowType,
     VectorType,
+    is_blob_type,
 )
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.python.write.writer.parquet_writer_options import create_parquet_writer_options
@@ -67,7 +72,7 @@ class MapSharedShreddingWriter:
                 raise ValueError(
                     "Column '{}' is configured with map.storage-layout but "
                     "its type is not MAP.".format(name))
-            layout = options.map_storage_layout(name)
+            layout = map_storage_layout(options, name)
             if layout not in ("default", "shared-shredding"):
                 raise ValueError(
                     "Unsupported MAP storage layout for '{}': {}".format(
@@ -76,10 +81,14 @@ class MapSharedShreddingWriter:
                 continue
             self._validate_field(field)
             self._fields[name] = field
-            self._max_columns[name] = \
-                options.map_shared_shredding_max_columns(name)
-            self._policies[name] = \
-                options.map_shared_shredding_column_placement_policy(name)
+            maximum = field_option(options, name, 'map.shared-shredding.max-columns', int, 256)
+            if maximum <= 0:
+                raise ValueError('map.shared-shredding.max-columns must be greater than 0')
+            policy = field_option(options, name, 'map.shared-shredding.column-placement-policy', str, 'lru').lower()
+            if policy not in ('plain', 'sequential', 'lru'):
+                raise ValueError(f"Unsupported shared-shredding column placement policy: {policy}")
+            self._max_columns[name] = maximum
+            self._policies[name] = policy
             self._recent_widths[name] = deque(maxlen=20)
 
         if configured.difference(field_by_name):
@@ -93,20 +102,19 @@ class MapSharedShreddingWriter:
         self._validate_format("file.format", file_format)
         self._validate_format("changelog.file.format", changelog_format)
         self._parquet_writer_options = create_parquet_writer_options(options)
-        block_size = options.file_block_size()
+        block_size = options.get(py_options.FILE_BLOCK_SIZE)
         self._row_group_bytes = (block_size.get_bytes() if block_size is not None
                                  else _DEFAULT_ROW_GROUP_BYTES)
         if self._row_group_bytes <= 0:
             raise ValueError('file.block-size must be positive')
-        self._validate_compression("file.compression", options.file_compression())
-        if options.bucket() == BucketMode.POSTPONE_BUCKET.value:
+        self._validate_compression("file.compression", options.get(py_options.FILE_COMPRESSION))
+        if options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "MAP shared-shredding does not support postpone bucket mode.")
-        if any(_contains_type(field.type, _is_variant)
-               for field in fields):
+        if any(contains_type(field.type, is_variant) for field in fields):
             raise ValueError(
                 "MAP shared-shredding cannot be used with VARIANT fields.")
-        if any(_contains_type(field.type, lambda t: isinstance(t, MultisetType))
+        if any(contains_type(field.type, lambda t: isinstance(t, MultisetType))
                for field in fields):
             raise ValueError(
                 "MAP shared-shredding cannot be used with MULTISET fields.")
@@ -150,7 +158,7 @@ class MapSharedShreddingWriter:
                 converter.overflow_set,
                 num_columns,
                 converter.max_row_width,
-                self._options.file_compression(),
+                self._options.get(py_options.FILE_COMPRESSION),
             ))
             metadata.update(_field_id_metadata(logical_field.id))
             fields[index] = pa.field(
@@ -219,7 +227,7 @@ class MapSharedShreddingWriter:
         prefix = "fields."
         suffix = ".map.storage-layout"
         result = set()
-        for key in self._options.options.to_map():
+        for key in self._options.to_map():
             if key.startswith(prefix) and key.endswith(suffix):
                 result.add(key[len(prefix):-len(suffix)])
         return result
@@ -241,10 +249,10 @@ class MapSharedShreddingWriter:
             raise ValueError(
                 "Shared-shredding MAP keys cannot be nullable for column '{}'."
                 .format(field.name))
-        if _contains_type(field.type.value, _is_blob):
+        if contains_type(field.type.value, is_blob_type):
             raise ValueError(
                 "MAP shared-shredding cannot contain BLOB fields.")
-        if _contains_type(field.type.value, lambda t: isinstance(t, VectorType)):
+        if contains_type(field.type.value, lambda t: isinstance(t, VectorType)):
             raise ValueError(
                 "MAP shared-shredding cannot contain VECTOR fields.")
 
@@ -623,27 +631,3 @@ def _map_key_id(field_id, depth):
 
 def _map_value_id(field_id, depth):
     return _FIELD_ID_BASE + field_id * _FIELD_ID_DEPTH_LIMIT + depth
-
-
-def _contains_type(data_type, predicate):
-    if predicate(data_type):
-        return True
-    if isinstance(data_type, RowType):
-        return any(_contains_type(field.type, predicate)
-                   for field in data_type.fields)
-    if isinstance(data_type, (ArrayType, VectorType, MultisetType)):
-        return _contains_type(data_type.element, predicate)
-    if isinstance(data_type, MapType):
-        return (_contains_type(data_type.key, predicate)
-                or _contains_type(data_type.value, predicate))
-    return False
-
-
-def _is_variant(data_type):
-    return (isinstance(data_type, AtomicType)
-            and data_type.type.upper() == "VARIANT")
-
-
-def _is_blob(data_type):
-    return (isinstance(data_type, AtomicType)
-            and data_type.type.upper() == "BLOB")

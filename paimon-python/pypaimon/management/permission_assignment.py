@@ -17,7 +17,7 @@
 import re
 from typing import Any, Dict, Optional
 
-from pypaimon.management.java_string import is_blank, java_length
+from pypaimon.common.java_string import is_blank, java_length
 from pypaimon.management.permission_access import PermissionAccess
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
@@ -61,6 +61,19 @@ class PermissionAssignment:
         self._columns = columns
         self._expire_time = expire_time
 
+    @classmethod
+    def _from_response_fields(cls, resource, access, principal, columns, expire_time):
+        """Preserve listed grants, including expiry precision beyond new-grant limits."""
+        if expire_time is not None and not isinstance(expire_time, str):
+            raise TypeError("expireTime must be a string, got {!r}.".format(expire_time))
+        assignment = cls.__new__(cls)
+        assignment._resource = resource
+        assignment._access = access
+        assignment._principal = principal
+        assignment._columns = columns
+        assignment._expire_time = expire_time
+        return assignment
+
     @staticmethod
     def validate_principal(principal: str) -> str:
         if is_blank(principal):
@@ -86,33 +99,13 @@ class PermissionAssignment:
         return self._expire_time
 
     def to_dict(self) -> Dict[str, Any]:
-        result = {
-            self.FIELD_RESOURCE: None if self._resource is None else self._resource.to_dict(),
-            self.FIELD_ACCESS: self._access,
-            self.FIELD_PRINCIPAL: self._principal,
-        }
-        if self._columns is not None:
-            result[self.FIELD_COLUMNS] = self._columns.to_dict()
-        if self._expire_time is not None:
-            result[self.FIELD_EXPIRE_TIME] = self._expire_time
-        return result
+        from pypaimon.execution.python.rest.management import permission_assignment_to_dict
+        return permission_assignment_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PermissionAssignment":
-        """Unvalidated, like Java's Jackson constructor; the nested resource and columns validate."""
-        resource = data.get(cls.FIELD_RESOURCE)
-        columns = data.get(cls.FIELD_COLUMNS)
-        expire_time = data.get(cls.FIELD_EXPIRE_TIME)
-        # Java's (String) cast rejects any other type.
-        if expire_time is not None and not isinstance(expire_time, str):
-            raise TypeError("expireTime must be a string, got {!r}.".format(expire_time))
-        assignment = cls.__new__(cls)
-        assignment._resource = None if resource is None else PermissionResource.from_dict(resource)
-        assignment._access = data.get(cls.FIELD_ACCESS)
-        assignment._principal = data.get(cls.FIELD_PRINCIPAL)
-        assignment._columns = None if columns is None else PermissionColumns.from_dict(columns)
-        assignment._expire_time = expire_time
-        return assignment
+        from pypaimon.execution.python.rest.management import permission_assignment_from_dict
+        return permission_assignment_from_dict(cls, data)
 
 
 def _validate_expire_time(expire_time: Optional[str]):

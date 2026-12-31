@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.format_table_read import _partition_key_types
@@ -32,7 +33,7 @@ from pypaimon.table.format.format_commit_message import (
     FormatTableCommitMessage,
     NULL_TEXT_FILE_PREFIX,
 )
-from pypaimon.table.format.format_table import (
+from pypaimon.execution.python.table.format.format_table import (
     Format,
     FormatTable,
 )
@@ -107,18 +108,18 @@ class PythonFormatTableWrite:
             create_parquet_writer_options(options)
             if self._file_format == Format.PARQUET else {}
         )
-        self._target_file_row_num = options.target_file_row_num()
+        self._target_file_row_num = options.get(py_options.TARGET_FILE_ROW_NUM)
         max_target_file_row_num = (
-            CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+            py_options.TARGET_FILE_ROW_NUM.default_value()
         )
         if self._target_file_row_num < 1:
             raise ValueError(
-                f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
+                f"{py_options.TARGET_FILE_ROW_NUM.key()} "
                 "should be at least 1"
             )
         if self._target_file_row_num > max_target_file_row_num:
             raise ValueError(
-                f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
+                f"{py_options.TARGET_FILE_ROW_NUM.key()} "
                 f"should be at most {max_target_file_row_num}"
             )
         self._data_file_prefix = "data-"

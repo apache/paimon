@@ -30,7 +30,7 @@ from pypaimon.execution.python.rest.api_response import ConfigResponse, Partitio
 from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
@@ -103,8 +103,8 @@ class RESTBaseTest(unittest.TestCase):
         table_commit.close()
 
     def assertTableType(self, table, python_type):
-        from pypaimon.catalog.rust_catalog import RustCatalog
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+        from pypaimon.execution.native.rust_table import RustTable
         self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else python_type)
 
     def tearDown(self):

@@ -25,11 +25,11 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.execution.python.read.map_shared_shredding import assemble_normal_map_selected_keys
 from pypaimon.execution.python.read.reader.data_file_batch_reader import \
     cast_array_for_schema_evolution
-from pypaimon.read.reader.field_indices import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices, vector_field_indices)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField
-from pypaimon.utils.arrow_utils import as_blob_data, is_blob_data
+from pypaimon.execution.python.utils.arrow_utils import as_blob_data, is_blob_data
 
 
 def _struct_field(column, name):

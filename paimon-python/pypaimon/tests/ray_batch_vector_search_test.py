@@ -24,6 +24,7 @@ import pytest
 
 pytest.importorskip("ray")
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
@@ -136,8 +137,8 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
             closed.append(True)
 
     source = batches()
-    arrow = pa.RecordBatchReader.from_batches(schema, source)
-    table_read = SimpleNamespace(table=reader._table, _new_arrow_batch_reader=Mock(return_value=(arrow, source)))
+    arrow = _ClosableArrowBatchReader.from_batches(schema, source)
+    table_read = SimpleNamespace(table=reader._table, _to_managed_arrow_batch_reader=Mock(return_value=arrow))
     context = (table_read, reader._vector_column, QUERIES, 1, "l2")
     if fail_read:
         with pytest.raises(RuntimeError, match="injected read failure"):
@@ -145,7 +146,7 @@ def test_raw_worker_streams_nullable_batches_and_closes_reader(table, fail_read)
     else:
         results = search_module._search_batch_raw_split(context, "split")
         assert [list(scores) for scores in results] == [[0]] * 3
-    table_read._new_arrow_batch_reader.assert_called_once_with(["split"])
+    table_read._to_managed_arrow_batch_reader.assert_called_once_with(["split"])
     assert closed == [True]
     assert source.gi_frame is None
 
@@ -342,6 +343,6 @@ def test_ray_remains_optional_for_local_execution(table):
 
 def test_rejects_non_data_evolution_table(table):
     query = table.search_vectors(QUERIES)
-    with patch.object(query._table.options.__class__, "data_evolution_enabled", return_value=False), \
+    with patch.dict(query._table.options.to_map(), {"data-evolution.enabled": "false"}), \
             pytest.raises(ValueError, match="only data-evolution tables"):
         query.to_arrow(execution="ray")

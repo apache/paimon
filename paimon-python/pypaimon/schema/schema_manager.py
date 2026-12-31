@@ -45,10 +45,3 @@ class SchemaPaths:
 
     def _to_schema_path(self, schema_id: int) -> str:
         return f"{self.schema_path.rstrip('/')}/{self.schema_prefix}{schema_id}"
-
-
-def __getattr__(name):
-    if name in ('SchemaManager', 'validate_decimal_formats'):
-        from pypaimon.execution.python import schema_manager
-        return getattr(schema_manager, name)
-    raise AttributeError(name)

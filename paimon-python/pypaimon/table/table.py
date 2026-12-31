@@ -19,10 +19,10 @@ from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, TYPE_CHECKING, Union
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.sink import BatchWriteBuilder
-from pypaimon.table.source import ReadBuilder
 
 if TYPE_CHECKING:
+    from pypaimon.table.sink import BatchWriteBuilder
+    from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.manifest.reader import ManifestListReader, ManifestFileReader, IndexManifestFileReader
@@ -42,12 +42,18 @@ if TYPE_CHECKING:
 class TableOptions(CoreOptions):
     """Typed table options, also accessible as a map via table.options()."""
 
+    def __setstate__(self, state):
+        # Older worker payloads wrapped an Options object instead of inheriting its data.
+        if 'options' in state and 'data' not in state:
+            state['data'] = state.pop('options').to_map()
+        vars(self).update(state)
+
     def __call__(self) -> Dict[str, str]:
         # Dynamic changes must go through Table.copy and its validation.
-        return dict(self.options.to_map())
+        return dict(self.to_map())
 
     def with_overrides(self, overrides: dict) -> Dict[str, str]:
-        if "type" in overrides and overrides["type"] != self.type():
+        if "type" in overrides and overrides["type"] != self.get(CoreOptions.TYPE):
             raise ValueError("Cannot change table type dynamically")
         options = {**self(), **overrides}
         return {key: value for key, value in options.items() if value is not None}
@@ -70,19 +76,22 @@ class Table(ABC):
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
     # Canonical catalog name, usable without importing the optional Rust SDK.
+    FORMAT_TABLE = "format-table"
+    OBJECT_TABLE = "object-table"
     _table_type_name = "table"
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    @property
+    def total_buckets(self):
+        return self.options.get(CoreOptions.BUCKET)
+
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
-        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
         self._set_schema(table_schema)
 
     def _set_schema(self, table_schema):
-        from pypaimon.common.options.options import Options
         self.table_schema = table_schema
         self.fields = table_schema.fields
         self.field_names = [field.name for field in table_schema.fields]
@@ -94,19 +103,9 @@ class Table(ABC):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        self.options = TableOptions(Options(table_schema.options))
+        self.options = TableOptions(table_schema.options)
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
-        self.total_buckets = self.options.bucket()
-
-    @staticmethod
-    def _path_identifier(table_path: str) -> "Identifier":
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
-        parent, _, name = table_path.rpartition("/")
-        directory = parent.rsplit("/", 1)[-1]
-        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
-        # A directory component is a literal table name, even if it contains '$branch_'.
-        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
 
     def current_branch(self) -> str:
         """Get the current branch name from the identifier."""
@@ -159,10 +158,8 @@ class Table(ABC):
         raise self._unsupported("schema refresh")
 
     def path_factory(self):
-        return self.metadata_reader().path_factory()
-
-    def _create_external_paths(self):
-        return self.metadata_reader()._create_external_paths()
+        """Resolve existing files with the partition layout of this table."""
+        raise self._unsupported("table paths")
 
     def _require_file_store(self, operation):
         raise self._unsupported(operation)
@@ -277,7 +274,7 @@ class Table(ABC):
         raise self._unsupported("changelog expiration")
 
     @abstractmethod
-    def new_read_builder(self) -> ReadBuilder:
+    def new_read_builder(self) -> "ReadBuilder":
         """Return a builder for batch scans and reads."""
 
     def new_stream_read_builder(self) -> "StreamReadBuilder":
@@ -285,7 +282,7 @@ class Table(ABC):
         from pypaimon.read.stream_read_builder import StreamReadBuilder
         return StreamReadBuilder(self)
 
-    def new_batch_write_builder(self) -> BatchWriteBuilder:
+    def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")
 
     def new_stream_write_builder(self) -> "StreamWriteBuilder":

@@ -22,13 +22,13 @@ import uuid
 import pyarrow as pa
 import pyarrow.fs as pafs
 
-from pypaimon.table.format.format_table import Format, FormatTable
+from pypaimon.execution.python.table.format.format_table import Format, FormatTable
 from pypaimon.execution.python.read.format_table_read import _partition_key_types
 from pypaimon.execution.python.read.format_table_scan import (
     _is_data_file_name, _is_reserved_dir_name, _partition_token,
 )
 from pypaimon.table.format.format_commit_message import FormatTableCommitMessage, NULL_TEXT_FILE_PREFIX
-from pypaimon.table.format.format_data_split import FormatDataSplit
+from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 
 
 class PythonFormatTableCommit:

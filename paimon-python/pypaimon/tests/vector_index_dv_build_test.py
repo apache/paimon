@@ -27,7 +27,6 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.vindex_options import (
     VINDEX_IDENTIFIERS,
 )
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.tests.global_index_build_test import _FakeVectorIndexTrainer, _FakeVectorIndexWriter
 
 
@@ -58,7 +57,7 @@ def table(tmp_path):
 
 
 def entries(table):
-    return sorted((e.index_file for e in IndexFileHandler(table.raw_table).scan(
+    return sorted((e.index_file for e in table.raw_table.metadata_reader().index_entries(
         table.raw_table.snapshot_manager().get_latest_snapshot()) if e.index_file.index_type in VINDEX_IDENTIFIERS),
         key=lambda f: f.global_index_meta.row_range_start)
 

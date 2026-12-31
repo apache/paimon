@@ -25,9 +25,11 @@ import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
-from pypaimon.read.push_down_utils import (
-    predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
+from pypaimon.execution.python.read.predicate import (
+    Like, TESTERS, _timestamp_literal_in_field_units, predicate_to_arrow)
+from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
+from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices, unwrap_encoded_scalar
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 
@@ -46,7 +48,7 @@ def read_system_table(read, splits):
         _validate_filter(predicate, read.system_table) or not predicate_supports_arrow_filter(predicate)
     )
     if not splits:
-        return read._empty_table()
+        return PyarrowFieldParser.from_paimon_schema(read.read_type).empty_table()
 
     row_predicate = None
     if requires_row_filter:
@@ -66,7 +68,7 @@ def read_system_table(read, splits):
     if row_predicate is not None:
         rows = _filter_rows(rows, row_predicate, filter_fields)
     elif predicate is not None:
-        rows = pyarrow_dataset.dataset(rows).to_table(filter=predicate.to_arrow(rows.schema))
+        rows = pyarrow_dataset.dataset(rows).to_table(filter=predicate_to_arrow(predicate, rows.schema))
     if projected_names:
         rows = rows.select(projected_names)
     if read.limit is not None:
@@ -126,7 +128,7 @@ def _test_leaf(predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
     if key not in literal_cache:
         literal_cache[key] = _prepare_literals(value, predicate)
     nanos, literals = literal_cache[key]
-    tester = Predicate.testers[predicate.method]
+    tester = TESTERS[predicate.method]
     if nanos is not None:
         matches = tester.test_by_value(_timestamp_literal_in_field_units(value, "ns"), nanos)
         if not literals:
@@ -166,7 +168,7 @@ def _timestamp_literals(field_type, literals, membership):
     fallback = []
     for value in literals:
         try:
-            value = _unwrap_encoded_scalar(value)
+            value = unwrap_encoded_scalar(value)
             if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
                 nanos.append(None)
                 continue
@@ -188,7 +190,7 @@ def _timestamp_literals(field_type, literals, membership):
             # A datetime's UTC offset can be unrepresentable at a calendar boundary.
             pass
         if not membership:
-            return None, [_unwrap_encoded_scalar(v) for v in literals]
+            return None, [unwrap_encoded_scalar(v) for v in literals]
         fallback.append(value)
     return nanos, fallback
 
@@ -213,7 +215,7 @@ def _validate_filter(predicate: Predicate, system_table) -> bool:
         if current.method in ("and", "or"):
             pending.extend(current.literals or [])
             continue
-        if current.method not in Predicate.testers:
+        if current.method not in TESTERS:
             raise ValueError("Unsupported predicate method: " + current.method)
         if current.method == "isNaN":
             requires_row_filter = True

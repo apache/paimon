@@ -18,7 +18,7 @@
 """Search builder filters shared by vector, full-text and hybrid queries."""
 
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import _split_and, bind_predicate_indices, predicate_field_names
+from pypaimon.common.predicate_utils import _split_and, bind_predicate_indices, predicate_field_names
 
 
 def _append(previous, parts):

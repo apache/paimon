@@ -18,9 +18,13 @@
 """On-demand, position-aligned reads for a simple Data Evolution layout."""
 from concurrent.futures import ThreadPoolExecutor
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.table.source.split import DataSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
@@ -36,7 +40,7 @@ def _range_session(dataset):
     if session is not None and session.pid == pid:
         return session
 
-    from pypaimon.common import range_read_session
+    from pypaimon.execution.python.common import range_read_session
     with range_read_session.SESSION_INIT_LOCK:
         session = getattr(dataset, '_io_session', None)
         if session is None or session.pid != pid:
@@ -45,7 +49,7 @@ def _range_session(dataset):
             auto_oss = (read is not None and dataset._blob_parallelism is None
                         and isinstance(read.table.file_io, OssFileIO))
             session = range_read_session.RangeReadSession(
-                TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
+                MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
             # Publish the session only after discarding any inherited cache and in-flight loads.
             dataset._scalar_cache = None
             dataset._io_session = session
@@ -88,25 +92,25 @@ def _references(table, name, file, ranges):
 
 
 def _payloads(read, files, name, parallelism, session):
-    from pypaimon.common.file_io import FileIO
+    from pypaimon.execution.python.file_io import PythonFileIO
 
     table = read.table
     budget = session.capacity
     if session.auto_oss:
         parallelism = budget
-    workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
+    workers = min(budget, len(files), read._execution.read_parallelism(len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
         fetch_blobs = table.file_io.read_blobs_concurrent
-        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+        if getattr(fetch_blobs, '__func__', None) is PythonFileIO.read_blobs_concurrent:
             values = fetch_blobs(blobs, limit, _session=session)
         else:
             values = fetch_blobs(blobs, limit)
         return dict(zip(ids, values))
 
     def one_file(pair):
-        return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
+        return fetch(_references(table, name, *pair), cap_blob_parallelism(workers, parallelism))
 
     if workers == 1:
         if session.auto_oss and len(files) > 1:
@@ -131,7 +135,7 @@ def _scalar_rows(dataset, read, splits, files, key):
     # The range session has already reset inherited state after a fork.
     # Concurrent first requests must share a single cache and byte budget.
     if dataset._scalar_cache is None:
-        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.common import range_read_session
 
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.
@@ -144,7 +148,7 @@ def _scalar_rows(dataset, read, splits, files, key):
 
     cache = dataset._scalar_cache
     if isinstance(cache, _DecodedRowGroupCache):
-        read._parquet_row_group_cache = cache
+        read._execution._parquet_row_group_cache = cache
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     def gather(item):
@@ -167,7 +171,8 @@ def _scalar_rows(dataset, read, splits, files, key):
     jobs = zip(splits, files)
     if len(splits) == 1:
         return gather(next(jobs))
-    with ThreadPoolExecutor(max_workers=read._resolve_parallelism(None, len(splits))) as pool:
+    workers = read._execution.read_parallelism(len(splits))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return [row for group in pool.map(gather, jobs) for row in group]
 
 
@@ -177,15 +182,15 @@ def try_read_blob_batch(dataset, splits, row_ids):
     parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
-    if (options.query_auth_enabled or options.read_parallelism() is not None
-            or read.output_projection is not None
+    if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
+            or read._execution.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None
-            or options.blob_as_descriptor() or options.blob_descriptor_fields()
+            or options.get(CoreOptions.BLOB_AS_DESCRIPTOR) or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     blobs = blob_field_indices(fields)
     if len(blobs) != 1 or len(fields) < 2:
         return None
@@ -225,7 +230,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
 def preload_torch_descriptors(dataset, max_bytes):
     """Store one path per managed file and one compact location per Dataset position."""
     import pyarrow as pa
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.common.read_projection import blob_field_indices
     from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
 
     read = dataset.table_read
@@ -234,8 +239,8 @@ def preload_torch_descriptors(dataset, max_bytes):
     names = [f.name for f in fields]
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)
-            or read.limit is not None or read.output_projection is not None
-            or options.query_auth_enabled or options.blob_as_descriptor()
+            or read.limit is not None or read._execution.output_projection is not None
+            or options.query_auth_enabled or options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             or set(names) & (options.blob_descriptor_fields() | options.blob_view_fields()
                              | options.video_frame_fields())
             or any(not isinstance(f.type, AtomicType) for f in fields)
@@ -254,7 +259,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     with descriptors._to_managed_arrow_batch_reader(dataset.splits, parallelism=1) as stream:
         for batch in stream:
             end = start + batch.num_rows
-            if end > len(dataset) or batch[key].to_pylist() != dataset._row_ids.take(range(start, end)):
+            if end > len(dataset) or batch[key].to_pylist() != dataset._row_id_index.row_ids_at(range(start, end)):
                 raise RuntimeError("Descriptor order differs from Dataset positions")
             start = end
             keys, offsets, lengths = [], [], []

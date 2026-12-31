@@ -26,10 +26,11 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery
 from pypaimon.execution.python.read.search import vector_search_read as search
 from pypaimon.multimodal.query import VectorQuery
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 from pypaimon.tests.vector_search_filter_test import _field
 from pypaimon.utils.range import Range
@@ -48,15 +49,15 @@ def planned_read(*sources: Iterator[pa.RecordBatch]) -> search.AbstractVectorSea
     by_split: Dict[object, Iterator[pa.RecordBatch]] = dict(zip(splits, sources))
     caller = threading.get_ident()
 
-    def open_group(group: List[Split]) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+    def open_group(group: List[Split]) -> _ClosableArrowBatchReader:
         assert threading.get_ident() == caller
         split, = group
         source = by_split[split]
-        return pa.ipc.RecordBatchReader.from_batches(SCHEMA, source), source
+        return _ClosableArrowBatchReader.from_batches(SCHEMA, source)
 
     table_read = mock.Mock()
-    table_read._new_arrow_batch_reader.side_effect = open_group
-    table_read._resolve_parallelism.return_value = len(splits)
+    table_read._to_managed_arrow_batch_reader.side_effect = open_group
+    table_read.table.options.get.return_value = len(splits)
     read = search.AbstractVectorSearchReadImpl(
         mock.Mock(), 2, _field(1, "embedding", "FLOAT"), options={"metric": "inner_product"})
     read._plan_raw_read = mock.Mock(return_value=(table_read, splits))
@@ -182,10 +183,10 @@ def test_last_batch_can_outlive_its_reader() -> None:
     reader = pa.ipc.RecordBatchReader.from_batches(SCHEMA, [batch(0, 1.0)])
     ref = weakref.ref(reader)
     table_read = mock.Mock()
-    table_read._new_arrow_batch_reader.return_value = reader, source
+    table_read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader(reader, source)
     with ExitStack() as streams:
         batches = search._open_prefetched_batches(table_read, [], streams)
-        table_read._new_arrow_batch_reader.return_value = None
+        table_read._to_managed_arrow_batch_reader.return_value = None
         del reader
         last = next(batches)
         source.close.assert_called_once()
@@ -197,7 +198,7 @@ def test_last_batch_can_outlive_its_reader() -> None:
 def test_submit_failure_closes_reader_before_first_read() -> None:
     reader, source = mock.Mock(), mock.Mock()
     table_read = mock.Mock()
-    table_read._new_arrow_batch_reader.return_value = reader, source
+    table_read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader(reader, source)
     with mock.patch.object(search.ThreadPoolExecutor, "submit", side_effect=RuntimeError("submit failed")), \
             pytest.raises(RuntimeError, match="submit failed"):
         next(search._parallel_raw_batches(table_read, [mock.Mock(spec=Split)], 1))

@@ -71,7 +71,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_raises_error_when_changing_bucket(self):
         """Test copy method raises ValueError when trying to change bucket number."""
         # Get current bucket value
-        current_bucket = self.table.options.bucket()
+        current_bucket = self.table.options.get(CoreOptions.BUCKET)
 
         # Try to change bucket number to a different value
         new_bucket_value = current_bucket + 1
@@ -108,7 +108,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
         with mock.patch(
-                "pypaimon.table.file_store_table.FileStoreTable._try_time_travel",
+                "pypaimon.execution.python.file_store_table.FileStoreTable._try_time_travel",
                 side_effect=AssertionError("must not resolve time travel again")):
             copied_table = self.table.copy_without_time_travel({
                 CoreOptions.SCAN_MODE.key(): "from-snapshot",
@@ -257,45 +257,15 @@ class FileStoreTableTest(unittest.TestCase):
         self.assertIn("pure numeric", str(context.exception))
 
     def test_branch_manager_with_catalog_loader(self):
-        """Test that branch_manager returns CatalogBranchManager when catalog loader is available."""
-        from unittest.mock import MagicMock
-        from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.catalog.catalog_loader import CatalogLoader
+        from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
+        from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
-        # Create mock catalog
-        mock_catalog = MagicMock()
-        mock_catalog.list_branches.return_value = []
-
-        # Create mock catalog loader that implements CatalogLoader interface
-        class MockCatalogLoader(CatalogLoader):
-            def load(self):
-                return mock_catalog
-
-        # Create a new table with catalog environment
-        catalog_environment = CatalogEnvironment(
-            identifier=self.table.identifier,
-            uuid=None,
-            catalog_loader=MockCatalogLoader(),
-            supports_version_management=True
-        )
-
-        # Save original catalog environment
-        original_env = self.table.catalog_environment
-
-        try:
-            # Replace catalog environment
-            self.table.catalog_environment = catalog_environment
-
-            # Get branch manager
-            branch_manager = self.table.branch_manager()
-
-            # Verify it returns CatalogBranchManager
-            self.assertIsInstance(branch_manager, CatalogBranchManager)
-
-        finally:
-            # Restore original catalog environment
-            self.table.catalog_environment = original_env
+        env = CatalogEnvironment(identifier=self.table.identifier, catalog_loader=mock.Mock(),
+                                 supports_version_management=True)
+        table = FileStoreTable(self.table.file_io, self.table.identifier, self.table.table_path,
+                               self.table.table_schema, env)
+        self.assertIsInstance(table.branch_manager(), CatalogBranchManager)
 
     def test_changelog_manager(self):
         """Test that FileStoreTable has changelog_manager method."""

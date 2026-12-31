@@ -20,7 +20,7 @@
 import re
 from urllib.parse import urlparse
 
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 

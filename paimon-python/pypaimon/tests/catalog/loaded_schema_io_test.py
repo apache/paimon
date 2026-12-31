@@ -23,14 +23,14 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_commit, is_native_writer, message_files
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched
 from pypaimon.tests.write.authorized_update_test import (
     _ROWS, _SCHEMA, _expected, _files, _native_only, _operate, _restricted, _rows, _table,
 )
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _evolved(catalog):
@@ -47,11 +47,10 @@ def _commit(table, messages):
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
                      if isinstance(table, RustTable) else
-                     'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+                     'pypaimon.execution.native.write.builder.publish')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
     finally:
         commit.close()
 
@@ -78,10 +77,10 @@ def test_loaded_schema_append_keeps_original_fields_and_current_snapshot_schema(
     loaded, _, latest = _evolved(catalog)
     writer = loaded.new_batch_write_builder().new_write()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(loaded, RustTable)
+        assert is_native_writer(writer) == isinstance(loaded, RustTable)
         writer.write_arrow(pa.Table.from_pylist([dict(id=4, value=40, name='d')], schema=_SCHEMA))
         messages = writer.prepare_commit()
-        assert all(file.schema_id == loaded.table_schema.id for message in messages for file in message.new_files)
+        assert all(file.schema_id == loaded.table_schema.id for message in messages for file in message_files(message))
         _commit(loaded, messages)
     finally:
         writer.close()

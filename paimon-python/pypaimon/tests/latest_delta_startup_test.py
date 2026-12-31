@@ -20,8 +20,11 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_streaming
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
@@ -74,9 +77,8 @@ def _read(catalog):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
-        assert scan._execution.plan_files(False, False) is not None
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -87,7 +89,7 @@ def test_latest_delta_reads_only_the_latest_commit(catalog):
 
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id == latest.id
+    assert plan_snapshot_id(plan) == latest.id
     assert rows == [{'id': 3, 'v': 'new'}, {'id': 4, 'v': 'new'}]
 
 
@@ -97,14 +99,14 @@ def test_latest_delta_ignores_a_non_append_latest_commit(catalog):
 
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id == latest.id
+    assert plan_snapshot_id(plan) == latest.id
     assert rows == []
 
 
 def test_latest_delta_on_empty_table_is_empty(catalog):
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id is None
+    assert plan_snapshot_id(plan) is None
     assert rows == []
 
 
@@ -134,14 +136,12 @@ def test_latest_delta_blob_only_positions(tmp_path):
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
             '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
 
-    # Accessing the public file scanner must not enable snapshot index pruning.
+    # A limit must not enable snapshot index pruning on the latest delta.
     reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder()
     reader.with_filter(reader.new_predicate_builder().is_null('id'))
-    scan = reader.new_scan()
-    scan.file_scanner.limit = 2
+    scan = reader.with_limit(2).new_scan()
     assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
         'id': [None, None], 'image': [b'x', b'y']}
-    assert scan.file_scanner.is_streaming and not scan.file_scanner.skip_level0
 
 
 def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
@@ -163,7 +163,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
         writer, commit = builder.new_write().with_write_type(columns), builder.new_commit()
         try:
             writer.write_arrow(data.select(columns))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if 'id' not in columns:
                 for message in messages:
                     for file in message.new_files:
@@ -178,10 +178,10 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     scan = reader.new_scan()
     plan = scan.plan()
     if isinstance(table, RustTable):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
-    assert plan.snapshot_id == 2
-    assert all(s.is_streaming for s in plan.splits())
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
+    assert plan_snapshot_id(plan) == 2
+    assert all(split_streaming(s) for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
         '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [2, 2],

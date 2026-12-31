@@ -15,24 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Drop global index files from Python."""
+"""Shared request semantics for creating and dropping global indexes."""
 
 from typing import List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.globalindex.index_types import SINGLE_COLUMN_INDEX_TYPES
 
 
-class IndexRequest:
+class _IndexRequest:
     def __init__(self, table, index_column, index_type, partition_filter, partitions):
+        if partition_filter is not None and partitions is not None:
+            raise ValueError("partition_filter and partitions are mutually exclusive.")
         self._table = table
-        self._index_columns = _normalize_index_columns(index_column)
+        self._index_columns = _normalize_index_columns(index_column, table.field_dict)
         self._index_type = index_type.lower().strip()
         self._partition_filter = partition_filter
         self._partitions = partitions
 
-        if not self._index_columns:
-            raise ValueError("At least one index column is required.")
+        if len(self._index_columns) > 1 and self._index_type in SINGLE_COLUMN_INDEX_TYPES:
+            raise ValueError("Index type '%s' requires exactly one index column." % self._index_type)
         for column in self._index_columns:
             if column not in self._table.field_dict:
                 raise ValueError(
@@ -40,12 +42,35 @@ class IndexRequest:
                     % (column, self._table.identifier)
                 )
 
-    def _resolve_partition_filter(self) -> Optional[Predicate]:
-        if self._partition_filter is not None:
-            from pypaimon.read.push_down_utils import rewrite_predicate_indices
+    def _run(self, operation, *, execute=False, **kwargs):
+        from pypaimon.common.options.core_options import CoreOptions, StartupMode
+        from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
 
-            self._table.new_read_builder().with_partition_filter(self._partition_filter)
-            return rewrite_predicate_indices(self._partition_filter, self._table.partition_keys_fields)
+        options = self._table.options.to_map()
+        mode = self._table.options.get(CoreOptions.SCAN_MODE)
+        if (self._table.is_snapshot_pinned()
+                or any(options.get(key) is not None for key in SCAN_KEYS + INCREMENTAL_SCAN_KEYS)
+                or mode not in (StartupMode.DEFAULT, StartupMode.LATEST, StartupMode.LATEST_FULL, StartupMode.FULL)):
+            raise ValueError("Global index changes require a full view of the branch head.")
+
+        selection = self._resolve_partition_filter()
+        if selection is not None:
+            constant = selection.constant_value()
+            if constant is False:
+                return 0 if execute else []
+            if constant is True:
+                selection = None
+        return operation(self, selection, execute=execute, **kwargs)
+
+    def _resolve_partition_filter(self) -> Optional[Predicate]:
+        import pyarrow as pa
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.common.predicate_utils import partition_selector, unwrap_encoded_scalar
+
+        if self._partition_filter is not None:
+            if not isinstance(self._partition_filter, Predicate):
+                raise ValueError("partition_filter requires a Predicate. Pass partition specs via partitions.")
+            return partition_selector(self._table, self._partition_filter)
         if self._partitions is None:
             return None
 
@@ -56,6 +81,10 @@ class IndexRequest:
         predicate_builder = PredicateBuilder(self._table.partition_keys_fields)
         partition_predicates = []
         for partition in partitions:
+            if not isinstance(partition, dict):
+                raise ValueError("Each index partition spec must be a dictionary.")
+            if not partition:
+                raise ValueError("An index partition spec cannot be empty.")
             sub_predicates = []
             for key, value in partition.items():
                 if key not in self._table.partition_keys:
@@ -64,17 +93,29 @@ class IndexRequest:
                         "Partition keys are: %s"
                         % (key, list(self._table.partition_keys))
                     )
-                if value is None:
+                value = unwrap_encoded_scalar(value)
+                if value is None or (isinstance(value, pa.Scalar) and not value.is_valid):
                     sub_predicates.append(predicate_builder.is_null(key))
                 else:
                     sub_predicates.append(predicate_builder.equal(key, value))
-            if sub_predicates:
-                partition_predicates.append(
-                    predicate_builder.and_predicates(sub_predicates))
-        return predicate_builder.or_predicates(partition_predicates)
+            partition_predicates.append(predicate_builder.and_predicates(sub_predicates))
+        if not partition_predicates:
+            return predicate_builder.always_false()
+        return partition_selector(self._table, predicate_builder.or_predicates(partition_predicates))
 
 
-def _normalize_index_columns(index_column: Union[str, Sequence[str]]) -> List[str]:
+def _normalize_index_columns(index_column: Union[str, Sequence[str]], fields) -> List[str]:
+    # As in Rust, a literal field name wins over the comma-separated shorthand.
     if isinstance(index_column, str):
-        return [c.strip() for c in index_column.split(",") if c.strip()]
-    return [str(c).strip() for c in index_column if str(c).strip()]
+        columns = [index_column] if index_column in fields else [c.strip() for c in index_column.split(",")]
+    elif isinstance(index_column, Sequence):
+        columns = list(index_column)
+    else:
+        raise ValueError("Expected an index column name or a sequence of names.")
+    if not columns:
+        raise ValueError("At least one index column is required.")
+    if any(not isinstance(c, str) or not c.strip() for c in columns):
+        raise ValueError("Each index column must be a non-empty string.")
+    if len(set(columns)) != len(columns):
+        raise ValueError("Duplicate global index column.")
+    return columns

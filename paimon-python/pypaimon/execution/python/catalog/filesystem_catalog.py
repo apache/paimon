@@ -17,10 +17,13 @@
 
 from typing import Dict, List, Optional, Union
 
-from pypaimon.catalog.catalog import Catalog
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 DatabaseAlreadyExistException,
@@ -30,7 +33,6 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -38,8 +40,8 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
@@ -48,11 +50,10 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
-class FileSystemCatalog(Catalog):
+class FileSystemCatalog(PythonCatalog):
     def __init__(self, catalog_options: Options,
                  catalog_context: Optional[CatalogContext] = None):
         if not catalog_options.contains(CatalogOptions.WAREHOUSE):
@@ -60,9 +61,9 @@ class FileSystemCatalog(Catalog):
         self.warehouse = catalog_options.get(CatalogOptions.WAREHOUSE)
         self.catalog_options = catalog_options
         self.catalog_context = (
-            catalog_context
+            PythonCatalogContext.from_context(catalog_context)
             if catalog_context is not None
-            else CatalogContext.create_from_options(catalog_options)
+            else PythonCatalogContext(catalog_options)
         )
         self._cache_manager = CachingFileIO.create_cache_manager(self.catalog_options)
         self.file_io = CachingFileIO.wrap_with_caching_if_needed(
@@ -71,7 +72,7 @@ class FileSystemCatalog(Catalog):
 
     def get_database_path(self, name) -> str:
         warehouse = self.warehouse.rstrip('/')
-        return f"{warehouse}/{name}{Catalog.DB_SUFFIX}"
+        return f"{warehouse}/{name}{self.DB_SUFFIX}"
 
     def get_table_path(self, identifier: Identifier) -> str:
         db_path = self.get_database_path(identifier.get_database_name())
@@ -87,8 +88,8 @@ class FileSystemCatalog(Catalog):
             import pyarrow.fs as pafs
             is_directory = hasattr(status, 'type') and status.type == pafs.FileType.Directory
             name = status.base_name if hasattr(status, 'base_name') else ""
-            if is_directory and name and name.endswith(Catalog.DB_SUFFIX):
-                database_names.append(name[:-len(Catalog.DB_SUFFIX)])
+            if is_directory and name and name.endswith(self.DB_SUFFIX):
+                database_names.append(name[:-len(self.DB_SUFFIX)])
         return sorted(database_names)
 
     def get_database(self, name: str) -> Database:
@@ -105,7 +106,7 @@ class FileSystemCatalog(Catalog):
             if not ignore_if_exists:
                 raise DatabaseAlreadyExistException(name)
         except DatabaseNotExistException:
-            if properties and Catalog.DB_LOCATION_PROP in properties:
+            if properties and self.DB_LOCATION_PROP in properties:
                 raise ValueError("Cannot specify location for a database when using fileSystem catalog.")
             path = self.get_database_path(name)
             self.file_io.mkdirs(path)
@@ -164,13 +165,13 @@ class FileSystemCatalog(Catalog):
         return PagedList(self.list_tables(database_name))
 
     def _load_data_table(self, identifier: Identifier) -> Table:
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        if self.catalog_options.contains(py_options.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {py_options.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
         table_schema = self.get_table_schema(identifier)
 
         # Create catalog environment for filesystem catalog
-        from pypaimon.catalog.filesystem_catalog_loader import \
+        from pypaimon.execution.python.catalog.filesystem_catalog_loader import \
             FileSystemCatalogLoader
         catalog_environment = CatalogEnvironment(
             identifier=identifier,
@@ -179,12 +180,13 @@ class FileSystemCatalog(Catalog):
             supports_version_management=False
         )
 
-        return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        from pypaimon.execution.python.file_store_table import FileStoreTable
+        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
-        auto_create = schema.options.get(CoreOptions.AUTO_CREATE.key()) if schema.options else None
+        auto_create = schema.options.get(CoreOptions.AUTO_CREATE_KEY) if schema.options else None
         if auto_create is not None and OptionsUtils.convert_to_boolean(auto_create):
-            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE.key()} property should be False.")
+            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE_KEY} property should be False.")
 
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
@@ -332,13 +334,6 @@ class FileSystemCatalog(Catalog):
         """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
         if partition_name_pattern is not None:
             raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
-        if not isinstance(identifier, Identifier):
-            identifier = Identifier.from_string(identifier)
-        return self._list_partitions(identifier)
-
-    def _list_partitions(self, identifier: Identifier) -> 'PagedList[Partition]':
-        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
         return list_partitions_from_file_system(self.get_table(identifier))
 
     # ===================== Tag CRUD =====================
@@ -560,8 +555,8 @@ class FileSystemCatalog(Catalog):
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         check_not_system_table(identifier, "fast_forward")
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        if self.catalog_options.contains(py_options.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {py_options.SCAN_FALLBACK_BRANCH}")
         table_path = self.get_table_path(identifier)
         current_branch = identifier.get_branch_name_or_default()
         schema_manager = SchemaManager(self.file_io, table_path, current_branch)

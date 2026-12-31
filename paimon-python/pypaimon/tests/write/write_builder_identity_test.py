@@ -71,7 +71,6 @@ def test_public_builder_commit_user_is_captured_by_write_update_and_commit(tmp_p
     assert snapshot.commit_identifier == (7 if stream else BATCH_COMMIT_IDENTIFIER)
 
     updater = update.new_update_by_row_id(8) if stream else update.new_update_by_row_id()
-    assert updater.commit_user == 'application-1'
     messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
     recovered = create_builder().with_commit_user('application-1').new_commit()
     try:

@@ -663,6 +663,70 @@ class PrimaryKeyVectorSearchTest extends TableTestBase {
         assertThat(readIds(table, results.get(1))).containsExactly(3);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRerankDoesNotRereadDeletionVector(boolean batch) throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        write(
+                table,
+                ioManager,
+                GenericRow.of(1, vector(1, 0)),
+                GenericRow.of(2, vector(2, 0)),
+                GenericRow.of(3, vector(3, 0)),
+                GenericRow.of(4, vector(4, 0)));
+        write(
+                table,
+                ioManager,
+                GenericRow.ofKind(RowKind.DELETE, 2, vector(2, 0)),
+                GenericRow.ofKind(RowKind.DELETE, 4, vector(4, 0)));
+
+        FileIO fileIO = spy(table.fileIO());
+        FileStoreTable tracked =
+                FileStoreTableFactory.create(fileIO, table.location(), table.schema());
+        VectorScan.Plan plan =
+                tracked.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .newVectorScan()
+                        .scan();
+        DataSplit source = ((BucketVectorSearchSplit) plan.splits().get(0)).dataSplit();
+        DeletionFile dv = source.deletionFiles().get().get(0);
+        List<GlobalIndexResult> results;
+        if (batch) {
+            results =
+                    tracked.newBatchVectorSearchBuilder()
+                            .withVectorColumn("embedding")
+                            .withVectors(new float[][] {{0, 0}, {5, 0}})
+                            .withLimit(1)
+                            .withOption("refine_factor", "2")
+                            .newBatchVectorRead()
+                            .readBatch(plan);
+        } else {
+            results =
+                    Collections.singletonList(
+                            tracked.newVectorSearchBuilder()
+                                    .withVectorColumn("embedding")
+                                    .withVector(new float[] {0, 0})
+                                    .withLimit(1)
+                                    .withOption("refine_factor", "2")
+                                    .newVectorRead()
+                                    .read(plan));
+        }
+
+        // ANN filters positions 1 and 3 once. Only the final lookup still needs the DV.
+        assertThat(results).hasSize(batch ? 2 : 1);
+        for (int i = 0; i < results.size(); i++) {
+            PrimaryKeyVectorResult result = (PrimaryKeyVectorResult) results.get(i);
+            assertThat(result.positions().get(0).rowPosition()).isEqualTo(i == 0 ? 0 : 2);
+            assertThat(result.positions().get(0).score()).isEqualTo(i == 0 ? 0.5f : 0.2f);
+            assertThat(result.splits().get(0).dataSplit().deletionFiles().get())
+                    .containsExactly(dv);
+            assertThat(readIds(table, result)).containsExactly(i == 0 ? 1 : 3);
+        }
+        assertThat(source.deletionFiles().get().get(0)).isEqualTo(dv);
+        verify(fileIO).newInputStream(new Path(dv.path()));
+    }
+
     @Test
     void testEmptyVectorSearch() throws Exception {
         createTableDefault();

@@ -19,15 +19,13 @@
 
 import unittest
 from unittest.mock import Mock, patch
+from pypaimon.common.options import CoreOptions
 
 
 def _create_mock_table():
     table = Mock()
     table.is_primary_key_table = False
-    table.options = Mock()
-    table.options.source_split_target_size.return_value = 128 * 1024 * 1024
-    table.options.source_split_open_file_cost.return_value = 4 * 1024 * 1024
-    table.options.scan_manifest_parallelism.return_value = 8
+    table.options = CoreOptions.from_dict({'scan.manifest.parallelism': '8'})
     table.partition_keys = []
     return table
 
@@ -212,7 +210,7 @@ class IncrementalDiffScannerTest(unittest.TestCase):
     @patch('pypaimon.execution.python.read.scanner.incremental_diff_scanner.ManifestFileManager')
     def test_diff_creates_correct_splits(self, MockManifestFileManager, MockManifestListManager):
         """scan() should return a Plan with correct DataSplits."""
-        from pypaimon.read.plan import Plan
+        from pypaimon.execution.python.read.plan import Plan
         from pypaimon.execution.python.read.scanner.incremental_diff_scanner import (IncrementalDiffScanner)
 
         table = _create_mock_table()

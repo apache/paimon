@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.catalog.catalog import PythonCatalog
 from pypaimon.common.options import Options
 from pypaimon.multimodal.rosbag.api import RosbagStagingConfig
 from pypaimon.multimodal.rosbag.source import _discover_rosbag_sources
@@ -90,7 +91,7 @@ def test_ray_rosbag_materializes_validation_before_paimon_write(tmp_path):
     table = Mock()
     table.table_schema.to_arrow_schema.return_value = pa.schema([
         pa.field("value", pa.int64(), nullable=False)])
-    catalog = Mock()
+    catalog = Mock(_source_file_io=PythonCatalog._source_file_io)
     catalog.get_table.return_value = table
     write_result = SimpleNamespace(row_count=3, snapshot_id=7)
 
@@ -128,7 +129,7 @@ def test_ray_rosbag_materialize_failure_never_starts_paimon_write(tmp_path):
     inputs.map_batches.return_value = lazy_dataset
     ray_data = Mock()
     ray_data.from_items.return_value = inputs
-    catalog = Mock()
+    catalog = Mock(_source_file_io=PythonCatalog._source_file_io)
     catalog.get_table.return_value = Mock()
 
     with patch(
@@ -167,7 +168,7 @@ def test_ray_rosbag_rechecks_sources_after_materialize_before_write(tmp_path):
     inputs.map_batches.return_value = lazy_dataset
     ray_data = Mock()
     ray_data.from_items.return_value = inputs
-    catalog = Mock()
+    catalog = Mock(_source_file_io=PythonCatalog._source_file_io)
     catalog.get_table.return_value = Mock()
 
     with patch(
@@ -210,7 +211,7 @@ def test_ray_rosbag_worker_validates_and_transforms_one_source(tmp_path):
         transform=transform,
         default_typestore=None,
         typestore_factory=None,
-        source_options={},
+        open_source=lambda: PythonCatalog._source_file_io({}),
         staging=RosbagStagingConfig(min_free_bytes=0),
         target_schema=schema,
     )

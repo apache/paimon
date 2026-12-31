@@ -80,6 +80,26 @@ class GeneratedColumnRowTest {
     }
 
     @Test
+    void testGeneratedTimeCastPreservesMillisecondsAndDeclaredPrecision() {
+        RowType type =
+                RowType.of(
+                        new DataField(0, "t", DataTypes.TIME(3)),
+                        new DataField(1, "pt", DataTypes.TIMESTAMP(1))
+                                .newGenerationExpression("CAST(t AS TIMESTAMP(1))"),
+                        new DataField(2, "label", DataTypes.STRING())
+                                .newGenerationExpression(
+                                        "CAST(CAST(t AS TIMESTAMP(2)) AS STRING)"));
+        GeneratedColumnRow generator = new GeneratedColumnRow(type, type.project("t"));
+        InternalRow row = generator.replaceRow(GenericRow.of(45_296_987));
+        assertThat(row.getTimestamp(1, 1)).isEqualTo(Timestamp.fromEpochMillis(45_296_987));
+        assertThat(row.getString(2).toString()).isEqualTo("1970-01-01 12:34:56.987");
+
+        // The outer cast still formats whole seconds using the declared TIMESTAMP(2).
+        InternalRow wholeSecond = generator.replaceRow(GenericRow.of(45_296_000));
+        assertThat(wholeSecond.getString(2).toString()).isEqualTo("1970-01-01 12:34:56.00");
+    }
+
+    @Test
     void testExplicitValuesAndNulls() {
         GeneratedColumnRow generator = new GeneratedColumnRow(rowType, rowType);
         Timestamp timestamp = Timestamp.fromEpochMillis(0);

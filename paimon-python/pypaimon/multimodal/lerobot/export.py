@@ -79,8 +79,8 @@ def export_to_lerobot(connection, table_name, *, output_table,
     if not isinstance(output_table, str) or not output_table:
         raise ValueError("output_table must name an Object Table.")
     table = connection.catalog.get_table(connection._identifier(output_table))
-    from pypaimon.table.object.object_table import ObjectTable
-    if table._table_type_name != ObjectTable._table_type_name:
+    from pypaimon.table.table import Table
+    if table._table_type_name != Table.OBJECT_TABLE:
         raise ValueError("output_table must name an Object Table.")
     object_location = table.location()
     parsed = urlparse(object_location)
@@ -531,7 +531,8 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     stats.update([row[name] for row in rows])
                 if image_keys:
                     images = fetch_blob_bodies(
-                        reader._table.file_io, table, image_keys, 4)
+                        reader._table.file_io, table, image_keys, 4,
+                        descriptor_cols=reader._table.options.blob_descriptor_fields())
                 for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]

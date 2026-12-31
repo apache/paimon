@@ -26,6 +26,7 @@ import org.apache.paimon.predicate.CompareUtils;
 import org.apache.paimon.stats.SimpleStatsEvolutions;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.PushDownUtils;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -35,16 +36,15 @@ import org.apache.paimon.utils.ProjectedRow;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /** Local aggregator based on split statistics. */
 class LocalAggregator {
 
+    private final RowType rowType;
     private final int[] grouping;
     private final List<Aggregate> aggregates;
     private final List<DataType> groupFieldTypes;
-    private final List<String> groupFieldNames;
     private final ProjectedRow projectedPartition;
     private final InternalRowSerializer groupSerializer;
 
@@ -58,8 +58,8 @@ class LocalAggregator {
         // grouping has been converted to indices of the original table type
         this.grouping = grouping;
         this.aggregates = aggregates;
+        this.rowType = table.rowType();
         this.groupFieldTypes = new ArrayList<>(grouping.length);
-        this.groupFieldNames = new ArrayList<>(grouping.length);
 
         List<String> tableFieldNames = table.rowType().getFieldNames();
         List<String> partitionKeys = table.partitionKeys();
@@ -70,7 +70,6 @@ class LocalAggregator {
             int partitionIndex = partitionKeys.indexOf(fieldName);
             partitionProjection[i] = partitionIndex;
             groupFieldTypes.add(partitionType.getTypeAt(partitionIndex));
-            groupFieldNames.add(fieldName);
         }
 
         this.projectedPartition = ProjectedRow.from(partitionProjection);
@@ -132,6 +131,9 @@ class LocalAggregator {
                 case COUNT:
                     evaluators.add(new CountStarEvaluator());
                     break;
+                case COUNT_COLUMN:
+                    evaluators.add(new CountColumnEvaluator(aggregate));
+                    break;
                 case MIN:
                     evaluators.add(new MinEvaluator(aggregate));
                     break;
@@ -167,19 +169,11 @@ class LocalAggregator {
     }
 
     private RowType createResultRowType() {
-        List<DataField> fields = new ArrayList<>(groupFieldNames.size() + aggregates.size());
-        for (int i = 0; i < groupFieldNames.size(); i++) {
-            fields.add(new DataField(i, groupFieldNames.get(i), groupFieldTypes.get(i)));
-        }
-        for (int i = 0; i < aggregates.size(); i++) {
-            Aggregate aggregate = aggregates.get(i);
-            fields.add(
-                    new DataField(
-                            groupFieldNames.size() + i,
-                            aggregate.resultName(),
-                            aggregate.resultType()));
-        }
-        return new RowType(fields);
+        // fields are matched by position: names taken from the aggregates would clash as soon as
+        // two of a kind are pushed down, or a group field is called like one
+        List<DataType> types = new ArrayList<>(groupFieldTypes);
+        aggregates.forEach(aggregate -> types.add(aggregate.resultType()));
+        return RowType.of(types.toArray(new DataType[0]));
     }
 
     /** Aggregate information. */
@@ -201,6 +195,10 @@ class LocalAggregator {
             return new Aggregate(Kind.COUNT, -1, null);
         }
 
+        static Aggregate countColumn(int fieldIndex, DataField dataField) {
+            return new Aggregate(Kind.COUNT_COLUMN, fieldIndex, dataField);
+        }
+
         static Aggregate min(int fieldIndex, DataField dataField) {
             return new Aggregate(Kind.MIN, fieldIndex, dataField);
         }
@@ -213,6 +211,10 @@ class LocalAggregator {
             return kind == Kind.MIN || kind == Kind.MAX;
         }
 
+        boolean requiresNullCount() {
+            return kind == Kind.COUNT_COLUMN;
+        }
+
         String fieldName() {
             return fieldName;
         }
@@ -220,6 +222,7 @@ class LocalAggregator {
         private DataType resultType() {
             switch (kind) {
                 case COUNT:
+                case COUNT_COLUMN:
                     return DataTypes.BIGINT().notNull();
                 case MIN:
                 case MAX:
@@ -228,15 +231,12 @@ class LocalAggregator {
                     throw new UnsupportedOperationException("Unsupported aggregate " + kind);
             }
         }
-
-        private String resultName() {
-            return kind.name().toLowerCase(Locale.ROOT);
-        }
     }
 
     /** Aggregate Kind. */
     private enum Kind {
         COUNT,
+        COUNT_COLUMN,
         MIN,
         MAX
     }
@@ -257,6 +257,30 @@ class LocalAggregator {
         @Override
         public void update(DataSplit dataSplit) {
             result += dataSplit.mergedRowCount().getAsLong();
+        }
+
+        @Override
+        public Object result() {
+            return result;
+        }
+    }
+
+    /** Evaluator for the count of a column, from the null counts of the data files. */
+    private class CountColumnEvaluator implements AggFuncEvaluator {
+
+        private final Aggregate aggregate;
+        private long result;
+
+        private CountColumnEvaluator(Aggregate aggregate) {
+            this.aggregate = aggregate;
+        }
+
+        @Override
+        public void update(DataSplit dataSplit) {
+            result +=
+                    PushDownUtils.nonNullCount(
+                                    dataSplit, aggregate.fieldName, rowType, simpleStatsEvolutions)
+                            .getAsLong();
         }
 
         @Override

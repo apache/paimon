@@ -19,10 +19,10 @@
 
 from pypaimon.execution.native.read.builder import _predicate_to_native
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
 
-def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+def build_native_global_index(builder, partition_filter, *, execute, execution="local", concurrency=None,
+                              ray_remote_args=None):
     """Rust owns validation, snapshot selection, shard planning and file generation."""
     table = builder._table
     # Keep build parameters separate from schema defaults: alias precedence is
@@ -30,23 +30,24 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     options = _options_to_native(builder._user_options)
     table_overrides = {key: None for key, value in builder._user_options.items() if value is None}
     native_table = table.copy_without_time_travel(table_overrides) if table_overrides else table
-    native = _native_table(native_table, for_write=True).new_global_index_build_builder()
+    native = _native_table(native_table).new_global_index_build_builder()
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     native.with_options(options)
     if partition_filter is not None:
         native.with_partition_filter(_predicate_to_native(partition_filter))
     if execution == "ray":
+        from pypaimon.execution.common.commit import commit_index_changes
         from pypaimon.ray.global_index_build import build_native_index
         # Planning may authorize and capture inputs; its errors must not select
         # another engine or restart a build that may already have side effects.
         plan = native.plan()
-        messages = build_native_index(table, plan, concurrency, ray_remote_args)
-        messages.extend(from_native_commit_messages(table, plan.replacement_messages()))
-        return messages
-    return from_native_commit_messages(table, native.build())
+        messages = build_native_index(builder._table, plan, concurrency, ray_remote_args)
+        messages.extend(plan.replacement_messages())
+        return commit_index_changes(table, messages) if execute else messages
+    return native.execute() if execute else native.build()
 
 
 def build_native_index_shard(table, shard):
     """Execute captured metadata in Core; workers never replan or publish."""
-    native = _native_table(table, for_write=True).new_global_index_build_builder()
-    return from_native_commit_messages(table, native.build_shard(shard))
+    native = _native_table(table).new_global_index_build_builder()
+    return native.build_shard(shard)

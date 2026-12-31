@@ -44,6 +44,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.table.source.PushDownUtils.minmaxAvailable;
+import static org.apache.paimon.table.source.PushDownUtils.nonNullCount;
 
 /**
  * Utilities for aggregate push down.
@@ -144,7 +145,13 @@ public class AggregatePushDownUtils {
                         .filter(LocalAggregator.Aggregate::requiresMinMaxStats)
                         .map(LocalAggregator.Aggregate::fieldName)
                         .collect(Collectors.toSet());
-        if (!minMaxColumns.isEmpty()
+        Set<String> countColumns =
+                aggregates.stream()
+                        .filter(LocalAggregator.Aggregate::requiresNullCount)
+                        .map(LocalAggregator.Aggregate::fieldName)
+                        .collect(Collectors.toSet());
+        boolean statsRequired = !minMaxColumns.isEmpty() || !countColumns.isEmpty();
+        if (statsRequired
                 && (CoreOptions.fromMap(table.options()).deletionVectorsEnabled()
                         || !table.primaryKeys().isEmpty())) {
             return null;
@@ -154,7 +161,7 @@ public class AggregatePushDownUtils {
                 table.newReadBuilder()
                         .withFilter(predicate)
                         .withPartitionFilter(partitionPredicate);
-        if (minMaxColumns.isEmpty()) {
+        if (!statsRequired) {
             readBuilder.dropStats();
         }
 
@@ -178,6 +185,12 @@ public class AggregatePushDownUtils {
                 return null;
             }
 
+            for (String column : countColumns) {
+                if (!nonNullCount(split, column, table.rowType(), evolutions).isPresent()) {
+                    return null;
+                }
+            }
+
             dataSplits.add((DataSplit) split);
         }
         return dataSplits;
@@ -199,6 +212,23 @@ public class AggregatePushDownUtils {
             String functionName = aggregateExpression.getFunctionDefinition().getClass().getName();
             if (isCountStar(functionName)) {
                 aggregates.add(LocalAggregator.Aggregate.count());
+            } else if (isCount(functionName)) {
+                if (aggregateExpression.getArgs().size() != 1) {
+                    return null;
+                }
+
+                int originalFieldIndex =
+                        toOriginalFieldIndex(
+                                fieldIndexMapping,
+                                aggregateExpression.getArgs().get(0).getFieldIndex());
+                if (originalFieldIndex < 0) {
+                    return null;
+                }
+
+                aggregates.add(
+                        LocalAggregator.Aggregate.countColumn(
+                                originalFieldIndex,
+                                table.rowType().getFields().get(originalFieldIndex)));
             } else if (isMin(functionName) || isMax(functionName)) {
                 if (aggregateExpression.getArgs().size() != 1) {
                     return null;
@@ -231,6 +261,11 @@ public class AggregatePushDownUtils {
     private static boolean isCountStar(String functionName) {
         return functionName.equals(
                 "org.apache.flink.table.planner.functions.aggfunctions.Count1AggFunction");
+    }
+
+    private static boolean isCount(String functionName) {
+        return functionName.equals(
+                "org.apache.flink.table.planner.functions.aggfunctions.CountAggFunction");
     }
 
     private static boolean isMin(String functionName) {

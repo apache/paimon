@@ -426,9 +426,13 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
                                             + (queryVector == null ? "null" : queryVector.length)
                                             + ".");
                         }
-                        ensureLoaded();
-
                         RoaringNavigableMap64 includeRowIds = vectorSearch.includeRowIds();
+                        if (includeRowIds != null && includeRowIds.isEmpty()) {
+                            checkNotClosed();
+                            return Optional.empty();
+                        }
+
+                        ensureLoaded();
                         long[] candidateIds = includeRowIds == null ? null : toArray(includeRowIds);
 
                         if (debugEnabled()) {

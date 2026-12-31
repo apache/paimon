@@ -15,7 +15,8 @@
 # limitations under the License.
 
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 from pypaimon.common.options.options import Options
@@ -24,13 +25,13 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.index.pk.primary_key_index_definition import (
+from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
     PrimaryKeyIndexDefinition, PrimaryKeyIndexFamily)
-from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.index.pksorted.pk_sorted_bucket_index_state import PkSortedBucketIndexState
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.search import primary_key_sorted_index_scan as scan
@@ -86,6 +87,60 @@ class PrimaryKeySortedIndexScanTest(unittest.TestCase):
         self.assertEqual(1, len(created))
         self.assertEqual([1], evaluated.files[0].result.results().to_list())
         self.assertEqual([1], evaluated.files[1].result.results().to_list())
+
+    def test_readers_close_between_buckets_and_skip_merge_splits(self):
+        field = DataField(3, "value", AtomicType("INT"))
+        definition = PrimaryKeyIndexDefinition(
+            "value", 3, "btree", Options.from_none(), PrimaryKeyIndexFamily.BTREE)
+        partition = GenericRow([], [])
+        entries, splits = [], []
+        for bucket in range(4):
+            name = "file-{}".format(bucket)
+            file = SimpleNamespace(file_name=name, row_count=4, level=1, file_source=1)
+            splits.append(DataSplit([file], partition, bucket, raw_convertible=bucket != 1))
+            source = PrimaryKeyIndexSourceMeta(1, [PrimaryKeyIndexSourceFile(name, 4)]).serialize()
+            payload = IndexFileMeta(
+                "btree", "index-{}".format(bucket), 1, 4,
+                global_index_meta=GlobalIndexMeta(0, 3, 3, source_meta=source))
+            entries.append(IndexManifestEntry(0, partition, bucket, payload))
+
+        events = []
+
+        def reader_factory(file_plan, *_):
+            bucket = file_plan.source_split.bucket
+            events.append(("open", bucket))
+            reader = _Reader()
+            reader.close = lambda: events.append(("close", bucket))
+            return reader
+
+        result = scan.evaluate(
+            scan.plan(9, splits, [definition], entries), [field],
+            PredicateBuilder([field]).equal("value", 1), [definition], reader_factory)
+        self.assertEqual([file.file.source_split for file in result.files], splits)
+        self.assertEqual(events, [(event, bucket) for bucket in (0, 2, 3) for event in ("open", "close")])
+
+    def test_bucket_cleanup_waits_for_inflight_query(self):
+        pending = Future()
+        closing = Event()
+        closed = []
+        reader = _Reader()
+        reader.visit_equal = lambda *_: pending
+        reader.close = lambda: closed.append(pending.done())
+        shared = scan._SharedGlobalIndexReader(reader, [PrimaryKeyIndexSourceFile("a", 2)])
+        shared.visit_equal(None, 1)
+
+        def close():
+            closing.set()
+            shared.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cleanup = pool.submit(close)
+            try:
+                self.assertTrue(closing.wait(5))
+            finally:
+                pending.set_result(None)
+            cleanup.result(timeout=5)
+        self.assertEqual([True], closed)
 
     def test_retired_source_offsets_and_new_source_falls_back(self):
         field = DataField(3, "value", AtomicType("INT"))

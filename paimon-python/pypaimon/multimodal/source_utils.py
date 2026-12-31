@@ -47,18 +47,19 @@ def _normalize_source_path(value):
     return _quote_uri_path(path)
 
 
-def _quote_uri_path(uri):
+def _quote_uri_path(uri, safe="/:%"):
     match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://[^/]*)(.*)$", uri)
     if match is None:
         return uri
-    return match.group(1) + quote(match.group(2), safe="/:%")
+    return match.group(1) + quote(match.group(2), safe=safe)
 
 
 def _qualified_status_path(parent_path, status):
     status_path = str(status.path)
     status_uri = urlparse(status_path)
     if status_uri.scheme and not _is_windows_drive_path(status_uri):
-        return _quote_uri_path(status_path)
+        # FileIO reports raw object names, even when the scheme is present.
+        return _quote_uri_path(status_path, safe="/:")
 
     parent_uri = urlparse(parent_path)
     scheme = parent_uri.scheme.lower()

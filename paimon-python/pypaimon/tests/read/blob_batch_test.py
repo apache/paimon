@@ -45,14 +45,68 @@ def images(tmp_path):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_scan_fetches_blobs_through_native_table(images, stream):
-    with patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
-                      side_effect=AssertionError("Python range read")), patch.object(
-            BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python descriptor decoding")):
+    with patch.object(type(images.raw_table.file_io), "_read_blob_batch",
+                      side_effect=AssertionError("Resolved the payload twice")), \
+            patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
+                         side_effect=AssertionError("Python range read")), \
+            patch.object(BlobDescriptorSerde, "deserialize",
+                         side_effect=AssertionError("Python descriptor decoding")):
         query = images.scan()
         batches = query.stream_blobs(parallelism=2) if stream else [query.read_blobs(parallelism=2)]
         rows = {key: body for data, bodies in batches
                 for key, body in zip(data["key"].to_pylist(), bodies["payload"])}
     assert rows == {"one": b"first", "two": b"second"}
+
+
+def test_scans_preserve_captured_plan(images):
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("materialized Python splits")):
+        assert images.scan().to_arrow().num_rows == 2
+        assert images.scan().read_blobs()[1]["payload"] == [b"first", b"second"]
+
+
+def test_torch_index_uses_captured_plan(images):
+    pytest.importorskip("torch")
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("materialized Python splits")):
+        dataset = images.scan().to_torch(streaming=False)
+        assert len(dataset) == 2
+        assert dataset[1]["key"] == "two"
+
+
+@pytest.mark.parametrize("batch_format", ["row", "pyarrow"])
+def test_streaming_torch_keeps_plan_across_workers(images, batch_format):
+    pytest.importorskip("torch")
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("materialized Python splits")):
+        builder = images.raw_table.new_read_builder().with_projection(["key"])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan(), streaming=True,
+                                              batch_format=batch_format, sharding_rank=0, sharding_world_size=2)
+        samples = list(dataset)
+        if batch_format == "row":
+            assert [row["key"] for row in samples] == ["one", "two"]
+        else:
+            assert pa.Table.from_batches(samples)["key"].to_pylist() == ["one", "two"]
+
+
+def test_iterator_blob_refs_share_one_batch(images):
+    table = images.raw_table.copy({"blob-as-descriptor": "true"})
+    builder = table.new_read_builder().with_projection(["payload"])
+    rows = builder.new_read().to_iterator(builder.new_scan().plan().splits())
+    refs = [row.get_blob(0) for row in rows]
+    source = table.file_io
+    with patch.object(source, "_read_blob_batch", wraps=source._read_blob_batch) as batch, \
+            patch.object(source, "_open_blob", side_effect=AssertionError("single BLOB open")):
+        assert source.read_blobs_concurrent(refs, 2) == [b"first", b"second"]
+    batch.assert_called_once()
+
+
+def test_explicit_split_changes_are_visible(images):
+    builder = images.raw_table.new_read_builder()
+    plan = builder.new_scan().plan()
+    splits = plan.splits()
+    splits.clear()
+    assert builder.new_read().to_arrow(splits).num_rows == 0
 
 
 def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
@@ -116,15 +170,19 @@ def test_affinity_reuses_locations_between_prefetch_and_reads(images, tmp_path, 
 def test_blob_column_order_and_duplicates(images):
     first = BlobDescriptor("memory:/first", 0, 1).serialize()
     second = BlobDescriptor("memory:/second", 0, 1).serialize()
-    cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
+    pairs = [[("k", first), ("k", second)], None]
+    maps = pa.array(pairs, type=pa.map_(pa.string(), pa.binary()))
+    cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": pairs, "d": maps}
+    expected = [[("k", b"A"), ("k", b"B")], None]
     with patch.object(images.raw_table.file_io, "_io") as handle:
-        handle.read_blobs.return_value = [b"A", None, b"B", b"raw", b"A", b"B"]
-        values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c"], ["b"])
+        handle.read_blobs.return_value = [b"A", None, [b"B", b"raw"], [], [b"A", b"B"], None, *expected]
+        values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c", "d"], ["b"])
         handle.read_blobs.assert_called_once()
         arrays = handle.read_blobs.call_args.args[0]
         assert handle.read_blobs.call_args.kwargs == {"parallelism": 2}
-        assert [array.to_pylist() for array in arrays] == [[first, None], [second, b"raw"], [first, second]]
-    assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
+        assert [array.to_pylist() for array in arrays] == [cells["a"], cells["b"], [[first, second], None], pairs]
+        assert arrays[3] is maps
+    assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": expected, "d": expected}
 
 
 def test_blob_column_failure_is_not_retried(images):
@@ -220,3 +278,22 @@ def test_audio_headers_and_windows_use_table_ranges(images, tmp_path):
         rows = reader.read_batch([descriptor, descriptor.serialize()], start_frame=[3, 1], frame_count=1)
         assert [samples.item() for samples, rate in rows] == [0.75, 0.25]
         ranges.assert_called_once_with([(descriptor.uri, 52, 2), (descriptor.uri, 56, 2)], 2)
+
+
+@pytest.mark.parametrize("count,start", [(0, 0), (4, 13), (2, 2**40)])
+def test_video_frame_batches_use_the_table_codec(images, count, start):
+    from pypaimon.multimodal.table import _video_frame_descriptors
+
+    source = images.raw_table.file_io
+    payload = BlobDescriptor("file:///片段.mp4", 19, 1234)
+    expected = [VideoFrameDescriptor(payload.uri, 19, 1234, i).serialize() for i in range(start, start + count)]
+    with patch.object(VideoFrameDescriptor, "serialize", side_effect=AssertionError("per-frame Python encoding")):
+        frames = _video_frame_descriptors(source, payload, count, start)
+    assert frames.equals(pa.array(expected, type=pa.large_binary()))
+
+
+def test_video_frame_index_overflow_does_not_wrap(images):
+    from pypaimon.multimodal.table import _video_frame_descriptors
+
+    with pytest.raises(pa.ArrowInvalid, match="overflow"):
+        _video_frame_descriptors(images.raw_table.file_io, BlobDescriptor("file:///a.mp4", 0, 40), 2, 2**63 - 1)

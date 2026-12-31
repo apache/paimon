@@ -26,6 +26,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -54,7 +55,7 @@ def _fields(*names):
 class TestExtraFieldsWidening(unittest.TestCase):
 
     def _extra(self, result, read, table):
-        return [f.name for f in result.get_extra_fields(
+        return [f.name for f in QueryAuthRules(result).get_extra_fields(
             _fields(*read), _fields(*table))]
 
     def test_filter_operands_widen(self):

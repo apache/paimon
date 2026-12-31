@@ -432,6 +432,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 .allMatch(rowType::containsField);
     }
 
+    public static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
+        return GlobalIndexEvaluator.normalizedChildren(predicate);
+    }
+
     public Optional<GlobalIndexResult> scan(Predicate predicate) {
         return scanWithCoverage(predicate).map(GlobalIndexEvaluator.Evaluation::result);
     }

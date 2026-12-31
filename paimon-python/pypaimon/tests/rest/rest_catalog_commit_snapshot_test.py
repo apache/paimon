@@ -33,7 +33,7 @@ from pypaimon.common.options import Options
 from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
@@ -268,7 +268,7 @@ class TestRESTCommit(RESTBaseTest):
             id=latest.id + 1,
             uuid=str(uuid.uuid4()),
         )
-        table_uuid = self.table.catalog_environment.uuid
+        table_uuid = self.table.uuid()
 
         self.assertFalse(
             self.rest_catalog.commit_snapshot(

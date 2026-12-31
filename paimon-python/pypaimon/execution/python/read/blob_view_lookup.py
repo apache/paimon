@@ -22,6 +22,8 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.uri_reader import UriReader, UriReaderFactory
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
+from pypaimon.execution.python.catalog.catalog_factory import create_from_context
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
@@ -60,7 +62,6 @@ class BlobViewLookup:
     def __init__(self, table):
         self._table = table
         self._descriptor_cache: Dict[BlobViewStruct, BlobDescriptor] = {}
-        self._uri_reader_cache: Dict[str, UriReader] = {}
         self._uri_reader_factory_cache: Dict[str, UriReaderFactory] = {}
         self._null_value_cache: Set[BlobViewStruct] = set()
 
@@ -120,18 +121,11 @@ class BlobViewLookup:
     def resolve_uri_reader(self, view_struct: BlobViewStruct) -> UriReader:
         table_key = view_struct.identifier.get_full_name()
         factory = self._uri_reader_factory_cache.get(table_key)
-        descriptor = self._descriptor_cache.get(view_struct)
-        if factory is not None and descriptor is not None:
-            # from_file_io: HTTP(S) stays on HttpUriReader; other URIs reuse
-            # the upstream table FileIO (REST table token).
-            return factory.create(descriptor.uri)
-        uri_reader = self._uri_reader_cache.get(table_key)
-        if uri_reader is None:
+        if factory is None:
             raise ValueError(
                 "Cannot resolve BlobViewStruct {} because upstream table {} "
-                "was not loaded.".format(view_struct, table_key)
-            )
-        return uri_reader
+                "was not loaded.".format(view_struct, table_key))
+        return factory.create(self.resolve_descriptor(view_struct).uri)
 
     def serialize_view_field_value(self, value):
         """Replace BlobViewStruct bytes with descriptor bytes for Arrow output."""
@@ -178,8 +172,6 @@ class BlobViewLookup:
     def _create_table_read_plan(self, table_refs: TableReferences) -> TableReadPlan:
         upstream_table = self._load_table(table_refs.identifier)
         table_key = table_refs.identifier.get_full_name()
-        self._uri_reader_cache[table_key] = UriReader.from_file(
-            upstream_table.file_io)
         self._uri_reader_factory_cache[table_key] = (
             UriReaderFactory.from_file_io(upstream_table.file_io))
 
@@ -315,7 +307,6 @@ class BlobViewLookup:
         if catalog_loader is not None and dependency_context is catalog_context:
             catalog = catalog_loader.load()
         else:
-            from pypaimon.catalog.catalog_factory import CatalogFactory
             # A nested external REST table may already carry Read-Via, which makes
             # dependency_read_context() return the original context unchanged. Such
             # a table has no catalog loader, and the REST response is the provenance
@@ -328,9 +319,8 @@ class BlobViewLookup:
                 dependency_options = dependency_context.options.copy()
                 if not dependency_options.contains(CatalogOptions.METASTORE):
                     dependency_options.set(CatalogOptions.METASTORE, "rest")
-                dependency_context = dependency_context.with_options(dependency_options)
-            catalog = CatalogFactory.create_from_context(
-                dependency_context, config_required=False)
+                dependency_context = PythonCatalogContext(dependency_options, dependency_context)
+            catalog = create_from_context(dependency_context, config_required=False)
         return catalog.get_table(identifier)
 
     @staticmethod
@@ -376,4 +366,4 @@ def dependency_read_context(environment):
     dependency_options.to_map()[read_via] = RESTUtil.encode_string(
         JSON.to_json(environment.identifier, separators=(",", ":"))
     )
-    return context.with_options(dependency_options)
+    return PythonCatalogContext(dependency_options, context)

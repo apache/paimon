@@ -46,6 +46,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -755,6 +756,56 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
         assertThat(result.get(0).getVector(1).toFloatArray()).isEqualTo(values);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"1000.00", "\"999.995\""})
+    public void testDecimalOverflowFailsByDefault(String value) {
+        RowType rowType = DataTypes.ROW(DataTypes.DECIMAL(5, 2));
+
+        assertThatThrownBy(() -> readRawJson(rowType, "{\"f0\":" + value + "}"))
+                .isInstanceOf(IOException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testDecimalMapKeyOverflowFailsByDefault() {
+        RowType rowType = DataTypes.ROW(DataTypes.MAP(DataTypes.DECIMAL(5, 2), DataTypes.INT()));
+
+        assertThatThrownBy(() -> readRawJson(rowType, "{\"f0\":{\"1000.00\":1}}"))
+                .isInstanceOf(IOException.class)
+                .hasRootCauseInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testIgnoreDecimalOverflow() throws IOException {
+        DataType decimal = DataTypes.DECIMAL(5, 2);
+        RowType rowType = DataTypes.ROW(decimal, DataTypes.MAP(decimal, DataTypes.INT()));
+        Options options = new Options();
+        options.set(JsonOptions.JSON_IGNORE_PARSE_ERRORS, true);
+        String json = "{\"f0\":1000.00,\"f1\":{\"1000.00\":1,\"12.34\":2}}\n{\"f0\":999.99}";
+
+        List<InternalRow> rows = readRawJson(rowType, json, options);
+
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).isNullAt(0)).isTrue();
+        InternalMap map = rows.get(0).getMap(1);
+        assertThat(map.size()).isEqualTo(1);
+        assertThat(map.keyArray().getDecimal(0, 5, 2).toBigDecimal())
+                .isEqualTo(new BigDecimal("12.34"));
+        assertThat(map.valueArray().getInt(0)).isEqualTo(2);
+        assertThat(rows.get(1).getDecimal(0, 5, 2).toBigDecimal())
+                .isEqualTo(new BigDecimal("999.99"));
+    }
+
+    @Test
+    public void testReadNullAndRoundedDecimal() throws IOException {
+        RowType rowType = DataTypes.ROW(DataTypes.DECIMAL(5, 2), DataTypes.DECIMAL(5, 2));
+
+        InternalRow row = readRawJson(rowType, "{\"f0\":null,\"f1\":999.994}").get(0);
+
+        assertThat(row.isNullAt(0)).isTrue();
+        assertThat(row.getDecimal(1, 5, 2).toBigDecimal()).isEqualTo(new BigDecimal("999.99"));
+    }
+
     @Test
     public void testReadNumericDecimalKeepsPrecision() throws IOException {
         // DECIMAL maps to a JSON number, but Paimon's own writer emits DECIMAL as a string, so
@@ -874,8 +925,13 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
     }
 
     private List<InternalRow> readRawJson(RowType rowType, String jsonLine) throws IOException {
+        return readRawJson(rowType, jsonLine, new Options());
+    }
+
+    private List<InternalRow> readRawJson(RowType rowType, String jsonLine, Options options)
+            throws IOException {
         FileFormat format =
-                new JsonFileFormat(new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+                new JsonFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
         Path testFile = new Path(parent, "raw_json_" + UUID.randomUUID() + ".json");
         try (PositionOutputStream out = fileIO.newOutputStream(testFile, false)) {
             out.write((jsonLine + "\n").getBytes(StandardCharsets.UTF_8));

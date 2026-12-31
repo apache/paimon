@@ -22,11 +22,11 @@ import pyarrow as pa
 import pytest
 from unittest.mock import patch
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _table(tmp_path, options=None, with_op=False):
@@ -46,12 +46,12 @@ def _write(table, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     if isinstance(table, RustTable):
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
     try:
         for values, kind in rows:
             writer.write_row(GenericRow(values, table.fields, kind))
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         if stream:
             commit.commit(writer.prepare_commit(1), 1)
         else:
@@ -126,8 +126,8 @@ def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, row_first, producer
                 {'id': [1], 'value': [10]}, schema=schema))
             writer.write_row(GenericRow([1, 20], table.fields, RowKind.DELETE))
         if isinstance(table, RustTable):
-            assert isinstance(writer, NativeTableWrite)
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
+            assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()

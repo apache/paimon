@@ -25,10 +25,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.python_only
@@ -61,7 +61,7 @@ def test_prepared_file_creation_times_have_millisecond_precision(tmp_path, strea
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert not isinstance(writer, NativeTableWrite)
+    assert not is_native_writer(writer)
     now = Timestamp.from_local_date_time(datetime(2024, 6, 1, 12, 30, 40, 123456))
     expected = now.to_millis_timestamp()
     try:

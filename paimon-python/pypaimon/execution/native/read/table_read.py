@@ -17,176 +17,85 @@
 
 """Native reads and adaptation to the public Arrow and row contracts."""
 
-from typing import List, Optional
+import pyarrow as pa
 
-
-from pypaimon.read.read_support import close_read_source, read_row_ids
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
+from pypaimon.common.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native.table import validate_native_blob_view
-from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.split import Split
+from pypaimon.table.source.plan import SplitPlan
+from pypaimon.execution.native.schema import arrow_schema
 
 
-def _table_reader(read, blob_parallelism=None):
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
-        read_type=read.read_type, include_row_kind=read.include_row_kind)
-    if blob_parallelism is not None:
-        builder = builder.with_blob_parallelism(blob_parallelism)
-    return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
-
-
-def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
-    """Apply the public read configuration once and stream from Rust."""
-    batches = _table_reader(read, blob_parallelism).read_arrow(splits, parallelism=parallelism, ordered=ordered)
-    return project_reader(batches, read)
-
-
-def project_reader(reader, read):
-    if read.output_projection is None:
+def project_reader(reader, read, *, internal_rows=False):
+    columns = read.output_projection.columns if read.output_projection is not None else None
+    kind = 'rowkind' if internal_rows else ROW_KIND_COLUMN if read.include_row_kind else None
+    if columns is None and kind is None:
         return reader
-    columns = read.output_projection.columns
-    if all(path == [name] for name, path in columns):
-        names = [name for name, _ in columns]
-        return reader.project(['rowkind', *names] if read.include_row_kind else names)
-
-    aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
-    if read.include_row_kind:
-        # The leading transport field must not overwrite a user's alias.
-        kind = read._row_kind_column
-        while kind in aliases:
-            kind = '_' + kind
-        aliases = {kind: 'rowkind', **aliases}
-    return reader.project(aliases)
+    return reader.project(columns, row_kind_name=kind)
 
 
-class NativeTableRead:
-    """Adapt one configured read to Core without constructing Python readers."""
+def native_read(read, splits, *, parallelism=None, ordered=False, blob_parallelism=None, internal_rows=False):
+    from pypaimon.execution.native.read.split_adapter import read_splits
 
-    @staticmethod
-    def plan_input(plan):
-        from pypaimon.execution.native.read.plan import captured_plan
-        captured = captured_plan(plan)
-        return captured if captured is not None else plan.splits()
+    batches = read._execution.read_arrow(
+        read_splits(read.table, splits), parallelism=parallelism, ordered=ordered,
+        blob_parallelism=blob_parallelism, include_row_kind=internal_rows or read.include_row_kind)
+    return project_reader(batches, read, internal_rows=internal_rows)
 
-    @staticmethod
-    def supports_row_id_projection(read):
-        return True
 
-    @staticmethod
-    def preload_torch_descriptors(dataset, max_bytes):
-        from pypaimon.read.split import DataSplit
-        from pypaimon.schema.data_types import is_blob_type
+def read_batches(read, splits, parallelism=None, blob_parallelism=1, *, ordered=False, internal_rows=False):
+    _resolve_blob_parallelism(blob_parallelism)
+    if parallelism is not None and parallelism < 1:
+        raise ValueError(f"parallelism must be >= 1, got: {parallelism}")
+    try:
+        return native_read(read, splits, parallelism=parallelism, ordered=ordered,
+                           blob_parallelism=blob_parallelism, internal_rows=internal_rows)
+    except Exception as error:
+        runtime.propagate_fork_safety_error(error)
+        raise
 
-        read = dataset.table_read
-        projection = read.output_projection
-        if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
-            raise ValueError("cache_blob_descriptors requires a flat projection")
-        if any(not isinstance(split, DataSplit) for split in dataset.splits):
-            raise ValueError("cache_blob_descriptors requires unrestricted splits")
-        data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
-        name = next(field.name for field in read.read_type if is_blob_type(field.type))
-        return data.combine_chunks(), name, data.nbytes
 
-    @staticmethod
-    def read_cached_blobs(dataset, refs):
-        limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-        return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
+def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, ordered=False, managed=False):
+    return pa.RecordBatchReader.from_stream(
+        read_batches(read, splits, parallelism, blob_parallelism, ordered=ordered))
 
-    @staticmethod
-    def read_torch_rows(dataset, row_ids):
-        batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
-                                   blob_parallelism=dataset._blob_parallelism)
-        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
-    @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, parallelism):
-        # A serial Rust stream also needs to be closed when iteration stops early.
-        return True
+def to_arrow(read, splits, parallelism, blob_parallelism):
+    with arrow_batch_reader(read, splits, parallelism, blob_parallelism, ordered=True) as reader:
+        return reader.read_all()
 
-    def __init__(self, read):
-        self._read = read
 
-    def _materialize(self, splits, parallelism=None, blob_parallelism=None):
-        from pypaimon.read.read_support import _batches_to_arrow
-        schema, batches = self.arrow_batches(splits, parallelism, blob_parallelism, ordered=True)
-        return _batches_to_arrow(batches, schema)
+def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+    _resolve_blob_parallelism(blob_parallelism)
+    reader = read._execution.read_row_ids(index, pa.array(row_ids, type=pa.int64()),
+                                          blob_parallelism=blob_parallelism)
+    with pa.RecordBatchReader.from_stream(project_reader(reader, read)) as batches:
+        return batches.read_all()
 
-    def arrow_batches(self, splits, parallelism=None, blob_parallelism=None, ordered=False):
-        reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
-                                   ordered=ordered)
-        schema = reader.schema
-        # The Python API calls the leading row-kind transport field _row_kind.
-        # Rename by position because output projections may repeat column names.
-        if self._read.include_row_kind and schema.names[0] != self._read._row_kind_column:
-            schema = schema.set(0, schema.field(0).with_name(self._read._row_kind_column))
 
-            def renamed():
-                try:
-                    for batch in reader:
-                        yield batch.rename_columns(schema.names)
-                finally:
-                    reader.close()
+def schema_for_read(read):
+    from pypaimon_rust import TableType
+    return arrow_schema(read.read_type, runtime=read.table.table_type is not TableType.OBJECT_TABLE)
 
-            return schema, renamed()
-        return schema, reader
 
-    def read_batches(
-            self,
-            splits: List[Split],
-            parallelism: Optional[int] = None,
-            blob_parallelism=1,
-            ordered: bool = False):
-        """Read batches using the selected Rust table."""
-        read = self._read
-        import os
-        read._resolve_blob_parallelism(blob_parallelism)
-        effective = read._resolve_parallelism(parallelism, len(splits))
-        # Core sizes its worker pool by independent file groups, not just split count.
-        parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
-        from pypaimon.read.push_down_utils import predicate_field_names
-        names = {field.name for field in read.read_type}
-        if read.predicate is not None:
-            names.update(predicate_field_names(read.predicate))
-        validate_native_blob_view(read.table, names)
-        from pypaimon_rust import Plan
-        if not isinstance(splits, Plan):
-            from pypaimon.execution.native.read.split_adapter import read_split
-            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
-            splits = [read_split(split, use_ids) for split in splits]
-        # Python adapts the public configuration; Core owns split grouping,
-        # bounded concurrency, the row quota and cancellation of every stream.
+def read_rows(read, splits, parallelism=1):
+    from pypaimon.execution.native.read.row_iterator import native_rows
+    from pypaimon.common.read_projection import output_fields
+
+    fields = output_fields(read.read_type, read.output_projection)
+    if not splits or (isinstance(splits, SplitPlan) and not splits.splits()):
+        return iter(())
+    # InternalRow carries row kind separately from projected fields.
+    batches = read_batches(read, splits, parallelism=parallelism, ordered=True, internal_rows=True)
+
+    def rows():
+        failure = None
         try:
-            return native_read(
-                read, splits, parallelism=parallelism,
-                ordered=ordered, blob_parallelism=blob_parallelism)
-        except Exception as error:
-            runtime._raise_if_native_fork_safety_error(error)
+            yield from native_rows(batches, read.table, fields)
+        except BaseException as error:
+            failure = error
             raise
+        finally:
+            close_read_source(batches, failure)
 
-    def read_rows(self, splits):
-        read = self._read
-        from copy import copy
-        from pypaimon.execution.native.read.row_iterator import native_rows
-        from pypaimon.read.read_type import output_fields
-
-        # InternalRow carries row kind separately from projected fields.
-        read = copy(read)
-        read.include_row_kind = True
-        read._row_kind_column = 'rowkind'
-        fields = output_fields(read.read_type, read.output_projection)
-        if not splits:
-            return iter(())
-        batches = NativeTableRead(read).read_batches(splits, parallelism=1, ordered=True)
-
-        def rows():
-            failure = None
-            try:
-                yield from native_rows(batches, read.table, fields)
-            except BaseException as error:
-                failure = error
-                raise
-            finally:
-                close_read_source(batches, failure)
-
-        return rows()
+    return rows()

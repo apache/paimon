@@ -205,8 +205,16 @@ public class SortedFileMetaSelector implements FunctionVisitor<Optional<List<Glo
                             if (meta.onlyNulls()) {
                                 return false;
                             }
+                            Object minKey =
+                                    meta.firstKey() == null ? null : deserialize(meta.firstKey());
+                            Object maxKey =
+                                    meta.lastKey() == null ? null : deserialize(meta.lastKey());
                             for (Object literal : literals) {
-                                if (literal != null && overlaps(meta, literal, literal)) {
+                                if (literal != null
+                                        && (minKey == null
+                                                || comparator.compare(minKey, literal) <= 0)
+                                        && (maxKey == null
+                                                || comparator.compare(maxKey, literal) >= 0)) {
                                     return true;
                                 }
                             }

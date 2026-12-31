@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -129,7 +130,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertGreater(len(data_files), 0)
         for file_meta in data_files:
@@ -159,7 +160,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertGreater(len(data_files), 0)
         for file_meta in data_files:
@@ -193,7 +194,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         self.assertGreater(len([f for f in all_files if f.file_name.endswith('.parquet')]), 0)
         self.assertGreater(len([f for f in all_files if f.file_name.endswith('.blob')]), 0)
         for file_meta in all_files:
@@ -226,7 +227,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.close()
         tc.close()
 
-        data_files = [nf for m in cmts for nf in m.new_files
+        data_files = [nf for m in cmts for nf in message_files(m)
                       if nf.file_name.endswith('.parquet')]
         self.assertEqual(1, len(data_files))
         sidecars = self._row_sidecar_files(data_files[0])
@@ -274,7 +275,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         data_file = next(
-            nf for manifest in cmts for nf in manifest.new_files
+            nf for manifest in cmts for nf in message_files(manifest)
             if nf.file_name.endswith('.parquet'))
         self.assertEqual(1, len(self._row_sidecar_files(data_file)))
         os.remove(self._file_path(data_file))
@@ -323,7 +324,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 tc.close()
 
                 data_file = next(
-                    nf for manifest in cmts for nf in manifest.new_files
+                    nf for manifest in cmts for nf in message_files(manifest)
                     if nf.file_name.endswith('.parquet'))
                 self.assertEqual(
                     1, len(self._row_sidecar_files(data_file)))
@@ -379,7 +380,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'score': [1.1, 2.2, 3.3]},
             schema=pa.schema([('score', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -389,7 +390,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         c.close()
 
         # verify file format
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         for f in all_files:
             self.assertTrue(f.file_name.endswith('.parquet'),
                             f"Expected parquet file, got {f.file_name}")
@@ -431,7 +432,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'v': ['new1', 'new2']}, schema=pa.schema([('v', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -481,7 +482,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w_c.write_arrow(pa.Table.from_pydict(
             {'c': [0.3, 0.4]},
             schema=pa.schema([('c', pa.float32())])))
-        cmts = w_ab.prepare_commit() + w_c.prepare_commit()
+        cmts = python_messages(w_ab.prepare_commit() + w_c.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 2
@@ -530,7 +531,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify we produced both parquet and blob files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0)
@@ -562,7 +563,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }, schema=pa_schema))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0)
@@ -616,7 +617,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.write_arrow(pa.Table.from_pydict(
             {'name': ['Alice', 'Bob']},
             schema=pa.schema([('name', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -662,7 +663,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tw.write_arrow(pa.Table.from_pydict(
             {'tag': ['t1', 't2']},
             schema=pa.schema([('tag', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -705,7 +706,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify blob files were produced
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreaterEqual(len(blob_files), 2)
 
@@ -748,7 +749,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'val': [1.5, 2.5, 3.5]},
             schema=pa.schema([('val', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -758,7 +759,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         c.close()
 
         # verify vortex files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         for f in all_files:
             self.assertTrue(f.file_name.endswith('.vortex'),
                             f"Expected vortex file, got {f.file_name}")
@@ -801,7 +802,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc = wb.new_commit()
         tw.write_arrow(pa.Table.from_pydict(
             {'v': ['new', 'new']}, schema=pa.schema([('v', pa.string())])))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0
@@ -850,7 +851,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'x': [3]}, schema=pa.schema([('x', pa.int32())])))
         w_y.write_arrow(pa.Table.from_pydict(
             {'y': ['c']}, schema=pa.schema([('y', pa.string())])))
-        cmts = w_x.prepare_commit() + w_y.prepare_commit()
+        cmts = python_messages(w_x.prepare_commit() + w_y.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 2
@@ -936,7 +937,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0)
@@ -987,7 +988,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         }))
         commit_messages = writer.prepare_commit()
 
-        all_files = [nf for msg in commit_messages for nf in msg.new_files]
+        all_files = [nf for msg in commit_messages for nf in message_files(msg)]
         for file_meta in all_files:
             self.assertTrue(table.file_io.exists(self._file_path(file_meta)))
 
@@ -1045,7 +1046,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         cmts = tw.prepare_commit()
 
         # should produce both normal and vector files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0)
@@ -1212,7 +1213,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify two file types: .vortex + .vector.vortex
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         normal_files = [f for f in all_files if not DataFileMeta.is_vector_file(f.file_name)]
         vector_files = [f for f in all_files if DataFileMeta.is_vector_file(f.file_name)]
         self.assertGreater(len(normal_files), 0, "should produce normal vortex files")
@@ -1265,7 +1266,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # verify parquet + blob files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreater(len(parquet_files), 0, "should produce parquet files")
@@ -1317,7 +1318,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         tc.close()
 
         # DedicatedFormatWriter produces parquet + blob + vector files
-        all_files = [nf for m in cmts for nf in m.new_files]
+        all_files = [nf for m in cmts for nf in message_files(m)]
         parquet_files = [f for f in all_files
                          if f.file_name.endswith('.parquet')
                          and not DataFileMeta.is_vector_file(f.file_name)]
@@ -1402,7 +1403,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                     # Route the batch by pt without adding pt to the physical write columns.
                     batch = batch.append_column('pt', ['x'] * batch.num_rows)
                 writer.write_arrow(batch)
-                messages = writer.prepare_commit()
+                messages = python_messages(writer.prepare_commit())
                 if first_row_id is not None:
                     for message in messages:
                         for file in message.new_files:
@@ -1417,7 +1418,8 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['embedding', 'image']), first_row_id=1)
 
         from pypaimon.execution.native.runtime import native_runtime_available
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
+        from pypaimon.tests.split_utils import python_split
 
         native = is_rust_table(table) and native_runtime_available()
 
@@ -1444,6 +1446,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         if native:
             delta = table.copy({'incremental-between': '2,3'})
             source, = delta.new_read_builder().new_scan().plan().splits()
+            source = python_split(source)
             for fields in (['embedding'], ['image'], ['embedding', 'image']):
                 files = [f for f in source.files if set(f.write_cols).intersection(fields)]
                 split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,
@@ -1564,7 +1567,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                           0.0, 0.5, 0.5,
                           0.5, 0.0, 0.5], type=pa.float32()), 3),
         }))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
 
         # should produce only vector files, no normal or blob files
         all_files = [nf for m in cmts for nf in m.new_files]
@@ -1651,7 +1654,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         w1.write_arrow(pa.Table.from_pydict(
             {'col_b': [float(i) for i in range(n)]},
             schema=pa.schema([('col_b', pa.float64())])))
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for m in cmts:
             for nf in m.new_files:
                 nf.first_row_id = 0

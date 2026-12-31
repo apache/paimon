@@ -23,11 +23,13 @@ import pickle
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 from daft.datatype import DataType
 from daft.io.sink import DataSink, WriteResult
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
 
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
@@ -314,10 +316,9 @@ def make_fixed_bucket_udf(table: Table):
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.write.input_adapter import create_input_router
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     router = create_input_router(table)
 
     @daft.func.batch(return_dtype=DataType.int32())
@@ -340,10 +341,9 @@ def make_dynamic_routing_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.write.input_adapter import create_dynamic_bucket_assigner_router
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     router = create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
     return_fields = {
         assigner_column: DataType.int32(),
@@ -389,10 +389,9 @@ def make_dynamic_bucket_assignment_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.write.input_adapter import create_dynamic_bucket_assigner
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     partition_names = set(table.partition_keys)
     output_fields = [
@@ -410,7 +409,6 @@ def make_dynamic_bucket_assignment_udf(
         unnest=True,
     )
     def _assign_dynamic_bucket(*columns) -> Series:
-        import pyarrow.compute as pc
 
         assigner_values = columns[data_column_count].to_arrow()
         if len(assigner_values) == 0:
@@ -469,10 +467,9 @@ def make_group_write_udf(
     import daft
     from daft import DataType, Series
 
-    from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.bucket_mode import BucketMode
 
-    schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+    schema = table_arrow_schema(table)
     data_column_count = len(schema)
     dynamic_bucket = BucketMode.from_table(table) == BucketMode.HASH_DYNAMIC
 
@@ -482,21 +479,18 @@ def make_group_write_udf(
         bucket = None
         group_base_snapshot_id = base_snapshot_id
         if precomputed_bucket:
-            bucket_values = columns[data_column_count].to_pylist()
-            if not bucket_values:
+            bucket_values = columns[data_column_count].to_arrow()
+            if not len(bucket_values):
                 return Series.from_arrow(pa.array([], type=pa.binary()))
-            bucket = bucket_values[0]
-            if any(value != bucket for value in bucket_values):
+            bucket = bucket_values[0].as_py()
+            if pc.count_distinct(bucket_values, mode="all").as_py() != 1:
                 raise RuntimeError(
                     "A Paimon write group contained multiple buckets"
                 )
             if dynamic_bucket:
-                base_snapshot_values = columns[data_column_count + 1].to_pylist()
-                observed_base_snapshot_id = base_snapshot_values[0]
-                if any(
-                    value != observed_base_snapshot_id
-                    for value in base_snapshot_values
-                ):
+                base_snapshot_values = columns[data_column_count + 1].to_arrow()
+                observed_base_snapshot_id = base_snapshot_values[0].as_py()
+                if pc.count_distinct(base_snapshot_values, mode="all").as_py() != 1:
                     raise RuntimeError(
                         "A dynamic-bucket group contained multiple base "
                         "snapshots"

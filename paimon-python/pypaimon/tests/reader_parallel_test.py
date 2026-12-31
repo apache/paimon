@@ -19,7 +19,6 @@ import os
 import shutil
 import tempfile
 import threading
-import types
 import unittest
 from unittest import mock
 
@@ -28,21 +27,14 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.read.table_read import TableRead
+from pypaimon.execution.python.common.table_options import read_parallelism
 from pypaimon.execution.python.read.table_read import _RemainingRows
 
 
 class ResolveParallelismTest(unittest.TestCase):
-    """Pure unit tests for parallelism resolution — no Paimon table needed.
-
-    ``_resolve_parallelism`` only reads ``self._read_parallelism``, so a
-    lightweight stand-in with that attribute is enough to exercise it.
-    """
-
     @staticmethod
     def _resolve(runtime, num_splits, option=None):
-        stub = types.SimpleNamespace(_read_parallelism=option)
-        return TableRead._resolve_parallelism(stub, runtime, num_splits)
+        return read_parallelism(option, runtime, num_splits)
 
     def test_runtime_int_passthrough(self):
         self.assertEqual(self._resolve(4, 10), 4)

@@ -19,6 +19,7 @@ import unittest
 import warnings
 from unittest.mock import Mock
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.read.scan_config import _validate_scan_mode
 
@@ -53,7 +54,7 @@ class TableScanModeTest(unittest.TestCase):
     def test_latest_delta_accepts_no_companion_options(self):
         values = {CoreOptions.SCAN_MODE.key(): StartupMode.LATEST_DELTA.value}
 
-        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+        self.assertEqual(py_options.startup_mode(CoreOptions.from_dict(values)),
                          StartupMode.LATEST_DELTA)
         _validate_scan_mode(_scan(values))
 
@@ -74,11 +75,11 @@ class TableScanModeTest(unittest.TestCase):
     def test_default_with_timestamp_millis_resolves_to_from_timestamp(self):
         options = CoreOptions.from_dict({
             CoreOptions.SCAN_MODE.key(): StartupMode.DEFAULT.value,
-            CoreOptions.SCAN_TIMESTAMP_MILLIS.key(): "123",
+            py_options.SCAN_TIMESTAMP_MILLIS.key(): "123",
         })
 
-        self.assertEqual(options.startup_mode(), StartupMode.FROM_TIMESTAMP)
-        _validate_scan_mode(_scan(options.options.to_map()))
+        self.assertEqual(py_options.startup_mode(options), StartupMode.FROM_TIMESTAMP)
+        _validate_scan_mode(_scan(options.to_map()))
 
     def test_default_with_snapshot_id_resolves_to_from_snapshot(self):
         options = CoreOptions.from_dict({
@@ -86,14 +87,14 @@ class TableScanModeTest(unittest.TestCase):
             CoreOptions.SCAN_SNAPSHOT_ID.key(): "1",
         })
 
-        self.assertEqual(options.startup_mode(), StartupMode.FROM_SNAPSHOT)
-        _validate_scan_mode(_scan(options.options.to_map()))
+        self.assertEqual(py_options.startup_mode(options), StartupMode.FROM_SNAPSHOT)
+        _validate_scan_mode(_scan(options.to_map()))
 
     def test_incremental_selector_startup_mode(self):
         for key in ('incremental-between', 'incremental-between-timestamp', 'incremental-to-auto-tag'):
             with self.subTest(key=key):
                 scan = _scan({key: '1,2'})
-                self.assertEqual(scan.options.startup_mode(), StartupMode.INCREMENTAL)
+                self.assertEqual(py_options.startup_mode(scan.options), StartupMode.INCREMENTAL)
                 _validate_scan_mode(scan)
 
     def test_incremental_selector_requires_exactly_one_range(self):
@@ -115,8 +116,9 @@ class TableScanModeTest(unittest.TestCase):
         for value in ('', '1', '1,', ',', '1,2,3'):
             with self.subTest(value=value):
                 with self.assertRaisesRegex(ValueError, 'The incremental-between must specific'):
-                    CoreOptions.from_dict({'incremental-between': value}).incremental_between()
-        self.assertEqual(CoreOptions.from_dict({'incremental-between': '1,2,'}).incremental_between(), ('1', '2'))
+                    py_options.incremental_between(CoreOptions.from_dict({'incremental-between': value}))
+        options = CoreOptions.from_dict({'incremental-between': '1,2,'})
+        self.assertEqual(py_options.incremental_between(options), ('1', '2'))
 
     def test_unsupported_scan_modes_raise_value_error(self):
         scan = _scan({
@@ -138,24 +140,24 @@ class TableScanModeTest(unittest.TestCase):
     def test_from_file_creation_time_accepts_option(self):
         values = {
             CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
+            py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
         }
 
-        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+        self.assertEqual(py_options.startup_mode(CoreOptions.from_dict(values)),
                          StartupMode.FROM_FILE_CREATION_TIME)
         _validate_scan_mode(_scan(values))
 
     def test_from_file_creation_time_option_selects_mode_by_default(self):
-        values = {CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123"}
+        values = {py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123"}
 
-        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+        self.assertEqual(py_options.startup_mode(CoreOptions.from_dict(values)),
                          StartupMode.FROM_FILE_CREATION_TIME)
         _validate_scan_mode(_scan(values))
 
     def test_from_file_creation_time_conflicts_with_snapshot_id(self):
         scan = _scan({
             CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
+            py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): "123",
             CoreOptions.SCAN_SNAPSHOT_ID.key(): "1",
         })
 
@@ -174,19 +176,19 @@ class TableScanModeTest(unittest.TestCase):
     def test_from_creation_timestamp_accepts_option(self):
         values = {
             CoreOptions.SCAN_MODE.key(): StartupMode.FROM_CREATION_TIMESTAMP.value,
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): "123",
+            py_options.SCAN_CREATION_TIME_MILLIS.key(): "123",
         }
 
-        self.assertEqual(CoreOptions.from_dict(values).startup_mode(),
+        self.assertEqual(py_options.startup_mode(CoreOptions.from_dict(values)),
                          StartupMode.FROM_CREATION_TIMESTAMP)
         _validate_scan_mode(_scan(values))
 
     def test_creation_time_modes_allow_data_evolution(self):
         for mode, option in (
                 (StartupMode.FROM_FILE_CREATION_TIME,
-                 CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS),
+                 py_options.SCAN_FILE_CREATION_TIME_MILLIS),
                 (StartupMode.FROM_CREATION_TIMESTAMP,
-                 CoreOptions.SCAN_CREATION_TIME_MILLIS)):
+                 py_options.SCAN_CREATION_TIME_MILLIS)):
             with self.subTest(mode=mode):
                 scan = _scan({
                     CoreOptions.SCAN_MODE.key(): mode.value,
@@ -219,8 +221,8 @@ class TableScanModeTest(unittest.TestCase):
     def test_creation_time_modes_are_mutually_exclusive(self):
         scan = _scan({
             CoreOptions.SCAN_MODE.key(): StartupMode.FROM_CREATION_TIMESTAMP.value,
-            CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): "123",
-            CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): "456",
+            py_options.SCAN_CREATION_TIME_MILLIS.key(): "123",
+            py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): "456",
         })
 
         with self.assertRaisesRegex(ValueError, "scan.file-creation-time-millis"):
@@ -233,7 +235,7 @@ class TableScanModeTest(unittest.TestCase):
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            self.assertEqual(options.startup_mode(), StartupMode.LATEST_FULL)
+            self.assertEqual(py_options.startup_mode(options), StartupMode.LATEST_FULL)
 
         self.assertEqual(len(caught), 1)
         self.assertTrue(issubclass(caught[0].category, DeprecationWarning))

@@ -29,6 +29,8 @@ import pyarrow as pa
 import pytest
 from parameterized import parameterized
 
+from pypaimon.table.source.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
@@ -287,7 +289,7 @@ class ReaderBasicTest(unittest.TestCase):
         splits = table_scan.plan().splits()
 
         # assert data file without stats
-        first_file = splits[0].files[0]
+        first_file = split_files(splits[0])[0]
         self.assertEqual(first_file.value_stats_cols, [])
         self.assertEqual(first_file.value_stats, SimpleStats.empty_stats())
 
@@ -409,6 +411,7 @@ class ReaderBasicTest(unittest.TestCase):
             serial_df.reset_index(drop=True),
             parallel_df.reset_index(drop=True))
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_mixed_add_and_delete_entries_compute_stats(self):
         """Test record_count calculation with mixed ADD/DELETE entries in same partition."""
         pa_schema = pa.schema([
@@ -468,6 +471,7 @@ class ReaderBasicTest(unittest.TestCase):
         self.assertEqual(stat.file_count, 0)
         self.assertEqual(stat.file_size_in_bytes, 1248)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_delete_entries_compute_stats(self):
         """Test record_count calculation across multiple partitions."""
         pa_schema = pa.schema([
@@ -1324,7 +1328,6 @@ class ReaderBasicTest(unittest.TestCase):
 
     def test_split_target_size(self):
         """Test source.split.target-size configuration effect on split generation."""
-        from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
             ('f0', pa.int64()),
@@ -1334,7 +1337,7 @@ class ReaderBasicTest(unittest.TestCase):
         # Test with small target_split_size (512B) - should generate more splits
         schema_small = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '512b'}
+            options={py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '512b'}
         )
         self.catalog.create_table('default.test_split_target_size_small', schema_small, False)
         table_small = self.catalog.get_table('default.test_split_target_size_small')
@@ -1384,7 +1387,6 @@ class ReaderBasicTest(unittest.TestCase):
 
     def test_split_open_file_cost(self):
         """Test source.split.open-file-cost configuration effect on split generation."""
-        from pypaimon.common.options.core_options import CoreOptions
 
         pa_schema = pa.schema([
             ('f0', pa.int64()),
@@ -1396,8 +1398,8 @@ class ReaderBasicTest(unittest.TestCase):
             pa_schema,
             options={
                 'write-only': 'true',
-                CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb',
-                CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key(): '64mb'
+                py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb',
+                py_options.SOURCE_SPLIT_OPEN_FILE_COST.key(): '64mb'
             }
         )
         self.catalog.create_table('default.test_split_open_file_cost_large', schema_large_cost, False)
@@ -1425,7 +1427,7 @@ class ReaderBasicTest(unittest.TestCase):
         # Test with default open_file_cost (4MB) - should generate fewer splits
         schema_default = Schema.from_pyarrow_schema(
             pa_schema,
-            options={'write-only': 'true', CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
+            options={'write-only': 'true', py_options.SOURCE_SPLIT_TARGET_SIZE.key(): '128mb'}
         )
         self.catalog.create_table('default.test_split_open_file_cost_default', schema_default, False)
         table_default = self.catalog.get_table('default.test_split_open_file_cost_default')
@@ -1482,12 +1484,12 @@ class ReaderBasicTest(unittest.TestCase):
 
         options = Options({})
         core_options = CoreOptions(options)
-        self.assertEqual(core_options.read_batch_size(), 1024,
+        self.assertEqual(core_options.get(py_options.READ_BATCH_SIZE), 1024,
                          "Default read_batch_size should be 1024")
 
-        options = Options({CoreOptions.READ_BATCH_SIZE.key(): '512'})
+        options = Options({py_options.READ_BATCH_SIZE.key(): '512'})
         core_options = CoreOptions(options)
-        self.assertEqual(core_options.read_batch_size(), 512,
+        self.assertEqual(core_options.get(py_options.READ_BATCH_SIZE), 512,
                          "read_batch_size should read from options")
 
         pa_schema = pa.schema([
@@ -1497,7 +1499,7 @@ class ReaderBasicTest(unittest.TestCase):
 
         schema = Schema.from_pyarrow_schema(
             pa_schema,
-            options={CoreOptions.READ_BATCH_SIZE.key(): '10'}
+            options={py_options.READ_BATCH_SIZE.key(): '10'}
         )
         self.catalog.create_table('default.test_read_batch_size', schema, False)
         table = self.catalog.get_table('default.test_read_batch_size')
@@ -1514,7 +1516,7 @@ class ReaderBasicTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-        self.assertEqual(table.options.read_batch_size(), 10,
+        self.assertEqual(table.options.get(py_options.READ_BATCH_SIZE), 10,
                          "Table should have read_batch_size=10 from options")
 
         read_builder = table.new_read_builder()

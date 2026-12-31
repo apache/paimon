@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_partition
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
@@ -32,9 +35,9 @@ import pytest
 from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -138,7 +141,7 @@ class AoReaderTest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_avro_reader_with_resolving_file_io(self):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
         name = 'default.resolved_avro'
@@ -282,13 +285,13 @@ class AoReaderTest(unittest.TestCase):
         table = self.catalog.get_table('default.test_plan_snapshot_id')
 
         empty_plan = table.new_read_builder().new_scan().plan()
-        self.assertIsNone(empty_plan.snapshot_id)
+        self.assertIsNone(plan_snapshot_id(empty_plan))
         self.assertEqual(len(empty_plan.splits()), 0)
 
         self._write_test_table(table)
 
         plan = table.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, 2)
+        self.assertEqual(plan_snapshot_id(plan), 2)
         self.assertGreater(len(plan.splits()), 0)
 
     def test_incremental_timestamp_empty_range_keeps_end_snapshot_id(self):
@@ -313,12 +316,12 @@ class AoReaderTest(unittest.TestCase):
         snapshot_manager = table.snapshot_manager()
         snapshot = snapshot_manager.get_latest_snapshot()
         table_inc = table.copy({
-            CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key():
+            py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key():
                 "{},{}".format(snapshot.time_millis, snapshot.time_millis + 1)
         })
 
         plan = table_inc.new_read_builder().new_scan().plan()
-        self.assertEqual(plan.snapshot_id, snapshot.id)
+        self.assertEqual(plan_snapshot_id(plan), snapshot.id)
         self.assertEqual(len(plan.splits()), 0)
 
     @unittest.skipIf(sys.version_info < (3, 11), "vortex-data requires Python >= 3.11")
@@ -705,17 +708,17 @@ class AoReaderTest(unittest.TestCase):
         t1 = snapshot_manager.get_snapshot_by_id(1).time_millis
         t2 = snapshot_manager.get_snapshot_by_id(2).time_millis
         # test 1
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp - 1) + ',' + str(timestamp)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder)
         self.assertEqual(len(actual), 0)
         # test 2
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(timestamp) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(self.expected, actual)
         # test 3
-        table = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
+        table = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): str(t1) + ',' + str(t2)})
         read_builder = table.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
         expected = self.expected.slice(4, 4)
@@ -746,7 +749,7 @@ class AoReaderTest(unittest.TestCase):
         t10 = snapshot_manager.get_snapshot_by_id(10).time_millis
         t20 = snapshot_manager.get_snapshot_by_id(20).time_millis
 
-        table_inc = table.copy({CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
+        table_inc = table.copy({py_options.INCREMENTAL_BETWEEN_TIMESTAMP.key(): f"{t10},{t20}"})
         read_builder = table_inc.new_read_builder()
         actual = self._read_test_table(read_builder).sort_by('user_id')
 
@@ -954,7 +957,7 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(entry_counts['constructed'], in_size * 2)
 
     def test_partition_filter_test_handles_isnull(self):
-        # The early filter keeps/drops an entry via Predicate.test on its exact
+        # The early filter keeps/drops an entry by evaluating its exact
         # partition value: isNull keeps null, drops non-null; equal is the reverse.
         from pypaimon.table.row.generic_row import GenericRow
         from pypaimon.table.row.row_kind import RowKind
@@ -969,15 +972,15 @@ class AoReaderTest(unittest.TestCase):
         row_x = GenericRow([2, 'x'], fields, RowKind.INSERT)
 
         pb = table.new_read_builder().new_predicate_builder()
-        self.assertTrue(pb.is_null('pt').test(row_null))
-        self.assertFalse(pb.is_null('pt').test(row_x))
-        self.assertFalse(pb.equal('pt', 'x').test(row_null))
-        self.assertTrue(pb.equal('pt', 'x').test(row_x))
+        self.assertTrue(evaluate(pb.is_null('pt'), row_null))
+        self.assertFalse(evaluate(pb.is_null('pt'), row_x))
+        self.assertFalse(evaluate(pb.equal('pt', 'x'), row_null))
+        self.assertTrue(evaluate(pb.equal('pt', 'x'), row_x))
 
     @pytest.mark.usefixtures("python_catalog")
     def test_early_partition_filter_isnull_scan(self):
         # Black-box: drive the early manifest partition filter through an actual
-        # scan (not just Predicate.test), over a null + non-null partition mix.
+        # scan (including predicate evaluation), over a null + non-null partition mix.
         # isNull must keep only the null partition, and the non-matching entries
         # must be skipped before their _FILE block is deserialized.
         from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -1015,13 +1018,13 @@ class AoReaderTest(unittest.TestCase):
                 pb.is_null('pt')).new_scan().plan().splits()
         finally:
             DataFileMeta.__init__ = orig_init
-        self.assertEqual([s.partition.values for s in null_splits], [[None]])
+        self.assertEqual([split_partition(s).values for s in null_splits], [[None]])
         self.assertEqual(constructed['n'], 2)
 
         # complement: equal keeps only the matching non-null partition
         p3_splits = table.new_read_builder().with_filter(
             pb.equal('pt', 'p3')).new_scan().plan().splits()
-        self.assertEqual([s.partition.values for s in p3_splits], [['p3']])
+        self.assertEqual([split_partition(s).values for s in p3_splits], [['p3']])
 
     def _write_test_table(self, table):
         write_builder = table.new_batch_write_builder()

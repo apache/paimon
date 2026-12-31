@@ -573,7 +573,16 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                 dataSplit.dataFiles().size() == 1,
                 "Primary-key vector rerank split must contain exactly one data file.");
         String dataFileName = dataSplit.dataFiles().get(0).fileName();
-        try (RecordReader<InternalRow> reader = read.createReader(split)) {
+        // ANN already checked these physical positions against the same snapshot's DV.
+        // Omit it only from the temporary rerank split, keeping it for the final lookup.
+        IndexedSplit readSplit =
+                dataSplit.deletionFiles().isPresent()
+                        ? new IndexedSplit(
+                                dataSplit.copyWithoutDeletionFiles(),
+                                split.rowRanges(),
+                                split.scores())
+                        : split;
+        try (RecordReader<InternalRow> reader = read.createReader(readSplit)) {
             checkArgument(
                     reader instanceof ScoreRecordReader,
                     "Primary-key vector rerank requires a score record reader.");

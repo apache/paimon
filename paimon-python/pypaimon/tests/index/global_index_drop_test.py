@@ -22,9 +22,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
-from pypaimon.index.index_file_handler import IndexFileHandler
+from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -41,7 +43,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     from pypaimon.execution.native.write import builder
     table = SimpleNamespace(
         _write=builder, field_dict={'id': None}, identifier='default.indexes',
-        options=SimpleNamespace(query_auth_enabled=False))
+        is_snapshot_pinned=lambda: False, options=CoreOptions.from_dict({}))
     native = Mock()
     native.with_index_columns.return_value = native
     native.with_index_type.return_value = native
@@ -49,7 +51,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
     with patch('pypaimon.execution.native.table._native_table') as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
-            patch.object(IndexFileHandler, 'scan', side_effect=AssertionError('Python fallback')):
+            patch.object(TableMetadataReader, 'index_entries', side_effect=AssertionError('Python fallback')):
         native_table.return_value.new_global_index_drop_builder.return_value = native
         with pytest.raises(OSError, match='metadata read failed'):
             GlobalIndexDropper(table, 'id').build()
@@ -67,7 +69,7 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
     indexes._append(table, indexes.ROWS)
     table.create_global_index('name', index_type=kind)
     table.create_global_index('id', index_type=kind)
-    entries = IndexFileHandler(table).scan(None)
+    entries = table.metadata_reader().index_entries()
     all_files = [entry.index_file for entry in entries]
     predicates = table.new_read_builder().new_predicate_builder()
     kwargs = {
@@ -84,12 +86,13 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
                 if entry.index_file.global_index_meta.index_field_id == table.field_dict['name'].id
                 and entry.partition.values[0] in selected_partitions}
     before = table.snapshot_manager().get_latest_snapshot().id
-    with patch.object(IndexFileHandler, 'scan', side_effect=AssertionError('Python drop planning')):
+    with patch.object(TableMetadataReader, 'index_entries', side_effect=AssertionError('Python drop planning')):
         messages = GlobalIndexDropper(table, 'name', index_type=kind, **kwargs).build()
         with patch.object(BatchTableCommit, 'commit', side_effect=AssertionError('dry run committed')):
             assert table.drop_global_index('name', index_type=kind, dry_run=True, **kwargs) == len(expected)
-    assert {entry.index_file.file_name for message in messages for entry in message.index_deletes} == expected
-    assert all(not message.new_files and not message.index_adds for message in messages)
+    assert {entry.index_file.file_name for message in python_messages(messages)
+            for entry in message.index_deletes} == expected
+    assert all(not message.written_files() and not message.added_index_count() for message in messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert {file.file_name for file in indexes._files(table)} == {file.file_name for file in all_files}
     indexes._commit(table, messages)
@@ -163,13 +166,14 @@ def test_lost_drop_commit_response_preserves_index_files(rest_catalog):
     table.create_global_index('name')
     files = indexes._files(table)
     before = table.snapshot_manager().get_latest_snapshot().id
-    original = BatchTableCommit.commit
+    from pypaimon.execution.native.write import native_index_drop
+    original = native_index_drop.build_native_global_index_drop
 
-    def publish_then_raise(commit, messages, *args, **kwargs):
-        original(commit, messages, *args, **kwargs)
+    def publish_then_raise(*args, **kwargs):
+        original(*args, **kwargs)
         raise OSError('commit response lost')
 
-    with patch.object(BatchTableCommit, 'commit', publish_then_raise):
+    with patch.object(native_index_drop, 'build_native_global_index_drop', publish_then_raise):
         with pytest.raises(OSError, match='commit response lost'):
             table.drop_global_index('name')
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1

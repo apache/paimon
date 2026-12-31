@@ -25,6 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.table.source.split import DataSplit
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
@@ -32,7 +33,6 @@ from pypaimon.multimodal import MultimodalConnection, VideoClipDescriptor, Video
 from pypaimon.execution.python.read.episode_reader import _spans, EpisodeReader, EpisodeVideoIndex, read_episode_spans
 from pypaimon.multimodal.lerobot.episode_clips import append_video_columns
 from pypaimon.multimodal.lerobot.episode_scan import _predicate
-from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
@@ -107,6 +107,19 @@ def group(tmp_path):
     builder = datasets.new_read_builder().with_projection(["id"])
     ids = builder.new_read().to_arrow(builder.new_scan().plan().splits())["id"].to_pylist()
     return identifier, opts, frames, episodes, datasets, sorted(ids)[-1]
+
+
+def test_episode_and_frame_planning_keep_captured_splits(group):
+    from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
+
+    _, opts, frames, _, _, dataset_id = group
+    conn = connect(options=opts)
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("materialized episode splits")):
+        query = conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
+        assert sorted(query.select(["episode_index"]).to_arrow()["episode_index"].to_pylist()) == [0, 1]
+        reader = _PaimonTableFrameReader(frames, columns=["index"])
+        reader.close()
 
 
 def test_source_selection_and_projection(group):
@@ -227,8 +240,12 @@ def test_scan_preserves_null_mask_on_required_variant(group, monkeypatch):
 
 
 def test_video_index_matches_regular_read(group, monkeypatch):
+    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon.tests.table_utils import python_table
+
     _, _, frames, _, _, dataset_id = group
-    table = frames.copy_without_time_travel({"blob-as-descriptor": "true"})
+    source = frames.copy_without_time_travel({"blob-as-descriptor": "true"})
+    table = python_table(source)
     names = ["camera"]
     predicate = _predicate(table, dataset_id, [1])
     builder = table.new_read_builder().with_filter(predicate).with_projection([
@@ -243,7 +260,7 @@ def test_video_index_matches_regular_read(group, monkeypatch):
     assert DataEvolutionSplitRead.video_indexes(table, splits[0], ["action"]) is None
     # Existing column versions or query authorization must use the standard
     # reader. A descriptor lookup based solely on the file name is unsafe.
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
     assert DataEvolutionSplitRead.video_indexes(table, QueryAuthSplit(splits[0], None), names) is None
     files = splits[0].files
     video = next(f for f in files if f.file_name.endswith(".video"))
@@ -251,6 +268,13 @@ def test_video_index_matches_regular_read(group, monkeypatch):
     assert DataEvolutionSplitRead.video_indexes(table, overlapping, names) is None
     monkeypatch.setattr(DataEvolutionSplitRead, "video_indexes", lambda *a: None)
     assert list(read_episode_spans(table, splits, predicate, names)) == indexed
+    if is_rust_table(source):
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader as NativeReader
+        from pypaimon.multimodal.lerobot.episode_clips import plan_episode_spans
+
+        native = plan_episode_spans(source, predicate, names)
+        span, = NativeReader.read_episode_spans(source, native, predicate, names)
+        assert (span.episode_index, span.frame_index, span.frame_count, span.first_frames) == indexed[0]
 
 
 def test_local_episode_scan(group, monkeypatch):
@@ -289,7 +313,8 @@ def test_local_episode_scan(group, monkeypatch):
         scan.select("missing").to_arrow()
 
 
-def test_stream_close_releases_metadata_reader(group, monkeypatch):
+@pytest.mark.parametrize("legacy_arrow", [False, True])
+def test_stream_close_releases_metadata_reader(group, monkeypatch, legacy_arrow):
     from contextlib import contextmanager
     from pypaimon.read.table_read import TableRead
 
@@ -308,7 +333,13 @@ def test_stream_close_releases_metadata_reader(group, monkeypatch):
 
     monkeypatch.setattr(TableRead, "_to_managed_arrow_batch_reader", observe)
     scan = connect(options=opts).scan_lerobot_episodes("robot", dataset_id=dataset_id)
+    if legacy_arrow:
+        from types import SimpleNamespace
+        from pypaimon.utils import arrow_utils
+        monkeypatch.setattr(arrow_utils, "pa", SimpleNamespace(RecordBatchReader=object))
     with scan.to_arrow_batch_reader(batch_size=1) as reader:
+        if not legacy_arrow:
+            assert isinstance(reader, pa.RecordBatchReader)
         assert len(reader.read_next_batch()) == 1
         assert not closed
     assert closed == [True]
@@ -460,7 +491,7 @@ def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
     monkeypatch.setattr(EpisodeReader, "read_episode_spans", Mock(side_effect=AssertionError("frame scan")))
     assert scan.to_arrow().sort_by("episode_index").equals(expected)
     plan = scan._plan(distributed=True)
-    metadata = plan.read.to_arrow(plan.splits).sort_by("episode_index")
+    metadata = plan.read.to_arrow(plan.metadata_plan).sort_by("episode_index")
     for positions in ([1, 0], [1]):
         blocks = _resolve_block(metadata.take(positions), frames=plan.frames, dataset_id=dataset_id,
                                 names=plan.video_columns, columns=plan.columns, schema=plan.schema)

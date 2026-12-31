@@ -27,10 +27,11 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
-from pypaimon.filesystem.local_file_io import LocalFileIO, _file_uri_path
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO, _pyarrow_lt_7
+from pypaimon.execution.python.common.options import CatalogOptions, OssOptions
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 
 class FileIOFactoryTest(unittest.TestCase):
@@ -108,6 +109,15 @@ class FileIOTest(unittest.TestCase):
         self.assertEqual(
             create_temp_path(r"C:\table\snapshot\snapshot-1"),
             r"C:\table\snapshot\.snapshot-1.test-uuid.tmp")
+
+    def test_parse_location_for_arrow_backed_filesystems(self):
+        for path, expected in (
+                ("data.orc", ("file", "", os.path.abspath("data.orc"))),
+                ("s3://bucket/path", ("s3", "bucket", "bucket/path")),
+                ("hdfs://host:9000/path", ("hdfs", "host:9000", "/path")),
+                ("viewfs://cluster/path", ("viewfs", "cluster", "/path"))):
+            with self.subTest(path=path):
+                self.assertEqual(PyArrowFileIO.parse_location(path), expected)
 
     def test_filesystem_path_conversion(self):
         """Test S3FileSystem path conversion with various formats."""
@@ -417,11 +427,9 @@ class FileIOTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     file_io.copy_file("file:///src", "file:///dst", overwrite=False)
 
-            with patch.object(file_io, 'exists', return_value=True):
-                with patch.object(file_io, 'read_file_utf8', side_effect=OSError("Read error")):
-                    with self.assertRaises(OSError) as context:
-                        file_io.read_overwritten_file_utf8("file:///some/path")
-                    self.assertIn("Read error", str(context.exception))
+            with patch.object(file_io, 'new_input_stream', side_effect=OSError("Read error")):
+                with self.assertRaisesRegex(OSError, "Read error"):
+                    file_io.read_file_utf8("file:///some/path")
 
             # rename() catches OSError and returns False (consistent with Java implementation)
             mock_src_path = MagicMock(spec=Path)
@@ -589,7 +597,7 @@ class FileIOTest(unittest.TestCase):
             target_dir = os.path.join(temp_dir, "target_dir")
             normal_file = os.path.join(temp_dir, "normal_file.txt")
             
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
             local_file_io = LocalFileIO(f"file://{temp_dir}", Options({}))
             os.makedirs(target_dir)
             self.assertFalse(
@@ -775,7 +783,7 @@ class GCSFileIOPathTest(unittest.TestCase):
 @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='64')
 class RangeReadSessionTest(unittest.TestCase):
     def test_automatic_oss_range_budget(self):
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         def capacity(limit, auto=True):
             session = RangeReadSession(limit, auto_oss=auto)
@@ -796,7 +804,7 @@ class RangeReadSessionTest(unittest.TestCase):
     @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='1')
     def test_lower_idle_limit_is_shared_across_sessions(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         first, second = RangeReadSession(2), RangeReadSession(2)
         self.addCleanup(first.close)
@@ -811,7 +819,7 @@ class RangeReadSessionTest(unittest.TestCase):
     def test_low_fd_limit_leaves_room_for_active_reads(self):
         import resource
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         for limit, retained in ((64, 0), (128, 0), (130, 2)):
             with self.subTest(limit=limit), patch.object(resource, 'getrlimit', return_value=(limit, limit)):
@@ -825,10 +833,10 @@ class RangeReadSessionTest(unittest.TestCase):
                 session.close()
 
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
-    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    @patch('pypaimon.execution.python.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_fork_drops_idle_files_from_other_sessions(self):
         import multiprocessing
-        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.common import range_read_session
 
         parent = range_read_session.RangeReadSession(64)
         self.addCleanup(parent.close)
@@ -861,8 +869,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_small_batch_spans(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         mib = 1 << 20
         data = b''.join(bytes([i]) * (mib // 4) for i in range(36))
@@ -903,7 +911,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_exclusive_checkout_eviction_and_close(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = MagicMock()
         io.new_input_stream.side_effect = lambda path: BytesIO(b'abc')
@@ -923,8 +931,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_gap_uses_positive_payload_lengths(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         data = bytes(range(100))
@@ -956,7 +964,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_parallel_batches_reuse_streams_and_preserve_order(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)
@@ -972,7 +980,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_idle_stream_budget_is_shared_across_datasets(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         sessions = [RangeReadSession(64) for _ in range(4)]
         for session in sessions:
@@ -990,7 +998,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_incomplete_span_is_not_reused(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)
@@ -1004,8 +1012,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_hot_file_shares_batch_lanes(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'}))
         hot = [('hot', 2 * i, 1) for i in range(32)]
@@ -1031,7 +1039,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_reuse_and_discard_failed_stream(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)

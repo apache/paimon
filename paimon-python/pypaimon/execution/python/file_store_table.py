@@ -17,9 +17,17 @@
 
 from typing import List, Optional, Set
 
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.utils import path_options
+from pypaimon.snapshot import time_travel_util
+from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.execution.python.read.window_index import PythonWindowIndex
+from pypaimon.execution.python.read.split_adapter import read_split, read_splits
+from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
@@ -32,20 +40,52 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    from pypaimon.execution.python.read import table_read as reader
+    from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
+
+    prepare_read = reader.PythonTableRead
+    torch = reader.PythonTableRead
+    supports_prefetch = False
+    captures_scan_request = False
+    window_index = PythonWindowIndex
+    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
+
+    def _with_row_ids(self, ids):
+        if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            return super()._with_row_ids(ids)
+        # Ordinary Python append readers evaluate row IDs as a residual filter.
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.table.special_fields import SpecialFields
+        fields = self.table.fields + [SpecialFields.ROW_ID]
+        selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
+        return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
+                                if self._predicate is not None else selection)
+
     @staticmethod
-    def row_id_index(splits):
-        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
-        return PythonRowIdReadIndex(splits)
-
-    def plan_for_merge(self):
-        return self.new_scan().plan()
-
-    new_merge_read = ReadBuilder.new_read
+    def selected_row_count(table, split):
+        use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
+                   or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
+        return normalize_file_slices(read_split(table, split), use_ids).merged_row_count()
 
     @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.python.read import indexed_lookup
-        return indexed_lookup
+    def prepare_blob_read(query, names, parallelism):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=True)
+        maps, arrays = query._nested_blob_columns()
+        table = builder.table
+
+        def materialize(batch):
+            data = {name: batch.column(index) for name, index in blobs.items()}
+            bodies = fetch_blob_bodies(
+                table.file_io, data, names, parallelism, maps, arrays,
+                descriptor_cols=table.options.blob_descriptor_fields())
+            return batch.select(scalar), bodies
+
+        return builder, materialize, None
+
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
+        return new_indexed_lookup(self.table, key)
 
     @staticmethod
     def system_table_type(table):
@@ -57,9 +97,9 @@ class PythonReadBuilder(ReadBuilder):
         return read_system_table(read, splits)
 
     @staticmethod
-    def frame_locator(table, snapshot, splits):
-        from pypaimon.execution.python.read.lerobot import _FrameLocator
-        return _FrameLocator(table, snapshot, splits)
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.python.read.lerobot import frame_reader
+        return frame_reader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -67,40 +107,29 @@ class PythonReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def reader_type(read):
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        PythonTableRead.configure(read)
-        return PythonTableRead
+    def batches():
+        return PythonReadBuilder.reader.PythonTableRead
 
-    @staticmethod
-    def configure_scan(scan):
-        from dataclasses import replace
+    def new_scan(self):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.execution.python.read.auth_support import table_query_auth
-        from pypaimon.read.scan_request import scan_partition_predicate
-        validate_scan_options(scan.table)
-        scan._query_auth_fn = table_query_auth(scan.table)
-        if scan.partition_predicate is None and scan.predicate is not None:
-            scan._scan_configuration = replace(
-                scan._scan_configuration,
-                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, None))
-        return PythonTableScan
+        validate_scan_options(self.table)
+        return super().new_scan()
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def create_scan(scan):
+        from pypaimon.execution.python.read.auth_support import table_query_auth
+        return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
+
+    @staticmethod
+    def metadata_scan(scan):
+        return scan._execution
+
+    @staticmethod
+    def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        execution = AsyncStreamingTableScan(
-            table=scan.table,
-            predicate=scan.predicate,
-            poll_interval_ms=poll_interval_ms,
-            bucket_filter=scan._bucket_filter,
-            prefetch_enabled=prefetch_enabled,
-            diff_threshold=diff_threshold,
-            consumer_id=scan._consumer_id
-        )
-        execution._read_type = scan._read_type
-        return execution
+        if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
+        return AsyncStreamingTableScan(table, **options)
 
 
 class FileStoreTable(Table):
@@ -113,7 +142,8 @@ class FileStoreTable(Table):
 
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
+        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
+        self._init_from_schema(file_io, identifier, table_path, table_schema)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
     @classmethod
@@ -131,10 +161,22 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        # Directory names are literal, including any '$branch_' suffix.
+        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
+        return cls(file_io, identifier, table_path, table_schema)
 
     def location(self) -> str:
         return self.table_path
+
+    @property
+    def catalog_loader(self):
+        return self.catalog_environment.catalog_loader
+
+    def catalog_context(self):
+        return self.catalog_environment.catalog_context()
 
     def uuid(self) -> str:
         if self.catalog_environment.uuid:
@@ -153,8 +195,12 @@ class FileStoreTable(Table):
         return self.snapshot_manager().get_latest_snapshot()
 
     def resolve_snapshot(self):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.resolve_snapshot(self)
+
+    def path_factory(self):
+        from pypaimon.execution.python.table_paths import PythonTablePaths
+        return PythonTablePaths(self)
 
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
@@ -172,27 +218,18 @@ class FileStoreTable(Table):
         return IndexManifestFile(self)
 
     def branch_manager(self):
-        """Get the branch manager for this table."""
-        # If catalog environment has a catalog loader, use CatalogBranchManager
-        catalog_loader = self.catalog_environment.catalog_loader
-        if catalog_loader is not None and self.catalog_environment.supports_version_management:
-            from pypaimon.branch.catalog_branch_manager import \
-                CatalogBranchManager
-            return CatalogBranchManager(
-                catalog_loader,
-                self.identifier
-            )
-        # Otherwise, use FileSystemBranchManager
-        from pypaimon.execution.python.filesystem_branch_manager import \
-            FileSystemBranchManager
-        current_branch = self.current_branch() or "main"
+        loader = self.catalog_environment.catalog_loader
+        if loader is not None and self.catalog_environment.supports_version_management:
+            return CatalogBranchManager(loader, self.identifier)
+
+        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
         return FileSystemBranchManager(
             self.file_io,
             self.table_path,
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            current_branch
+            self.current_branch()
         )
 
     def create_tag(
@@ -228,7 +265,7 @@ class FileStoreTable(Table):
 
         if time_retained is None:
             # Like Java, a tag created without a retention uses the table default.
-            time_retained = self.options.tag_default_time_retained()
+            time_retained = self.options.get(py_options.TAG_DEFAULT_TIME_RETAINED)
 
         tag_mgr = self.tag_manager()
         tag_mgr.create_tag(snapshot, tag_name, ignore_if_exists, time_retained)
@@ -315,7 +352,7 @@ class FileStoreTable(Table):
 
     def rollback_helper(self):
         """Create a RollbackHelper instance for this table."""
-        from pypaimon.table.rollback_helper import RollbackHelper
+        from pypaimon.execution.python.table.rollback_helper import RollbackHelper
         return RollbackHelper(
             self.snapshot_manager(), self.changelog_manager(), self.tag_manager(), self.file_io)
 
@@ -383,10 +420,13 @@ class FileStoreTable(Table):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
-    _read_builder_type = PythonReadBuilder
+    _read = PythonReadBuilder
+
+    def _row_id_index(self, splits):
+        return PythonRowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
-        return self._read_builder_type(self)
+        return self._read(self)
 
     @property
     def _search(self):
@@ -440,7 +480,7 @@ class FileStoreTable(Table):
                     raise
                 # The copy can carry a branch identifier before that branch exists.
                 return table
-            location = schema.options.get(CoreOptions.PATH.key())
+            location = schema.options.get(py_options.PATH.key())
             if location != table.table_path:
                 from pypaimon.common.file_io import _is_local_path
                 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
@@ -471,24 +511,28 @@ class FileStoreTable(Table):
         validate_scan_options(self)
         if snapshot is None:
             return self._copy_with_snapshot(None)
-        mode = self.options.startup_mode()
+        mode = py_options.startup_mode(self.options)
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
-            from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
-            cutoff = self.options.scan_creation_time_millis()
+            from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+            cutoff = self.options.get(py_options.SCAN_CREATION_TIME_MILLIS)
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
                 # The timestamp fell outside the retained snapshots. Freeze the
                 # fallback file filter even if a later commit changes that range.
                 return self.copy_without_time_travel({
                     CoreOptions.SCAN_MODE.key(): StartupMode.FROM_FILE_CREATION_TIME.value,
-                    CoreOptions.SCAN_CREATION_TIME_MILLIS.key(): None,
-                    CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
+                    py_options.SCAN_CREATION_TIME_MILLIS.key(): None,
+                    py_options.SCAN_FILE_CREATION_TIME_MILLIS.key(): str(cutoff),
                 }).copy_with_snapshot(snapshot)
         if mode in (StartupMode.FROM_FILE_CREATION_TIME, StartupMode.LATEST_DELTA, StartupMode.INCREMENTAL):
             table = self.copy_without_time_travel({})
             table._read_snapshot = snapshot
             return table
         return self._copy_with_snapshot(snapshot)
+
+    def _pin_latest_snapshot(self):
+        snapshot = self.latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
@@ -509,10 +553,12 @@ class FileStoreTable(Table):
         video_key = CoreOptions.VIDEO_FRAME_FIELD.key()
         if video_key in options and options[video_key] != self.table_schema.options.get(video_key):
             raise ValueError("Cannot change immutable option " + video_key)
-        directory_key = CoreOptions.DATA_FILE_PATH_DIRECTORY.key()
-        if directory_key in options and options[directory_key] != self.options.data_file_path_directory():
+        directory_key = path_options.DATA_FILE_PATH_DIRECTORY.key()
+        if (directory_key in options
+                and options[directory_key] != self.options.get(path_options.DATA_FILE_PATH_DIRECTORY)):
             raise ValueError('Cannot change immutable option ' + directory_key)
-        if CoreOptions.BUCKET.key() in options and int(options.get(CoreOptions.BUCKET.key())) != self.options.bucket():
+        if (CoreOptions.BUCKET.key() in options
+                and int(options[CoreOptions.BUCKET.key()]) != self.options.get(CoreOptions.BUCKET)):
             raise ValueError("Cannot change bucket number")
         # Every reader and writer must agree on it, otherwise -D records written by one job make
         # the merge of the others fail. Mirrors Java AbstractFileStoreTable#checkImmutability.
@@ -521,7 +567,7 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
-        new_options = CoreOptions.copy(self.options).options.to_map()
+        new_options = dict(self.options.to_map())
         for k, v in options.items():
             if v is None:
                 new_options.pop(k, None)
@@ -535,15 +581,15 @@ class FileStoreTable(Table):
 
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-                CoreOptions.SCAN_MODE.key(), CoreOptions.BRANCH.key()])
+            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + [
+                CoreOptions.SCAN_MODE.key(), py_options.BRANCH.key()])
 
         # Re-encode the branch into the identifier when the option changes, so
         # current_branch() and any catalog-routed snapshot commit see the
         # branched object name without an extra side channel.
         new_identifier = self.identifier
         catalog_env = self.catalog_environment
-        branch_key = CoreOptions.BRANCH.key()
+        branch_key = py_options.BRANCH.key()
         if branch_key in options:
             new_branch = options[branch_key]
             new_identifier = Identifier.create(
@@ -568,7 +614,7 @@ class FileStoreTable(Table):
         return new_table
 
     def _travel_to_snapshot(self, options: Options):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
 
     def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
@@ -617,9 +663,9 @@ class FileStoreTable(Table):
         historical_options = options.to_map()
         # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
-                (CoreOptions.SEQUENCE_FIELD.key(),),
-                (CoreOptions.VECTOR_FIELD.key(),),
-                (CoreOptions.BLOB_FIELD.key(),),
+                (py_options.SEQUENCE_FIELD.key(),),
+                (py_options.VECTOR_FIELD.key(),),
+                (py_options.BLOB_FIELD.key(),),
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
@@ -634,19 +680,21 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def partition_spec(self, partition) -> dict:
+        return self.path_factory().partition_spec(tuple(partition.values))
+
+    def data_file_path(self, entry) -> str:
+        if entry.file.external_path is not None:
+            return entry.file.external_path
+        # Display the logical bucket path before filesystem URI conversions.
+        from pypaimon.utils.path import resolve_path
+        relative = self.path_factory().relative_bucket_path(
+            tuple(entry.partition.values), int(entry.bucket))
+        bucket = resolve_path(self._table.location(), relative)
+        return bucket.rstrip('/') + '/' + entry.file.file_name
+
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
-
-    def bind_split_stats(self, splits, snapshot_id):
-        """Return additional file statistics from the same snapshot as the scan."""
-        import logging
-        try:
-            snapshot = self._table.snapshot(snapshot_id)
-            entries = self._table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
-        except Exception as error:
-            logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
-            return ()
-        return (entry.file for entry in entries)
 
     def consumer_manager(self):
         from pypaimon.execution.python.consumer_manager import PythonConsumerManager

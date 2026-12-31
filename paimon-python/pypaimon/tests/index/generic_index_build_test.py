@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
@@ -29,7 +30,6 @@ from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.index import sorted_index_build_test as index_tests
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
@@ -70,10 +70,6 @@ def _builder(table, kind, rows_per_shard=100):
             .with_options(_options(kind, rows_per_shard)))
 
 
-def _build(table, builder):
-    return from_native_commit_messages(table, builder.build())
-
-
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'] + KINDS)
 @pytest.mark.parametrize('evolution, enabled', [(False, True), (True, False), (False, False)])
 def test_build_requires_row_tracking_not_read_optimization_options(rest_catalog, kind, evolution, enabled):
@@ -109,18 +105,18 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind):
     builder.with_partition_filter(_predicate_to_native(predicate.greater_or_equal('pt', 0)))
     builder.with_partition_filter(_predicate_to_native(predicate.equal('pt', 1)))
     before = table.snapshot_manager().get_latest_snapshot().id
-    messages = _build(table, builder)
+    messages = builder.build()
     files = index_tests._message_files(messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert not index_tests._files(table)
     assert len(files) == 4
-    assert {message.partition for message in messages} == {(1,)}
+    assert {message.partition for message in python_messages(messages)} == {(1,)}
     assert {file.index_type for file in files} == {kind}
     assert sum(file.row_count for file in files) == 16
     index_tests._assert_index_source(files, before, table.table_schema.id)
     index_tests._commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
-    assert _build(table, builder) == []
+    assert builder.build() == []
     classic = python_table(table)
     if kind == 'full-text':
         result = (classic.new_full_text_search_builder().with_query('name', '{"match":{"query":"paimon"}}')
@@ -139,7 +135,7 @@ def test_all_families_use_external_index_placement(rest_catalog, kind, tmp_path)
     catalog, _ = rest_catalog
     external = (tmp_path / 'indexes').as_uri()
     table = _table(catalog, {'global-index.external-path': external})
-    messages = _build(table, _builder(table, kind))
+    messages = _builder(table, kind).build()
     assert messages
     for file in index_tests._message_files(messages):
         assert file.external_path.startswith(external + '/')
@@ -152,7 +148,7 @@ def test_all_families_use_external_index_placement(rest_catalog, kind, tmp_path)
 def test_indexed_column_changes_reject_messages_and_preserve_files(rest_catalog, kind):
     catalog, _ = rest_catalog
     table = _table(catalog, {})
-    messages = _build(table, _builder(table, kind))
+    messages = _builder(table, kind).build()
     column = 'name' if kind == 'full-text' else 'embedding'
     changed = 'changed' if kind == 'full-text' else [99., 99.]
     data = pa.table({'_ROW_ID': pa.array([0], pa.int64()),
@@ -176,7 +172,7 @@ def test_python_full_text_build_delegates_to_common_native_entry(rest_catalog):
         messages = GlobalIndexBuilder(table, 'name', index_type='full-text',
                                       partition_filter=predicate, options=_options('full-text', 4)).build()
     assert len(index_tests._message_files(messages)) == 4
-    assert {message.partition for message in messages} == {(1,)}
+    assert {message.partition for message in python_messages(messages)} == {(1,)}
     index_tests._commit(table, messages)
 
 
@@ -184,7 +180,7 @@ def test_python_full_text_build_delegates_to_common_native_entry(rest_catalog):
 @pytest.mark.parametrize('stop_words', [['paimon', 'apache'], 'paimon;apache'])
 def test_full_text_options_match_python_list_encoding(rest_catalog, option_source, stop_words):
     import json
-    from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+    from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
     catalog, _ = rest_catalog
     options = {'full-text.stop-words': stop_words, 'full-text.with-position': True}
