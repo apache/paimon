@@ -66,13 +66,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
-import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_THREAD_NUM;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -359,10 +357,6 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
         DataSplit dataSplit = split.dataSplit();
         DataField vectorField = context.vectorField;
         SearchParameters parameters = context.parameters;
-        List<DataFileMeta> activeFiles =
-                dataSplit.dataFiles().stream()
-                        .filter(PrimaryKeyIndexSourcePolicy::shouldRead)
-                        .collect(Collectors.toList());
         PkVectorBucketIndexState state =
                 PkVectorBucketIndexState.fromActiveDataFiles(
                         vectorField.id(),
@@ -370,7 +364,45 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                         dataSplit.dataFiles(),
                         split.payloadFiles(),
                         context.filter != null || !split.rowRangesByFile().isEmpty());
-        Map<String, DeletionVector> deletionVectors = deletionVectors(dataSplit, context.fileIO);
+
+        List<DataFileMeta> activeFiles = new ArrayList<>();
+        Map<String, DeletionVector> deletionVectors = new HashMap<>();
+        Map<String, List<Range>> rowRanges = new LinkedHashMap<>(split.rowRangesByFile());
+        List<DeletionFile> deletions = dataSplit.deletionFiles().orElse(null);
+        for (int i = 0; i < dataSplit.dataFiles().size(); i++) {
+            DataFileMeta file = dataSplit.dataFiles().get(i);
+            if (!PrimaryKeyIndexSourcePolicy.shouldRead(file)) {
+                continue;
+            }
+            String name = file.fileName();
+            DeletionFile deletion = deletions == null ? null : deletions.get(i);
+            Long cardinality = deletion == null ? null : deletion.cardinality();
+            List<Range> ranges = rowRanges.get(name);
+            boolean indexed = state.sourceFileToAnnSegment().containsKey(name);
+            if (!indexed
+                    && (context.searchMode == GlobalIndexSearchMode.FAST
+                            || (ranges != null && ranges.isEmpty())
+                            || (cardinality != null && cardinality == file.rowCount()))) {
+                continue;
+            }
+            if (deletion != null && (cardinality == null || cardinality != 0)) {
+                DeletionVector dv = DeletionVector.read(context.fileIO, deletion);
+                // A residual filter would open the data file before exact search can prune it.
+                if (!indexed
+                        && context.filter != null
+                        && !PrimaryKeyVectorBucketSearch.hasLiveRows(file.rowCount(), dv, ranges)) {
+                    continue;
+                }
+                deletionVectors.put(name, dv);
+            }
+            activeFiles.add(file);
+            if (context.filter != null) {
+                rowRanges.put(
+                        name,
+                        residualRowRanges(context.table, context.filter, dataSplit, i, ranges));
+            }
+        }
+
         PkVectorDataFileReader.Factory readerFactory =
                 new PkVectorDataFileReader.Factory(
                         context.readerFactoryBuilder,
@@ -394,12 +426,7 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                         context.searchOptions,
                         parameters.vectorOptions.metric(),
                         context.searchMode);
-        return new Bucket(
-                bucketSearch,
-                state,
-                activeFiles,
-                deletionVectors,
-                rowRangesByFile(split, context.table, context.filter));
+        return new Bucket(bucketSearch, state, activeFiles, deletionVectors, rowRanges);
     }
 
     static final class Bucket {
@@ -421,25 +448,6 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
             this.deletionVectors = deletionVectors;
             this.rowRanges = rowRanges;
         }
-    }
-
-    private static Map<String, List<Range>> rowRangesByFile(
-            BucketVectorSearchSplit split, FileStoreTable table, @Nullable Predicate filter)
-            throws IOException {
-        Map<String, List<Range>> result = new LinkedHashMap<>(split.rowRangesByFile());
-        if (filter == null) {
-            return result;
-        }
-
-        DataSplit dataSplit = split.dataSplit();
-        for (int i = 0; i < dataSplit.dataFiles().size(); i++) {
-            DataFileMeta dataFile = dataSplit.dataFiles().get(i);
-            result.put(
-                    dataFile.fileName(),
-                    residualRowRanges(
-                            table, filter, dataSplit, i, result.get(dataFile.fileName())));
-        }
-        return result;
     }
 
     private static List<Range> residualRowRanges(
@@ -619,21 +627,6 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
                 }
             }
         }
-    }
-
-    private static Map<String, DeletionVector> deletionVectors(DataSplit split, FileIO fileIO)
-            throws IOException {
-        DeletionVector.Factory factory =
-                DeletionVector.factory(
-                        fileIO, split.dataFiles(), split.deletionFiles().orElse(null));
-        Map<String, DeletionVector> result = new HashMap<>();
-        for (DataFileMeta file : split.dataFiles()) {
-            Optional<DeletionVector> deletionVector = factory.create(file.fileName());
-            if (deletionVector.isPresent()) {
-                result.put(file.fileName(), deletionVector.get());
-            }
-        }
-        return result;
     }
 
     protected static List<Candidate> topK(List<Candidate> candidates, int limit) {
