@@ -20,11 +20,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_commit, python_commit
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.tests.commit_utils import python_commit
 
 
 @pytest.fixture
@@ -108,7 +108,7 @@ def test_retry_discards_only_files_published_by_concurrent_append(tmp_path):
 
 
 def test_disabled_by_default():
-    assert not CoreOptions(Options({})).commit_discard_duplicate_files()
+    assert not Options({}).get(py_options.COMMIT_DISCARD_DUPLICATE_FILES)
 
 
 def test_enabled_option_keeps_selected_commit_backend(table):
@@ -116,8 +116,7 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == is_rust_table(table)
+        assert is_native_commit(commit._execution) == is_rust_table(table)
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

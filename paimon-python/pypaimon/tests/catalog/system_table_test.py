@@ -223,16 +223,19 @@ def test_reader_preserves_schema_on_empty_and_rejects_catalog_tables(source):
         native.new_system_read('unknown')
 
 
-def test_writer_version_is_loaded_from_snapshot_metadata(source):
+def test_operation_and_writer_version_are_loaded_from_snapshot_metadata(source):
     _, table, _ = source
     _append(table, [{'id': 1, 'value': 'a', 'pt': 'a'}])
     path = table.snapshot_manager().snapshot_dir + '/snapshot-1'
     with table.file_io.new_input_stream(path) as stream:
         snapshot = json.loads(stream.read())
+    snapshot['operation'] = 'WRITE'
     snapshot['writerVersion'] = 'Java test writer'
     table.file_io.overwrite_file_utf8(path, json.dumps(snapshot))
-    assert _read(_system(table, 'snapshots', True), ['writer_version']).to_pylist() == [
-        {'writer_version': 'Java test writer'}]
+    for native in (False, True):
+        system = _system(table, 'snapshots', native)
+        assert _read(system, ['writer_version', 'operation']).to_pylist() == [
+            {'writer_version': 'Java test writer', 'operation': 'WRITE'}]
 
 
 @pytest.mark.parametrize('name', ['files', 'file_key_ranges', 'buckets', 'snapshots', 'schemas', 'consumers'])
@@ -381,7 +384,8 @@ def test_system_read_filters_before_projection_without_python_arrow_filter(sourc
     predicate = PredicateBuilder(system.row_type().fields).greater_than('snapshot_id', 1)
     read = _native_table(table).new_system_read('snapshots').with_projection(['commit_user'])
     read.with_filter(_predicate_to_native(predicate)).with_limit(1)
-    with patch.object(type(predicate), 'to_arrow', side_effect=AssertionError('Python Arrow filter ran')):
+    with patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
+               side_effect=AssertionError('Python Arrow filter ran')):
         result = read.read()
     assert result.num_rows == 1
     assert result.schema.names == ['commit_user']

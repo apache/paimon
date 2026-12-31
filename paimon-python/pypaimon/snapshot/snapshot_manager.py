@@ -17,7 +17,6 @@
 
 from pypaimon.common.file_io import FileIO
 from typing import Optional
-from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
 
 class SnapshotPaths:
@@ -26,14 +25,12 @@ class SnapshotPaths:
         file_io: FileIO,
         table_path: str,
         branch: Optional[str] = None,
-        snapshot_loader: Optional[SnapshotLoader] = None,
     ):
         from pypaimon.branch.branch_manager import BranchManager
 
         self.file_io: FileIO = file_io
         self.table_path: str = table_path.rstrip('/')
         self.branch: str = BranchManager.normalize_branch(branch)
-        self.snapshot_loader: Optional[SnapshotLoader] = snapshot_loader
 
         branch_root = BranchManager.branch_path(self.table_path, self.branch)
         self.snapshot_dir = f"{branch_root}/snapshot"
@@ -42,10 +39,3 @@ class SnapshotPaths:
     def get_snapshot_path(self, snapshot_id: int) -> str:
         """Get the file path for the given snapshot ID."""
         return f"{self.snapshot_dir}/snapshot-{snapshot_id}"
-
-
-def __getattr__(name):
-    if name == 'SnapshotManager':
-        from pypaimon.execution.python.snapshot_manager import SnapshotManager
-        return SnapshotManager
-    raise AttributeError(name)

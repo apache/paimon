@@ -17,8 +17,9 @@
 
 import unittest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.column_directive_utils import (
+from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive,
     apply_directives,
     parse_add_column_comment,
@@ -38,7 +39,7 @@ class TestParseAddColumnComment(unittest.TestCase):
 
     def test_blob_field(self):
         d = parse_add_column_comment("__BLOB_FIELD; picture")
-        self.assertEqual(d.option_key, CoreOptions.BLOB_FIELD.key())
+        self.assertEqual(d.option_key, py_options.BLOB_FIELD.key())
         self.assertEqual(d.real_comment, "picture")
         self.assertFalse(d.is_vector)
 
@@ -56,7 +57,7 @@ class TestParseAddColumnComment(unittest.TestCase):
 
     def test_vector_field(self):
         d = parse_add_column_comment("__VECTOR_FIELD;128; embedding")
-        self.assertEqual(d.option_key, CoreOptions.VECTOR_FIELD.key())
+        self.assertEqual(d.option_key, py_options.VECTOR_FIELD.key())
         self.assertTrue(d.is_vector)
         self.assertEqual(d.vector_dim, 128)
         self.assertEqual(d.real_comment, "embedding")
@@ -124,7 +125,7 @@ class TestApplyAddColumnDirective(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.type.type, "BLOB")
         self.assertEqual(result.comment, "pic")
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "pic")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "pic")
 
     def test_blob_field_array_source_type(self):
         opts = {}
@@ -140,7 +141,7 @@ class TestApplyAddColumnDirective(unittest.TestCase):
         self.assertEqual(result.type.element.type, "BLOB")
         self.assertFalse(result.type.element.nullable)
         self.assertEqual(result.comment, "pictures")
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "pictures")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "pictures")
 
     def test_inline_blob_directive_rejects_array_source_type(self):
         with self.assertRaisesRegex(ValueError, "ARRAY<BLOB> is only supported"):
@@ -168,7 +169,7 @@ class TestApplyAddColumnDirective(unittest.TestCase):
         self.assertEqual(result.type.key, AtomicType("STRING", False))
         self.assertEqual(result.type.value, AtomicType("BLOB", False))
         self.assertEqual(result.comment, "pictures")
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "pictures")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "pictures")
 
     def test_inline_blob_directive_rejects_map_source_type(self):
         with self.assertRaisesRegex(ValueError, "MAP<X, BLOB> is only supported"):
@@ -211,7 +212,7 @@ class TestApplyAddColumnDirective(unittest.TestCase):
         self.assertIsInstance(result.type, VectorType)
         self.assertEqual(result.type.length, 128)
         self.assertEqual(result.comment, "emb")
-        self.assertEqual(opts[CoreOptions.VECTOR_FIELD.key()], "emb")
+        self.assertEqual(opts[py_options.VECTOR_FIELD.key()], "emb")
 
     def test_blob_rejects_non_binary(self):
         with self.assertRaises(ValueError):
@@ -226,11 +227,11 @@ class TestApplyAddColumnDirective(unittest.TestCase):
             )
 
     def test_appends_to_existing(self):
-        opts = {CoreOptions.BLOB_FIELD.key(): "a"}
+        opts = {py_options.BLOB_FIELD.key(): "a"}
         apply_add_column_directive(
             "__BLOB_FIELD", "b", AtomicType("BYTES"), opts
         )
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "a,b")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "a,b")
 
     def test_migrates_legacy_fallback_key(self):
         opts = {"blob.stored-descriptor-fields": "legacy_col"}
@@ -269,42 +270,42 @@ class TestApplyDirectives(unittest.TestCase):
         self.assertIsInstance(fields[2].type, VectorType)
         self.assertEqual(fields[2].type.length, 64)
         self.assertEqual(fields[2].description, "my emb")
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "pic")
-        self.assertEqual(opts[CoreOptions.VECTOR_FIELD.key()], "emb")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "pic")
+        self.assertEqual(opts[py_options.VECTOR_FIELD.key()], "emb")
 
 
 class TestRemoveDroppedDirectiveOptions(unittest.TestCase):
 
     def test_drop_blob(self):
         opts = {
-            CoreOptions.BLOB_FIELD.key(): "a,b",
+            py_options.BLOB_FIELD.key(): "a,b",
             CoreOptions.BLOB_DESCRIPTOR_FIELD.key(): "b",
-            CoreOptions.VECTOR_FIELD.key(): "v",
+            py_options.VECTOR_FIELD.key(): "v",
         }
         remove_dropped_directive_options("b", "BLOB", opts)
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "a")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "a")
         self.assertNotIn(CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), opts)
-        self.assertEqual(opts[CoreOptions.VECTOR_FIELD.key()], "v")
+        self.assertEqual(opts[py_options.VECTOR_FIELD.key()], "v")
 
     def test_drop_video(self):
         opts = {CoreOptions.VIDEO_FRAME_FIELD.key(): "video,second",
-                CoreOptions.BLOB_FIELD.key(): "image"}
+                py_options.BLOB_FIELD.key(): "image"}
         remove_dropped_directive_options("video", "BLOB", opts)
         self.assertEqual(opts[CoreOptions.VIDEO_FRAME_FIELD.key()], "second")
         remove_dropped_directive_options("second", "BLOB", opts)
         self.assertNotIn(CoreOptions.VIDEO_FRAME_FIELD.key(), opts)
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "image")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "image")
 
     def test_drop_vector(self):
         opts = {
-            CoreOptions.VECTOR_FIELD.key(): "emb,emb2",
+            py_options.VECTOR_FIELD.key(): "emb,emb2",
             "field.emb.vector-dim": "128",
-            CoreOptions.BLOB_FIELD.key(): "a",
+            py_options.BLOB_FIELD.key(): "a",
         }
         remove_dropped_directive_options("emb", "VECTOR", opts)
-        self.assertEqual(opts[CoreOptions.VECTOR_FIELD.key()], "emb2")
+        self.assertEqual(opts[py_options.VECTOR_FIELD.key()], "emb2")
         self.assertNotIn("field.emb.vector-dim", opts)
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "a")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "a")
 
     def test_drop_blob_cleans_fallback_keys(self):
         opts = {
@@ -316,9 +317,9 @@ class TestRemoveDroppedDirectiveOptions(unittest.TestCase):
         self.assertEqual(opts["blob.stored-descriptor-fields"], "legacy")
 
     def test_drop_non_directive_is_noop(self):
-        opts = {CoreOptions.BLOB_FIELD.key(): "a"}
+        opts = {py_options.BLOB_FIELD.key(): "a"}
         remove_dropped_directive_options("x", "INT", opts)
-        self.assertEqual(opts[CoreOptions.BLOB_FIELD.key()], "a")
+        self.assertEqual(opts[py_options.BLOB_FIELD.key()], "a")
 
 
 if __name__ == '__main__':

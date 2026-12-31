@@ -37,6 +37,29 @@ from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatP
 from pypaimon.read.table_scan import TableScan
 
 
+def test_asof_empty_authorized_right_table(rest_catalog):
+    from pypaimon import Schema
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
+    from pypaimon.multimodal.table import MultimodalTable
+
+    catalog, server = rest_catalog
+
+    def create(name, value, authorized):
+        schema = pa.schema([("episode", pa.int32()), ("time", pa.int64()), (value, pa.int32())])
+        options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true"}
+        if authorized:
+            options["query-auth.enabled"] = "true"
+        catalog.create_table(name, Schema.from_pyarrow_schema(schema, options=options), False)
+        return MultimodalTable(catalog, name, catalog.get_table(name))
+
+    left = create("default.anchors", "a", False)
+    left.add([{"episode": 1, "time": 1, "a": 3}])
+    right = create("default.events", "b", True)
+    server.table_query_auth_store[right.raw_table.identifier.get_full_name()] = AuthTableQueryResponse()
+    assert pmm.join_asof(left.scan(), right.scan(), on="time", by="episode").to_list() == [
+        {"episode": 1, "time": 1, "a": 3, "b": None}]
+
+
 class MultimodalTemporalTest(unittest.TestCase):
 
     def test_row_id_fetch_preserves_request_order(self):
@@ -67,15 +90,26 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(
             self._row_id_fetcher([]).fetch(np.array([], dtype=np.int64)).num_rows, 0)
 
+    def test_row_id_fetch_preserves_unrelated_key_errors(self):
+        fetcher = self._row_id_fetcher([1])
+        error = KeyError("missing column")
+        fetcher._read.to_arrow.side_effect = error
+        with self.assertRaises(KeyError) as caught:
+            fetcher.fetch([1])
+        self.assertIs(caught.exception, error)
+
     @staticmethod
     def _row_id_fetcher(ids):
         fetcher = temporal._RowIdFetcher.__new__(temporal._RowIdFetcher)
         fetcher._schema = pa.schema([("value", pa.int64())])
-        fetcher._row_id_name = temporal._ROW_ID
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         fetcher._row_id_index = PythonRowIdReadIndex([])
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
-        fetcher._read = mock.Mock()
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        fetcher._read = mock.Mock(output_projection=None)
+        execution = PythonTableRead.__new__(PythonTableRead)
+        execution.request = fetcher._read
+        fetcher._read._read_row_ids = execution.read_row_ids
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
             temporal._ROW_ID: pa.array(ids, type=pa.int64()),
@@ -289,6 +323,8 @@ class MultimodalTemporalTest(unittest.TestCase):
                 closed.append(True)
 
         builder = mock.Mock()
+        from pypaimon.execution.python.read.batches import _sized_record_batches
+        builder.new_read.return_value.table._read.batches.return_value.rebatch = _sized_record_batches
         builder.new_read.return_value._to_managed_arrow_batch_reader.return_value = Reader()
         query = mock.Mock(_temporal_empty=False)
         with mock.patch.object(temporal, "_metadata_builders", return_value=(

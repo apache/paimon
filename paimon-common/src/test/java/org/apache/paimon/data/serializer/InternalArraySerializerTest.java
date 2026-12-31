@@ -28,6 +28,8 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.columnar.ColumnarArray;
 import org.apache.paimon.data.columnar.heap.HeapBytesVector;
+import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
@@ -100,6 +102,28 @@ class InternalArraySerializerTest extends SerializerTestBase<InternalArray> {
     protected InternalArray[] getSerializableTestData() {
         InternalArray[] testData = getTestData();
         return Arrays.copyOfRange(testData, 0, testData.length - 1);
+    }
+
+    @Test
+    void testCopyVariantArray() {
+        Variant value = GenericVariant.fromJson("{\"id\":1}");
+        GenericArray array = new GenericArray(new Variant[] {value, null});
+
+        InternalArray copy = new InternalArraySerializer(DataTypes.VARIANT()).copy(array);
+
+        assertThat(copy.getVariant(0)).isEqualTo(value).isNotSameAs(value);
+        assertThat(copy.isNullAt(1)).isTrue();
+    }
+
+    @Test
+    void testVariantArrayToObjectArray() {
+        Variant value = GenericVariant.fromJson("[1,2]");
+        InternalArraySerializer serializer = new InternalArraySerializer(DataTypes.VARIANT());
+        BinaryArray array = serializer.toBinaryArray(new GenericArray(new Variant[] {null, value}));
+
+        Variant[] values = array.toObjectArray(DataTypes.VARIANT());
+
+        assertThat(values).containsExactly(null, value);
     }
 
     @Test

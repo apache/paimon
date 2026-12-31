@@ -19,7 +19,7 @@
 
 import shutil
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -228,9 +228,9 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
     assert sorted(rows.column('id').to_pylist()) == sorted(_rows(classic, expected).column('id').to_pylist())
     assert len(result.splits) == len(expected.splits)
     for split in result.splits:
-        assert len(split.files) == 1
-        assert not split.raw_convertible
-        assert split.scores is not None
+        assert len(split.files()) == 1
+        assert not split.raw_convertible()
+        assert split.scores() is not None
 
 
 @pytest.mark.parametrize('batch', [False, True])
@@ -330,19 +330,14 @@ def test_mixed_index_metrics_are_rejected(vector_table, filtered, mode):
                 builder.execute_batch_local() if hasattr(builder, 'execute_batch_local') else builder.execute_local()
 
 
-@pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
 @pytest.mark.parametrize('batch', [False, True], ids=['single', 'batch'])
-def test_unused_context_attributes_preserve_native_search(vector_table, option, batch):
-    from copy import copy
+def test_native_search_does_not_load_catalog_context(vector_table, batch):
     from pypaimon.execution.python.read.search.vector_search_read import (
         DataEvolutionVectorRead,
         BatchVectorSearchReadImpl,
     )
     table = vector_table
     loader = table.catalog_loader
-    context = copy(loader.context())
-    unused = Mock(side_effect=AssertionError('An unused IO loader was invoked'))
-    setattr(context, option, {'unused': 'value'} if option == 'hadoop_conf' else unused)
     classic = python_table(table)
     predicate = classic.new_read_builder().new_predicate_builder()
     queries = [[1, 0], [0, 1]] if batch else [[1, 0]]
@@ -352,7 +347,7 @@ def test_unused_context_attributes_preserve_native_search(vector_table, option, 
                 .with_filter(predicate.greater_than('id', 1)).with_partition_filter(predicate.equal('pt', 1)))
 
     expected = [_scores(configure(_single(classic, query, 2)).execute_local()) for query in queries]
-    with patch.object(loader, 'context', return_value=context), \
+    with patch.object(loader, 'context', side_effect=AssertionError('loaded context')), \
             patch.object(DataEvolutionVectorRead, 'read_plan', side_effect=AssertionError('Python search ran')), \
             patch.object(BatchVectorSearchReadImpl, 'read_batch_plan',
                          side_effect=AssertionError('Python batch search ran')):
@@ -364,7 +359,6 @@ def test_unused_context_attributes_preserve_native_search(vector_table, option, 
     assert len(actual) == len(expected)
     for result, scores in zip(actual, expected):
         _assert_scores(_scores(result), scores)
-    unused.assert_not_called()
 
 
 @pytest.mark.parametrize('mode', ['fast', 'full', 'detail'])

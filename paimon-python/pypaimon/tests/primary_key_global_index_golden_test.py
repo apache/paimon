@@ -22,6 +22,8 @@ import tarfile
 
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -115,7 +117,7 @@ def _append_unindexed_vector(table):
             "id": pa.array([5], pa.int32()),
             "embedding": pa.array([[0., 1., 0., 0.]], pa.list_(pa.float32(), 4)),
         }))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         # Simulate an uncovered compacted file alongside the Java IP index.
         messages[0].new_files[0].level = 1
         messages[0].new_files[0].file_source = 1
@@ -164,7 +166,7 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
     from pypaimon.execution.python.read.search.primary_key_vector_scan import _residual_row_ranges
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.table.source.deletion_file import DeletionFile
 
     table = python_catalog.get_table("default.test_pk_vector_golden").copy({"read.batch-size": "2"})
@@ -288,7 +290,7 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     from unittest.mock import patch
     import pyarrow.parquet as pq
     from pypaimon.execution.python.read import split_read
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
     from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
     _require_native("paimon_vindex")
@@ -315,11 +317,11 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     read.assert_called_once()
     assert read.call_args.kwargs["row_ranges"] == ranges
 
-    # The final lookup also has a single-file IndexedSplit, but still uses the normal merge reader.
+    # The final single-file lookup can push down the same physical positions as refinement.
     with patch.object(split_read, "FormatPyArrowReader", wraps=split_read.FormatPyArrowReader) as lookup:
         assert _read_search_result(table, result).column("id").to_pylist() == [i + 1 for i in positions]
     lookup.assert_called_once()
-    assert lookup.call_args.kwargs["row_ranges"] is None
+    assert lookup.call_args.kwargs["row_ranges"] == ranges
 
 
 def test_java_primary_key_vector_refinement_uses_persisted_metric(python_catalog):
@@ -360,7 +362,7 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
 
     table = catalog.get_table("default.test_pk_vector_golden")
     # Remove legacy aliases so only the documented PK column option is available.
-    options = {key: None for key in table.options.options.to_map() if key.endswith(".metric")}
+    options = {key: None for key in table.options.to_map() if key.endswith(".metric")}
     options.update({"fields.embedding.pk-vector.distance.metric": metric,
                     "fields.other.pk-vector.distance.metric": "cosine",
                     "vector-index.search-mode": "full"})
@@ -371,7 +373,7 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     plan = builder.new_vector_search_scan().scan()
     raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
         replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split.data_split.files)) for split in plan.splits()])
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
@@ -416,7 +418,7 @@ def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     plan = builder.new_vector_search_scan().scan()
     raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
         replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split.data_split.files)) for split in plan.splits()])
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
     reader = builder.new_vector_search_read()
     with mock.patch.object(scoring, "_compute_scores", lambda *args: None):
         expected = list(reader._raw_candidates(raw_plan))

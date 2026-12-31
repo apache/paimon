@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
@@ -100,7 +100,8 @@ def _read(table, predicate, projection=('id',)):
         builder.with_filter(predicate)
     plan = builder.new_scan().plan()
     if isinstance(table, RustTable):
-        assert plan.stats().native_planned
+        from pypaimon_rust import Plan
+        assert isinstance(plan, Plan)
     reader = builder.new_read()
     with ExitStack() as stack:
         if isinstance(table, RustTable):

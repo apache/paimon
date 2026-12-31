@@ -23,7 +23,8 @@ import json
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataTypeParser,
                                         MapType, PyarrowFieldParser, RowType)
 from pypaimon.tests.read import schema_evolution_cast_test
@@ -113,7 +114,7 @@ def test_empty_chunked_input_retains_the_requested_type():
 
 
 def test_time_precision_changes_are_not_executable():
-    from pypaimon.schema.data_type_casts import can_execute_cast
+    from pypaimon.execution.python.schema.data_type_casts import can_execute_cast
     assert not can_execute_cast(AtomicType('TIME(3)'), AtomicType('TIME(1)'))
     with pytest.raises(NotImplementedError):
         _cast_in_rust(
@@ -122,7 +123,7 @@ def test_time_precision_changes_are_not_executable():
 
 @pytest.mark.parametrize('source,target', [('TIME', 'TIME(0)'), ('TIME(3)', 'TIME( 3 )'), ('TIME(3)', 'TIME(03)')])
 def test_time_equivalent_precision_spellings_are_identity(source, target):
-    from pypaimon.schema.data_type_casts import can_execute_cast
+    from pypaimon.execution.python.schema.data_type_casts import can_execute_cast
     assert can_execute_cast(AtomicType(source), AtomicType(target))
     data = pa.array([100, None], type=pa.time32('ms'))
     assert _cast_in_rust(data, AtomicType(source), AtomicType(target)).equals(data)
@@ -234,8 +235,7 @@ def test_read_results_write_back_with_not_null_constraints(rest_catalog, kind, v
     data = schema_evolution_cast_test._read(table, True)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())

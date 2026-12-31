@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 from pypaimon.execution.python.read.native_full_text_global_index_reader import (
     PaimonFullTextInput,
     _search_top_k,

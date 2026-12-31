@@ -20,6 +20,7 @@ from typing import List, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     parquet_write_data, write_vortex_file
 )
@@ -50,9 +51,9 @@ class VectorWriter(AppendOnlyDataWriter):
         self.file_format = vector_file_format
         self.parquet_writer_options = (
             create_parquet_writer_options(self.options)
-            if vector_file_format == CoreOptions.FILE_FORMAT_PARQUET else {}
+            if vector_file_format == py_options.FILE_FORMAT_PARQUET else {}
         )
-        self.target_file_size = options.vector_target_file_size()
+        self.target_file_size = py_options.target_file_size(options, file_option=py_options.VECTOR_TARGET_FILE_SIZE)
         # The parent coordinates rolling at logical group boundaries.
         self.rolling_managed_by_parent = rolling_managed_by_parent
         self.file_uuid = str(uuid.uuid4())
@@ -83,7 +84,7 @@ class VectorWriter(AppendOnlyDataWriter):
         if data.num_rows == 0:
             return
 
-        file_name = (f"{CoreOptions.data_file_prefix(self.options)}"
+        file_name = (f"{self.options.get(py_options.DATA_FILE_PREFIX)}"
                      f"{self.file_uuid}-{self.file_count}.vector.{self.vector_file_format}")
         self.file_count += 1
         file_path = self._generate_file_path(file_name)
@@ -91,15 +92,15 @@ class VectorWriter(AppendOnlyDataWriter):
         is_external_path = self.external_path_provider is not None
         external_path_str = file_path if is_external_path else None
 
-        if self.vector_file_format == CoreOptions.FILE_FORMAT_PARQUET:
+        if self.vector_file_format == py_options.FILE_FORMAT_PARQUET:
             self.file_io.write_parquet(file_path, parquet_write_data(data),
                                        compression=self.compression,
                                        zstd_level=self.zstd_level,
                                        **self.parquet_writer_options)
-        elif self.vector_file_format == CoreOptions.FILE_FORMAT_VORTEX:
+        elif self.vector_file_format == py_options.FILE_FORMAT_VORTEX:
             write_vortex_file(self.file_io, file_path, data,
-                              compact=self.options.vortex_compact_encodings(),
-                              edition=self.options.vortex_write_edition())
+                              compact=self.options.get(py_options.VORTEX_COMPACT_ENCODINGS),
+                              edition=self.options.get(py_options.VORTEX_WRITE_EDITION))
         else:
             raise ValueError(f"Unsupported vector file format: {self.vector_file_format}")
 

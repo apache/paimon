@@ -20,6 +20,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Optional
 
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.common.time_utils import parse_duration_nanos
 from pypaimon.snapshot.snapshot import Snapshot
@@ -29,13 +30,29 @@ from pypaimon.tag.tag_manager import TAG_PREFIX, TagManager
 logger = logging.getLogger(__name__)
 
 
-class PythonTagManager(TagManager):
-    """
-    Manager for Tag files.
+def duration_to_iso8601(td: timedelta) -> str:
+    """Format non-negative tag retention like Java Duration.toString()."""
+    if td.days < 0:
+        return "PT0S"
+    hours, remainder = divmod(td.days * 86_400 + td.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = ["PT"]
+    if hours:
+        parts.append(f"{hours}H")
+    if minutes:
+        parts.append(f"{minutes}M")
+    if seconds or td.microseconds or not (hours or minutes):
+        fraction = f".{td.microseconds:06d}".rstrip("0") if td.microseconds else ""
+        parts.append(f"{seconds}{fraction}S")
+    return "".join(parts)
 
-    This class manages tag files stored in the table's tag directory.
-    Tags are essentially named snapshots that can be used for time travel queries.
-    """
+
+class PythonTagManager(TagManager):
+    """Read and write tag files using the table's FileIO."""
+
+    def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None):
+        super().__init__(table_path, branch)
+        self.file_io = file_io
 
     def copy_with_branch(self, branch_name: str) -> 'PythonTagManager':
         return PythonTagManager(self.file_io, self.table_path, branch_name)

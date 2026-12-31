@@ -18,10 +18,10 @@ import unittest
 from types import SimpleNamespace
 
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.source.primary_key_sorted_index_result import PrimaryKeySortedIndexResult
+from pypaimon.execution.python.table.source.primary_key_sorted_index_result import PrimaryKeySortedIndexResult
 from pypaimon.utils.range import Range
 
 

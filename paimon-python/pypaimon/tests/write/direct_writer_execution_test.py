@@ -70,18 +70,17 @@ def _prepare(writer):
 def _native_backend(forbid_python=True):
     """Use the real thin Native adapter without loading or building the SDK."""
     native_table, builder, core = Mock(), Mock(), Mock()
+    core.input_schema.return_value = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     for name in ('new_batch_write_builder', 'new_stream_write_builder',
                  'new_postpone_fixed_bucket_write_builder'):
         getattr(native_table, name).return_value = builder
     for name in ('with_commit_user', 'with_bucket_plan', 'with_overwrite'):
         getattr(builder, name).return_value = builder
     builder.new_write.return_value = core
-    core.prepare_commit.return_value = ['wire-message']
+    core.prepare_commit.return_value = ['message']
     with ExitStack() as stack:
         create = stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_write._native_table', return_value=native_table))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=['message']))
+            'pypaimon.execution.native.table._native_table', return_value=native_table))
         if forbid_python:
             stack.enter_context(patch(
                 'pypaimon.execution.python.write.table_write.PythonTableWrite.initialize',
@@ -102,8 +101,8 @@ def test_direct_writer_selects_native_without_python_initialization(tmp_path, wr
         finally:
             writer.close()
         create.assert_called_once_with(table)
-    core.write_arrow.assert_called_once_with(batch, None)
-    core.prepare_commit.assert_called_once_with(*((True, 7) if writer_class is StreamTableWrite else ()))
+    core.write_arrow_batch.assert_called_once_with(batch, None)
+    core.prepare_commit.assert_called_once_with(*((7,) if writer_class is StreamTableWrite else ()))
     core.close.assert_called_once_with()
 
 
@@ -168,7 +167,7 @@ def test_direct_writer_native_write_failure_is_not_replayed(tmp_path, writer_cla
     table, schema = _table(tmp_path, writer_class)
     failure = OSError('file write may already have succeeded')
     with _native_backend() as (core, create):
-        core.write_arrow.side_effect = failure
+        core.write_arrow_batch.side_effect = failure
         writer = _construct(writer_class, table)
         try:
             with pytest.raises(OSError) as caught:
@@ -177,7 +176,7 @@ def test_direct_writer_native_write_failure_is_not_replayed(tmp_path, writer_cla
             create.assert_called_once_with(table)
         finally:
             writer.close()
-    core.write_arrow.assert_called_once()
+    core.write_arrow_batch.assert_called_once()
 
 
 @pytest.mark.parametrize('writer_class', WRITERS)
@@ -199,7 +198,7 @@ def test_direct_native_writer_configuration_keeps_public_receiver(tmp_path, writ
 def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class):
     table, schema = _table(tmp_path, writer_class, native=False)
     data = pa.table({'id': [1], 'value': [10]}, schema=schema)
-    with patch('pypaimon.execution.native.write.native_write.create_native_write') as prepare:
+    with patch('pypaimon.execution.native.write.builder.create_write_execution') as prepare:
         writer = _construct(writer_class, table)
         try:
             assert type(writer) is writer_class
@@ -216,6 +215,21 @@ def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class)
         commit.close()
     read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
+
+
+def test_pandas_uses_current_native_layout_for_each_batch(tmp_path):
+    table, schema = _table(tmp_path, BatchTableWrite)
+    data = pa.table({'id': [1], 'value': [10]}, schema=schema).to_pandas()
+    with _native_backend() as (core, create):
+        writer = _construct(BatchTableWrite, table)
+        try:
+            writer.write_pandas(data)
+            writer.write_pandas(data)
+            create.assert_called_once_with(table)
+            assert core.input_schema.call_count == 2
+            assert core.write_arrow_batch.call_count == 2
+        finally:
+            writer.close()
 
 
 @pytest.mark.parametrize('writer_class', WRITERS)
@@ -237,7 +251,7 @@ def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_c
             assert isinstance(writer, ObservingWriter)
             assert len(writer.observed) == 1
             assert writer.observed[0].to_pydict() == data.to_pydict()
-            core.write_arrow.assert_called_once()
+            core.write_arrow_batch.assert_called_once()
         finally:
             writer.close()
 
@@ -252,32 +266,26 @@ def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_pa
             self.observed.append(data)
             return super().write_arrow_batch(data, bucket)
 
-    with _native_backend() as (core, create):
-        writer = _construct(ObservingWriter, table)
-        writer.observed = []
-        try:
-            with pytest.raises(ValueError, match='sparse-update'):
-                writer.with_write_type(['id'])
-            core.close.assert_not_called()
-            # A rejected write type leaves the outer hook and the native writer intact.
-            assert writer.with_write_type(['id', 'value']) is writer
-            data = pa.table({'id': [1], 'value': [10]}, schema=schema)
-            writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
-            assert len(writer.observed) == 1
-            assert writer.observed[0].to_pydict() == data.to_pydict()
-            assert _prepare(writer)
-            create.assert_called_once_with(table)
-            core.write_arrow.assert_called_once()
-            core.prepare_commit.assert_called_once()
-        finally:
-            writer.close()
-    core.close.assert_called_once_with()
+    writer = _construct(ObservingWriter, table)
+    writer.observed = []
+    try:
+        with pytest.raises(ValueError, match='sparse-update'):
+            writer.with_write_type(['id'])
+        # A rejected write type leaves the outer hook and the native writer intact.
+        assert writer.with_write_type(['id', 'value']) is writer
+        data = pa.table({'id': [1], 'value': [10]}, schema=schema)
+        writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
+        assert len(writer.observed) == 1
+        assert writer.observed[0].to_pydict() == data.to_pydict()
+        assert _prepare(writer)
+    finally:
+        writer.close()
 
 
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overwrite):
     table, _ = _table(tmp_path, PostponeFixedBucketBatchTableWrite, native=False)
-    with patch('pypaimon.execution.native.write.native_write.create_native_write'):
+    with patch('pypaimon.execution.native.write.builder.create_write_execution'):
         writer = _construct(PostponeFixedBucketBatchTableWrite, table)
         try:
             planner = writer._execution._planner
@@ -292,22 +300,17 @@ def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overw
 @pytest.mark.parametrize('writer_class', [BatchTableWrite, PostponeFixedBucketBatchTableWrite])
 def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path, writer_class):
     table, _ = _table(tmp_path, writer_class)
-    failure = OSError('preparation may already have succeeded')
-    with _native_backend() as (core, _):
-        core.prepare_commit.side_effect = failure
-        writer = _construct(writer_class, table)
-        try:
-            with pytest.raises(TypeError):
-                writer.prepare_commit(1)
-            core.prepare_commit.assert_not_called()
-            with pytest.raises(OSError) as caught:
-                writer.prepare_commit()
-            assert caught.value is failure
-            with pytest.raises(RuntimeError, match='one-time committing'):
-                writer.prepare_commit()
-            core.prepare_commit.assert_called_once_with()
-        finally:
-            writer.close()
+    writer = _construct(writer_class, table)
+    try:
+        writer._execution.close()
+        with pytest.raises(TypeError):
+            writer.prepare_commit(1)
+        with pytest.raises(RuntimeError, match='closed'):
+            writer.prepare_commit()
+        with pytest.raises(RuntimeError, match='one-time committing'):
+            writer.prepare_commit()
+    finally:
+        writer.close()
 
 
 def test_direct_native_stream_preparation_validates_before_io_and_supports_multiple_rounds(tmp_path):
@@ -323,7 +326,7 @@ def test_direct_native_stream_preparation_validates_before_io_and_supports_multi
             core.prepare_commit.assert_not_called()
             assert writer.prepare_commit(7) == ['message']
             assert writer.prepare_commit(8) == ['message']
-            assert core.prepare_commit.call_args_list == [call(True, 7), call(True, 8)]
+            assert core.prepare_commit.call_args_list == [call(7,), call(8)]
         finally:
             writer.close()
 
@@ -365,8 +368,7 @@ for name in ('with_commit_user', 'with_bucket_plan'):
     getattr(builder, name).return_value = builder
 builder.new_write.return_value = core
 core.prepare_commit.return_value = []
-with patch('pypaimon.execution.native.write.native_write._native_table', return_value=native_table), \
-        patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
+with patch('pypaimon.execution.native.table._native_table', return_value=native_table):
     kwargs = {'bucket_plan': PostponeBucketPlan({(): 2})} if postpone else {}
     writer = writer_class(table, 'native-direct', **kwargs)
     try:

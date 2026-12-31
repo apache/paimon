@@ -22,9 +22,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 import numpy as np
 
+from pypaimon.globalindex.global_index_result import _RowIdFilter
+
 
 @dataclass
-class VectorSearch:
+class VectorSearch(_RowIdFilter):
     """
     VectorSearch to perform vector similarity search.
     
@@ -57,40 +59,6 @@ class VectorSearch:
             self.options = {}
         else:
             self.options = dict(self.options)
-
-    def with_include_row_ids(self, include_row_ids: 'RoaringBitmap64') -> 'VectorSearch':
-        """Return a new VectorSearch with the specified include_row_ids."""
-        return VectorSearch(
-            vector=self.vector,
-            limit=self.limit,
-            field_name=self.field_name,
-            include_row_ids=include_row_ids,
-            options=self.options
-        )
-
-    def offset_range(self, from_: int, to: int) -> 'VectorSearch':
-        """
-        Create a new VectorSearch with include_row_ids offset to the given range.
-        """
-        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-
-        if self.include_row_ids is not None:
-            range_bitmap = RoaringBitmap64()
-            range_bitmap.add_range(from_, to)
-            and_result = RoaringBitmap64.and_(range_bitmap, self.include_row_ids)
-            
-            offset_bitmap = RoaringBitmap64()
-            for row_id in and_result:
-                offset_bitmap.add(row_id - from_)
-            
-            return VectorSearch(
-                vector=self.vector,
-                limit=self.limit,
-                field_name=self.field_name,
-                include_row_ids=offset_bitmap,
-                options=self.options
-            )
-        return self
 
     def visit(self, visitor: 'GlobalIndexReader') -> 'Future[Optional[GlobalIndexResult]]':
         """Visit the global index reader with this vector search."""

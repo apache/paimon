@@ -31,6 +31,7 @@ from daft.io.source import DataSource, DataSourceTask
 from daft.logical.schema import Schema
 from daft.recordbatch import RecordBatch
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.daft.daft_compat import require_file_range_reads
 from pypaimon.daft.daft_explain import (
     PaimonReaderSplitExplain,
@@ -39,8 +40,8 @@ from pypaimon.daft.daft_explain import (
     READER_MODE_PYPAIMON_FALLBACK,
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
+from pypaimon.utils.path import to_file_io_path
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -60,8 +61,8 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    from pypaimon.read.explain import ExplainSplitInfo
-    from pypaimon.read.split import Split
+    from pypaimon.diagnostics.explain import ExplainSplitInfo
+    from pypaimon.table.source.split import Split
     from pypaimon.table.table import Table
 
     from daft.daft import PyExpr, StorageConfig
@@ -441,7 +442,6 @@ def _blob_native_covering_files(
     task_columns: list[str],
     blob_column_names: set[str],
     partition_keys: list[str],
-    schema_loader=None,
 ) -> list[DataFileMeta] | None:
     """Return the parquet files that can serve a blob-table split via Daft's
     native reader, or ``None`` if the split must use the pypaimon fallback.
@@ -465,13 +465,7 @@ def _blob_native_covering_files(
     covering: list[DataFileMeta] = []
     for f in files:
         name = f.file_name
-        if f.write_cols is None and schema_loader is not None:
-            file_schema = schema_loader(f.schema_id)
-            write_cols = {
-                field.name for field in file_schema.data_file_fields(None)
-            }
-        else:
-            write_cols = set(f.write_cols or [])
+        write_cols = set(f.write_cols if f.write_cols is not None else f.physical_columns or [])
         carried = write_cols & projected
         if name.endswith((".blob", ".video")) or ".vector." in name:
             if carried:
@@ -683,26 +677,25 @@ class PaimonDataSource(DataSource):
             if self._partition_filter_skips_split(split, pushdowns, pv_cache):
                 continue
 
-            # Only DataSplit describes physical Paimon files. All other splits,
-            # including authorization wrappers, belong to the table's reader.
+            # File-level reads cannot apply row selections or query policies.
             native_files = None
-            if isinstance(split, DataSplit):
-                has_deletion_vectors = self._split_has_deletion_vectors(split)
-                has_auth = self._split_has_auth(split)
+            native = is_native_split(split)
+            physical = isinstance(split, DataSplit) or (
+                native and read_table._table_type_name not in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
+                and split.row_ranges() is None and split.auth_result() is None)
+            if physical:
+                deletions = split.deletion_files() if native else split.data_deletion_files
+                has_deletion_vectors = any(d is not None for d in deletions or ())
                 routing = self._reader_routing(
-                    raw_convertible=split.raw_convertible,
+                    raw_convertible=split.raw_convertible() if native else split.raw_convertible,
                     has_deletion_vectors=has_deletion_vectors,
-                    has_auth=has_auth,
                 )
-
-                native_files = (
-                    split.files
-                    if routing.use_native_reader
-                    else self._blob_table_native_files(
-                        split.files, read_pushdowns.task_columns, has_deletion_vectors,
-                        has_auth,
+                if routing.use_native_reader:
+                    native_files = split.files() if native else split.files
+                elif self._has_blob_columns:
+                    native_files = self._blob_table_native_files(
+                        split_files(split), read_pushdowns.task_columns, has_deletion_vectors, has_auth=False,
                     )
-                )
                 if native_files is not None and self._has_incompatible_file_schema(
                     read_table,
                     [data_file.schema_id for data_file in native_files],
@@ -722,7 +715,9 @@ class PaimonDataSource(DataSource):
                     pv = self._partition_values(split, pv_cache)
 
                 for data_file in native_files:
-                    file_uri = self._build_file_uri(self._data_file_path(data_file))
+                    path = (to_file_io_path(data_file.path) if native and routing.use_native_reader
+                            else self._data_file_path(data_file))
+                    file_uri = self._build_file_uri(path)
                     yield DataSourceTask.parquet(
                         path=file_uri,
                         schema=task_schema,
@@ -736,7 +731,7 @@ class PaimonDataSource(DataSource):
                 task_columns = read_pushdowns.task_columns
                 read_columns = read_pushdowns.read_columns
                 partition_filter = None
-                if not isinstance(split, DataSplit):
+                if not physical:
                     # Daft binds residual expressions to positions in the source schema.
                     if task_columns is not None:
                         task_columns = [field.name for field in self._schema if field.name in task_columns]
@@ -961,11 +956,6 @@ class PaimonDataSource(DataSource):
             task_columns,
             blob_column_names,
             self._table.partition_keys,
-            lambda schema_id: (
-                self._table.schema()
-                if schema_id == self._table.schema().id
-                else self._table.metadata_reader().schema(schema_id)
-            ),
         )
 
     @staticmethod
@@ -999,15 +989,6 @@ class PaimonDataSource(DataSource):
             if cache[schema_id]:
                 return True
         return False
-
-    @staticmethod
-    def _split_has_deletion_vectors(split: Split) -> bool:
-        deletion_files = getattr(split, "data_deletion_files", None)
-        return deletion_files is not None and any(df is not None for df in deletion_files)
-
-    @staticmethod
-    def _split_has_auth(split) -> bool:
-        return isinstance(split, QueryAuthSplit)
 
     def _partition_filter_skips_split(
         self,
@@ -1085,6 +1066,8 @@ class PaimonDataSource(DataSource):
     def _needs_row_partition_filter(self, split: Split) -> bool:
         # Legacy format files may have no partition directory, or store the
         # literal default partition name in a column. Check their actual rows.
+        if is_native_split(split):
+            return False
         partition = split.partition
         if not isinstance(partition, dict):
             return partition is None
@@ -1100,7 +1083,7 @@ class PaimonDataSource(DataSource):
         split: Split,
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None],
     ) -> RecordBatch | None:
-        partition = split.partition
+        partition = split_partition(split)
         if self._needs_row_partition_filter(split):
             return None
         if isinstance(partition, dict):
@@ -1167,9 +1150,9 @@ class PaimonDataSource(DataSource):
 
         read_columns = list(task_columns)
         if paimon_predicate is not None:
-            from pypaimon.read.push_down_utils import _get_all_fields
+            from pypaimon.common.predicate_utils import predicate_field_names
 
-            return self._append_existing_columns(table, read_columns, _get_all_fields(paimon_predicate))
+            return self._append_existing_columns(table, read_columns, predicate_field_names(paimon_predicate))
 
         return read_columns
 
@@ -1290,7 +1273,7 @@ class PaimonDataSource(DataSource):
         # Missing value null-count stats make isNull unsafe for scan planning.
         if not self._predicate_contains_is_null(predicate):
             return True
-        return self._table.is_primary_key_table and not self._table.options.deletion_vectors_enabled()
+        return self._table.is_primary_key_table and not self._table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
     def _predicate_contains_is_null(self, predicate: Predicate) -> bool:
         if predicate.method == "isNull":

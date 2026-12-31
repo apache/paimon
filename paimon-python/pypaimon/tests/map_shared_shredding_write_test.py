@@ -26,7 +26,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.execution.python.schema.map_shared_shredding import (
     is_shared_shredding,
     parse_shared_shredding_metadata,
 )
@@ -62,7 +63,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         messages = self._write(table, data)
 
         physical_field = pq.read_schema(
-            messages[0].new_files[0].file_path).field("metrics")
+            message_files(messages[0])[0].file_path).field("metrics")
         self.assertTrue(pa.types.is_struct(physical_field.type))
         self.assertTrue(is_shared_shredding(physical_field))
         name_by_id, num_columns = \
@@ -119,8 +120,8 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         builder = table.new_batch_write_builder()
         messages = builder.new_update().with_update_type(
             ['metrics']).update_by_arrow_with_row_id(update)
-        self.assertEqual(1, len(messages[0].new_files))
-        overlay = messages[0].new_files[0]
+        self.assertEqual(1, len(messages[0].written_files()))
+        overlay = message_files(messages[0])[0]
         self.assertTrue(is_shared_shredding(
             pq.read_schema(overlay.file_path).field('metrics')))
         commit = builder.new_commit()
@@ -164,7 +165,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
                 }, schema=self.arrow_schema)
                 table = self._create_table('parquet', 2)
                 messages = self._write(table, data)
-                field = pq.read_schema(messages[0].new_files[0].file_path).field('metrics')
+                field = pq.read_schema(message_files(messages[0])[0].file_path).field('metrics')
                 self.assertTrue(field.type['__col_0'].nullable)
                 self.assertTrue(field.type['__col_1'].nullable)
                 reader = table.new_read_builder()
@@ -215,7 +216,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
             table = self._create_table('parquet', 2)
             messages = self._write(table, data)
             self.assertTrue(is_shared_shredding(pq.read_schema(
-                messages[0].new_files[0].file_path).field('metrics')))
+                message_files(messages[0])[0].file_path).field('metrics')))
             reader = table.new_read_builder()
             result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
             self.assertEqual(expected, [v for chunk in result.column('metrics').chunks
@@ -240,7 +241,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
                 table = self._create_table('parquet', 2, options)
                 messages = self._write(table, pa.Table.from_pydict(
                     values, schema=self.arrow_schema))
-                normal_files = [f for m in messages for f in m.new_files
+                normal_files = [f for m in messages for f in message_files(m)
                                 if f.file_name.endswith('.parquet')
                                 and '.vector.' not in f.file_name]
                 self.assertTrue(normal_files)
@@ -295,7 +296,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         self.assertEqual(5000, sum(sizes))
         self.assertLessEqual(max(sizes), 1024)
         self.assertEqual([5000], written)
-        self.assertEqual(1, len(messages[0].new_files))
+        self.assertEqual(1, len(messages[0].written_files()))
         reader = table.new_read_builder().with_projection(["metrics['a']", "metrics['late']"])
         result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
         self.assertEqual([1] * 4999 + [None], result.column('metrics_a').to_pylist())
@@ -345,7 +346,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
                 messages = writer.prepare_commit()
                 builder.new_commit().commit(messages)
                 writer.close()
-                files = [f for m in messages for f in m.new_files]
+                files = [f for m in messages for f in message_files(m)]
                 self.assertEqual(1, len(files))
                 metadata = pq.read_metadata(files[0].file_path)
                 layouts.append([metadata.row_group(i).num_rows
@@ -416,7 +417,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         with patch('pypaimon.execution.python.write.map_shared_shredding_writer._physical_row_groups', collect):
             messages = self._write(table, data)
         self.assertTrue(all(size <= 4096 or rows == 1 for rows, size in captured))
-        metadata = pq.read_metadata(messages[0].new_files[0].file_path)
+        metadata = pq.read_metadata(message_files(messages[0])[0].file_path)
         self.assertEqual([rows for rows, _ in captured],
                          [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)])
         reader = table.new_read_builder()
@@ -459,7 +460,7 @@ class MapSharedShreddingWriteTest(unittest.TestCase):
         }, schema=self.arrow_schema)
 
         messages = self._write(table, data)
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual(2, len(files))
         counts = []
         for file in files:

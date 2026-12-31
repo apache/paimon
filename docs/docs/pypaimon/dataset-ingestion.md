@@ -29,8 +29,7 @@ Transform HDF5 datasets or ROS messages into rows in an existing multimodal tabl
 ## Load HDF5
 
 `MultimodalConnection.load_from_hdf5` streams one or more local or remote HDF5
-files into an existing multimodal table. HDF5 loading requires Python 3.8 or
-newer. Install the optional dependency first:
+files into an existing multimodal table. Install the HDF5 extra first.
 
 ```shell
 pip install 'pypaimon[hdf5]'
@@ -115,18 +114,13 @@ remote_result = conn.load_from_hdf5(
 For this connection API, `source_options` also applies to BLOB URI references
 returned by the transform.
 
-Because native HDFS Kerberos credentials use process-global ticket state, HDF5
-sources cannot run an explicit-keytab login in a shared process. Acquire the
-ticket in a process-isolated worker, omit the source principal/keytab options,
-and then call `load_from_hdf5` in that worker.
+For HDFS or ViewFS with Kerberos, acquire a ticket in an isolated worker
+before calling `load_from_hdf5`. Omit the principal and keytab from
+`source_options`.
 
-HDF5 requires random access. `load_from_hdf5` passes the seekable stream returned
-by `FileIO.new_input_stream` directly to h5py and never downloads it to a local
-temporary file. A non-seekable stream fails before commit. Recursive directory
-discovery requires backend listing support; legacy OSS on PyArrow before 16
-must use explicit file paths, Jindo, or a newer PyArrow version. HDF5 performs
-many small seeks, so benchmark remote-object latency for large production
-inputs even though no full-file download is required.
+HDF5 requires a seekable input stream. For directory imports, the source
+must also support listing files. Remote HDF5 reads can involve many small
+requests, so check latency before a large import.
 
 An empty path iterable or existing directory with no HDF5 files is a no-op. It
 returns zero file, batch, and row counts with `snapshot_id=None`, without

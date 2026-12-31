@@ -201,8 +201,8 @@ public class FormatReaderMapping {
 
         // Resolve names against the full target schema before projection. Sibling fields may
         // have identical types but only the merge keys and ordering fields need the old cast.
-        private static Set<Integer> mergeFieldIds(TableSchema table, TableSchema data) {
-            if (table.primaryKeys().isEmpty() || table.id() == data.id()) {
+        public static Set<Integer> mergeFieldIds(TableSchema table) {
+            if (table.primaryKeys().isEmpty()) {
                 return Collections.emptySet();
             }
             CoreOptions options = new CoreOptions(table.options());
@@ -312,7 +312,11 @@ public class FormatReaderMapping {
                             nestedFieldEnabled);
             IndexCastMapping indexCastMapping =
                     SchemaEvolutionUtil.createIndexCastMapping(
-                            expectedFields, readDataFields, mergeFieldIds(tableSchema, dataSchema));
+                            expectedFields,
+                            readDataFields,
+                            tableSchema.id() == dataSchema.id()
+                                    ? Collections.emptySet()
+                                    : mergeFieldIds(tableSchema));
 
             // map from key fields reading to value fields reading
             Pair<int[], RowType> trimmedKeyPair =

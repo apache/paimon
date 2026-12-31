@@ -16,6 +16,9 @@
 # under the License.
 
 
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+
+
 class PythonTableCommit:
     """Adapt Python publication to the common table-commit execution protocol."""
 
@@ -30,16 +33,20 @@ class PythonTableCommit:
         if self.overwrite_partition is not None:
             return self.file_store_commit.overwrite(
                 overwrite_partition=self.overwrite_partition, **kwargs)
+        # The public committer already skipped ignored empty batches. An
+        # empty stream checkpoint must be published even after unpickling.
+        if not messages:
+            kwargs['allow_empty_commit'] = True
         return self.file_store_commit.commit(**kwargs)
 
     def abort(self, messages):
         return self.file_store_commit.abort(messages)
 
-    def truncate_table(self, commit_identifier):
-        return self.file_store_commit.truncate_table(commit_identifier)
+    def truncate_table(self):
+        return self.file_store_commit.truncate_table(BATCH_COMMIT_IDENTIFIER)
 
-    def truncate_partitions(self, partitions, commit_identifier):
-        return self.file_store_commit.drop_partitions(partitions, commit_identifier)
+    def truncate_partitions(self, partitions):
+        return self.file_store_commit.drop_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
 
     def close(self):
         return self.file_store_commit.close()
@@ -47,9 +54,9 @@ class PythonTableCommit:
 
 def snapshot_commit(environment, manager):
     if environment.catalog_loader is not None and environment.supports_version_management:
-        from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+        from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
         return CatalogSnapshotCommit(environment.catalog_loader.load(), environment.identifier, environment.uuid)
-    from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+    from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
     return RenamingSnapshotCommit(manager)
 
 

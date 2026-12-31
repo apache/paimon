@@ -28,7 +28,7 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+    from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
 
 class RESTCatalogLoader(CatalogLoader):
@@ -69,5 +69,5 @@ class RESTCatalogLoader(CatalogLoader):
         Returns:
             A new RESTCatalog instance
         """
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         return RESTCatalog(self._context, config_required=False)

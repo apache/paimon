@@ -26,7 +26,6 @@ import pypaimon.multimodal as pm
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.read.plan import native_plan
 
 pytest.importorskip("torch")
 
@@ -34,7 +33,7 @@ pytest.importorskip("torch")
 def _read_in_worker(reader, output):
     try:
         assert is_rust_table(reader._table)
-        assert reader._locator is None
+        assert reader._locator.snapshot_id == reader.snapshot_id
         output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
     finally:
         reader.close()
@@ -62,6 +61,41 @@ def reader(table, **options):
 
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
+def test_indexed_frame_lookup_skips_initial_scan_and_split_expansion(frames):
+    with patch("pypaimon.execution.native.read.plan.create_scan", side_effect=AssertionError("Eager scan")):
+        current = _PaimonTableFrameReader(frames.raw_table, columns=["index", "value"], require_index=True)
+    try:
+        with patch("pypaimon_rust.Plan.splits", side_effect=AssertionError("Expanded native splits")):
+            assert current.read_indices([20], ["index"])["index"].to_pylist() == [20]
+    finally:
+        current.close()
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
+def test_required_index_distinguishes_pruned_files_from_empty_index_hits(tmp_path):
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": "true"}).create_table(
+        "frames", data=pa.table({"index": [10, 20, 30]}),
+        options={"row-tracking.enabled": "true", "data-evolution.enabled": "true",
+                 "global-index.enabled": "true", "bucket": "-1"}).raw_table
+
+    def read(key):
+        current = _PaimonTableFrameReader(table, columns=["index"], require_index=True)
+        try:
+            return current.read_indices([key], ["index"])["index"].to_pylist()
+        finally:
+            current.close()
+
+    for key in (20, 999):
+        with pytest.raises(RuntimeError, match="requires a readable global index"):
+            read(key)
+    table.create_global_index("index", index_type="btree")
+    assert read(20) == [20]
+    assert read(15) == read(999) == []
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 def test_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
@@ -70,21 +104,24 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
     frames.add(pa.table({"index": [60], "value": [6]}))
     native_plans = []
 
-    def checked_plan(*args, **kwargs):
-        plan = native_plan(*args, **kwargs)
+    from pypaimon_rust import TableScan
+    original = TableScan.plan
+
+    def checked_plan(scan):
+        plan = original(scan)
         native_plans.append(plan)
         return plan
 
     try:
-        assert current._locator is None
-        with patch("pypaimon.execution.native.read.plan.native_plan", side_effect=checked_plan):
+        assert current._locator.snapshot_id == current.snapshot_id
+        with patch.object(TableScan, "plan", checked_plan):
             for indices, expected in [([40, 20, 40], [20, 40]),
                                       ([60, 99], []), ([], [])]:
                 result = current.read_indices(indices, ["value", "index"])
                 assert result.column_names == ["value", "index"]
                 assert sorted(result["index"].to_pylist()) == expected
             assert len(native_plans) == 3
-            assert all(plan.snapshot_id == current.snapshot_id for plan in native_plans)
+            assert all(plan.snapshot_id() == current.snapshot_id for plan in native_plans)
     finally:
         current.close()
 
@@ -146,7 +183,7 @@ def test_explicit_python_keeps_cached_lookup_without_runtime(frames):
 def test_plan_failure_does_not_restart_python_lookup(frames):
     current = reader(frames)
     try:
-        with patch("pypaimon.execution.native.read.plan.native_plan",
+        with patch("pypaimon.execution.native.read.plan.create_scan",
                    side_effect=RuntimeError("unavailable")), \
                 patch("pypaimon.execution.python.read.lerobot._FrameLocator") as locate:
             with pytest.raises(RuntimeError, match="unavailable"):
@@ -180,12 +217,12 @@ def test_explicit_python_lookup_is_preserved(frames, options, scalar_options, ex
 @pytest.mark.python_only
 @pytest.mark.parametrize("available", [False, True])
 def test_indexed_reader_preserves_python_default_and_table_options(frames, available):
-    original = dict(frames.raw_table.options.options.to_map())
+    original = dict(frames.raw_table.options.to_map())
     with patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=available):
         current = reader(frames)
     try:
         assert not is_rust_table(current._table)
-        assert frames.raw_table.options.options.to_map() == original
+        assert frames.raw_table.options.to_map() == original
         with patch.object(current._locator, "locate_predicate", wraps=current._locator.locate_predicate) as locate:
             assert current.read_indices([30], ["value"])["value"].to_pylist() == [3]
             locate.assert_called_once()
@@ -202,7 +239,7 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
     current = reader(frames)
     try:
         assert is_rust_table(current._table)
-        with patch("pypaimon.execution.native.read.plan.native_plan",
+        with patch("pypaimon.execution.native.read.plan.create_scan",
                    side_effect=NotImplementedError("native.enabled=false")), \
                 patch.object(DataEvolutionGlobalIndexScanner, "create",
                              wraps=DataEvolutionGlobalIndexScanner.create) as create:
@@ -217,11 +254,11 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
 @pytest.mark.parametrize("denied", [False, True])
 def test_lookup_preserves_query_authorization(frames, denied):
-    from pypaimon.execution.native.read.plan import native_plan
+    from pypaimon.execution.native.read.plan import create_scan
     current = reader(frames)
     try:
-        with patch("pypaimon.execution.native.read.plan.native_plan",
-                   side_effect=PermissionError("denied") if denied else native_plan) as plan, \
+        with patch("pypaimon.execution.native.read.plan.create_scan",
+                   side_effect=PermissionError("denied") if denied else create_scan) as plan, \
                 patch("pypaimon.execution.python.read.table_scan.authorize",
                       side_effect=AssertionError("Python authorization")), \
                 patch("pypaimon.execution.python.read.lerobot._FrameLocator", side_effect=AssertionError("bypass")):
@@ -241,7 +278,7 @@ def test_pickled_native_reader_retains_snapshot_and_projection(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
     current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))
-    assert restored._locator is None
+    assert restored._locator.snapshot_id == restored.snapshot_id
     frames.add(pa.table({"index": [60], "value": [6]}))
     try:
         for unused in range(3):
@@ -284,15 +321,15 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
 
     def init_with_auth(scan, *args, **kwargs):
         original_init(scan, *args, **kwargs)
-        scan._query_auth_fn = authorize
+        scan._execution._query_auth_fn = authorize
 
     with patch.object(TableScan, "__init__", init_with_auth):
         current = reader(table)
     restored = pickle.loads(pickle.dumps(current))
     try:
-        assert restored._locator is None
+        assert restored._locator.snapshot_id == restored.snapshot_id
         with patch.object(TableScan, "__init__", init_with_auth), \
-                patch("pypaimon.execution.native.read.plan.native_plan",
+                patch("pypaimon.execution.native.read.plan.create_scan",
                       side_effect=NotImplementedError("native.enabled=false")):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 restored.read_indices([20], ["value"])

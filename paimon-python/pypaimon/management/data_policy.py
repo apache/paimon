@@ -70,20 +70,10 @@ class DataPolicy:
         return self._principal
 
     def to_dict(self) -> Dict[str, Any]:
-        result = {self.FIELD_RESOURCE: self._resource.to_dict()}
-        if self._row_filter is not None:
-            result[self.FIELD_ROW_FILTER] = self._row_filter.to_dict()
-        if self._column_mask is not None:
-            result[self.FIELD_COLUMN_MASK] = self._column_mask.to_dict()
-        result[self.FIELD_PRINCIPAL] = self._principal
-        return result
+        from pypaimon.execution.python.rest.management import data_policy_to_dict
+        return data_policy_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DataPolicy":
-        resource = data.get(cls.FIELD_RESOURCE)
-        row_filter = data.get(cls.FIELD_ROW_FILTER)
-        column_mask = data.get(cls.FIELD_COLUMN_MASK)
-        return cls(None if resource is None else PermissionResource.from_dict(resource),
-                   None if row_filter is None else RowFilter.from_dict(row_filter),
-                   None if column_mask is None else ColumnMask.from_dict(column_mask),
-                   data.get(cls.FIELD_PRINCIPAL))
+        from pypaimon.execution.python.rest.management import data_policy_from_dict
+        return data_policy_from_dict(cls, data)

@@ -28,7 +28,10 @@ from typing import Tuple
 
 from pyarrow import ArrowCancelled
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.filesystem.caching_file_io import _open_input_stream_with_known_size
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.utils.range import Range
 from pypaimon.table.row.generic_row import GenericRowSerializer, GenericRowDeserializer
 
@@ -53,8 +56,8 @@ class Settings:
 
     @classmethod
     def from_options(cls, options):
-        return cls(options.manifest_sidecar_enabled(),
-                   options.data_evolution_enabled(), options.bucket() != -1)
+        return cls(py_options.manifest_sidecar_enabled(options),
+                   options.get(CoreOptions.DATA_EVOLUTION_ENABLED), options.get(CoreOptions.BUCKET) != -1)
 
 
 @dataclass(frozen=True)
@@ -371,7 +374,7 @@ def select(data, manifest, query, partition_filter=None, partition_fields=None, 
         unique.add(partition)
         if partition_filter is not None:
             _require(partition_fields is not None)
-            matches.append(partition_filter.test(GenericRowDeserializer.from_bytes(partition, partition_fields)))
+            matches.append(evaluate(partition_filter, GenericRowDeserializer.from_bytes(partition, partition_fields)))
     blocks = stream.uint(MAX_INT)
     _require(blocks <= stream.remaining // 6)
     next_offset, first_record = header_length, 0

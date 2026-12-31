@@ -25,8 +25,8 @@ import pytest
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.write.format_file_writer import write_blob_file, write_row_file
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.common.options import Options
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -109,8 +109,8 @@ def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destinati
     from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+    from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
     from pypaimon.table.row.blob import BlobDescriptor
 
     source = tmp_path / 'source-bucket' / 'shared' / 'source.bin'

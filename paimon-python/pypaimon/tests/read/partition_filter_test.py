@@ -24,7 +24,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.table.source.split import is_native_split, split_partition
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
@@ -96,7 +97,7 @@ def _read(table, selector, predicate=None, limit=None, selector_first=False):
         plan = scan.plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     if isinstance(table, RustTable):
-        assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+        assert all(is_native_split(split) for split in plan.splits())
     return plan, sorted(row['id'] for row in rows)
 
 
@@ -152,20 +153,17 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
         builder = selected.new_read_builder().with_projection(['id'])
         builder.with_filter(predicates.equal('p', 'a'))
         builder.with_partition_filter(predicates.equal('region', 'west'))
-        scan = builder.new_scan()
-        scanner = scan.file_scanner
-        # None removes the explicit selection; p=a still prunes partitions.
-        scanner.partition_key_predicate = None
+        scan = builder.with_partition_filter(None).new_scan()
         with ExitStack() as stack:
             if view is table:
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.table_scan.FileScanner',
                     side_effect=AssertionError('Native planning initialized Python')))
             plan = scan.plan()
-            assert {tuple(split.partition.values) for split in plan.splits()} == {
+            assert {tuple(split_partition(split).values) for split in plan.splits()} == {
                 ('east', 'a'), ('west', 'a')}
             assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
-            assert {tuple(entry.partition.values) for entry in scanner.plan_files()} == {
+            assert {(entry.spec['region'], entry.spec['p']) for entry in scan.list_partition_entries()} == {
                 ('east', 'a'), ('west', 'a')}
 
 
@@ -220,3 +218,42 @@ def test_reader_rechecks_partition_filter_on_independently_planned_splits(source
         {'method': 'equal', 'field': 'region', 'literals': ['west']})
     rows = [row for batch in builder.new_read().read_arrow(plan.splits()) for row in batch.to_pylist()]
     assert sorted(row['id'] for row in rows) == [3, 4]
+
+
+def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_catalog):
+    catalog, _ = rest_catalog
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32())])
+    catalog.create_table('default.spec', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], options={'partition.default-name': 'missing'}), False)
+    table = catalog.get_table('default.spec')
+    wb = table.new_batch_write_builder()
+    writer, commit = wb.new_write(), wb.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 2, 3, 4], 'pt': [10, 10, 20, None]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    for view in (table, python_table(table)):
+        assert _read(view, {'pt': '20'})[1] == [3]
+        assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
+        assert _read(view, {'pt': 'missing'})[1] == [4]
+        spec = {'pt': '10'}
+        builder = view.new_read_builder().with_partition_filter(spec)
+        spec['pt'] = '20'
+        assert builder.new_read().to_arrow(builder.new_scan().plan()).num_rows == 2
+        builder.with_partition_filter({})
+        assert builder.new_read().to_arrow(builder.new_scan().plan()).num_rows == 4
+        with pytest.raises(ValueError, match='partition'):
+            view.new_read_builder().with_partition_filter({'id': '1'}).new_scan().plan()
+
+
+def test_reused_builder_does_not_rebind_an_existing_scan(source):
+    table, _, _ = source
+    for view in (table, python_table(table)):
+        builder = view.new_read_builder().with_projection(['id'])
+        first = builder.with_partition_filter({'p': 'a'}).new_scan()
+        second = builder.with_partition_filter({'p': 'b'}).new_scan()
+        read = builder.new_read()
+        assert sorted(read.to_arrow(first.plan())['id'].to_pylist()) == [1, 3]
+        assert sorted(read.to_arrow(second.scan_with_stats()[0])['id'].to_pylist()) == [2, 4]

@@ -205,5 +205,5 @@ to see which row ID ranges can be rewritten independently.
 <span id="one-shot-query"></span>
 <span id="interactive-repl"></span>
 
-[Run a query or start the interactive SQL shell](./sql#sql-command). SQL requires
-Python 3.10 or newer and the `sql` extra.
+[Run a query or start the interactive SQL shell](./sql#sql-command) with the
+included `paimon sql` command.

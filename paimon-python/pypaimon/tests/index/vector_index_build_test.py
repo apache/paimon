@@ -22,9 +22,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-from pypaimon.globalindex.vindex_input import (
+from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
 )
 from pypaimon.globalindex.vindex_options import (
@@ -186,7 +187,7 @@ def test_all_null_shards_create_no_file_or_snapshot(rest_catalog, kind):
     assert table.create_global_index('embedding', index_type=kind, options=generic._options(kind, 4)) == 0
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert indexes._files(table) == []
-    root = table.path_factory().global_index_path_factory().global_index_root_path()
+    root = IndexPathProvider(table).root
     assert not table.file_io.exists(root) or table.file_io.list_status(root) == []
 
 
@@ -280,7 +281,7 @@ def test_invalid_non_null_vectors_fail_without_python_retry(rest_catalog, vector
         _build(table, 'ivf-flat', generic._options('ivf-flat', 1))
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert indexes._files(table) == []
-    root = table.path_factory().global_index_path_factory().global_index_root_path()
+    root = IndexPathProvider(table).root
     assert not table.file_io.exists(root) or table.file_io.list_status(root) == []
 
 

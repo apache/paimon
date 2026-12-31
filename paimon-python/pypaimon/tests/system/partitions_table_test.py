@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -177,11 +178,8 @@ class PartitionsTableTest(unittest.TestCase):
             ),
         ]
 
-        with patch.object(
-            table.base_table.options,
-            "deletion_vectors_enabled",
-            return_value=True,
-        ), patch(
+        table.base_table.options.set(CoreOptions.DELETION_VECTORS_ENABLED, True)
+        with patch(
             "pypaimon.manifest.reader.IndexManifestFileReader.read_snapshot",
             return_value=entries,
         ):
@@ -198,7 +196,7 @@ class PartitionsTableTest(unittest.TestCase):
     def test_creation_times_use_java_gap_and_overlap_resolution(self):
         import os
         import time
-        from pypaimon.execution.python.read.system.timestamps import metadata_epoch_millis, metadata_local_millis
+        from pypaimon.execution.python.utils.temporal_utils import metadata_epoch_millis, metadata_local_millis
         original = os.environ.get('TZ')
         try:
             os.environ['TZ'] = 'America/New_York'

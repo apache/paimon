@@ -32,7 +32,7 @@ from pypaimon.tests.search_execution_test_helpers import execute_tasks, task_par
 import pypaimon.multimodal as pm
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.execution.python.read.search import distributed_vector_search as search_module
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 
 
@@ -413,7 +413,7 @@ def test_invalid_execution_options(table, kwargs, message):
 
 def test_rejects_non_data_evolution_table(table):
     query = table.search([1., 1.])
-    with patch.object(query._table.options.__class__, "data_evolution_enabled", return_value=False), \
+    with patch.dict(query._table.options.to_map(), {"data-evolution.enabled": "false"}), \
             pytest.raises(ValueError, match="only data-evolution tables"):
         query.to_arrow(execution="ray")
 

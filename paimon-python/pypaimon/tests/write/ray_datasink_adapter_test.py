@@ -23,7 +23,7 @@ import pickle
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -74,7 +74,8 @@ assert type(result).__module__ == 'pypaimon.write.ray_datasink'
 
 def test_format_table_write_without_snapshot_callback(tmp_path):
     from pypaimon import CatalogFactory
-    from pypaimon.table.format import Format, FormatTable
+    from pypaimon.table.format import Format
+    from pypaimon.execution.python.table.format.format_table import FormatTable
     from pypaimon.write.ray_datasink import write_paimon_dataset
 
     catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
@@ -246,6 +247,44 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
     assert restored == []
     assert restored.row_count == 3
     assert sink._writer_builder is None
+
+
+def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
+    from pypaimon import CatalogFactory
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    sink = PaimonDatasink(table)
+    messages = sink.write([pa.table({'id': [1]})], None)
+    message, = messages
+    if hasattr(type(message), 'non_empty'):
+        bulk = Mock(wraps=type(message).non_empty)
+        monkeypatch.setattr(type(message), 'non_empty', staticmethod(bulk))
+        monkeypatch.setattr(type(message), 'is_empty', Mock(side_effect=AssertionError('per-message filter')))
+        sink.on_write_complete([messages])
+        bulk.assert_called_once_with([message])
+    else:
+        with patch.object(type(message), 'is_empty', wraps=message.is_empty) as is_empty:
+            sink.on_write_complete([messages])
+        is_empty.assert_called_once_with()
+    assert sink.commit_result.row_count == 1
+
+
+def test_ray_skips_empty_increments_even_when_table_allows_empty_snapshots(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.write.commit_message import CommitMessage
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]),
+                                        options={'snapshot.ignore-empty-commit': 'false'})
+    catalog.create_table('default.t', schema, False)
+    sink = PaimonDatasink(catalog.get_table('default.t'))
+    sink.on_write_complete([[CommitMessage(partition=(), bucket=0, new_files=[])]])
+    assert sink._writer_builder is None
+    assert sink.commit_result is None
 
 
 def test_ray_commit_retains_public_hooks_and_reports_committed_snapshot():

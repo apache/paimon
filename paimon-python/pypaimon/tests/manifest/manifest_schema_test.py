@@ -24,7 +24,7 @@ from unittest.mock import Mock
 import fastavro
 
 from pypaimon.common.options import Options
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema import data_file_meta
 from pypaimon.manifest.schema.data_file_meta import DATA_FILE_META_SCHEMA

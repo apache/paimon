@@ -16,10 +16,40 @@
 # under the License.
 
 from abc import ABC, abstractmethod
+from dataclasses import replace
 from typing import List
 
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.utils.range import Range
+
+
+def _offset_bitmap(bitmap, start_offset):
+    offset_bitmap = RoaringBitmap64()
+    # An exact local domain [0, n) can be shifted in one range operation.
+    # Avoid iterating through every matching row in a fully covered shard.
+    count = bitmap.cardinality()
+    if count and bitmap.max() == count - 1 and 0 <= start_offset < (1 << 64) - count:
+        offset_bitmap.add_range(start_offset, start_offset + count - 1)
+    else:
+        for row_id in bitmap:
+            offset_bitmap.add(row_id + start_offset)
+    return offset_bitmap
+
+
+class _RowIdFilter:
+    """Immutable query updates shared by text, vector and batch searches."""
+
+    def with_include_row_ids(self, include_row_ids: RoaringBitmap64):
+        return replace(self, include_row_ids=include_row_ids)
+
+    def offset_range(self, from_: int, to: int):
+        """Restrict global IDs to the inclusive shard and return local IDs."""
+        if self.include_row_ids is None:
+            return self
+        shard = RoaringBitmap64()
+        shard.add_range(from_, to)
+        selected = RoaringBitmap64.and_(shard, self.include_row_ids)
+        return self.with_include_row_ids(_offset_bitmap(selected, -from_) if from_ else selected)
 
 
 class GlobalIndexResult(ABC):
@@ -41,24 +71,11 @@ class GlobalIndexResult(ABC):
         """Returns a new result with row IDs offset by the given amount."""
         if start_offset == 0:
             return self
-        shifted = self._offset_bitmap(self.results(), start_offset)
+        shifted = _offset_bitmap(self.results(), start_offset)
         candidates = self._candidate_rows()
         if candidates is not None:
-            candidates = shifted if candidates is self.results() else self._offset_bitmap(candidates, start_offset)
+            candidates = shifted if candidates is self.results() else _offset_bitmap(candidates, start_offset)
         return SimpleGlobalIndexResult(shifted, candidates=candidates)
-
-    @staticmethod
-    def _offset_bitmap(bitmap, start_offset):
-        offset_bitmap = RoaringBitmap64()
-        # An exact local domain [0, n) can be shifted in one range operation.
-        # Avoid iterating through every matching row in a fully covered shard.
-        count = bitmap.cardinality()
-        if count and bitmap.max() == count - 1 and 0 <= start_offset < (1 << 64) - count:
-            offset_bitmap.add_range(start_offset, start_offset + count - 1)
-        else:
-            for row_id in bitmap:
-                offset_bitmap.add(row_id + start_offset)
-        return offset_bitmap
 
     def and_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':
         """Returns the intersection of this result and the other result."""

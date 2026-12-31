@@ -22,7 +22,7 @@ from typing import BinaryIO, Callable, Optional, Union
 from urllib.parse import urlparse
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.uri_reader import UriReader, FileUriReader
+from pypaimon.common.uri_reader import UriReader, FileUriReader, HttpUriReader
 
 
 class BlobDescriptor:
@@ -825,6 +825,11 @@ class BlobData(Blob):
     def data(self) -> bytes:
         return self._data
 
+    @property
+    def blob_source(self):
+        """The literal payload, unless a subclass owns the stream."""
+        return self._data if type(self) is BlobData else None
+
     def to_data(self) -> bytes:
         return self._data
 
@@ -849,6 +854,14 @@ class BlobRef(Blob):
         self._uri_reader = uri_reader
         self._descriptor = descriptor
 
+    @property
+    def blob_source(self):
+        """Expose portable HTTP ranges. Other references keep their own reader."""
+        if (type(self) is BlobRef and type(self._uri_reader) is HttpUriReader
+                and type(self._descriptor) is BlobDescriptor):
+            return self._descriptor
+        return None
+
     def to_data(self) -> bytes:
         try:
             with self.new_input_stream() as stream:
@@ -865,6 +878,12 @@ class BlobRef(Blob):
         return self._uri_reader
 
     def new_input_stream(self) -> BinaryIO:
+        # A standard file reader can open a bounded range directly. Custom
+        # readers own their streams and must still receive the original URI.
+        if type(self._uri_reader) is FileUriReader:
+            file_io = self._uri_reader.file_io
+            if hasattr(type(file_io), 'open_blob'):
+                return file_io.open_blob(self._descriptor)
         uri = self._descriptor.uri
         offset = self._descriptor.offset
         length = self._descriptor.length

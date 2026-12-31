@@ -22,7 +22,8 @@ from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.schema.data_file import data_file_fields
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -139,13 +140,13 @@ class CompositeDataWriter(DataWriter):
         if data.num_rows == 0:
             return None
 
-        file_name = f"{CoreOptions.data_file_prefix(self.options)}{uuid.uuid4()}-0.{self.file_format}"
+        file_name = f"{self.options.get(py_options.DATA_FILE_PREFIX)}{uuid.uuid4()}-0.{self.file_format}"
         file_path = self._generate_file_path(file_name)
 
         try:
-            if self.file_format == CoreOptions.FILE_FORMAT_BLOB:
+            if self.file_format == py_options.FILE_FORMAT_BLOB:
                 raise ValueError(f"Unsupported file format: {self.file_format}")
-            stats_fields = self.table.table_schema.data_file_fields(data.schema.names)
+            stats_fields = data_file_fields(self.table.table_schema, data.schema.names)
             stats = self._value_stats_collector(stats_fields)
             shredding_stats, parquet_metadata = self._write_file(file_path, data, self.file_format, stats)
 

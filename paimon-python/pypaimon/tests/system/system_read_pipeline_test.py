@@ -32,7 +32,6 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemReadBuilder, SystemTable
 from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
@@ -61,7 +60,7 @@ class _DummySystemTable(SystemTable):
 def _fake_base():
     from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
-        _read_builder_type=PythonReadBuilder,
+        _read=PythonReadBuilder,
         identifier=Identifier.create("db", "t"),
         file_io=object(),
         location=lambda: "/tmp/db/t",
@@ -149,8 +148,8 @@ class SystemReadPipelineTest(unittest.TestCase):
                         guard = patch('pypaimon.execution.python.read.system.reader._filter_rows',
                                       side_effect=AssertionError('Safe filter left Arrow'))
                     else:
-                        guard = patch.object(Predicate, 'to_arrow',
-                                             side_effect=AssertionError('Unsafe Arrow conversion'))
+                        guard = patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
+                                      side_effect=AssertionError('Unsafe Arrow conversion'))
                     with guard:
                         self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
 
@@ -258,7 +257,7 @@ class SystemReadPipelineTest(unittest.TestCase):
                 ]
                 from pypaimon.execution.python.file_store_table import PythonReadBuilder
                 table = SimpleNamespace(
-                    base_table=SimpleNamespace(_read_builder_type=PythonReadBuilder),
+                    base_table=SimpleNamespace(_read=PythonReadBuilder),
                     system_table_name=lambda: "dummy",
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({

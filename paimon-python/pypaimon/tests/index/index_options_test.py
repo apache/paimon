@@ -24,7 +24,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.read.builder import _native_read_builder
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native.read.plan import native_plan, native_stream_scan
+from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
@@ -69,7 +69,7 @@ def test_schemas_preserve_index_configuration_verbatim(tmp_path, primary_key, de
     table = _table(tmp_path, primary_key, values)
     original = dict(table.table_schema.options)
     read = json.loads(_resolved_schema_json(table))['options']
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     if isinstance(table, RustTable):
         write = json.loads(_native_table(table).schema_json())['options']
     else:
@@ -118,14 +118,15 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
     from pypaimon.execution.native.read import plan
     with patch.object(plan.native_builder, '_native_read_builder') as bridge, \
             patch.object(plan.native_builder, '_configure_native_read_builder',
-                         side_effect=lambda builder, *args, **kwargs: builder), \
-            patch.object(plan, '_from_native_plan') as convert:
+                         side_effect=lambda builder, *args, **kwargs: builder):
         if streaming:
-            assert native_stream_scan(table, predicate=predicate) is (
+            assert plan.native_builder.stream_scan(table, predicate=predicate) is (
                 bridge.return_value.new_stream_scan.return_value)
+            bridge.assert_called_once_with(table)
         else:
-            assert native_plan(table, ScanRequest(read_predicate=predicate)) is convert.return_value
-        bridge.assert_called_once_with(table)
+            assert native_plan(table, ScanRequest(read_predicate=predicate)) is (
+                bridge.return_value.new_scan.return_value.plan.return_value)
+            bridge.assert_called_once_with(table, update_read=False)
     options = json.loads(_resolved_schema_json(table))['options']
     assert 'scalar-index.search-mode' not in table.table_schema.options
     assert options['fields.amount.index-options'] != options['fields.other.index-options']

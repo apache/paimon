@@ -25,9 +25,9 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.write.table_update import ShardTableUpdator
+from pypaimon.execution.common.row_id import create_shard_update_execution
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
 pytestmark = pytest.mark.python_only
@@ -65,16 +65,16 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
             # Different columns of the same file group share the captured
             # snapshot and append to the same executor's accumulated messages.
             assert updater.update_columns(pa.table({'_ROW_ID': [1], 'id': [3]}), ['id']) is messages
-            assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
+            assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 1, 'value': 11}, {'id': 3, 'value': 20}]
         elif operation == 'delete':
             captured = capture_row_id_plan(table)
             worker = TableDeleteByRowId(table, captured)
             messages = worker.delete([0, 0])
-            assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
+            assert all(message.check_from_snapshot == captured.snapshot_id() for message in messages)
             expected = [{'id': 2, 'value': 20}]
         else:
-            shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 1)
+            shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 1)
             try:
                 reader = shard.arrow_reader()
                 for batch in reader:
@@ -99,7 +99,6 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
     from pypaimon.execution.native.write import builder as native_builder
-    from pypaimon.execution.python.write import builder as table_write
     from pypaimon.write.table_write import BatchTableWrite
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': selection == 'unsupported-table'})
@@ -123,12 +122,12 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
 
     with patch.object(native_builder, 'prepare_native',
                       wraps=native_builder.prepare_native) as native_preparation, \
-            patch('pypaimon.execution.native.write.native_write.create_native_write',
+            patch('pypaimon.execution.native.write.builder.create_writer',
                   side_effect=NotImplementedError) as native_writer, \
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
         if selection == 'explicit-python':
-            writer = table_write.new_writer(table, 'selected-python')
+            writer = BatchTableWrite(table, 'selected-python')
         else:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 BatchTableWrite(table, 'selected-python')

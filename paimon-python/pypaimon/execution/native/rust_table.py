@@ -20,101 +20,16 @@
 
 from copy import copy
 
+from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
+from pypaimon.execution.native.read.split_adapter import read_splits
+from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
 from pypaimon.tag.tag import Tag
-
-
-class NativeReadBuilder(ReadBuilder):
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
-        return NativeRowIdReadIndex(splits)
-
-    @staticmethod
-    def prepare_blob_read(query, names, parallelism):
-        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=False)
-
-        videos = builder.table.options.video_frame_fields().intersection(blobs)
-
-        def materialize(batch):
-            # Video columns retain frame descriptors even on a payload scan.
-            bodies = {name: batch.column(index).to_pylist()
-                      for name, index in blobs.items() if name not in videos}
-            if videos:
-                from pypaimon.multimodal.blob_read import read_payloads
-                from pypaimon.utils.arrow_utils import as_array
-                frames = {name: as_array(batch.column(blobs[name])) for name in videos}
-                bodies.update(read_payloads(builder.table.file_io, frames, parallelism))
-            return batch.select(scalar), bodies
-
-        return builder, materialize, parallelism
-
-    def plan_for_merge(self):
-        from pypaimon.execution.native.read.plan import plan_for_merge
-        return plan_for_merge(self)
-
-    def new_merge_read(self):
-        read = self.new_read()
-        read._for_merge = True
-        return read
-
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.native.read import indexed_lookup
-        return indexed_lookup
-
-    @staticmethod
-    def system_table_type(table):
-        from pypaimon.execution.native.read.system_table import system_table_type
-        return system_table_type(table)
-
-    @staticmethod
-    def read_system_table(read, splits):
-        from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read, splits[0]) if splits else read._empty_table()
-
-    @staticmethod
-    def frame_locator(table, snapshot, splits):
-        # Core applies frame predicates directly in the snapshot scan.
-        return None
-
-    @staticmethod
-    def episode_reader():
-        from pypaimon.execution.native.read.episode_reader import EpisodeReader
-        return EpisodeReader
-
-    @staticmethod
-    def reader_type(read):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.read.table_read import NativeTableRead
-        if read.table.table_type is TableType.OBJECT_TABLE:
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            read._schema_for_read = PyarrowFieldParser.from_paimon_schema
-        return NativeTableRead
-
-    @staticmethod
-    def configure_scan(scan):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan
-
-    @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
-        from pypaimon.common.native_support import propagate_fork_safety_error
-        try:
-            from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-            return StreamTableScan(
-                scan.table, predicate=scan.predicate, read_type=scan._read_type,
-                poll_interval_ms=poll_interval_ms, bucket_filter=scan._bucket_filter,
-                consumer_id=scan._consumer_id)
-        except Exception as error:
-            propagate_fork_safety_error(error)
-            raise
 
 
 class RustTable(Table):
@@ -125,11 +40,6 @@ class RustTable(Table):
         from pypaimon_rust import TableType
 
         self.catalog_loader = catalog_loader
-        if catalog_loader is not None and catalog_loader.metastore == 'hive':
-            for key in ('scan.primary-branch', 'scan.fallback-branch'):
-                if table_schema.options.get(key) or catalog_loader.context().options.to_map().get(key):
-                    raise ValueError(f"Unsupported Hive scan option: {key}")
-
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
             # Keep the original Python spelling while enforcing the same policy in Rust.
@@ -168,7 +78,7 @@ class RustTable(Table):
             raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
 
     def format(self):
-        from pypaimon.table.format.format_table import Format
+        from pypaimon.table.format.format import Format
         return Format.parse(self.options.file_format())
 
     def copy(self, options=None, *, dynamic_options=None):
@@ -183,7 +93,6 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
         from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
-        from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         from pypaimon.table.simple_table import validate_simple_table_read
 
@@ -191,7 +100,7 @@ class RustTable(Table):
             self._require_file_store("branches")
         applied = {**self._applied_dynamic_options, **options}
         pinned = self.is_snapshot_pinned() and not any(
-            key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
+            key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
         resolve = resolve_time_travel and not pinned
         # Keep manually supplied schemas lazy until a branch or snapshot needs storage.
         schema_only = self._native is None and self.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
@@ -200,7 +109,8 @@ class RustTable(Table):
             schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
 
         native = None
-        if not options or self.table_type is TableType.ICEBERG_TABLE:
+        if self.table_type is TableType.ICEBERG_TABLE or (
+                not options and (not resolve or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         elif schema_only:
             from pypaimon_rust import TableSchema as NativeSchema
@@ -212,6 +122,8 @@ class RustTable(Table):
             base = self._native_table()
             native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
             schema = TableSchema.from_json(native.schema_json())
+            if not options and schema == self.table_schema:
+                native = base
         identifier = self.identifier
         if 'branch' in options:
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
@@ -225,19 +137,27 @@ class RustTable(Table):
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
         if pinned:
-            self._copy_read_state(view)
+            view._read_snapshot = self._read_snapshot
+            view._read_full_scan = getattr(self, '_read_full_scan', False)
         return view
 
     def bucket_mode(self):
         return BucketMode.from_table(self)
 
-    _read_builder_type = NativeReadBuilder
+    @property
+    def _read(self):
+        from pypaimon.execution.native.read import builder
+        return builder
+
+    def _row_id_index(self, splits):
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return self._read_builder_type(self)
+        return ReadBuilder(self)
 
     @property
     def _search(self):
@@ -260,26 +180,22 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        return self._write.NativeBatchWriteBuilder(self)
+        from pypaimon.write.write_builder import BatchWriteBuilder
+        return BatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
-        import os
         from pypaimon_rust.datafusion import Table
-        from pypaimon.execution.native.catalog.rust_catalog import (
-            _options_to_native, native_filesystem_path, relative_local_path)
+        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
         from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
-        path = native_filesystem_path(str(table_path).rstrip('/'))
-        if relative_local_path(path):
-            path = os.path.abspath(path)
         properties = Options(file_io_options or {})
-        native = Table.from_path(path, options=_options_to_native(properties.to_map()))
+        native = Table.from_path(str(table_path).rstrip('/'), options=_options_to_native(properties.to_map()))
         file_io = RustFileIO(native, properties)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
-        return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
+        return cls(file_io, identifier, native.location(), TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
 
     @property
@@ -316,6 +232,10 @@ class RustTable(Table):
         self._require_file_store("index manifest reads")
         return IndexManifests(self)
 
+    def path_factory(self):
+        self._require_file_store("physical metadata inspection")
+        return RustTablePaths(self)
+
     def metadata_reader(self):
         self._require_file_store("physical metadata inspection")
         return RustTableMetadata(self)
@@ -324,16 +244,24 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
-    def _travel_to_snapshot(self, options):
-        from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-        selectors = {key: str(value) for key, value in options.to_map().items() if key in SCAN_KEYS}
-        if selectors:
-            return _snapshot(self._native_table().snapshot_for_scan(selectors))
+    def pin_read_view(self):
+        if self.is_snapshot_pinned():
+            return self
+        self._require_file_store("snapshots")
+        return self.copy_with_snapshot(self._native_table().resolve_snapshot())
+
+    def _pin_latest_snapshot(self):
+        snapshot = self._native_table().latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
     def resolve_snapshot(self):
+        self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
+            from pypaimon_rust.datafusion import Snapshot
+            if isinstance(self._read_snapshot, Snapshot):
+                self._read_snapshot = _snapshot(self._read_snapshot)
             return self._read_snapshot
-        return self._travel_to_snapshot(self.options.options) or self.latest_snapshot()
+        return _snapshot(self._native_table().resolve_snapshot())
 
     def copy_with_latest_schema(self):
         self._require_file_store("schema refresh")
@@ -358,10 +286,6 @@ class RustTable(Table):
         view._read_full_scan = False
         _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
-
-    def _copy_read_state(self, view):
-        view._read_snapshot = self._read_snapshot
-        view._read_full_scan = getattr(self, '_read_full_scan', False)
 
     def _copy_with_snapshot(self, snapshot):
         # Explicit metadata reads select the complete state without rewriting options.
@@ -402,11 +326,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        if (self.catalog_loader is not None and self.catalog_loader.metastore == 'rest'
-                and not self._native_table().is_external()):
-            from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-            return CatalogBranchManager(self.catalog_loader, self.identifier)
-        return _RustFileSystemBranchManager(self)
+        return _RustBranchManager(self._native_table())
 
     def rollback_to(self, target):
         self._require_file_store("rollback")
@@ -421,27 +341,24 @@ class RustTable(Table):
         return self._native_table().rollback_to_timestamp(timestamp_millis)
 
 
-class _RustFileSystemBranchManager(BranchManager):
+class _RustBranchManager(BranchManager):
     def __init__(self, table):
         self._table = table
 
     def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
-        table = self._table._native_table()
-        if ignore_if_exists and table.branch_exists(branch_name):
-            return
-        return table.create_branch(branch_name, tag_name)
+        return self._table.create_branch(branch_name, tag_name, ignore_if_exists=ignore_if_exists)
 
     def drop_branch(self, branch_name):
-        return self._table._native_table().drop_branch(branch_name)
+        return self._table.drop_branch(branch_name)
 
     def rename_branch(self, from_branch, to_branch):
-        return self._table._native_table().rename_branch(from_branch, to_branch)
+        return self._table.rename_branch(from_branch, to_branch)
 
     def branches(self):
-        return self._table._native_table().list_branches()
+        return self._table.list_branches()
 
     def branch_exists(self, branch_name):
-        return self._table._native_table().branch_exists(branch_name)
+        return self._table.branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
-        return self._table._native_table().fast_forward(branch_name)
+        return self._table.fast_forward(branch_name)

@@ -22,10 +22,13 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pyarrow as pa
 
-from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _write_vector_batch
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
+from pypaimon.execution.python.globalindex.create_global_index import (
+    PythonGlobalIndexBuilder, _IndexBuildContext, _write_vector_batch,
+)
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import VindexVectorIndexWriter
 from pypaimon.schema.data_types import ArrayType, AtomicType
-from pypaimon.utils.file_store_path_factory import IndexPathFactory
 from pypaimon.utils.range import Range
 
 
@@ -171,9 +174,10 @@ class VindexBatchWriteTest(unittest.TestCase):
     def test_null_row_ids_are_rejected_before_writing_source_batch(self):
         builder = object.__new__(PythonGlobalIndexBuilder)
         builder._table = Mock()
-        builder._core_options = Mock()
-        builder._core_options.global_index_row_count_per_shard.return_value = 10
-        builder._core_options.global_index_build_parallelism.return_value = 1
+        paths = builder._table.path_factory.return_value
+        paths.index_path.return_value = '/unused'
+        builder._table.options = CoreOptions.from_dict({})
+        builder._core_options = CoreOptions.from_dict({'global-index.row-count-per-shard': '10'})
         builder._index_type = 'ivf-flat'
         builder._index_columns = ['embedding']
         writer = Mock()
@@ -185,11 +189,10 @@ class VindexBatchWriteTest(unittest.TestCase):
         })
         read._to_managed_arrow_batch_reader.return_value = table.to_reader()
         module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=[
-            (Mock(), Range(0, 9)),
-        ]), patch(module + '.ADD_BATCH_SIZE', 1):
+        context = _IndexBuildContext(builder, Mock(), read, b"source")
+        with patch(module + '.ADD_BATCH_SIZE', 1):
             with self.assertRaisesRegex(ValueError, '_ROW_ID is null'):
-                builder._build_generic_index([], [], Mock(), read, IndexPathFactory('/unused'))
+                builder._build_generic_index([(Mock(), Range(0, 9))], context, IndexPathProvider(builder._table))
         writer.write_batch.assert_not_called()
         writer.finish.assert_not_called()
         writer.close.assert_called_once()

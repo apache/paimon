@@ -23,14 +23,18 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.format import Format, FormatTable
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
-from pypaimon.table.object import ObjectTable
+from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.sink import BatchTableCommit, BatchTableWrite, BatchWriteBuilder
 from pypaimon.table.source import ReadBuilder, TableRead, TableScan
 
@@ -98,7 +102,7 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert copied.location() == table.location()
     assert copied.file_io is table.file_io
     assert copied.options()["read.parallelism"] == "3"
-    assert copied.options.read_parallelism() == 3
+    assert copied.options.get(py_options.READ_PARALLELISM) == 3
     assert "read.parallelism" not in table.options()
     assert "read.parallelism" not in copied.copy({"read.parallelism": None}).options()
     if kind == "iceberg":
@@ -135,7 +139,7 @@ def test_key_metadata_and_options(catalog, primary_keys, options):
     table: Table = catalog.get_table("db.keyed")
     assert table.primary_keys == primary_keys
     assert table.is_primary_key_table == bool(primary_keys)
-    assert table.options.data_evolution_enabled() == ("data-evolution.enabled" in options)
+    assert table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) == ("data-evolution.enabled" in options)
     table.options()["bucket"] = "5"
     assert table.options().get("bucket") != "5"
     _write(table)
@@ -199,6 +203,21 @@ def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, k
     assert view.copy_with_snapshot(table.latest_snapshot()).resolve_snapshot().id == 2
     assert view.options()[key] == "overridden"
     assert view.options()["scan.version"] == version
+
+
+def test_pin_uses_the_same_timestamp_view_as_the_scan(catalog):
+    import time
+
+    table = catalog.get_table("db.events")
+    _write(table)
+    view = table.copy({"scan.timestamp-millis": str(int(time.time() * 1000) + 60000)})
+    _write(table)
+    assert table.resolve_snapshot().id == 2
+    selected = plan_snapshot_id(view.new_read_builder().new_scan().plan())
+    assert view.resolve_snapshot().id == selected
+    assert plan_snapshot_id(view.pin_read_view().new_read_builder().new_scan().plan()) == selected
+    if is_rust_table(view):
+        assert selected == 1
 
 
 def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):

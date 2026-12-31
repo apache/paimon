@@ -24,21 +24,21 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import ConfigResponse
 from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.python.schema_manager import SchemaManager
-from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
-from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution'])
@@ -76,7 +76,7 @@ def _write(table, values):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(pa.table({'id': pa.array(values, pa.int64())}))
         commit.commit(writer.prepare_commit())
     finally:

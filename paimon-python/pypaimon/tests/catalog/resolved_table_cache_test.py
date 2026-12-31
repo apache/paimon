@@ -23,15 +23,17 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import is_native_split
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _native_table
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -55,7 +57,7 @@ def test_filesystem_uses_configured_disk_cache(tmp_path, shared):
     native_directory, = directory.glob(prefix + '*')
     marker = native_directory / 'native-block'
     marker.write_bytes(b'native')
-    from pypaimon.filesystem.caching_file_io import LocalDiskCacheManager
+    from pypaimon.execution.python.filesystem.caching_file_io import LocalDiskCacheManager
     cache = LocalDiskCacheManager(str(directory), 1)
     cache._evict()
     assert marker.read_bytes() == b'native'
@@ -100,7 +102,7 @@ def _read(table, descriptors=False, predicate=None):
                   side_effect=AssertionError('native reading fell back')):
         plan = builder.new_scan().plan()
         rows = builder.new_read().to_arrow(plan.splits()).sort_by('id').to_pylist()
-    return plan.snapshot_id, rows
+    return plan_snapshot_id(plan), rows
 
 
 @native_required
@@ -118,11 +120,11 @@ def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
                side_effect=AssertionError('Re-encoded a captured snapshot')):
         assert _native_snapshot(snapshot).id() == snapshot.id
     # The value file and BLOB file cover the same logical row.
-    assert split.row_count == 2
-    assert split.file_size > 0
+    assert split.row_count() == 2
+    assert split.total_size() > 0
     assert split.merged_row_count() == 1
-    assert '_files' not in vars(split)
-    assert plan_split(split) is split._native_split
+    assert is_native_split(split)
+    assert plan_split(split) is split
     snapshot.id += 1
     assert _native_snapshot(snapshot).id() == snapshot.id
 

@@ -26,8 +26,7 @@ import pytest
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.tests.read import calendar_mask_test
 from pypaimon.tests.read import query_auth_test
 
@@ -133,7 +132,7 @@ def test_transformed_filter_retains_captured_policy(guarded_table, mode):
             'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
             side_effect=AssertionError('Native plan fell back')):
         splits = scan.plan().splits()
-    assert splits and all(isinstance(split, QueryAuthSplit) for split in splits)
+    assert splits and all(split.auth_result() is not None for split in splits)
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     if mode == 'disable-native':
         builder = table.new_read_builder().with_projection(['id'])

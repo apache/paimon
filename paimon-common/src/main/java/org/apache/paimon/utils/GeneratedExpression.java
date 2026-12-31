@@ -53,9 +53,11 @@ import org.apache.paimon.predicate.YearTransform;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeJsonParser;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
@@ -83,8 +85,8 @@ final class GeneratedExpression {
     private final String normalized;
 
     private GeneratedExpression(Parser parser, DataType outputType) {
-        this.outputType = outputType;
         this.fieldCount = parser.rowType.getFieldCount();
+        this.outputType = outputType;
         this.steps = parser.steps;
         this.references = new ArrayList<>(parser.references.values());
         this.normalized = parser.normalized.toString();
@@ -245,6 +247,13 @@ final class GeneratedExpression {
                         // the declared type for validation and for enclosing expressions.
                         return emit(new CastTransform(input, VarCharType.STRING_TYPE), target);
                     }
+                    if (input.type().is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
+                            && target.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(target) < 3) {
+                        // Older writers kept milliseconds in generated keys. Preserve those values
+                        // while exposing the declared type to outer calls and schema validation.
+                        return emit(new CastTransform(input, DataTypes.TIMESTAMP_MILLIS()), target);
+                    }
                     return emit(new CastTransform(input, target));
                 }
                 List<Object> inputs = new ArrayList<>();
@@ -299,9 +308,8 @@ final class GeneratedExpression {
             return emit(transform, transform.outputType());
         }
 
-        private FieldRef emit(Transform transform, DataType declaredType) {
-            FieldRef result =
-                    new FieldRef(rowType.getFieldCount() + steps.size(), "", declaredType);
+        private FieldRef emit(Transform transform, DataType outputType) {
+            FieldRef result = new FieldRef(rowType.getFieldCount() + steps.size(), "", outputType);
             steps.add(transform);
             return result;
         }

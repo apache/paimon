@@ -1313,7 +1313,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_list_indexes(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-        from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+        from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -2972,7 +2972,8 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_format_json_values(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.table.format import Format, FormatTable
+        from pypaimon.table.format import Format
+        from pypaimon.execution.python.table.format.format_table import FormatTable
 
         schema = Schema.from_pyarrow_schema(pa.schema([
             ('id', pa.int64()), ('tags', pa.list_(pa.int32())), ('price', pa.decimal128(18, 2)),
@@ -3003,7 +3004,9 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_read_format_split_limit(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.table.format import Format, FormatTable, FormatTableScan
+        from pypaimon.table.format import Format
+        from pypaimon.execution.python.table.format.format_table import FormatTable
+        from pypaimon.execution.python.table.format.format_table_scan import FormatTableScan
 
         schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64()), ('v', pa.float64())]))
         location = Path(self.tempdir) / 'format_csv'
@@ -3430,7 +3433,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_quoted_identifiers(self):
         """Quoted blank/empty names fail before catalog lookup, while valid quoted names work."""
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
         with patch.object(FileSystemCatalog, 'get_table', side_effect=AssertionError('catalog lookup')):
             for command, ident in (('get', 'test_db.` `'), ('get', 'test_db.``'),

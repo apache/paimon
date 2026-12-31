@@ -18,61 +18,175 @@
 
 """Select the first matching MERGE action for each Python input row."""
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.write.merge_condition import _load_datafusion
-from pypaimon.write.merge_types import _NormalizedClause
-from pypaimon.write.merge_transform import (
+from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
-    vectorized_delete_transform,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
+from pypaimon.execution.python.write.merge_condition import (
+    _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
+)
+from pypaimon.execution.python.write.merge_inputs import (  # noqa: F401
+    _normalize_on as normalize_on, _validate_source_columns as validate_source_columns,
+)
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 
 
-def _build_matched_transform(
+def _condition_columns(clauses, source_names, target_names=None):
+    target, source = set(), set()
+    for clause in clauses:
+        if clause.condition is None:
+            continue
+        if has_subquery(clause.condition):
+            # Only the SQL planner can distinguish correlated inputs from
+            # names declared in the subquery.
+            target.update(target_names or ())
+            source.update(source_names)
+            continue
+        for ref in extract_columns(clause.condition):
+            alias, name = ref.split(".", 1)
+            if alias == "t":
+                if target_names is None:
+                    raise ValueError(f"WhenNotMatched condition must not reference target columns (t.*): {name}")
+                if name not in target_names:
+                    raise ValueError(f"condition references unknown target column '{name}'")
+                target.add(name)
+            else:
+                if name not in source_names:
+                    raise ValueError(f"condition references unknown source column '{name}'")
+                source.add(name)
+    return target, source
+
+
+@dataclass(frozen=True)
+class _MergeProjection:
+    target_columns: List[str]
+    source_columns: List[str]
+    output_schema: pa.Schema
+
+
+@dataclass(frozen=True)
+class _MergePlan:
+    updates: Optional[_MergeProjection]
+    deletes: Optional[_MergeProjection]
+    inserts: Optional[_MergeProjection]
+    source_projection: List[str]
+    matched_conditions: List[Optional[str]]
+
+
+def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge, read_columns=()):
+    from pypaimon.execution.python.write.merge_inputs import _prepare_clauses, required_source_columns
+    updates, appends = _prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge)
+    return updates, appends, required_source_columns(updates, appends)
+
+
+def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
+    from pypaimon.table.special_fields import SpecialFields
+
+    row_id = SpecialFields.ROW_ID.name
+    if row_id in target_schema.names:
+        target_schema = target_schema.remove(target_schema.get_field_index(row_id))
+    target_columns = target_schema.names
+    self_merge = source_columns is None
+    if self_merge:
+        source_columns = target_columns
+    extra = {row_id} if self_merge else set()
+    source_names = set(source_columns) | extra
+    delete_target, delete_source = _condition_columns(matched, source_names, set(target_columns) | extra)
+    _, insert_source = _condition_columns(inserts, source_names)
+
+    def assignments(clauses, target, source):
+        for clause in clauses:
+            for value in clause.spec.values():
+                if isinstance(value, TargetColumnRef):
+                    target.add(value.column)
+                elif isinstance(value, SourceColumnRef):
+                    source.add(value.column)
+                elif callable(value) and not isinstance(value, type):
+                    target.update(read_columns if self_merge and read_columns else target_columns)
+                    if not self_merge:
+                        source.update(source_columns)
+
+    def target_projection(target, source):
+        needed = target | source if self_merge else target
+        return [row_id] + [c for c in target_columns if c in needed and c != row_id]
+
+    def source_projection(needed):
+        return [] if self_merge else [c for c in source_columns if c in needed]
+
+    delete_target.update(on)
+    delete_source.update(on.values())
+    target, source = delete_target.copy(), delete_source.copy()
+    updates = [c for c in matched if not c.delete]
+    assigned = {name for c in updates for name in c.spec}
+    outputs = [name for name in target_columns if name in assigned]
+    target.update(name for name in outputs if any(name not in c.spec for c in updates))
+    assignments(updates, target, source)
+    insert_source.update(on.values())
+    assignments(inserts, set(), insert_source)
+    return _MergePlan(
+        updates=_MergeProjection(
+            target_projection(target, source), source_projection(source),
+            build_update_schema(target_schema, outputs, row_id),
+        ) if outputs else None,
+        deletes=_MergeProjection(
+            target_projection(delete_target, delete_source), source_projection(delete_source),
+            build_delete_schema(row_id),
+        ) if any(c.delete for c in matched) else None,
+        inserts=_MergeProjection(list(on), source_projection(insert_source), target_schema) if inserts else None,
+        source_projection=source_projection(source | insert_source),
+        matched_conditions=[c.condition for c in matched],
+    )
+
+
+def scan_predicate(plan, fields):
+    from pypaimon.common.predicate_builder import PredicateBuilder
+    from pypaimon.execution.python.write.self_merge_predicate import try_parse_self_merge_predicate
+
+    predicates = []
+    for condition in plan.matched_conditions:
+        predicate = try_parse_self_merge_predicate(rewrite_condition(condition) if condition else None, fields)
+        if predicate is None:
+            return None
+        predicates.append(predicate)
+    return PredicateBuilder.or_predicates(predicates) if predicates else None
+
+
+def _matched(
     clauses: List[_NormalizedClause],
-    on_map: Dict[str, str],
     on_pairs: List[Tuple[str, str]],
-    update_cols: List[str],
-    row_id_name: str,
-    update_schema: pa.Schema,
-    callable_input_columns: Optional[Sequence[str]] = None,
+    output_schema: pa.Schema,
+    callable_input_columns=None, *, updates, deletes,
 ):
+    row_id_name, *update_cols = output_schema.names
     prepared_clauses = []
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import (
-                remap_source_on_keys, rewrite_condition,
-            )
-            rewritten = remap_source_on_keys(
-                rewrite_condition(clause.condition), on_map,
-            )
+            rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten, clause.delete))
 
-    _filter_batch = None
     if any(r is not None for _, r, _ in prepared_clauses):
         _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
-        remaining = batch
-        parts = []
+        remaining = restore_join_keys(batch, on_pairs)
+        parts, deleted = [], []
         for spec, rewritten, is_delete in prepared_clauses:
             if remaining.num_rows == 0:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
+            matched, remaining = partition_batch(remaining, rewritten)
             if matched.num_rows == 0:
                 continue
-            if not is_delete:
+            if is_delete and deletes:
+                deleted.extend(matched.column(f"t.{row_id_name}").chunks)
+            if not is_delete and updates:
                 callable_input = None
                 if (callable_input_columns is not None
                         and any(callable(value) and not isinstance(value, type)
@@ -85,96 +199,47 @@ def _build_matched_transform(
                 parts.append(vectorized_matched_transform(
                     matched, spec, on_pairs,
                     update_cols, row_id_name,
-                    update_schema,
+                    output_schema,
                     callable_input=callable_input,
                 ))
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return update_schema.empty_table()
-        return pa.concat_tables(parts)
+        ids = pa.chunked_array(deleted, type=pa.int64())
+        if not updates:
+            return pa.Table.from_arrays([ids], schema=output_schema)
+        selected = pa.concat_tables(parts) if parts else output_schema.empty_table()
+        if not deletes:
+            return selected
+        import pyarrow.compute as pc
+        actions = pa.chunked_array(selected.column(row_id_name).chunks + deleted, type=pa.int64())
+        if pc.count_distinct(actions).as_py() != len(actions):
+            raise ValueError("MERGE matched multiple source rows to the same target _ROW_ID")
+        return selected, ids.combine_chunks()
 
     return _transform
 
 
-def _build_matched_delete_transform(
-    clauses: List[_NormalizedClause],
-    on_map: Dict[str, str],
-    row_id_name: str,
-    delete_schema: pa.Schema,
-):
+def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=True)
+
+
+def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=False)
+
+
+def for_deletes(clauses, on_pairs, output_schema):
+    return _matched(clauses, on_pairs, output_schema, updates=False, deletes=True)
+
+
+def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
+    target_field_names = output_schema.names
     prepared_clauses = []
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import (
-                remap_source_on_keys, rewrite_condition,
-            )
-            rewritten = remap_source_on_keys(
-                rewrite_condition(clause.condition), on_map,
-            )
-        prepared_clauses.append((rewritten, clause.delete))
-
-    _filter_batch = None
-    if any(r is not None for r, _ in prepared_clauses):
-        _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
-
-    def _transform(batch: pa.Table) -> pa.Table:
-        remaining = batch
-        parts = []
-        for rewritten, is_delete in prepared_clauses:
-            if remaining.num_rows == 0:
-                break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
-            if matched.num_rows > 0 and is_delete:
-                parts.append(
-                    vectorized_delete_transform(
-                        matched, row_id_name, delete_schema,
-                    )
-                )
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return delete_schema.empty_table()
-        return pa.concat_tables(parts)
-
-    return _transform
-
-
-def _build_insert_transform(
-    clauses: List[_NormalizedClause],
-    target_field_names: Sequence[str],
-    target_pa_schema: pa.Schema,
-):
-    prepared_clauses = []
-    for clause in clauses:
-        rewritten = None
-        if clause.condition is not None:
-            from pypaimon.write.merge_condition import rewrite_condition
-
             rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten))
 
-    _filter_batch = None
     if any(r is not None for _, r in prepared_clauses):
         _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = batch
@@ -182,38 +247,11 @@ def _build_insert_transform(
         for spec, rewritten in prepared_clauses:
             if remaining.num_rows == 0:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True
-                )
-                if matched.num_rows > 0:
-                    parts.append(
-                        vectorized_insert_transform(
-                            matched,
-                            spec,
-                            target_field_names,
-                            target_pa_schema,
-                        )
-                    )
-                if matched.num_rows < remaining.num_rows:
-                    not_cond = "COALESCE(NOT ({}), TRUE)".format(rewritten)
-                    remaining = _filter_batch(
-                        remaining, not_cond, _pre_rewritten=True
-                    )
-                else:
-                    remaining = remaining.slice(0, 0)
-            else:
-                parts.append(
-                    vectorized_insert_transform(
-                        remaining,
-                        spec,
-                        target_field_names,
-                        target_pa_schema,
-                    )
-                )
-                remaining = remaining.slice(0, 0)
+            matched, remaining = partition_batch(remaining, rewritten)
+            if matched.num_rows:
+                parts.append(vectorized_insert_transform(matched, spec, target_field_names, output_schema))
         if not parts:
-            return target_pa_schema.empty_table()
-        return cast_to_schema(pa.concat_tables(parts), target_pa_schema)
+            return output_schema.empty_table()
+        return cast_to_schema(pa.concat_tables(parts), output_schema)
 
     return _transform

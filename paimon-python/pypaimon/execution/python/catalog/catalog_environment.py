@@ -21,7 +21,7 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.common.identifier import Identifier
 from pypaimon.snapshot.snapshot_commit import SnapshotCommit
-from pypaimon.snapshot.snapshot_loader import SnapshotLoader
+from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 
 
 class CatalogEnvironment:
@@ -66,7 +66,7 @@ class CatalogEnvironment:
             A TableRollback instance, or None.
         """
         if self.catalog_loader is not None and self.supports_version_management:
-            from pypaimon.catalog.table_rollback import TableRollback
+            from pypaimon.execution.python.catalog.table_rollback import TableRollback
             catalog = self.catalog_loader.load()
             return TableRollback(catalog, self.identifier, self.uuid)
         return None

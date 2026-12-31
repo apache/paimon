@@ -21,7 +21,7 @@
 from typing import Any, List, Sequence
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched, lit, source_col, target_col
 
@@ -44,7 +44,7 @@ def merge_into(
     when_not_matched: Sequence[WhenNotMatched] = (),
     commit_user: str,
     commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
-) -> List[CommitMessage]:
+) -> List[BatchCommitMessage]:
     """Prepare MERGE INTO commit messages in the current Python process.
 
     The returned messages must be committed by the caller's matching
@@ -57,10 +57,6 @@ def merge_into(
     clauses do not invoke callbacks; callback errors propagate to the caller.
     """
     commit_identifier = validate_commit_identifier(commit_identifier)
-    from pypaimon.table.table_factory import is_rust_table
-    from pypaimon.write.merge_inputs import _is_table_like
-
-    if _is_table_like(source) and is_rust_table(target_table) != is_rust_table(source):
-        raise ValueError('MERGE source and target tables must use the same execution backend')
-    return target_table._write.merge_into(
-        target_table, source, on, when_matched, when_not_matched, commit_user, commit_identifier).prepare_commit()
+    from pypaimon.execution.common.merge_inputs import prepare_merge
+    return prepare_merge(target_table, source, on, when_matched, when_not_matched, commit_user, commit_identifier,
+                         stream=commit_identifier != BATCH_COMMIT_IDENTIFIER)

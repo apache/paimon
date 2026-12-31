@@ -19,6 +19,7 @@
 
 from contextlib import contextmanager
 import math
+from pypaimon.common.options.core_options import CoreOptions
 
 
 @contextmanager
@@ -42,7 +43,7 @@ def create_distributed_reader(reader, executor):
 
     if isinstance(reader, DataEvolutionFullTextRead):
         if (type(reader) is not DataEvolutionFullTextRead
-                or not reader._table.options.data_evolution_enabled()):
+                or not reader._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
             raise ValueError("Ray full-text search supports only data-evolution tables.")
         from pypaimon.execution.python.read.search.distributed_full_text_search import DistributedFullTextRead
         return DistributedFullTextRead(reader, executor)

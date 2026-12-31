@@ -24,15 +24,17 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.native.rust_table import RustTable
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
 _OPERATIONS = ['row_id', 'incremental', 'groups', 'predicate', 'shard', 'merge']
@@ -98,7 +100,7 @@ def _update(table, operation, stream):
             return update.update_by_arrow_batches_with_row_id(iter([changed]), **kwargs)
         if operation == 'incremental':
             updater = update.new_update_by_row_id(**kwargs)
-            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
+            assert isinstance(updater, RustTableUpdateByRowId) == isinstance(table, RustTable)
             return updater.update_columns(changed, ['value'])
         if operation == 'predicate':
             predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
@@ -109,7 +111,7 @@ def _update(table, operation, stream):
                 WhenMatched.update({'value': source_col('value')})], **kwargs)
         shard = update.new_shard_updator(0, 1)
         if isinstance(table, RustTable):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             seen = []
             for batch in shard.arrow_reader():
@@ -134,15 +136,15 @@ def test_historical_update_commits_old_schema_with_snapshot_conflict_baseline(
     latest, historical, snapshot_id = _tables(rest_client, selector)
     messages = _update(historical, operation, stream)
     assert messages
-    assert all(message.check_from_snapshot == snapshot_id for message in messages)
-    assert all(file.schema_id == historical.table_schema.id for message in messages for file in message.new_files)
+    assert all(message_snapshot(message) == snapshot_id for message in messages)
+    assert all(file.schema_id == historical.table_schema.id for message in messages for file in message_files(message))
     _commit(latest, messages)
     expected = {'id': [1, 2, 3], 'value': [11, 20, 30], 'keep': [100, 200, 300], 'extra': [None, None, 999]}
     assert _rows(latest) == expected
     # A second operation still observes the historical group. Its conflict
     # baseline must not silently move to latest just before publication.
     stale = _update(historical, 'row_id', stream)
-    assert all(message.check_from_snapshot == snapshot_id for message in stale)
+    assert all(message_snapshot(message) == snapshot_id for message in stale)
     with pytest.raises(RuntimeError, match='(?i)conflict'):
         _commit(latest, stale)
     assert _rows(latest) == expected
@@ -165,7 +167,7 @@ def test_historical_delete_does_not_delete_newer_rows(rest_client, stream, opera
             predicate = historical.new_read_builder().new_predicate_builder().equal('id', 1)
             messages = update.delete_by_predicate(predicate, **kwargs)
     assert messages
-    assert all(message.check_from_snapshot == snapshot_id for message in messages)
+    assert all(message_snapshot(message) == snapshot_id for message in messages)
     _commit(latest, messages)
     assert _rows(latest) == {'id': [2, 3], 'value': [20, 30], 'keep': [200, 300], 'extra': [None, 999]}
 
@@ -203,13 +205,13 @@ def test_historical_append_mutations_preserve_schema_and_conflict_baseline(
         rest_client, operation, stream, only_matched):
     latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
     messages = _append_mutation(historical, operation, only_matched, stream)
-    assert any(message.check_from_snapshot == snapshot_id for message in messages)
-    assert all(message.check_from_snapshot in (None, snapshot_id) for message in messages)
-    assert all(file.schema_id == historical.table_schema.id for message in messages for file in message.new_files)
+    assert any(message_snapshot(message) == snapshot_id for message in messages)
+    assert all(message_snapshot(message) in (None, snapshot_id) for message in messages)
+    assert all(file.schema_id == historical.table_schema.id for message in messages for file in message_files(message))
     if not only_matched:
-        assert any(message.check_from_snapshot is None for message in messages)
-        assert all(file.first_row_id is None for message in messages if message.check_from_snapshot is None
-                   for file in message.new_files)
+        assert any(message_snapshot(message) is None for message in messages)
+        assert all(file.first_row_id is None for message in messages if message_snapshot(message) is None
+                   for file in message_files(message))
     _commit(latest, messages)
     expected = {'id': [1, 2, 3], 'value': [11, 20, 30], 'keep': [100, 200, 300], 'extra': [None, None, 999]}
     if not only_matched:
@@ -228,9 +230,9 @@ def test_captured_empty_append_mutations_use_new_row_ids(rest_client, operation)
     empty = historical._copy_with_snapshot(None)
     messages = _append_mutation(empty, operation)
     assert messages
-    assert all(message.check_from_snapshot is None for message in messages)
+    assert all(message_snapshot(message) is None for message in messages)
     assert all(file.first_row_id is None and file.schema_id == historical.table_schema.id
-               for message in messages for file in message.new_files)
+               for message in messages for file in message_files(message))
     _commit(latest, messages)
     # The existing key 1 was not visible in the captured empty target. It must
     # append a fresh row, rather than update the concurrently visible row 1.
@@ -258,11 +260,11 @@ def test_historical_partial_files_keep_original_field_ids(rest_client, change, o
     _append(latest, pa.table(values, schema=PyarrowFieldParser.from_paimon_schema(latest.fields)))
     messages = (_update(historical, 'row_id', False) if operation == 'row-id' else
                 _append_mutation(historical, operation))
-    assert all(message.check_from_snapshot in (None, snapshot_id) for message in messages)
+    assert all(message_snapshot(message) in (None, snapshot_id) for message in messages)
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert file.schema_id == historical.table_schema.id
-            if message.check_from_snapshot is not None:
+            if message_snapshot(message) is not None:
                 assert file.write_cols == ['value']
     if change == 'drop_readd':
         # Reject the entire commit, including new rows from upsert/merge.
@@ -274,7 +276,7 @@ def test_historical_partial_files_keep_original_field_ids(rest_client, change, o
         assert _rows(latest) == {
             'id': [1, 2, 3, 4], 'value': [None, None, None, 40],
             'keep': [100, 200, 300, 400], 'extra': [None, None, 999, 1000]}
-        assert all(latest.file_io.exists(file.file_path) for message in messages for file in message.new_files)
+        assert all(latest.file_io.exists(file.file_path) for message in messages for file in message_files(message))
         return
     _commit(historical, messages)
     values = [11, 20, 30, 2 ** 40 if change == 'widen' else 40]
@@ -301,7 +303,7 @@ def test_historical_deletion_vector_does_not_restore_concurrent_deletion(rest_cl
     newer = latest.new_batch_write_builder().new_update().delete_by_row_id([1])
     _commit(latest, newer)
     stale = historical.new_batch_write_builder().new_update().delete_by_row_id([0])
-    assert all(message.check_from_snapshot == snapshot_id for message in stale)
+    assert all(message_snapshot(message) == snapshot_id for message in stale)
     with pytest.raises(RuntimeError, match='(?i)conflict'):
         _commit(latest, stale)
     assert _rows(latest) == {
@@ -325,7 +327,7 @@ def test_captured_empty_update_view_stays_empty(rest_client, operation):
     else:
         shard = update.new_shard_updator(0, 1)
         if isinstance(rest_client, RustCatalog):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             assert list(shard.arrow_reader()) == []
             messages = shard.prepare_commit()
@@ -379,7 +381,7 @@ def test_row_id_merge_respects_independent_source_read_view(rest_client, source_
         assert assignment.call_args[0][0]['s.value'].to_pylist() == expected_values
         assert messages
         baseline = current_snapshot.id if source_view == 'same-current' else snapshot_id
-        assert all(message.check_from_snapshot == baseline for message in messages)
+        assert all(message_snapshot(message) == baseline for message in messages)
         _commit(latest, messages)
         expected['keep'] = expected_values + ([300] if len(expected_values) == 2 else [])
     assert _rows(latest) == expected

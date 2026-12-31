@@ -25,13 +25,11 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.tests.commit_utils import python_commit, python_message
 from pypaimon import CatalogFactory, Schema
-from pypaimon.index.dynamic_bucket import to_signed_int32, validate_bucket_id
 from pypaimon.execution.python.write.dynamic_bucket import (
-    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner,
+    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner, to_signed_int32, validate_bucket_id,
 )
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -83,7 +81,7 @@ class DynamicBucketTest(unittest.TestCase):
     def _hash_indexes(table):
         snapshot = table.snapshot_manager().get_latest_snapshot()
         return [
-            entry for entry in IndexFileHandler(table).scan(snapshot)
+            entry for entry in table.metadata_reader().index_entries(snapshot)
             if entry.index_file.index_type == 'HASH'
         ]
 
@@ -257,10 +255,7 @@ class DynamicBucketTest(unittest.TestCase):
         entry = Mock()
         entry.bucket = 32768
 
-        with patch(
-            'pypaimon.execution.python.write.dynamic_bucket.IndexFileHandler'
-        ) as handler:
-            handler.return_value.scan.return_value = [entry]
+        with patch.object(assigner.table.metadata_reader(), 'index_entries', return_value=[entry]):
             with patch.object(
                 assigner, '_active_data_buckets', return_value=set()
             ):
@@ -432,12 +427,9 @@ class DynamicBucketTest(unittest.TestCase):
             writer = table.new_batch_write_builder().new_write()
             writer.write_arrow(pa.table({'id': [1], 'value': ['v-1']}))
             messages = writer.prepare_commit()
-            index_path = messages[0].index_adds[0].index_file.external_path
-            if index_path is None:
-                index_path = (
-                    table.path_factory().global_index_path_factory()
-                    .to_path(messages[0].index_adds[0].index_file.file_name)
-                )
+            entry = python_message(messages[0]).index_adds[0]
+            index_path = table.path_factory().bucket_index_path(
+                tuple(entry.partition.values), entry.bucket, entry.index_file)
             self.assertTrue(table.file_io.exists(index_path))
 
             writer.abort()
@@ -496,12 +488,9 @@ class DynamicBucketTest(unittest.TestCase):
             commit = builder.new_commit()
             writer.write_arrow(pa.table({'id': [1], 'value': ['v-1']}))
             messages = writer.prepare_commit(1)
-            index_path = messages[0].index_adds[0].index_file.external_path
-            if index_path is None:
-                index_path = (
-                    table.path_factory().global_index_path_factory()
-                    .to_path(messages[0].index_adds[0].index_file.file_name)
-                )
+            entry = messages[0].index_adds[0]
+            index_path = table.path_factory().bucket_index_path(
+                tuple(entry.partition.values), entry.bucket, entry.index_file)
             self.assertEqual(
                 [], writer._execution.row_key_extractor._index_maintainer._new_paths
             )
@@ -560,7 +549,7 @@ class DynamicBucketTest(unittest.TestCase):
             table = self._create_table(root, 'implicit_hash_replace')
             self._commit_arrow(table, [1], ['one'])
             writer, commit, messages = self._prepare_indexed_write(table, [2])
-            self.assertEqual([], messages[0].index_deletes)
+            self.assertEqual([], python_message(messages[0]).index_deletes)
             commit.commit(messages)
             indexes = self._hash_indexes(table)
             self.assertEqual(1, len(indexes))
@@ -585,8 +574,8 @@ class DynamicBucketTest(unittest.TestCase):
             writer2, commit2, messages2 = self._prepare_indexed_write(
                 table, [3]
             )
-            self.assertEqual([], messages1[0].index_deletes)
-            self.assertEqual([], messages2[0].index_deletes)
+            self.assertEqual([], python_message(messages1[0]).index_deletes)
+            self.assertEqual([], python_message(messages2[0]).index_deletes)
             commit2.commit(messages2)
 
             indexes = self._hash_indexes(table)
@@ -619,7 +608,7 @@ class DynamicBucketTest(unittest.TestCase):
                 table, [4], bucket=1
             )
 
-            self.assertNotEqual(messages1[0].bucket, messages2[0].bucket)
+            self.assertNotEqual(python_message(messages1[0]).bucket, python_message(messages2[0]).bucket)
             commit1.commit(messages1)
             commit2.commit(messages2)
 
@@ -649,13 +638,13 @@ class DynamicBucketTest(unittest.TestCase):
             stale_messages = stale_writer.prepare_commit()
             stale_commit = stale_builder.new_commit()
             self.assertFalse(any(
-                message.index_adds or message.index_deletes
+                message.added_index_count() or message.deleted_index_count()
                 for message in stale_messages
             ))
 
             concurrent_messages = self._commit_arrow(table, [3], ['three'])
             self.assertTrue(any(
-                message.index_adds or message.index_deletes
+                message.added_index_count() or message.deleted_index_count()
                 for message in concurrent_messages
             ))
             stale_commit.commit(stale_messages)
@@ -681,10 +670,7 @@ class DynamicBucketTest(unittest.TestCase):
                 for message in messages
                 for file in message.new_files
             ] + [
-                entry.index_file.external_path
-                or table.path_factory().global_index_path_factory().to_path(
-                    entry.index_file.file_name
-                )
+                table.path_factory().bucket_index_path(tuple(entry.partition.values), entry.bucket, entry.index_file)
                 for message in messages
                 for entry in message.index_adds
             ]

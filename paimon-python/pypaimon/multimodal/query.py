@@ -21,19 +21,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pyarrow as pa
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.common.options.core_options import StartupMode
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.projection_parser import resolve_projection_columns
+from pypaimon.common.read_projection import project_columns, table_read_fields
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
 from pypaimon.table.special_fields import SpecialFields
 
 
-def _select_arrow_columns(batch, columns):
-    return batch.select(columns)
-
-
 def _reject_latest_delta_vector_search(table):
-    if (table.options.startup_mode() == StartupMode.LATEST_DELTA
-            and table.options.data_evolution_enabled()):
+    if (table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA
+            and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
         raise ValueError(
             "scan.mode 'latest-delta' is not supported for Data Evolution "
             "vector search: vector planning ranks against a full snapshot, "
@@ -118,12 +116,16 @@ class ScanQuery:
             self, uri, mode=mode, blob_mode=blob_mode,
             storage_options=storage_options, blob_parallelism=blob_parallelism)
 
-    def _configured_read_builder(self, table=None):
-        read_builder = (
-            self._table if table is None else table
-        ).new_read_builder()
+    def _apply_filters(self, builder):
         if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+            builder.with_filter(self._predicate)
+        if self._row_ids is not None:
+            from pypaimon.utils.arrow_utils import as_array
+            builder._with_row_ids(as_array(self._row_ids))
+        return builder
+
+    def _configured_read_builder(self, table=None):
+        read_builder = self._apply_filters((self._table if table is None else table).new_read_builder())
         projection = self._effective_projection()
         if projection is not None:
             read_builder = read_builder.with_projection(projection)
@@ -178,14 +180,7 @@ class ScanQuery:
                 "to_torch is only supported on scan(), not search queries."
             )
 
-        from pypaimon.common.options.core_options import CoreOptions
-        read_table = self._table.copy({
-            CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
-        })
-        read_builder = self._configured_read_builder(read_table)
-        scan = read_builder.new_scan()
-        if self._row_ids is not None:
-            scan.with_row_ranges(self._row_ids)
+        read_builder, scan = self._descriptor_scan()
         return read_builder.new_read().to_torch(
             scan.plan(),
             streaming=streaming,
@@ -306,19 +301,15 @@ class ScanQuery:
         if self._result_factory is not None:
             raise TypeError("to_ray is only supported on scan(), not search queries.")
 
-        read_builder, read_table, visible_columns = self._blob_descriptor_query_read_builder()
-        plan = read_builder.new_scan().plan()
+        read_builder, scan = self._descriptor_scan()
+        read_table = read_builder.table
+        plan = scan.plan()
         ds = read_builder.new_read().to_ray(
-            plan.splits(),
+            plan,
             ray_remote_args=ray_remote_args,
             concurrency=concurrency,
             override_num_blocks=override_num_blocks,
             **read_args)
-        if visible_columns is not None:
-            ds = ds.map_batches(
-                _select_arrow_columns,
-                fn_kwargs={"columns": visible_columns},
-                batch_format="pyarrow")
         setattr(ds, "_paimon_blob_file_io", read_table.file_io)
         setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
         setattr(ds, "_paimon_descriptor_columns", read_table.options.blob_descriptor_fields())
@@ -360,51 +351,23 @@ class ScanQuery:
             for batch in reader:
                 yield materialize(batch)
 
-    def _blob_descriptor_query_read_builder(self):
-        from pypaimon.common.options.core_options import CoreOptions
-        read_table = self._table.copy({
-            CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
-        })
-        read_builder = read_table.new_read_builder()
-        if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
-        projection = self._effective_projection()
-        if projection is not None:
-            internal_projection = list(projection)
-            for name in self._predicate_fields():
-                if name not in internal_projection:
-                    internal_projection.append(name)
-            read_builder = read_builder.with_projection(internal_projection)
-        if self._limit is not None:
-            read_builder = read_builder.with_limit(self._limit)
-        if projection is None:
-            return read_builder, read_table, None
-        internal_column_names = [field.name for field in read_builder._output_fields()]
-        visible_columns = self._projected_output_columns(read_table, projection)
-        if visible_columns == internal_column_names:
-            visible_columns = None
-        return read_builder, read_table, visible_columns
-
-    @staticmethod
-    def _projected_output_columns(table, projection):
-        builder = table.new_read_builder().with_projection(projection)
-        return [field.name for field in builder._output_fields()]
+    def _descriptor_scan(self):
+        table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
+        builder = self._configured_read_builder(table)
+        return builder, builder.new_scan()
 
     def _prepare_blob_read(self, columns, parallelism):
         names = self._resolve_blob_columns(columns)
-        if (not self._table.options.blob_view_resolve_enabled()
+        if (not self._table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                 and self._table.options.blob_view_fields().intersection(names)):
             raise ValueError("Cannot read unresolved blob-view columns")
-        return self._table._read_builder_type.prepare_blob_read(self, names, parallelism)
+        return self._table._read.prepare_blob_read(self, names, parallelism)
 
     def _blob_read_builder(self, blob_cols, *, as_descriptor):
-        from pypaimon.common.options.core_options import CoreOptions
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true" if as_descriptor else "false"
         })
-        read_builder = read_table.new_read_builder()
-        if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+        read_builder = self._apply_filters(read_table.new_read_builder())
         # TableRead adds any filter-only fields to the scan and removes them from the output.
         scalar_indices, blob_indices = self._project_blob_columns(read_builder, blob_cols)
         if self._limit is not None:
@@ -457,7 +420,8 @@ class ScanQuery:
         columns = []
         scalar_indices = []
         blob_indices = {}
-        for alias, path in read_builder._resolve_projection_columns(projection):
+        fields = table_read_fields(read_builder.table)
+        for alias, path in resolve_projection_columns(fields, projection):
             name = path[0]
             if name in all_blobs:
                 # A MAP BLOB key also yields a descriptor. Only fetch whole BLOB columns.
@@ -467,14 +431,8 @@ class ScanQuery:
             else:
                 scalar_indices.append(len(columns))
             columns.append((alias, path))
-        read_builder._with_projection_columns(columns)
+        read_builder._set_projection(*project_columns(fields, columns))
         return scalar_indices, blob_indices
-
-    def _predicate_fields(self):
-        if self._predicate is None:
-            return ()
-        from pypaimon.read.push_down_utils import _get_all_fields
-        return _get_all_fields(self._predicate)
 
     def _coerce_predicate(self, predicate, method):
         if predicate is None:
@@ -494,7 +452,7 @@ class _PreFilterQuery(ScanQuery):
 
     def _for_execution(self):
         query = copy(self)
-        query._table = self._table.copy_with_snapshot(self._table.resolve_snapshot())
+        query._table = self._table.pin_read_view()
         return query
 
     def to_arrow(self):
@@ -530,13 +488,13 @@ class _PreFilterQuery(ScanQuery):
         return self
 
     def _require_row_id_scores(self):
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Search score output and ordering require a data-evolution table.")
 
     def _metadata_only_result(self):
         projection = self._effective_projection()
         return (bool(self._score_column or self._sort_by_score)
-                and self._table.options.data_evolution_enabled()
+                and self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
                 and not self._table.options.query_auth_enabled
                 and self._predicate is None
                 and projection is not None
@@ -620,7 +578,7 @@ class _PreFilterQuery(ScanQuery):
         always fetched lazily by Ray workers on the search snapshot. Retain
         that snapshot's files until the Dataset has finished executing.
         """
-        if isinstance(self, _RayTextQuery) and not self._table.options.data_evolution_enabled():
+        if isinstance(self, _RayTextQuery) and not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Ray Dataset output for text and hybrid search requires a data-evolution table.")
 
         from pypaimon.ray.search_result import read_search_result
@@ -646,7 +604,7 @@ class _PreFilterQuery(ScanQuery):
         )
 
     def _training_selection(self, execution, concurrency, ray_remote_args):
-        if not self._table.options.data_evolution_enabled():
+        if not self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             raise NotImplementedError("Search training datasets require a data-evolution table.")
         if self._score_column or self._sort_by_score:
             raise ValueError(

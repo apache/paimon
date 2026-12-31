@@ -17,6 +17,7 @@
 
 from enum import Enum, auto
 from typing import TYPE_CHECKING
+from pypaimon.common.options.core_options import CoreOptions
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
@@ -36,7 +37,7 @@ class BucketMode(Enum):
 
     @classmethod
     def from_table(cls, table: "Table") -> "BucketMode":
-        count = table.options.bucket()
+        count = table.options.get(CoreOptions.BUCKET)
         if not table.is_primary_key_table:
             return cls.BUCKET_UNAWARE if count == -1 else cls.HASH_FIXED
         if count == cls.POSTPONE_BUCKET.value:

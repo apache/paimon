@@ -15,20 +15,47 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Validate commit configuration without creating either execution backend."""
+"""Commit settings shared by the Python committer and Ray conflict retries."""
+
+from datetime import timedelta
+
+from pypaimon.common.memory_size import MemorySize
+from pypaimon.common.options.config_option import ConfigOption
+from pypaimon.execution.common.commit import (  # noqa: F401
+    commit_timeout, max_retry_wait, min_retry_wait, rewrite_max_size,
+)
 
 
-def validate_commit_options(options):
-    # These values were parsed when constructing the Python committer. Keep
-    # invalid configuration failures before writers can prepare data, including
-    # when commit execution will use Rust or remain lazy until publication.
-    from pypaimon.manifest import avro_codec
+COMMIT_USER_PREFIX: ConfigOption[str] = ConfigOption(
+    "commit.user-prefix", str,
+    description="The prefix for commit user.")
 
-    avro_codec(options.manifest_compression())
-    options.manifest_target_size()
-    options.commit_max_retries()
-    options.commit_timeout()
-    options.commit_min_retry_wait()
-    options.commit_max_retry_wait()
-    options.data_evolution_row_id_conflict_rewrite_max_size()
-    options.data_evolution_enabled()
+SNAPSHOT_IGNORE_EMPTY_COMMIT: ConfigOption[bool] = ConfigOption(
+    "snapshot.ignore-empty-commit", bool,
+    description=(
+        "Whether to skip append commits without changes. PyPaimon defaults to true; false allows "
+        "tagging an empty table."))
+
+COMMIT_MAX_RETRIES: ConfigOption[int] = ConfigOption(
+    "commit.max-retries", int, default_value=10,
+    description="Maximum number of retries for commit operations.")
+
+COMMIT_TIMEOUT: ConfigOption[timedelta] = ConfigOption(
+    "commit.timeout", timedelta,
+    description="Timeout for commit operations (e.g., '10s', '5m'). If not set, effectively unlimited.")
+
+COMMIT_MIN_RETRY_WAIT: ConfigOption[timedelta] = ConfigOption(
+    "commit.min-retry-wait", timedelta, default_value=timedelta(milliseconds=10),
+    description="Minimum wait time between commit retries (e.g., '10ms', '100ms').")
+
+COMMIT_MAX_RETRY_WAIT: ConfigOption[timedelta] = ConfigOption(
+    "commit.max-retry-wait", timedelta, default_value=timedelta(seconds=10),
+    description="Maximum wait time between commit retries (e.g., '1s', '10s').")
+
+DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE: ConfigOption[MemorySize] = ConfigOption(
+    "data-evolution.row-id-conflict-rewrite.max-size", MemorySize,
+    default_value=MemorySize.of_mebi_bytes(256),
+    description=(
+        "Maximum total size of current data files whose row-id ranges PyPaimon may automatically rebase "
+        "staged updates against when a concurrent compaction changes file boundaries. Set to 0 B to "
+        "disable."))

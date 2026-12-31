@@ -18,8 +18,9 @@ import unittest
 from unittest.mock import Mock
 
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.variant_read_type import has_variant_extractions
 
 
 class NamedVariantProjectionTest(unittest.TestCase):
@@ -30,7 +31,7 @@ class NamedVariantProjectionTest(unittest.TestCase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
-        table.options.row_tracking_enabled.return_value = False
+        table.options.get.return_value = False
 
         builder = ReadBuilder(table).with_projection({
             'identifier': 'id',
@@ -39,6 +40,7 @@ class NamedVariantProjectionTest(unittest.TestCase):
         })
 
         self.assertEqual([f.name for f in builder.read_type()], ['id', 'payload'])
+        self.assertTrue(has_variant_extractions(builder.read_type()))
         self.assertEqual(
             [field.description for field in builder.read_type()[1].type.fields],
             ['__VARIANT_METADATA$.x;false;UTC',

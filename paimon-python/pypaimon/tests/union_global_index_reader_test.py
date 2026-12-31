@@ -19,7 +19,7 @@ import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import Mock
 
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_reader import (
     FieldRef,
     GlobalIndexReader,

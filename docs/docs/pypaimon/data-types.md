@@ -51,10 +51,6 @@ Use these mappings when defining a `pyarrow.Schema` for a Paimon table. See [Cat
 | `datetime.date`     | `pyarrow.date32()`                     | `DATE`                            |
 | `datetime.time`     | `pyarrow.time32('ms')`                 | `TIME(p)`                         |
 
-PyPaimon uses its Python backend for planning, reading, writing and committing tables
-that contain Decimal256 columns, including nested columns. The current native backend
-supports decimal precision up to 38.
-
 ## Complex Types
 
 | Python Native Type | PyArrow Type                          | Paimon Type            |
@@ -170,12 +166,6 @@ for record in result.to_pylist():
         print(gv.to_python())
 ```
 
-Reassembly (reconstructing the variant binary from `typed_value` sub-columns and overflow bytes)
-happens inside `FormatPyArrowReader.read_arrow_batch()` — that is, **at batch read time**, before
-the Arrow data is returned to the caller. Note: When sub-field projection is active
-(`with_variant_sub_fields`), reassembly is skipped entirely and only the requested typed
-sub-columns are decoded.
-
 **Write — shredding mode**
 
 Set the `variant.shreddingSchema` table option to a JSON-encoded `ROW` type that describes which
@@ -251,9 +241,9 @@ read_builder = table.new_read_builder().with_projection({
 })
 ```
 
-This requires a catalog with `native.enabled=true` and a compatible `pypaimon-rust`. `try_variant_get` returns NULL on cast errors,
-while `variant_get` raises. Row iterators, Torch row format, and paths containing
-`;` are unsupported.
+`try_variant_get` returns NULL on cast errors, while `variant_get` raises
+an error. You can use the same named projections in
+[map-style PyTorch datasets](./pytorch#named-nested-projections).
 
 ### Read and update typed paths
 

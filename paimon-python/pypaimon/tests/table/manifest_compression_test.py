@@ -26,7 +26,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.table.source.split import is_native_split
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.tests.write.commit_semantics_test import _publication
 
@@ -57,7 +58,7 @@ def _read(table, snapshot_id=None):
                 side_effect=AssertionError('Python plan fallback')))
         plan = scan.plan()
         if isinstance(table, RustTable):
-            assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+            assert all(is_native_split(split) for split in plan.splits())
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')

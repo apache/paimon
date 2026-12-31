@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
@@ -124,8 +125,14 @@ def test_centroid_shards_and_bitmap_filter(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap', 'tenant': 'bitmap'}) == 5
     files = indexes._files(table)
+    for view in (table, python_table(table)):
+        with pytest.raises(ValueError, match='column'):
+            view.drop_global_index(['embedding', 'status', 'tenant'], 'ivf-flat')
+        assert view.drop_global_index('embedding', 'ivf-flat', dry_run=True) == len(files)
     roles = Counter(file.global_index_meta.index_meta[:10] for file in files)
     assert roles == {b'PAIMCENT\x01R': 1, b'PAIMCENT\x01S': 2, b'PAIMCENT\x01B': 2}
+    assert sum(file.global_index_meta.is_centroid_router() for file in files) == 1
+    assert all(file.global_index_meta.has_centroid_scalar_fields() for file in files)
     fields = {table.field_dict[name].id for name in ('status', 'tenant')}
     assert all(set(file.global_index_meta.extra_field_ids) == fields for file in files)
     bitmaps = [file for file in files if file.global_index_meta.index_meta[9:10] == b'B']
@@ -270,14 +277,12 @@ def test_captured_hybrid_routes_keep_native_range_semantics(filesystem_catalog):
 
 def test_captured_hybrid_text_route_uses_native_index(filesystem_catalog):
     from pypaimon.execution.native.table import _native_table
-    from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
     table = _table(filesystem_catalog)
     indexes._append(table, ROWS, SCHEMA)
     table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     build = _native_table(table).new_global_index_build_builder()
-    indexes._commit(table, from_native_commit_messages(
-        table, build.with_index_column('status').with_index_type('full-text').build()))
+    indexes._commit(table, build.with_index_column('status').with_index_type('full-text').build())
     builder = (table.new_hybrid_search_builder().with_limit(2).add_vector_route('embedding', [0, 0], 1)
                .add_full_text_route('status', '{"match":{"query":"keep"}}', 1))
     with patch.dict(sys.modules, {'paimon_ftindex': None}):
@@ -319,7 +324,7 @@ def test_only_changed_field_defaults_override_flat_sharding(catalog):
 def test_echoed_table_options_keep_table_precedence(catalog):
     table = _table(catalog, **{'fields.embedding.sharding': 'centroid', 'extra_fields': '{"status":"bitmap"}'})
     indexes._append(table, ROWS, SCHEMA)
-    options = {**table.options.options.to_map(), **RANGE, 'ivf-flat.sharding': 'range'}
+    options = {**table.options.to_map(), **RANGE, 'ivf-flat.sharding': 'range'}
     assert table.create_global_index('embedding', 'ivf-flat', options=options) == 1
     assert not indexes._files(table)[0].global_index_meta.is_centroid_index()
     with pytest.raises(ValueError, match='extra fields require centroid'):
@@ -365,7 +370,7 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
 
     update(table, 'status', ['keep'])
     with pytest.raises(RuntimeError, match='Global index source conflict'):
-        indexes._commit(python, staged)
+        indexes._commit(python, python_messages(staged))
     assert indexes._files(table) == []
     indexes._commit(table, build.build())
 
@@ -383,7 +388,7 @@ def test_python_commit_rejects_conflicting_and_incomplete_centroid_groups(catalo
     table = _table(catalog)
     indexes._append(table, ROWS, SCHEMA)
     build = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID, extra_fields=extra_fields)
-    first, second = build.build(), build.build()
+    first, second = python_messages(build.build()), python_messages(build.build())
     python = python_table(table)
     with pytest.raises(RuntimeError, match='centroid|Centroid'):
         indexes._commit(python, first + second)
@@ -399,7 +404,8 @@ def test_python_commit_rejects_conflicting_and_incomplete_centroid_groups(catalo
 def test_centroid_generation_requires_a_source_snapshot(filesystem_catalog):
     table = _table(filesystem_catalog)
     indexes._append(table, ROWS, SCHEMA)
-    messages = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID).build()
+    build = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID)
+    messages = python_messages(build.build())
     for message in messages:
         for entry in message.index_adds:
             entry.index_file.global_index_meta.source_meta = None
@@ -413,14 +419,13 @@ def test_bitmap_column_update_drops_only_its_partition_index(catalog):
     indexes._append(table, ROWS + [dict(row, id=10 + row['id'], pt=1) for row in ROWS], SCHEMA)
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 8
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
-    handler = IndexFileHandler(table)
-    retained = {entry.index_file.file_name for entry in handler.scan(None) if entry.partition.values == [1]}
+    metadata = table.metadata_reader()
+    retained = {entry.index_file.file_name for entry in metadata.index_entries() if entry.partition.values == [1]}
     updater = table.new_batch_write_builder().new_update()
     indexes._commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'status': ['keep']})))
     assert len(retained) == 4
-    assert {entry.index_file.file_name for entry in handler.scan(None)} == retained
+    assert {entry.index_file.file_name for entry in metadata.index_entries()} == retained
 
 
 @pytest.mark.parametrize('extra_fields', [None, {'status': 'bitmap'}], ids=['vector', 'bitmap'])
@@ -458,7 +463,7 @@ def test_python_commit_reads_a_historical_centroid_source_once(filesystem_catalo
 
     python_table = indexes._python_table(table)
     with patch.object(SnapshotManager, 'get_snapshot_by_id', track):
-        indexes._commit(python_table, staged)
+        indexes._commit(python_table, python_messages(staged))
     assert seen.count(source_id) == 1
     assert len(indexes._files(table)) == 4
 
@@ -496,7 +501,7 @@ def test_centroid_build_rejects_deleted_partial_column_source(filesystem_catalog
     staged = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID,
                                 extra_fields={'status': 'bitmap'}).build()
     indexes._commit(table, [CommitMessage(msg.partition, msg.bucket, [], deleted_files=msg.new_files)
-                            for msg in updates])
+                            for msg in python_messages(updates)])
     with pytest.raises(RuntimeError, match='Global index source conflict'):
         indexes._commit(table, staged)
     assert indexes._files(table) == []
@@ -537,6 +542,14 @@ def test_invalid_multi_vector_queries_and_index_layout(tmp_path):
         table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     with pytest.raises(Exception, match='cosine'):
         table.create_global_index('embedding', 'ivf-flat', options=RANGE)
+
+
+def test_python_multi_vector_column_requires_native_for_single_and_matrix_queries(filesystem_catalog):
+    schema = pa.schema([('embedding', pa.list_(pa.list_(pa.float32())))])
+    table = python_table(_table(filesystem_catalog, schema))
+    for builder in (_single(table), _single(table).with_multi_vector([[1, 0], [0, 1]])):
+        with pytest.raises(NotImplementedError, match='MultiVector search requires native.enabled'):
+            builder.new_vector_search_read()
 
 
 def test_matrix_search_requires_an_embedding_list_column(filesystem_catalog):

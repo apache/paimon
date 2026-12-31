@@ -35,8 +35,10 @@ import org.apache.paimon.predicate.PredicateReplaceVisitor;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
@@ -279,11 +281,21 @@ public class SchemaEvolutionUtil {
             return createMapCastExecutor(
                     (MapType) inputType, (MapType) targetType, fieldId, mergeFieldIds);
         } else {
-            // Truncation or padding could turn different merge keys or sequence values into a tie.
-            if (mergeFieldIds.contains(fieldId)
-                    && inputType.isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
-                    && targetType.is(DataTypeFamily.CHARACTER_STRING)) {
-                targetType = VarCharType.STRING_TYPE;
+            if (mergeFieldIds.contains(fieldId)) {
+                if (inputType.isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
+                        && targetType.is(DataTypeFamily.CHARACTER_STRING)) {
+                    // Truncation or padding could turn distinct keys or sequence values into a tie.
+                    targetType = VarCharType.STRING_TYPE;
+                } else if (inputType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)) {
+                    // Older readers compared milliseconds even for lower precision merge fields.
+                    if (targetType.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(targetType) < 3) {
+                        targetType = DataTypes.TIMESTAMP_MILLIS();
+                    } else if (targetType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(targetType) < 3) {
+                        targetType = DataTypes.TIMESTAMP_LTZ_MILLIS();
+                    }
+                }
             }
             return checkNotNull(
                     CastExecutors.resolve(inputType, targetType),

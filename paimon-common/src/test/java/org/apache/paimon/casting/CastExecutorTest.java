@@ -1028,6 +1028,34 @@ public class CastExecutorTest {
     }
 
     @Test
+    public void testTimeToTimestampTargetPrecision() {
+        compareCastResult(
+                CastExecutors.resolve(DataTypes.TIME(3), DataTypes.TIMESTAMP(0)),
+                987,
+                Timestamp.fromEpochMillis(0));
+        compareCastResult(
+                CastExecutors.resolve(DataTypes.TIME(3), DataTypes.TIMESTAMP(1)),
+                987,
+                Timestamp.fromEpochMillis(900));
+    }
+
+    @Test
+    public void testTimeToLocalZonedTimestampTargetPrecision() {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            compareCastResult(
+                    CastExecutors.resolve(
+                            DataTypes.TIME(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(2)),
+                    987,
+                    DateTimeUtils.parseTimestampData(
+                            "1970-01-01 00:00:00.980", 3, TimeZone.getDefault()));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     public void testTimeToTimestampWithLocalZone() {
         TimeZone timeZone = TimeZone.getDefault();
         try {
