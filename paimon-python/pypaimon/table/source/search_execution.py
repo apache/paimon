@@ -44,6 +44,11 @@ class SearchTask:
 class SearchTaskExecutor(ABC):
     """Schedule search tasks while the selected backend coordinates the query."""
 
+    def bind_search(self, table):
+        """Bind this scheduler to one Rust search, including all hybrid routes."""
+        from pypaimon.execution.native.read.search_execution import NativeTaskExecutor
+        return NativeTaskExecutor(table, self)
+
     @abstractmethod
     def map(self, tasks, ordered=False):
         """Return a closable iterator of ``(input_ordinal, result)`` pairs.

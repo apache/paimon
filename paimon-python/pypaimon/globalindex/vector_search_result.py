@@ -44,6 +44,9 @@ class ScoredGlobalIndexResult(GlobalIndexResult):
     This extends GlobalIndexResult with score information for each row ID.
     """
 
+    def is_scored(self) -> bool:
+        return True
+
     @abstractmethod
     def score_getter(self) -> ScoreGetter:
         """Returns a function to get the score for a given row ID."""

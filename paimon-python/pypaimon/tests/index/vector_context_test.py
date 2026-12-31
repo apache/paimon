@@ -47,7 +47,8 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
         _partition_filter=Predicate('equal', 1, 'pt', [1]))
     core = Mock()
-    core.is_primary_key_search.return_value = False
+    core.with_query_vector.return_value = core
+    core.with_query_vectors.return_value = core
     core.with_limit.return_value = core
     core.with_options.return_value = core
     native_table = Mock()
@@ -60,13 +61,18 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
         bitmap = RoaringBitmap64()
         for row_id in scores:
             bitmap.add(row_id)
-        return SimpleNamespace(results=lambda: bitmap._data, score=scores.get)
+        return SimpleNamespace(results=lambda: bitmap._data, score_getter=lambda: scores.get)
 
     core.execute.return_value = [selection(scores) for scores in expected] if batch else selection(expected[0])
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
             patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:
-        result = native_vector_search.native_vector_search(builder, queries, batch=batch)
+        if batch:
+            builder._query_vectors = queries
+            result = native_vector_search.batch_vector_query(builder).execute()
+        else:
+            builder._query_vector = queries
+            result = native_vector_search.vector_query(builder).execute()
     assert result is not None
     resolve.assert_called_once()
     resolved_table = resolve.call_args[0][0]

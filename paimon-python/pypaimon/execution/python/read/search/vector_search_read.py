@@ -40,9 +40,9 @@ from pypaimon.execution.python.globalindex.offset_global_index_reader import Off
 from pypaimon.globalindex.vector_search import VectorSearch
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.result import vector_score_order
-from pypaimon.table.source.search_types import BatchVectorSearchRead, VectorSearchRead
+from pypaimon.execution.python.read.search.search_types import BatchVectorSearchRead, VectorSearchRead
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.table.source.vector_search_split import (
+from pypaimon.execution.python.read.search.vector_search_split import (
     IndexVectorSearchSplit,
     RawVectorSearchSplit,
 )
@@ -157,7 +157,7 @@ class AbstractVectorSearchReadImpl:
             self._scalar_pre_filter = self._refine_scalar_result(index_splits, result, snapshot)
             return index_splits, raw_splits
 
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
         index_type = _vector_index_type(index_splits)
         # Preserve the persisted metric even when these ANN segments are
         # replaced by exact raw reads.

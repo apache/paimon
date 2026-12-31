@@ -327,7 +327,7 @@ def test_map_tasks_bounds_submissions_and_cancels_on_early_close(ordered, ray_cl
 
 
 def test_refinement_uses_global_candidates(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     add_rows(table, [[0., 1.], [10., 1.], [20., 1.], [1., 1.]])
@@ -356,7 +356,7 @@ def test_refinement_uses_global_candidates(table):
 
 
 def test_duplicate_scores_keep_plan_order(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
     from pypaimon.index.index_file_meta import IndexFileMeta
 
     query = table.search([1., 1.]).limit(2)._for_execution()
@@ -377,7 +377,7 @@ def test_duplicate_scores_keep_plan_order(table):
 
 
 def test_metric_mismatch_fails_even_when_one_shard_has_no_hits(table):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
     query = table.search([1., 1.])
     reader = query._vector_search_builder(query).new_vector_search_read()

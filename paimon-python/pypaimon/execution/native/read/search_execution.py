@@ -20,7 +20,6 @@
 from concurrent.futures import CancelledError
 from threading import Event, Lock
 
-from pypaimon.execution.native.table import _native_table
 from pypaimon.table.source.search_execution import SearchTask
 
 
@@ -28,14 +27,10 @@ def _execute_task(context, payload):
     # Core restores the captured schema/snapshot and owns file readers. Only
     # ordinary table configuration and opaque bytes cross the worker boundary.
     table, shared = context
-    return _native_table(table)._execute_search_task(payload, shared)
+    return table.execute_search_task(payload, shared)
 
 
-def native_task_executor(table, executor):
-    return _NativeTaskExecutor(table, executor)
-
-
-class _NativeTaskExecutor:
+class NativeTaskExecutor:
     """One cancellation scope shared by all Core callbacks for a query."""
 
     def __init__(self, table, executor):
@@ -45,9 +40,12 @@ class _NativeTaskExecutor:
         self._failure_lock = Lock()
         self._failure = None
 
-    def cancel(self):
+    def close(self):
         with self._failure_lock:
             self._cancelled.set()
+            failure = self._failure
+        if failure is not None:
+            raise failure
 
     def _fail(self, failure):
         # Save the cause before waking sibling callbacks: their synthetic
@@ -59,12 +57,6 @@ class _NativeTaskExecutor:
             # Once Core or another callback cancels the query, late failures
             # and cleanup errors must not replace its existing primary error.
             self._cancelled.set()
-
-    def raise_if_failed(self):
-        with self._failure_lock:
-            failure = self._failure
-        if failure is not None:
-            raise failure
 
     def __call__(self, shared, payloads):
         try:

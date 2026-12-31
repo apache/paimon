@@ -24,7 +24,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_read import Primar
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.search_execution import SearchTask
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 
 
 def _may_have_indexed_rows(split):

@@ -35,6 +35,10 @@ class CommitCallbackContext:
     commit_entries: List[ManifestEntry]
     identifier: int
 
+    @property
+    def snapshot_id(self):
+        return self.snapshot.id
+
 
 class CommitCallback(ABC):
     """Callback invoked after a list of commit entries is successfully committed.
@@ -44,8 +48,12 @@ class CommitCallback(ABC):
     """
 
     @abstractmethod
-    def call(self, context: CommitCallbackContext) -> None:
-        """Invoked after a snapshot is successfully committed."""
+    def call(self, context) -> None:
+        """Receive the selected engine's commit context after publication.
+
+        Both engines expose snapshot_id, identifier, snapshot and commit_entries.
+        Native passes the SDK objects directly, including Snapshot and ManifestEntry.
+        """
 
     def close(self) -> None:
         """Release any resources held by this callback."""

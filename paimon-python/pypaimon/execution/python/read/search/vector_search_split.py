@@ -15,33 +15,44 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Splits of full-text search."""
+"""Splits of vector search."""
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
-from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.utils.range import Range
 
 
-class FullTextSearchSplit(SearchSplit):
-    """Base split of full-text search."""
+class VectorSearchSplit:
+    """Base split of vector search.
+
+    The constructor keeps the historical ``VectorSearchSplit(...)`` shape as
+    an alias for an indexed split so existing Python callers/tests continue to
+    work while new code can distinguish split implementations with
+    ``isinstance``.
+    """
+
+    def __new__(cls, *args, **kwargs):
+        # Let each dataclass accept its own fields, including dataclasses.replace.
+        return object.__new__(IndexVectorSearchSplit if cls is VectorSearchSplit else cls)
 
 
 @dataclass
-class IndexFullTextSearchSplit(FullTextSearchSplit):
-    """Split to read full-text index files."""
+class IndexVectorSearchSplit(VectorSearchSplit):
+    """Split to read vector index files."""
 
-    column_name: str
     row_range_start: int
     row_range_end: int
-    full_text_index_files: List[IndexFileMeta]
+    vector_index_files: List[IndexFileMeta]
     scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
 
 
 @dataclass
-class RawFullTextSearchSplit(FullTextSearchSplit):
-    """Split to scan raw rows for full-text search."""
+class RawVectorSearchSplit(VectorSearchSplit):
+    """Split to scan raw vectors."""
 
     row_ranges: List[Range]
+    scalar_index_files: List[IndexFileMeta] = field(default_factory=list)
+    index_type: Optional[str] = field(default_factory=lambda: None)
+    _scalar_prefilter_ranges: List[Range] = field(default_factory=list, repr=False)

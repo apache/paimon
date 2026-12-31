@@ -36,8 +36,8 @@ from pypaimon.globalindex.vector_search_result import (
     ScoredGlobalIndexResult,
 )
 from pypaimon.execution.python.read.search import global_index_live_row_filter
-from pypaimon.table.source.search_types import FullTextRead
-from pypaimon.table.source.full_text_search_split import (
+from pypaimon.execution.python.read.search.search_types import FullTextRead
+from pypaimon.execution.python.read.search.full_text_search_split import (
     FullTextSearchSplit,
     IndexFullTextSearchSplit,
     RawFullTextSearchSplit,

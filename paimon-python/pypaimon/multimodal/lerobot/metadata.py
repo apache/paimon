@@ -33,7 +33,7 @@ from pypaimon.catalog.catalog_exception import (
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.common.identifier import Identifier
-from pypaimon.multimodal.hdf5 import _SnapshotRecorder
+from pypaimon.execution.common.commit import SnapshotIdRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
 from pypaimon.multimodal.table import _target_schema
 
@@ -406,7 +406,7 @@ def _append_arrow_tables(table, tables, allow_empty=False):
     table_write = None
     table_commit = None
     commit_started = False
-    recorder = _SnapshotRecorder()
+    recorder = SnapshotIdRecorder()
     try:
         table_write = builder.new_write()
         table_commit = builder.new_commit()

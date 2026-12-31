@@ -216,7 +216,7 @@ def test_python_primary_key_full_text_rejects_unsupported_executor_explicitly():
 
 def test_python_primary_key_vector_read_accepts_executor():
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 
     table = SimpleNamespace(options=CoreOptions.from_dict({
         'global-index.ivf-flat.index-columns': 'embedding', 'vector-index.search-mode': 'fast'}))

@@ -37,7 +37,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
 from pypaimon.table.row.blob import BlobViewStruct
 from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
 from pypaimon.utils.range import Range
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 

@@ -29,7 +29,6 @@ from pypaimon import Schema
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
 from pypaimon.tests import primary_key_global_index_golden_test
 
 golden_catalog = primary_key_global_index_golden_test.catalog
@@ -219,15 +218,16 @@ def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
     with patch.object(PrimaryKeyVectorRead, 'read_plan', side_effect=AssertionError('Python PK search ran')):
         result = configure(native).execute_local()
-    assert isinstance(result, PrimaryKeyScoredResult)
-    assert result.snapshot_id == expected.snapshot_id
-    assert [(p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in result.positions] == [
+    from pypaimon_rust import GlobalIndexResult
+    assert type(result) is GlobalIndexResult and result.is_split_result()
+    assert result.snapshot_id() == expected.snapshot_id
+    assert [p[:4] for p in result.positions()] == [
         (p.partition_bytes, p.bucket, p.data_file_name, p.row_position) for p in expected.positions]
-    assert [p.score for p in result.positions] == pytest.approx([p.score for p in expected.positions])
+    assert [p[4] for p in result.positions()] == pytest.approx([p.score for p in expected.positions])
     rows = _rows(native, result)
     assert sorted(rows.column('id').to_pylist()) == sorted(_rows(classic, expected).column('id').to_pylist())
-    assert len(result.splits) == len(expected.splits)
-    for split in result.splits:
+    assert len(result.data_splits()) == len(expected.splits)
+    for split in result.data_splits():
         assert len(split.files()) == 1
         assert not split.raw_convertible()
         assert split.scores() is not None

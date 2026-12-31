@@ -15,43 +15,27 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Search interfaces and transportable plans shared by execution backends."""
+"""Plans and readers for Python search execution."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional
 
-from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
+from pypaimon.execution.python.read.search.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
 class _SearchScanPlan:
-    """Keep a captured execution plan until the mutable split list is requested."""
-
     def __init__(self, splits, snapshot=None):
         self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
         self._snapshot = snapshot
 
     def splits(self):
-        # type: () -> list
-        if callable(self._splits):
-            self._splits = self._splits()
-            self.snapshot()  # Release the captured plan once its mutable view is exposed.
         return self._splits
 
-    def __copy__(self):
-        # A shallow copy shares the mutable public list with the original.
-        self.splits()
-        other = type(self).__new__(type(self))
-        vars(other).update(vars(self))
-        return other
-
     def snapshot(self):
-        if callable(self._snapshot):
-            self._snapshot = self._snapshot()
         return self._snapshot
 
 
@@ -142,7 +126,7 @@ class FullTextRead(ABC):
 
 
 @dataclass(frozen=True)
-class PrimaryKeyVectorSearchSplit(SearchSplit):
+class PrimaryKeyVectorSearchSplit:
     data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
@@ -158,7 +142,7 @@ class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
 
 
 @dataclass(frozen=True)
-class PrimaryKeyFullTextSearchSplit(SearchSplit):
+class PrimaryKeyFullTextSearchSplit:
     data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple

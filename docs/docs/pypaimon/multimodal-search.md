@@ -362,17 +362,20 @@ results = builder.new_batch_vector_search_read().read_batch_plan(
 ```
 
 To search only a subset of the planned sources, pass the selected splits
-and the original snapshot to `VectorSearchScanPlan`.
+and the original snapshot to the plan constructor. Native execution returns
+Rust SDK scans, readers, plans and results directly. In this vector example,
+the native plan type is `pypaimon_rust.VectorScanPlan`.
 
 ```python
-from pypaimon.table.source.search_types import VectorSearchScanPlan
-
-selected = VectorSearchScanPlan(plan.splits()[:1], plan.snapshot())
+selected = type(plan)(plan.splits()[:1], plan.snapshot())
 results = builder.new_batch_vector_search_read().read_batch_plan(selected)
 ```
 
 The reader searches only the supplied splits. An empty selection returns
-no results.
+no results. Plans, scans and readers can be pickled for transport to workers.
+The plan retains its snapshot even if the table advances. Native Data Evolution
+results expose scores by row ID through `row_ids()`. Primary-key results expose
+physical positions through `positions()` and typed splits through `data_splits()`.
 
 Hybrid builders expose `execute(executor=...)` for the same scheduler.
 PyPaimon's existing `execute_local()` methods retain their local defaults.

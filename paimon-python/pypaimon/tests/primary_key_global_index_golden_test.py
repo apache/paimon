@@ -24,6 +24,7 @@ import pytest
 
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.source.split import split_files
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.read.search.vector_scoring import _PreparedQuery, _compute_score
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.utils.range import Range
@@ -103,7 +104,8 @@ def test_primary_key_indexed_and_raw_rows_share_persisted_metric(tmp_path, refin
     planned = batch.new_batch_vector_search_read().read_batch_plan(plan)
     for result in [single.execute_local(), *batch.execute_batch_local(), *planned]:
         assert sorted(_read_search_result(table, result).column("id").to_pylist()) == [2, 5]
-        assert [p.score for p in result.positions] == pytest.approx([0.09, 0.0])
+        scores = [p[4] for p in result.positions()] if is_rust_table(table) else [p.score for p in result.positions]
+        assert scores == pytest.approx([0.09, 0.0])
 
 
 def _append_unindexed_vector(table):
@@ -291,7 +293,7 @@ def test_primary_key_vector_refinement_pushes_parquet_ranges(python_catalog, tmp
     import pyarrow.parquet as pq
     from pypaimon.execution.python.read import split_read
     from pypaimon.table.source.split import DataSplit
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 
     _require_native("paimon_vindex")
     table = python_catalog.get_table("default.test_pk_vector_golden").copy({
@@ -357,9 +359,6 @@ def test_java_primary_key_full_text_index(catalog):
 
 @pytest.mark.parametrize("metric,expected_id", [("l2", 2), ("cosine", 1), ("inner_product", 1)])
 def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_id):
-    from dataclasses import replace
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
-
     table = catalog.get_table("default.test_pk_vector_golden")
     # Remove legacy aliases so only the documented PK column option is available.
     options = {key: None for key in table.options.to_map() if key.endswith(".metric")}
@@ -371,15 +370,21 @@ def test_java_primary_key_raw_only_uses_column_metric(catalog, metric, expected_
     builder = (table.new_vector_search_builder().with_vector_column("embedding")
                .with_query_vector(query).with_limit(1))
     plan = builder.new_vector_search_scan().scan()
-    raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
-        replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+    if is_rust_table(table):
+        from pypaimon_rust import PrimaryKeyVectorSearchSplit, VectorScanPlan
+        splits = [PrimaryKeyVectorSearchSplit(
+            split.data_split(), [], [f.file_name for f in split.data_split().data_files()],
+            split.row_ranges_by_file()) for split in plan.splits()]
+        raw_plan = VectorScanPlan(splits, plan.snapshot())
+    else:
+        raw_plan = _raw_plan(plan)
     result = builder.new_vector_search_read().read_plan(raw_plan)
     rows = _read_search_result(table, result)
     assert rows.column("id").to_pylist() == [expected_id]
     expected_score = _compute_score(_PreparedQuery(query, metric), rows.column("embedding")[0].as_py())
     # The Rust reader returns a single-precision score.
-    assert result.positions[0].score == pytest.approx(expected_score)
+    score = result.positions()[0][4] if is_rust_table(table) else result.positions[0].score
+    assert score == pytest.approx(expected_score)
 
 
 def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
@@ -405,20 +410,24 @@ def test_java_primary_key_vector_refinement_matches_scalar(python_catalog):
     assert fast.call_count > 0
 
 
-def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
+def _raw_plan(plan):
     from dataclasses import replace
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
+    return PrimaryKeyVectorScanPlan(plan.snapshot_id, [
+        replace(split, payloads=(), uncovered_data_files=tuple(
+            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+
+
+def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     from unittest import mock
     from pypaimon.execution.python.read.search import vector_search_read as scoring
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
 
     table = python_catalog.get_table("default.test_pk_vector_golden")
     builder = (table.new_vector_search_builder()
                .with_vector_column("embedding")
                .with_query_vector([1.0, 0.0, 0.0, 0.0]).with_limit(2))
     plan = builder.new_vector_search_scan().scan()
-    raw_plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [
-        replace(split, payloads=(), uncovered_data_files=tuple(
-            file.file_name for file in split_files(split.data_split))) for split in plan.splits()])
+    raw_plan = _raw_plan(plan)
     reader = builder.new_vector_search_read()
     with mock.patch.object(scoring, "_compute_scores", lambda *args: None):
         expected = list(reader._raw_candidates(raw_plan))

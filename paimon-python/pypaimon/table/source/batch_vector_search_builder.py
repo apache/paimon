@@ -22,7 +22,6 @@ from abc import ABC, abstractmethod
 from pypaimon.table.source.vector_search_builder import (
     AbstractVectorSearchBuilderImpl,
 )
-from pypaimon.table.source.search_types import BatchVectorSearchRead  # noqa: F401
 
 
 class BatchVectorSearchBuilder(ABC):
@@ -74,13 +73,11 @@ class BatchVectorSearchBuilder(ABC):
 
     @abstractmethod
     def new_vector_search_scan(self):
-        # type: () -> VectorSearchScan
         """Create vector search scan to scan index files."""
         pass
 
     @abstractmethod
     def new_batch_vector_search_read(self):
-        # type: () -> BatchVectorSearchRead
         """Create batch vector search read to read index files."""
         pass
 
@@ -111,7 +108,6 @@ class BatchVectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl,
         return self._table._search.execute_batch_vector(self)
 
     def new_batch_vector_search_read(self):
-        # type: () -> BatchVectorSearchRead
         search = self._table._search
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
