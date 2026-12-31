@@ -21,6 +21,7 @@ package org.apache.paimon.index;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.ChainDeletionVectorsIndexFile;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.fs.FileIO;
@@ -87,6 +88,11 @@ public class IndexFileHandler {
     public DeletionVectorsIndexFile dvIndex(BinaryRow partition, int bucket) {
         return new DeletionVectorsIndexFile(
                 fileIO, pathFactories.get(partition, bucket), dvTargetFileSize, dvBitmap64);
+    }
+
+    /** One index per target partition, shared by all source buckets. */
+    public ChainDeletionVectorsIndexFile chainDvIndex(BinaryRow partition) {
+        return new ChainDeletionVectorsIndexFile(fileIO, pathFactories.get(partition, -1));
     }
 
     public PkVectorAnnSegmentFile pkVectorAnnSegment(BinaryRow partition, int bucket) {
