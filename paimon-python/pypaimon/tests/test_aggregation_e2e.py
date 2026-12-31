@@ -443,6 +443,65 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
                 )
 
     @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_bounds_files_for_repeated_key(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('seq', pa.int64()),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        options = {
+            'sequence.field': 'seq',
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }
+        # Fresh table with no deletes must collapse repeated-key updates into 1 physical file.
+        fresh_table = self._create_rowkind_table(
+            'agg_rrod_repeated_key_fresh', pa_schema, options
+        )
+        batch_rows = [
+            {'id': 1, 'seq': i, 'total': 1, 'op': '+I'} for i in range(512)
+        ]
+        self._write_rows(fresh_table, pa_schema, batch_rows)
+        splits = fresh_table.new_read_builder().new_scan().plan().splits()
+        file_count = sum(len(s.files) for s in splits)
+        self.assertEqual(file_count, 1)
+        self.assertEqual(
+            self._read_without_op(fresh_table, ['id', 'seq', 'total']),
+            [{'id': 1, 'seq': 511, 'total': 512}],
+        )
+
+        # With a committed DELETE at seq=20, rows straddling 20 still stay bounded (<= 4 total files)
+        # while resetting seq < 20 and keeping seq=20..511 (492 rows) cleanly.
+        delete_table = self._create_rowkind_table(
+            'agg_rrod_repeated_key_with_delete', pa_schema, options
+        )
+        self._write_rows(delete_table, pa_schema, [
+            {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+        ])
+        self._write_rows(delete_table, pa_schema, batch_rows)
+        del_splits = delete_table.new_read_builder().new_scan().plan().splits()
+        del_file_count = sum(len(s.files) for s in del_splits)
+        self.assertLessEqual(del_file_count, 4)
+        self.assertEqual(
+            self._read_without_op(delete_table, ['id', 'seq', 'total']),
+            [{'id': 1, 'seq': 511, 'total': 492}],
+        )
+
+        # When stats are unavailable on a delete-bearing file, excessive per-key stages fail
+        # explicitly rather than creating hundreds of one-row L0 files.
+        unbounded_table = self._create_rowkind_table(
+            'agg_rrod_unbounded_delete_guard',
+            pa_schema,
+            dict(options, **{'metadata.stats-mode': 'none'}),
+        )
+        self._write_rows(unbounded_table, pa_schema, [
+            {'id': 1, 'seq': 20, 'total': 0, 'op': '-D'},
+        ])
+        with self.assertRaisesRegex(NotImplementedError, 'L0 stage limit'):
+            self._write_rows(unbounded_table, pa_schema, batch_rows[:64])
+
+    @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_rejects_ignore_retract(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),

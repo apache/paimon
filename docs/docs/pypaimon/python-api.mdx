@@ -181,7 +181,9 @@ For primary-key tables with `merge-engine=aggregation` and
 `native.enabled=false` for **writing** as well as reading. The default native
 writer does not yet preserve a `DELETE` reset before same-batch inserts or
 updates against earlier files, so switching only the reader is insufficient for
-data already written by the native writer.
+data already written by the native writer. When combined with `sequence.field`,
+keep value statistics enabled so batches overlapping committed deletes stay
+within the per-flush L0 stage limit.
 
 For media and column updates, use [data-evolution tables](./data-evolution).
 For optional file formats and compute engines, see [Installation](./installation).

@@ -23,7 +23,7 @@ import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
+from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
@@ -32,7 +32,10 @@ from pypaimon.execution.python.write.writer.append_only_data_writer import Appen
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 from pypaimon.execution.python.write.writer.data_vector_writer import DataVectorWriter
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
-from pypaimon.execution.python.write.writer.key_value_data_writer import KeyValueDataWriter
+from pypaimon.execution.python.write.writer.key_value_data_writer import (
+    KeyValueDataWriter,
+    merge_seq_intervals,
+)
 from pypaimon.execution.python.write.writer.postpone_data_writer import PostponeDataWriter
 from pypaimon.table.bucket_mode import BucketMode
 
@@ -67,6 +70,7 @@ class FileStoreWrite:
         self._ever_written = False
         self._prepared_writer_lifecycle = None
         self.max_seq_numbers: dict = {}
+        self._bucket_delete_seq_ranges: dict = {}
         self._previous_total_buckets: dict = {}
         self.restore_snapshot_id = None
         self.write_cols = None
@@ -283,14 +287,24 @@ class FileStoreWrite:
                 # Like Java SortBufferWriteBuffer. The postpone writer validates
                 # retracts with the unwrapped function, as Java does.
                 merge_function = ReducerMergeFunctionWrapper(merge_function)
-            return writer_type(
+            writer_kwargs = dict(
                 table=self.table,
                 partition=partition,
                 bucket=bucket,
                 max_seq_number=(0 if bucket == BucketMode.POSTPONE_BUCKET.value else max_seq_number()),
                 options=options,
                 merge_function=merge_function,
-                changelog_producer=self.changelog_producer)
+                changelog_producer=self.changelog_producer,
+            )
+            if writer_type is KeyValueDataWriter:
+                delete_seq_ranges = []
+                if self._tracks_delete_sequence_ranges():
+                    self._seq_number_stats(partition)
+                    delete_seq_ranges = (
+                        self._bucket_delete_seq_ranges.get(partition, {}).get(bucket, [])
+                    )
+                writer_kwargs['external_delete_seq_ranges'] = delete_seq_ranges
+            return writer_type(**writer_kwargs)
         else:
             seq_number = 0 if self.table.bucket_mode() == BucketMode.BUCKET_UNAWARE else max_seq_number()
             return AppendOnlyDataWriter(
@@ -521,6 +535,7 @@ class FileStoreWrite:
         # bucket opened after this checkpoint must restore from the latest
         # snapshot rather than reuse another bucket's earlier partition scan.
         self.max_seq_numbers.clear()
+        self._bucket_delete_seq_ranges.clear()
         self._previous_total_buckets.clear()
 
     def close(self):
@@ -569,9 +584,59 @@ class FileStoreWrite:
         # handle's schema and branch while replacing only the internal view.
         return self.table._copy_with_snapshot(self.table.snapshot_manager().get_latest_snapshot())
 
+    def _tracks_delete_sequence_ranges(self) -> bool:
+        from pypaimon.execution.python.common.table_options import MergeEngine
+
+        return (
+            self.table.is_primary_key_table
+            and self.options.get(py_options.MERGE_ENGINE) == MergeEngine.AGGREGATE
+            and py_options.aggregation_remove_record_on_delete(self.options)
+            and bool(py_options.sequence_field(self.options))
+        )
+
+    def _extract_delete_seq_range(self, file_meta, sequence_fields):
+        delete_count = file_meta.delete_row_count
+        if delete_count == 0:
+            return False, None
+        stats = file_meta.value_stats
+        if stats is None:
+            return True, None
+        min_row, max_row = stats.min_values, stats.max_values
+        null_counts = stats.null_counts
+        min_fields = getattr(min_row, "fields", None) or []
+        max_fields = getattr(max_row, "fields", None) or []
+        is_orc = (file_meta.external_path or file_meta.file_name).lower().endswith(".orc")
+        lo_vals = []
+        hi_vals = []
+        for seq_name in sequence_fields:
+            field = self.table.field_dict.get(seq_name)
+            if field is None:
+                return True, None
+            idx = next((i for i, f in enumerate(min_fields) if f.id == field.id), None)
+            if idx is None or idx >= len(max_fields) or max_fields[idx].id != field.id:
+                return True, None
+            if is_orc and str(min_fields[idx].type).upper().startswith("CHAR"):
+                return True, None
+            if null_counts is None or idx >= len(null_counts) or null_counts[idx] != 0:
+                return True, None
+            try:
+                target_type = PyarrowFieldParser.from_paimon_type(field.type)
+                if (PyarrowFieldParser.from_paimon_type(min_fields[idx].type) != target_type
+                        or PyarrowFieldParser.from_paimon_type(max_fields[idx].type) != target_type):
+                    return True, None
+                lo, hi = min_row.get_field(idx), max_row.get_field(idx)
+            except Exception:
+                return True, None
+            if lo is None or hi is None:
+                return True, None
+            lo_vals.append(lo)
+            hi_vals.append(hi)
+        return True, (tuple(lo_vals), tuple(hi_vals))
+
     def _load_seq_number_stats(self, partition: Tuple) -> dict:
         # Overwrite ignores previous files, like Java's ignorePreviousFiles.
         if self.restore_snapshot_id == 0:
+            self._bucket_delete_seq_ranges[partition] = {}
             return {}
         read_builder = self._sequence_read_table().new_read_builder()
         predicate_builder = read_builder.new_predicate_builder()
@@ -592,7 +657,13 @@ class FileStoreWrite:
         max_seq_numbers = {}
         previous = None
         expected = self._runtime_total_buckets.get(partition, self.options.get(CoreOptions.BUCKET))
-        for entry in scanner.plan_files():
+        seq_fields = (
+            py_options.sequence_field(self.options)
+            if self._tracks_delete_sequence_ranges() else []
+        )
+        delete_intervals_by_bucket = {}
+        unbounded_delete_buckets = set()
+        for entry in scanner.plan_files(keep_stats=bool(seq_fields)):
             # Check the whole partition, skipping postpone and dynamic files, like Java.
             if previous is None and 0 < entry.total_buckets != expected:
                 previous = entry.total_buckets
@@ -600,6 +671,20 @@ class FileStoreWrite:
             existing_max = max_seq_numbers.get(entry.bucket, -1)
             if current_seq_num > existing_max:
                 max_seq_numbers[entry.bucket] = current_seq_num
+            if seq_fields and entry.bucket not in unbounded_delete_buckets:
+                has_delete, seq_range = self._extract_delete_seq_range(entry.file, seq_fields)
+                if has_delete:
+                    if seq_range is None:
+                        unbounded_delete_buckets.add(entry.bucket)
+                        delete_intervals_by_bucket.pop(entry.bucket, None)
+                    else:
+                        delete_intervals_by_bucket.setdefault(
+                            entry.bucket, []
+                        ).append(seq_range)
+        delete_ranges = {b: None for b in unbounded_delete_buckets}
+        for b, ivals in delete_intervals_by_bucket.items():
+            delete_ranges[b] = merge_seq_intervals(ivals)
+        self._bucket_delete_seq_ranges[partition] = delete_ranges
         self._previous_total_buckets[partition] = previous
         return max_seq_numbers
 

@@ -561,6 +561,82 @@ class WriteMergeBufferTest(unittest.TestCase):
             ],
         )
 
+    def test_aggregation_repeated_key_bounds_files_and_avoids_tail_concat(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('seq', pa.int64()),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({
+            'merge-engine': 'aggregation',
+            'sequence.field': 'seq',
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        }))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=3,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'seq', 'last_value', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+        rows = [
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': i + 1, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'seq': i, 'total': 1}
+            for i in range(512)
+        ]
+
+        # Empty external delete ranges collapse the entire repeated key into 1 chunk.
+        writer_no_del = _Harness(mf)
+        writer_no_del.options = options
+        writer_no_del._external_delete_seq_ranges = []
+        writer_no_del._buffer.append(pa.Table.from_pylist(rows, schema=schema))
+        writer_no_del._flush_all()
+        self.assertEqual(len(writer_no_del.written_chunks), 1)
+        self.assertEqual(
+            writer_no_del.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 512, '_VALUE_KIND': RowKind.INSERT.value,
+              'id': 1, 'seq': 511, 'total': 512}],
+        )
+
+        # Narrow delete interval [20, 20] collapses 0..19, 20, and 21..511 into 3 chunks
+        # without invoking pa.concat_tables across the happy-path stage loop.
+        writer_point_del = _Harness(mf)
+        writer_point_del.options = options
+        writer_point_del._external_delete_seq_ranges = [((20,), (20,))]
+        writer_point_del._buffer.append(pa.Table.from_pylist(rows, schema=schema))
+
+        concat_calls = []
+        original_concat = pa.concat_tables
+
+        def counting_concat(*args, **kwargs):
+            concat_calls.append(1)
+            return original_concat(*args, **kwargs)
+
+        pa.concat_tables = counting_concat
+        try:
+            writer_point_del._flush_all()
+        finally:
+            pa.concat_tables = original_concat
+
+        self.assertEqual(concat_calls, [])
+        self.assertEqual(len(writer_point_del.written_chunks), 3)
+
+        # Unbounded external deletes with > _MAX_DELETE_RESET_STAGES distinct sequence
+        # positions on a single PK fail explicitly rather than emitting hundreds of files.
+        writer_unbounded = _Harness(mf)
+        writer_unbounded.options = options
+        writer_unbounded._external_delete_seq_ranges = None
+        writer_unbounded._buffer.append(pa.Table.from_pylist(rows[:64], schema=schema))
+        with self.assertRaisesRegex(NotImplementedError, 'L0 stage limit'):
+            writer_unbounded._flush_all()
+
 
 class KeyValueWriteBufferTest(unittest.TestCase):
     """The write path must not fold the buffer on every write.
