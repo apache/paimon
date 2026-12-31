@@ -382,6 +382,56 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testDefaultAggregateSkipsPrimaryKey() throws Exception {
+        checkDefaultAggregateNamespace(
+                defaultAggregateSchema()
+                        .primaryKey("amount.custom")
+                        .option("merge-engine", "aggregation"));
+    }
+
+    @Test
+    public void testDefaultAggregateSkipsSequenceField() throws Exception {
+        checkDefaultAggregateNamespace(
+                defaultAggregateSchema()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("sequence.field", "amount.custom"));
+    }
+
+    @Test
+    public void testDefaultAggregateSkipsSequenceGroupOrderingField() throws Exception {
+        checkDefaultAggregateNamespace(
+                defaultAggregateSchema()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.amount.custom.sequence-group", "amount"));
+    }
+
+    private Schema.Builder defaultAggregateSchema() {
+        return Schema.newBuilder()
+                .column("amount", DataTypes.INT())
+                .column("amount.custom", DataTypes.INT())
+                .option("fields.amount.aggregate-function", "custom")
+                .option("fields.default-aggregate-function", "custom");
+    }
+
+    private void checkDefaultAggregateNamespace(Schema.Builder builder) throws Exception {
+        String key = "fields.amount.custom.custom.inputs.distinct";
+        Schema schema = builder.option(key, "true").build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        InternalRow amount = rows.get(0);
+        assertThat(amount.getString(3).toString()).contains(key);
+        assertThat(amount.getString(2).toString()).contains("custom", "true");
+        InternalRow specialField = rows.get(1);
+        assertThat(specialField.getString(3).toString()).isEqualTo("[]");
+        assertThat(specialField.getString(2).toString()).isEqualTo("[]");
+    }
+
+    @Test
     public void testDroppedColumnNamedAfterAggregate() throws Exception {
         Schema schema =
                 Schema.newBuilder()

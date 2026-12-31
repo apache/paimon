@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -67,6 +68,8 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.isSequenceGroupOption;
+import static org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction.sequenceGroupOrderingFields;
 
 /** A {@link Table} for showing Aggregation of table. */
 public class AggregationFieldsTable implements ReadonlyTable {
@@ -295,10 +298,11 @@ public class AggregationFieldsTable implements ReadonlyTable {
             }
 
             Set<String> fields = new HashSet<>(schema.fieldNames());
+            Set<String> defaultFields = defaultAggregateFields(schema);
             Multimap<String, String> function =
-                    extractFieldMultimap(options, fields, Map.Entry::getValue);
+                    extractFieldMultimap(options, fields, defaultFields, Map.Entry::getValue);
             Multimap<String, String> functionOptions =
-                    extractFieldMultimap(options, fields, Map.Entry::getKey);
+                    extractFieldMultimap(options, fields, defaultFields, Map.Entry::getKey);
             List<InternalRow> internalRows = new ArrayList<>();
 
             GenericRow genericRow;
@@ -317,15 +321,38 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
     }
 
+    private static Set<String> defaultAggregateFields(TableSchema schema) {
+        if (!schema.options().containsKey(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key())) {
+            return Collections.emptySet();
+        }
+
+        Set<String> fields = new HashSet<>(schema.fieldNames());
+        fields.removeAll(schema.primaryKeys());
+        // Each merge engine handles its ordering fields separately from value aggregation.
+        CoreOptions options = CoreOptions.fromMap(schema.options());
+        if (options.mergeEngine() == MergeEngine.AGGREGATE) {
+            fields.removeAll(options.sequenceField());
+        } else if (options.mergeEngine() == MergeEngine.PARTIAL_UPDATE) {
+            for (String key : schema.options().keySet()) {
+                if (isSequenceGroupOption(key)) {
+                    fields.removeAll(sequenceGroupOrderingFields(key));
+                }
+            }
+        }
+        return fields;
+    }
+
     protected static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
             Function<Map.Entry<String, String>, String> contentSelector) {
-        return extractFieldMultimap(inputMap, Collections.emptySet(), contentSelector);
+        return extractFieldMultimap(
+                inputMap, Collections.emptySet(), Collections.emptySet(), contentSelector);
     }
 
     private static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
             Set<String> fields,
+            Set<String> defaultFields,
             Function<Map.Entry<String, String>, String> contentSelector) {
         Multimap<String, String> fieldMultimap = ArrayListMultimap.create();
 
@@ -335,7 +362,8 @@ public class AggregationFieldsTable implements ReadonlyTable {
                 String fieldKey =
                         keys.length == 3
                                 ? keys[1]
-                                : fieldName(entry.getKey(), keys[1], fields, inputMap);
+                                : fieldName(
+                                        entry.getKey(), keys[1], fields, defaultFields, inputMap);
                 String content = contentSelector.apply(entry);
                 fieldMultimap.put(fieldKey, content);
             }
@@ -344,7 +372,11 @@ public class AggregationFieldsTable implements ReadonlyTable {
     }
 
     private static String fieldName(
-            String key, String firstSegment, Set<String> fields, Map<String, String> options) {
+            String key,
+            String firstSegment,
+            Set<String> fields,
+            Set<String> defaultFields,
+            Map<String, String> options) {
         // Both the column name and the option (e.g. sum.fail-on-overflow) can contain dots.
         String path = key.substring(CoreOptions.FIELDS_PREFIX.length() + 1);
         for (String suffix : AGGREGATION_OPTION_SUFFIXES) {
@@ -362,7 +394,7 @@ public class AggregationFieldsTable implements ReadonlyTable {
                         dot = column.lastIndexOf('.', dot - 1)) {
                     String field = column.substring(0, dot);
                     String function = options.get(aggregateFunctionKey(field));
-                    if (function == null && fields.contains(field)) {
+                    if (function == null && defaultFields.contains(field)) {
                         function = options.get(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key());
                     }
                     if (function != null && path.startsWith(function + ".", dot + 1)) {
