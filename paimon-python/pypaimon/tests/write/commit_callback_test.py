@@ -30,6 +30,13 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 
 
+def _snapshot(context):
+    if isinstance(context, CommitCallbackContext):
+        return context.snapshot
+    from pypaimon.execution.native.metadata import _snapshot as decode
+    return decode(context.snapshot)
+
+
 class RecordingCallback(CommitCallback):
     """Test callback that records all invocations."""
 
@@ -104,8 +111,8 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(1, len(callback.contexts))
         ctx = callback.contexts[0]
-        self.assertEqual(1, ctx.snapshot.id)
-        self.assertEqual('APPEND', ctx.snapshot.commit_kind)
+        self.assertEqual(1, ctx.snapshot_id)
+        self.assertEqual('APPEND', _snapshot(ctx).commit_kind)
         self.assertGreater(len(ctx.commit_entries), 0)
 
         table_write.close()
@@ -129,8 +136,8 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertEqual(3, ctx.snapshot.delta_record_count)
-        self.assertEqual(3, ctx.snapshot.total_record_count)
+        self.assertEqual(3, _snapshot(ctx).delta_record_count)
+        self.assertEqual(3, _snapshot(ctx).total_record_count)
 
         table_write.close()
         table_commit.close()
@@ -167,7 +174,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual([1], attempts)
         self.assertEqual(1, len(callback.contexts))
-        self.assertEqual(1, callback.contexts[0].snapshot.id)
+        self.assertEqual(1, callback.contexts[0].snapshot_id)
         self.assertGreater(len(callback.contexts[0].commit_entries), 0)
         for entry in callback.contexts[0].commit_entries:
             self.assertIsNotNone(entry.file.first_row_id)
@@ -206,7 +213,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual([2], attempts)
         self.assertEqual(1, len(callback.contexts))
-        self.assertEqual(2, callback.contexts[0].snapshot.id)
+        self.assertEqual(2, callback.contexts[0].snapshot_id)
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(0, read_builder.new_read().to_arrow(splits).num_rows)
@@ -233,7 +240,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(1, len(cb1.contexts))
         self.assertEqual(1, len(cb2.contexts))
-        self.assertEqual(cb1.contexts[0].snapshot.id, cb2.contexts[0].snapshot.id)
+        self.assertEqual(cb1.contexts[0].snapshot_id, cb2.contexts[0].snapshot_id)
 
         table_write.close()
         table_commit.close()
@@ -333,7 +340,7 @@ class CommitCallbackTest(unittest.TestCase):
 
         self.assertEqual(3, len(callback.contexts))
         for i, ctx in enumerate(callback.contexts):
-            self.assertEqual(i + 1, ctx.snapshot.id)
+            self.assertEqual(i + 1, ctx.snapshot_id)
 
         table_write.close()
         table_commit.close()
@@ -359,13 +366,13 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertIsNotNone(ctx.snapshot.next_row_id)
+        self.assertIsNotNone(_snapshot(ctx).next_row_id)
         for entry in ctx.commit_entries:
             self.assertIsNotNone(entry.file.first_row_id)
 
         total_rows = sum(e.file.row_count for e in ctx.commit_entries)
         self.assertEqual(3, total_rows)
-        self.assertEqual(total_rows, ctx.snapshot.next_row_id)
+        self.assertEqual(total_rows, _snapshot(ctx).next_row_id)
 
         table_write.close()
         table_commit.close()
@@ -399,8 +406,8 @@ class CommitCallbackTest(unittest.TestCase):
             for entry in ctx.commit_entries:
                 self.assertIsNotNone(entry.file.first_row_id)
                 self.assertGreaterEqual(entry.file.first_row_id, prev_next_row_id)
-            self.assertGreater(ctx.snapshot.next_row_id, prev_next_row_id)
-            prev_next_row_id = ctx.snapshot.next_row_id
+            self.assertGreater(_snapshot(ctx).next_row_id, prev_next_row_id)
+            prev_next_row_id = _snapshot(ctx).next_row_id
 
         table_write.close()
         table_commit.close()

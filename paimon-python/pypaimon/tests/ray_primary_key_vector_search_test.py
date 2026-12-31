@@ -31,7 +31,7 @@ from pypaimon.execution.python.read.search.primary_key_vector_read import Primar
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
 from pypaimon.multimodal.query import VectorQuery
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
-from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE, _read_search_result
 from pypaimon.utils.range import Range
 
@@ -350,7 +350,7 @@ def test_only_skip_fully_deleted_index_buckets(table, tmp_path, batch):
 
 @pytest.mark.parametrize("batch", [False, True])
 def test_filtered_index_buckets_still_validate_metrics_for_raw_rows(table, batch):
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
     original = two_bucket_plan(table)
     first, second = original.splits()
@@ -523,7 +523,7 @@ def test_exact_search_reuses_deletion_vector(table, tmp_path, batch, cardinality
 @pytest.mark.parametrize("batch", [False, True])
 def test_local_raw_search_reads_index_metrics_on_caller_thread(table, batch):
     from threading import get_ident
-    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+    from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
     plan = two_bucket_plan(table)
     indexes = [IndexVectorSearchSplit(0, payload.row_count - 1, [payload])

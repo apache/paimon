@@ -41,9 +41,9 @@ from pypaimon.execution.python.globalindex.offset_global_index_reader import Off
 from pypaimon.globalindex.vector_search import VectorSearch
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.execution.python.read.search.result import vector_score_order
-from pypaimon.table.source.search_types import BatchVectorSearchRead, VectorSearchRead
+from pypaimon.execution.python.read.search.search_types import BatchVectorSearchRead, VectorSearchRead
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.table.source.vector_search_split import (
+from pypaimon.execution.python.read.search.vector_search_split import (
     IndexVectorSearchSplit,
     RawVectorSearchSplit,
 )

@@ -387,18 +387,34 @@ results = builder.new_batch_vector_search_read().read_batch_plan(
     plan, executor=RaySearchTaskExecutor(concurrency=4))
 ```
 
+A custom scheduler implements `map(tasks, ordered=True)`. Native execution
+supplies `pypaimon_rust.SearchTask` objects. Each worker calls `task.execute()`
+and returns a `pypaimon_rust.SearchTaskResult`. Yield `(ordinal, result)` pairs
+in input order. Both objects support pickle for remote execution. The SDK
+closes the result iterator and signals cancellation across the query's routes
+on failure.
+
+Ray sends Python and Native tasks directly to workers. It schedules shared
+dependencies once per batch and passes their results to
+`task.execute(*dependency_results)`.
+
 To search only a subset of the planned sources, pass the selected splits
-and the original snapshot to `VectorSearchScanPlan`.
+and the original snapshot to the plan constructor. Native execution returns
+Rust SDK scans, readers, plans and results directly. In this vector example,
+the native plan type is `pypaimon_rust.VectorScanPlan`.
 
 ```python
-from pypaimon.table.source.search_types import VectorSearchScanPlan
-
-selected = VectorSearchScanPlan(plan.splits()[:1], plan.snapshot())
+selected = type(plan)(plan.splits()[:1], plan.snapshot())
 results = builder.new_batch_vector_search_read().read_batch_plan(selected)
 ```
 
 The reader searches only the supplied splits. An empty selection returns
-no results.
+no results. Plans, scans and readers can be pickled for transport to workers.
+The plan retains its snapshot even if the table advances. Pass the captured
+plan to `read_plan()` or `read_batch_plan()` for primary-key vector searches.
+Primary-key full-text splits must share the same snapshot. Native Data Evolution
+results expose scores by row ID through `row_ids()`. Primary-key results expose
+physical positions through `positions()` and typed splits through `data_splits()`.
 
 Hybrid builders expose `execute(executor=...)` for the same scheduler.
 PyPaimon's existing `execute_local()` methods retain their local defaults.

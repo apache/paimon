@@ -20,7 +20,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.primary_key_index_read import search_indexed_candidates
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
-from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan
+from pypaimon.execution.python.read.search.search_types import PrimaryKeyFullTextScanPlan
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 
 

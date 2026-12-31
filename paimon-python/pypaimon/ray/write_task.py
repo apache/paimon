@@ -25,7 +25,7 @@ from ray.data.block import BlockAccessor
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.table import Table
-from pypaimon.execution.common.commit import _SnapshotIdRecorder, messages_for_commit
+from pypaimon.execution.common.commit import SnapshotIdRecorder, messages_for_commit
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +154,7 @@ def commit_results(sink, result):
         sink.on_write_start()
     commit = sink._writer_builder.new_commit()
     try:
-        recorder = _SnapshotIdRecorder()
+        recorder = SnapshotIdRecorder()
         if sink.table._table_type_name != Table.FORMAT_TABLE and hasattr(commit, "add_commit_callback"):
             commit.add_commit_callback(recorder)
         commit.commit(messages)

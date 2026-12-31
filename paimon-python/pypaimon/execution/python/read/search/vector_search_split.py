@@ -20,12 +20,11 @@
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.utils.range import Range
 
 
-class VectorSearchSplit(SearchSplit):
+class VectorSearchSplit:
     """Base split of vector search.
 
     The constructor keeps the historical ``VectorSearchSplit(...)`` shape as

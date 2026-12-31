@@ -46,7 +46,9 @@ class SearchTaskExecutor(ABC):
 
     @abstractmethod
     def map(self, tasks, ordered=False):
-        """Return a closable iterator of ``(input_ordinal, result)`` pairs.
+        """Schedule Python or SDK tasks, each exposing execute().
+
+        Return a closable iterator of ``(input_ordinal, result)`` pairs.
 
         ``ordered`` requires input order, including duplicate-row precedence.
         Closing the iterator or failing an operation cancels its pending work.

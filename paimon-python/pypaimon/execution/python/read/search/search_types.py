@@ -15,43 +15,27 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Search interfaces and transportable plans shared by execution backends."""
+"""Plans and readers for Python search execution."""
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import List, Optional
 
-from pypaimon.table.source.search_split import SearchSplit
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
+from pypaimon.execution.python.read.search.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
 class _SearchScanPlan:
-    """Keep a captured execution plan until the mutable split list is requested."""
-
     def __init__(self, splits, snapshot=None):
-        self._splits = splits if callable(splits) or isinstance(splits, (list, tuple)) else list(splits)
+        self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
         self._snapshot = snapshot
 
     def splits(self):
-        # type: () -> list
-        if callable(self._splits):
-            self._splits = self._splits()
-            self.snapshot()  # Release the captured plan once its mutable view is exposed.
         return self._splits
 
-    def __copy__(self):
-        # A shallow copy shares the mutable public list with the original.
-        self.splits()
-        other = type(self).__new__(type(self))
-        vars(other).update(vars(self))
-        return other
-
     def snapshot(self):
-        if callable(self._snapshot):
-            self._snapshot = self._snapshot()
         return self._snapshot
 
 
@@ -142,7 +126,7 @@ class FullTextRead(ABC):
 
 
 @dataclass(frozen=True)
-class PrimaryKeyVectorSearchSplit(SearchSplit):
+class PrimaryKeyVectorSearchSplit:
     data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
@@ -161,14 +145,14 @@ class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
         return cls(0, [])
 
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
+        if snapshot is not None and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id
 
 
 @dataclass(frozen=True)
-class PrimaryKeyFullTextSearchSplit(SearchSplit):
+class PrimaryKeyFullTextSearchSplit:
     data_split: PlannedSplit
     payloads: tuple
     uncovered_data_files: tuple
@@ -178,20 +162,17 @@ class PrimaryKeyFullTextSearchSplit(SearchSplit):
 class PrimaryKeyFullTextScanPlan(FullTextScanPlan):
     @classmethod
     def _from_splits(cls, splits):
-        from pypaimon.table.source.split import is_native_split
-
         splits = list(splits)
         snapshot_id = None
         for split in splits:
-            data = split.data_split
-            current = data.snapshot_id() if is_native_split(data) else data.snapshot_id
+            current = split.data_split.snapshot_id
             if current is None or (snapshot_id is not None and current != snapshot_id):
                 raise ValueError("Primary-key search splits must share a captured snapshot")
             snapshot_id = current
         return cls(snapshot_id or 0, splits)
 
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
+        if snapshot is not None and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id

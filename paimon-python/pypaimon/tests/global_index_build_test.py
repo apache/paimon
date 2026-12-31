@@ -583,7 +583,7 @@ class GlobalIndexBuildTest(
     def test_full_text_build_and_raw_fallback_share_field_options(self):
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
         from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-        from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
+        from pypaimon.execution.python.read.search.full_text_search_split import RawFullTextSearchSplit
 
         schema = pa.schema([('id', pa.int32()), ('content', pa.string())])
         configurations = {

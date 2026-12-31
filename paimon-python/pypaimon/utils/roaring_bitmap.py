@@ -77,7 +77,7 @@ class _RoaringBitmap:
 
     def _operand(self, other):
         # Native search results and caller-created bitmaps can be combined.
-        data = other._data
+        data = getattr(other, "_data", other)
         return data if type(self._data) is type(data) else type(self._data)(data)
 
     def intersection_cardinality(self, other: '_RoaringBitmap') -> int:
@@ -85,18 +85,26 @@ class _RoaringBitmap:
         return self._data.intersection_cardinality(self._operand(other))
 
     @classmethod
+    def _operands(cls, a, b):
+        left = a if isinstance(a, cls) else cls._wrap(a)
+        return left._data, left._operand(b)
+
+    @classmethod
     def and_(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
         """Return the intersection of two bitmaps."""
-        return cls._wrap(a._data & a._operand(b))
+        left, right = cls._operands(a, b)
+        return cls._wrap(left & right)
 
     @classmethod
     def or_(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
         """Return the union of two bitmaps."""
-        return cls._wrap(a._data | a._operand(b))
+        left, right = cls._operands(a, b)
+        return cls._wrap(left | right)
 
     @classmethod
     def remove_all(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
-        return cls._wrap(a._data - a._operand(b))
+        left, right = cls._operands(a, b)
+        return cls._wrap(left - right)
 
     def remove_all_inplace(self, other: '_RoaringBitmap') -> None:
         """Remove all values contained in ``other`` from this bitmap, in place."""

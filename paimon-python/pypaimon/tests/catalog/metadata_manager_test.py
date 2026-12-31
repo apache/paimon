@@ -90,30 +90,18 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
 
 def test_native_prefilters_follow_raw_splits_after_edits(table):
     from pypaimon_rust import RawVectorSearchSplit, VectorScanPlan
-    from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
-    from pypaimon.table.source.vector_search_split import RawVectorSearchSplit as RawSplit
-    from pypaimon.utils.range import Range
+    import pickle
 
     native = VectorScanPlan([RawVectorSearchSplit([(0, 9)])], table._native_table().latest_snapshot(),
                             scalar_prefilter_ranges=[(2, 7)])
-    plan = _plan_from_native(native, full_text=False, primary_key=False)
-    with patch.object(Range, 'and_', side_effect=AssertionError('Python range intersection')), \
-            patch.object(Range, 'exclude', side_effect=AssertionError('Python range subtraction')):
-        raw, = plan.splits()
-        assert 'row_ranges' not in vars(raw)
-        raw.row_ranges[:] = [Range(3, 9)]
-        plan.splits().insert(0, RawSplit([Range(5, 6)]))
-        rebuilt = _plan_to_native(plan, full_text=False)
+    raw, = native.splits()
+    selected = RawVectorSearchSplit([(3, 9)], scalar_only_ranges=raw.scalar_only_ranges())
+    rebuilt = VectorScanPlan([RawVectorSearchSplit([(5, 6)]), selected], native.snapshot())
     assert rebuilt.scalar_prefilter_ranges() == [(3, 4), (7, 7)]
     assert native.scalar_prefilter_ranges() == [(2, 7)]
-
-    # Removing the overlapping scoring split must restore the original filtering work.
-    import pickle
-    from dataclasses import replace
-    copied = _plan_from_native(pickle.loads(pickle.dumps(rebuilt)), full_text=False, primary_key=False)
-    edited = replace(copied.splits()[1], row_ranges=[Range(4, 9)])
-    copied.splits()[:] = [edited]
-    assert _plan_to_native(copied, full_text=False).scalar_prefilter_ranges() == [(4, 7)]
+    copied = pickle.loads(pickle.dumps(rebuilt))
+    edited = RawVectorSearchSplit([(4, 9)], scalar_only_ranges=copied.splits()[1].scalar_only_ranges())
+    assert VectorScanPlan([edited], copied.snapshot()).scalar_prefilter_ranges() == [(4, 7)]
 
 
 def test_default_reader_does_not_serialize_a_full_projection(table):

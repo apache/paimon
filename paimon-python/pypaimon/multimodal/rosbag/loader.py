@@ -32,16 +32,7 @@ from pypaimon.multimodal.rosbag.staging import (
     _verify_manifest_members,
 )
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.write.commit_callback import CommitCallback
-
-
-class _SnapshotRecorder(CommitCallback):
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = context.snapshot.id
+from pypaimon.execution.common.commit import SnapshotIdRecorder
 
 
 class _BoundedStagingOutput(io.RawIOBase):
@@ -347,7 +338,7 @@ def _write_spool(table, spool_path):
     table_write = None
     table_commit = None
     commit_started = False
-    snapshot_recorder = _SnapshotRecorder()
+    snapshot_recorder = SnapshotIdRecorder()
     try:
         table_write = write_builder.new_write()
         table_commit = write_builder.new_commit()
