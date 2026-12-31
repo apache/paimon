@@ -920,6 +920,47 @@ class TorchReadTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             dataset.get_by_row_ids([0, 9])
 
+    def test_torch_blob_batch_array_types(self):
+        from pypaimon.execution.python.read.torch_blob_batch import _batch_field_supported
+        from pypaimon.schema.data_types import ArrayType, AtomicType
+
+        for element in ('TINYINT', 'SMALLINT', 'INT', 'BIGINT'):
+            self.assertTrue(_batch_field_supported(ArrayType(True, AtomicType(element))))
+        for element in (AtomicType('STRING'), AtomicType('BLOB'), ArrayType(True, AtomicType('INT'))):
+            self.assertFalse(_batch_field_supported(ArrayType(True, element)))
+
+    def test_torch_integer_labels_with_blob(self):
+        from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
+
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        identifier = 'default.torch_image_labels'
+        fields = [DataField(0, 'id', AtomicType('BIGINT')),
+                  DataField(1, 'image', AtomicType('BLOB')),
+                  DataField(2, 'labels', ArrayType(True, AtomicType('INT')))]
+        catalog.create_table(identifier, Schema(fields=fields, options={
+            'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+            'file.format': 'parquet'}), False)
+        table = catalog.get_table(identifier)
+        expected = [{'id': i, 'image': bytes([i]) if i else None, 'labels': a}
+                    for i, a in enumerate([None, [], [2, None], [7, 17]])]
+        write = table.new_batch_write_builder()
+        writer, commit = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(expected, schema=PyarrowFieldParser.from_paimon_schema(fields)))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+        builder = table.new_read_builder().with_projection(['image', 'labels', 'id'])
+        ds = builder.new_read().to_torch(builder.new_scan().plan().splits())
+        self.addCleanup(ds.close)
+        ids = [3, 0, 1, 3, 2]
+        with patch.object(ds, '_read_batch', side_effect=AssertionError('unexpected generic read')):
+            values = ds.__getitems__(ids)
+        self.assertEqual([expected[i] for i in ids], values)
+        values[0]['labels'].append(4)
+        self.assertEqual([7, 17], values[3]['labels'])
+
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
         from pypaimon.table.source.indexed_split import IndexedSplit
