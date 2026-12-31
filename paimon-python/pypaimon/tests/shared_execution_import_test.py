@@ -212,10 +212,13 @@ from pypaimon.execution.native.metadata import RustChangelogManager, RustConsume
 from pypaimon.changelog import ChangelogManager
 from pypaimon.consumer import ConsumerManager
 from pypaimon.tag import TagManager
-table = Mock(table_path='/warehouse/db/t')
+table = Mock(spec=['table_path', 'current_branch'], table_path='/warehouse/db/t/')
 table.current_branch.return_value = 'dev'
-assert isinstance(RustTagManager(table), TagManager)
+tags = RustTagManager(table)
+assert isinstance(tags, TagManager)
+assert tags.tag_path('saved') == '/warehouse/db/t/branch/branch-dev/tag/tag-saved'
 assert isinstance(RustConsumerManager(table), ConsumerManager)
+table.file_io = Mock()
 assert isinstance(RustChangelogManager(table), ChangelogManager)
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """

@@ -168,8 +168,7 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python assigner entered Native')) as native_plan:
         indexes.return_value.scan.return_value = []
-        from pypaimon.tests.table_utils import python_table
-        assigner = DynamicBucketAssigner(python_table(table), 1, 1, 0, 1, -1, snapshot=snapshot)
+        assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)
         with pytest.raises(RuntimeError, match='no complete HASH index.*0'):
             assigner.assign(('p',), 0, 123)
     native_plan.assert_not_called()

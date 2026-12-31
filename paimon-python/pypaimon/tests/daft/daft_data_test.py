@@ -36,8 +36,8 @@ daft = pytest.importorskip("daft")
 from daft import col, lit
 
 from pypaimon.daft.daft_paimon import _read_table
-from pypaimon.table.source.split import split_partition
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
+from pypaimon.table.source.split import split_partition
 
 
 def _contains_expr(py_expr):

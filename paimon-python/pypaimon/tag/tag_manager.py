@@ -15,24 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from abc import ABC, abstractmethod
+from typing import Optional
+
 from pypaimon.branch.branch_manager import BranchManager
-from pypaimon.common.file_io import FileIO
 from pypaimon.tag.tag import Tag
 
 TAG_PREFIX = "tag-"
 
 
-class TagManager:
-    """Branch-relative tag paths shared by both backends."""
+class TagManager(ABC):
+    """Access tags through table.tag_manager()."""
 
-    def __new__(cls, *args, **kwargs):
-        if cls is TagManager:
-            from pypaimon.execution.python.tag_manager import PythonTagManager
-            cls = PythonTagManager
-        return super().__new__(cls)
-
-    def __init__(self, file_io: FileIO, table_path: str, branch: str = "main"):
-        self.file_io = file_io
+    def __init__(self, table_path: str, branch: Optional[str] = None):
         self.table_path = table_path.rstrip('/')
         self.branch = BranchManager.normalize_branch(branch)
 
@@ -43,19 +38,12 @@ class TagManager:
         """Return the path of a tag file."""
         return f"{self.tag_directory()}/{TAG_PREFIX}{tag_name}"
 
+    @abstractmethod
+    def get(self, tag_name: str) -> Optional[Tag]:
+        """Return the tag, or None if it does not exist."""
+
     def get_or_throw(self, tag_name: str) -> Tag:
-        """
-        Return the tag or throw exception indicating the tag not found.
-
-        Args:
-            tag_name: Name of the tag
-
-        Returns:
-            Tag instance
-
-        Raises:
-            ValueError: If tag doesn't exist
-        """
+        """Return the tag or raise ValueError if it does not exist."""
         tag = self.get(tag_name)
         if tag is None:
             raise ValueError(f"Tag '{tag_name}' doesn't exist.")

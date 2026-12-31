@@ -680,8 +680,6 @@ class PaimonDataSource(DataSource):
             # File-level reads cannot apply row selections or query policies.
             native_files = None
             native = is_native_split(split)
-            # SDK splits also represent format and object tables. Those need
-            # their own reader and Daft's source-column order for residual filters.
             physical = isinstance(split, DataSplit) or (
                 native and read_table._table_type_name not in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
                 and split.row_ranges() is None and split.auth_result() is None)

@@ -899,7 +899,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         episode_builder = episodes.new_batch_write_builder()
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
-        # Validate both lazy committers before workers can stage any files.
+        # Initialize both lazy committers before local or Ray writers stage files.
         commit._prepare([])
         episode_commit._prepare([])
         episode_write = episode_builder.new_write()

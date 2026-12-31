@@ -25,11 +25,28 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch.
-`ChangelogManager` is the shared interface. To open changelogs directly with a
-Python `FileIO`, import `PythonChangelogManager` from
-`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
-and optional branch.
+and `table.branch_manager()` to share the table's backend and current branch.
+
+`TagManager` and `ConsumerManager` are now abstract interfaces, like
+`ChangelogManager`. Existing imports for type annotations and `isinstance`
+checks still work. Replace direct calls to `TagManager(file_io, path, branch)`
+and `ConsumerManager(file_io, path, branch)` with the corresponding methods
+on a table opened on that branch. Use `table.file_io` for direct file access.
+The consumer filename prefix is now `PythonConsumerManager.CONSUMER_PREFIX`.
+
+If you only have a Python `FileIO`, use the Python implementations directly.
+Each constructor takes the file I/O object, table path and an optional branch
+that defaults to `main`.
+
+```python
+from pypaimon.execution.python.changelog_manager import PythonChangelogManager
+from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+from pypaimon.execution.python.tag_manager import PythonTagManager
+
+tags = PythonTagManager(file_io, path, branch)
+consumers = PythonConsumerManager(file_io, path, branch)
+changelogs = PythonChangelogManager(file_io, path, branch)
+```
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
 The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`

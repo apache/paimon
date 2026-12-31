@@ -37,6 +37,7 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
 
@@ -73,7 +74,6 @@ class _FakeSplit:
 class _FakeScan(TableScan):
     def __init__(self, plan, auth_result=None):
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.read.scan_request import ScanRequest
         self.table = SimpleNamespace(identifier=Identifier("db", "table"))
         self.table.options = None
         self._scan_configuration = ScanRequest()

@@ -30,7 +30,6 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.read.streaming_table_scan import StreamTableScan
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
@@ -164,7 +163,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     assert _rows(builder, plan) == [{'_row_kind': '+I', 'name': 'BOB'}]
     assert scan.checkpoint() == 2
     assert selections and set(selections[-1]) == {'id', 'name'}
-    consumer = ConsumerManager(table.file_io, table.table_path)
+    consumer = table.consumer_manager()
     assert consumer.consumer('auth-progress') is None
     scan.notify_checkpoint_complete(2)
     assert consumer.consumer('auth-progress').next_snapshot == 2

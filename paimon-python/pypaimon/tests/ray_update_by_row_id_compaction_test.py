@@ -108,7 +108,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         read = table.new_read_builder().with_projection(list(table.field_names) + ['_ROW_ID'])
         read.with_partition_filter(partition_filter)
         plan = read.new_scan().plan_all()
-        old_files = [file for split in plan.splits() for file in split_files(split)]
+        old_files = [file for split in plan.splits() for file in split.files]
         current = read.new_read().to_arrow(plan.splits()).sort_by('_ROW_ID')
         first_row_id = current['_ROW_ID'][0].as_py()
         current = current.select(list(table.field_names))
@@ -331,7 +331,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         def track(scan):
             plan = original(scan)
-            planned.append({tuple(split_partition(split).values) for split in plan.splits()})
+            planned.append({tuple(split.partition.values) for split in plan.splits()})
             return plan
 
         with patch.object(TableScan, 'plan_all', new=track), patch(
@@ -345,7 +345,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+        from pypaimon.table.source.plan import is_native_plan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -375,6 +375,10 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         finally:
             commit.close()
         plan = table.new_read_builder().new_scan().plan_all()
+        if is_native_plan(plan):
+            from pypaimon_rust import RowIdPlan
+        else:
+            from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan as RowIdPlan
         expected_files = {}
         for split in plan.splits():
             expected_files.setdefault(tuple(split_partition(split).values), set()).update(
@@ -383,15 +387,11 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         # A later append in the same bucket is outside both compacted groups.
         self._write(target, pa.table({'id': [17], 'name': ['a'], 'age': [170]}, schema=self.pa_schema))
         latest = table.snapshot_manager().get_latest_snapshot().id
-        from pypaimon.execution.native.rust_table import RustTable
-        plan_type = PythonRowIdPlan
-        if isinstance(table, RustTable):
-            from pypaimon_rust import RowIdPlan as plan_type
         original_put = ray.put
         routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, plan_type):
+            if isinstance(value, RowIdPlan):
                 partitions = {tuple(split_partition(split).values) for _, _, split in value.groups()}
                 self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)

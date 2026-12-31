@@ -817,8 +817,8 @@ def test_incremental_scan_mode(catalog, selector, window, producer, mode):
         _write(table, timestamp, [{'k': 1, 'v': value}])
     options = {selector: window, 'incremental-between-scan-mode': mode}
     if mode == 'diff' and isinstance(table, RustTable):
+        # The intermediate update is undone by the last commit.
         plan, rows = _read_incremental_options(table, options)
-        # The intermediate update was reverted before the end of the window.
         assert plan_snapshot_id(plan) == 3
         assert rows == []
         return

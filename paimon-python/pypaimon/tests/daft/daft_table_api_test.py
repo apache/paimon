@@ -25,6 +25,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.daft.daft_paimon import _read_table, _source_for_table, _write_table
+from pypaimon.table.source.split import is_native_split
 
 daft = pytest.importorskip("daft")
 
@@ -100,7 +101,6 @@ def test_legacy_format_file_without_partition_directory(rest):
 def test_format_task_preserves_layout_and_discards_retried_append(rest):
     from daft.recordbatch.micropartition import MicroPartition
     from pypaimon.daft.daft_datasink import PaimonDataSink
-    from pypaimon.table.source.split import is_native_split
 
     catalog, options = rest
     name = "default.layout"
@@ -119,8 +119,7 @@ def test_format_task_preserves_layout_and_discards_retried_append(rest):
             assert not table.new_read_builder().new_scan().plan().splits()
         sink.finalize(list(worker.write(iter([block]))))
         splits = table.new_read_builder().new_scan().plan().splits()
-        paths = [f.path for s in splits for f in s.files()] if is_native_split(splits[0]) else [
-            s.file_path for s in splits]
+        paths = [s.files()[0].path if is_native_split(s) else s.file_path for s in splits]
         assert {path.split("/")[-2] for path in paths} == {"A", "__NULL__"}
         assert _read_table(table, options).to_pydict()["id"] == [value, value]
 
