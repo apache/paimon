@@ -62,7 +62,7 @@ def test_merge_actions_validate_the_source_without_repeating_resolution(tmp_path
     table = _table(tmp_path, pa.schema([('id', pa.int64()), ('k', pa.int64()), ('v', pa.int64())]), backend)
     actions = table._write.merge_transforms().resolve_merge(
         table, {'k': 'key', 'id': 'uid'}, [WhenMatched.update({'v': 's.delta'})],
-        [WhenNotMatched({'v': 's.delta'})], same_view=False)
+        [WhenNotMatched({'v': 's.delta'})])
     assert actions.target_keys == ['k', 'id']
     assert actions.source_to_target == [('key', 'k'), ('uid', 'id')]
     with pytest.raises(ValueError, match='missing from source'):
@@ -75,13 +75,33 @@ def test_merge_actions_validate_the_source_without_repeating_resolution(tmp_path
     assert plan.inserts.target_columns == ['k', 'id']
 
 
+@pytest.mark.parametrize('backend', ['native', 'python'])
+def test_self_merge_requires_a_full_read_of_the_same_table(tmp_path, backend):
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+
+    schema = pa.schema([('value', pa.int64())])
+    target = _table(tmp_path / 'target', schema, backend)
+    other = _table(tmp_path / 'other', schema, backend)
+
+    def resolve(source):
+        return target._write.merge_transforms().resolve_merge(
+            target, iter(['_ROW_ID']), [WhenMatched.delete()], [], source_table=source)
+
+    assert resolve(target.copy({})).self_merge
+    assert not resolve(other).self_merge
+    assert not resolve(target.copy_with_snapshot(None)).self_merge
+    assert not resolve(target.copy({'scan.mode': 'latest-delta'})).self_merge
+    assert not resolve(None).self_merge
+
+
 def test_prepared_self_merge_callback_preserves_read_columns_after_pickle(tmp_path):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     schema = pa.schema([('value', pa.int64())])
+    table = _table(tmp_path, schema)
     actions = transforms.resolve_merge(
-        _table(tmp_path, schema), iter(['_ROW_ID']), [WhenMatched.update({'value': _project_value})], [],
-        same_view=True, read_columns=['value'])
+        table, iter(['_ROW_ID']), [WhenMatched.update({'value': _project_value})], [],
+        source_table=table, read_columns=['value'])
     plan = actions.plan()
     transform = transforms.for_matched(
         actions.matched, actions.source_to_target, plan.updates.output_schema,
@@ -99,7 +119,7 @@ def test_worker_uses_prepared_projection_for_identity_assignment(tmp_path):
     schema = pa.schema([('id', pa.int64()), ('value', pa.int64()), ('name', pa.string())])
     actions = transforms.resolve_merge(
         _table(tmp_path, schema), ['id'], [WhenMatched.update({'value': 's.value', 'name': target_col('name')})],
-        [], same_view=False)
+        [])
     plan = actions.plan(['id', 'value'])
     assert 'name' not in plan.updates.target_columns
     transform = transforms.for_updates(actions.matched, actions.source_to_target, plan.updates.output_schema)
@@ -245,7 +265,7 @@ def test_coalesced_key_preserves_subquery_scope(tmp_path, backend, condition, ex
     from pypaimon.table.data_evolution_merge_into import WhenMatched
     schema = pa.schema([('key', pa.int64())])
     actions = execution.resolve_merge(
-        _table(tmp_path, schema, backend), {'key': 'id'}, [WhenMatched.delete(condition)], [], same_view=False)
+        _table(tmp_path, schema, backend), {'key': 'id'}, [WhenMatched.delete(condition)], [])
     plan = actions.plan(['id'])
     assert plan.deletes.target_columns == ['_ROW_ID', 'key']
     delete = execution.for_deletes(actions.matched, actions.source_to_target, plan.deletes.output_schema)
@@ -265,8 +285,7 @@ def test_identity_update_consumes_rows_without_planning_column_files(tmp_path, b
     schema = pa.schema([('value', pa.int64())])
     actions = execution.resolve_merge(
         _table(tmp_path, schema, backend), {'_ROW_ID': 'id'},
-        [WhenMatched.update({'value': 't.value'}, 't.value = 1'), WhenMatched.delete()], [],
-        same_view=False)
+        [WhenMatched.update({'value': 't.value'}, 't.value = 1'), WhenMatched.delete()], [])
     plan = actions.plan(['id'])
     assert plan.updates is None
     assert plan.deletes.target_columns == ['_ROW_ID', 'value']

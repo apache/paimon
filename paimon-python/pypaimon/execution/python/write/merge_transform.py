@@ -32,6 +32,7 @@ from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
 )
 from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 from pypaimon.execution.python.write.merge_inputs import (
     _NormalizedClause, _normalize_on, _prepare_clauses,
 )
@@ -80,7 +81,7 @@ class _MergePlan:
     matched_conditions: List[Optional[str]]
 
 
-def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
+def resolve_merge(table, on, matched, inserts, *, source_table=None, read_columns=()):
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.table.special_fields import SpecialFields
     target = table.identifier
@@ -105,7 +106,13 @@ def resolve_merge(table, on, matched, inserts, *, same_view, read_columns=()):
     for name, _ in pairs:
         if name != row_id and name not in table.field_names:
             raise ValueError(f"unknown target column '{name}'")
-    self_merge = same_view and pairs == [(row_id, row_id)]
+    self_merge = (
+        source_table is not None and pairs == [(row_id, row_id)]
+        and table.location() == source_table.location()
+        and table.current_branch() == source_table.current_branch()
+        and not _has_selected_read_view(table) and not _has_selected_read_view(source_table)
+        and 'scan.bucket' not in table.options() and 'scan.bucket' not in source_table.options()
+    )
     updates, appends = _prepare_clauses(table, matched, inserts, dict(pairs), self_merge)
     if read_columns:
         if not any(callable(value) and not isinstance(value, type)

@@ -38,10 +38,7 @@ from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.common.merge_arrow import _normalize_memory_source
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.execution.common.merge_inputs import (
-    _same_read_view,
-    _is_table_like,
-)
+from pypaimon.execution.common.merge_inputs import _is_table_like
 from pypaimon.table.data_evolution_merge_into import (
     OnSpec, WhenMatched, WhenNotMatched)
 
@@ -90,7 +87,7 @@ class PythonTableMergeInto:
             from pypaimon.execution.python.write.merge_condition import _load_datafusion
             _load_datafusion()
         actions = resolve_merge(target_table, on, when_matched, when_not_matched,
-                                same_view=_same_read_view(target_table, source))
+                                source_table=source if _is_table_like(source) else None)
         base_snapshot = target_table.resolve_snapshot()
         target_table = target_table._copy_with_snapshot(base_snapshot)
         source_table = None if actions.self_merge else _normalize_source(source, actions.source_keys)

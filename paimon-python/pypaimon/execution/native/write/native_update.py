@@ -17,7 +17,7 @@
 
 """Native row-ID updates for data-evolution tables."""
 
-from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like, _same_read_view
+from pypaimon.execution.common.merge_inputs import check_merge_backend, _is_table_like
 from pypaimon.execution.common.write import BatchUpdate, StreamUpdate
 from pypaimon.execution.native.write.builder import prepare_native
 from pypaimon.execution.native.read.builder import _native_read_builder, _predicate_to_native, _with_snapshot
@@ -101,10 +101,9 @@ class _NativeUpdate:
         from pypaimon.execution.native.write.merge_transform import native_clauses
 
         check_merge_backend(self.table, source)
-        same_view = _same_read_view(self.table, source)
         source = _native_read_builder(source) if _is_table_like(source) else _normalize_memory_source(source)
         return prepare_native(
-            self._update.merge_from, source, on=on, same_view=same_view,
+            self._update.merge_from, source, on=on,
             preserve_user_errors=True, **native_clauses(matched, inserts))
 
 

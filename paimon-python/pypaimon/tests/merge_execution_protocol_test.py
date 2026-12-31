@@ -254,8 +254,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     args, kwargs = writer.merge_from.call_args
     assert args[0] is source
     assert kwargs['on'] == {'id': 'source_id'}
-    assert 'commit_identifier' not in kwargs
-    assert not kwargs['same_view']
+    assert set(kwargs) == {'on', 'when_matched', 'when_not_matched'}
     matched = kwargs['when_matched']
     assert [condition for condition, _ in matched] == ['s.value < 0', 's.source_id > 0', None]
     assert matched[0][1] is None
@@ -587,6 +586,28 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
     assert ctx.plan.deletes.target_columns == ['_ROW_ID', 'id', 'floor']
     assert ctx.plan.deletes.source_columns == ['key', 'flag']
     assert ctx.plan.inserts.source_columns == ['key', 'new_val']
+
+
+def test_ray_merge_uses_the_resolved_source_for_table_aliases(tmp_path):
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+
+    options = {'warehouse': str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('v', pa.int32())]), options={
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        }), False)
+    tables = {name: catalog.get_table('default.t') for name in ('default.t', 'default.alias')}
+    with patch.object(CatalogFactory, 'create', return_value=catalog), \
+            patch.object(catalog, 'get_table', side_effect=tables.__getitem__), \
+            patch.object(merge, '_normalize_source', side_effect=AssertionError('unexpected source scan')):
+        ctx = merge._prepare('default.t', 'default.alias', options,
+                             [WhenMatched.update({'v': 5})], [], iter(['_ROW_ID']))
+    assert ctx.is_self_merge
+    assert ctx.source_ds is None
 
 
 def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp_path):

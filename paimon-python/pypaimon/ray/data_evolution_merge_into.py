@@ -167,42 +167,44 @@ def _prepare(
     table._write.check_update_access(table)
     transforms = table._write.merge_transforms()
     read_columns = tuple(dict.fromkeys(read_columns or ()))
-    same_table = isinstance(source, str) and source == target
     windowed = _has_selected_read_view(table)
     if windowed:
         from pypaimon.snapshot.time_travel_util import TIME_TRAVEL_KEYS, full_snapshot_options
         if table.is_snapshot_pinned() or any(key in table.options() for key in TIME_TRAVEL_KEYS):
             raise ValueError("MERGE target must be the branch head.")
+    source_table = None
+    if isinstance(source, str):
+        source_table = table if source == target else catalog.get_table(source)
+        if source_table is not table:
+            source_table._write.check_update_access(source_table)
     actions = transforms.resolve_merge(
         table, on, when_matched, when_not_matched,
-        same_view=same_table and not windowed, read_columns=read_columns)
+        source_table=source_table, read_columns=read_columns)
 
-    # Ray may execute the source pipeline to discover its schema.
-    source_ds = source_table = source_names = None
-    if not actions.self_merge:
-        if isinstance(source, str):
-            from pypaimon.table.special_fields import SpecialFields
+    if actions.self_merge:
+        plan = actions.plan()
+        source_ds = None
+    elif source_table is None:
+        # Discovering a Dataset schema can run the pipeline. Resolve the target first.
+        source_ds = _normalize_source(source, catalog_options)
+        plan = actions.plan(list(_source_schema_or_raise(source_ds).names))
+    else:
+        from pypaimon.table.special_fields import SpecialFields
 
-            source_table = table if same_table else catalog.get_table(source)
-            source_table._write.check_update_access(source_table)
-            source_names = list(source_table.field_names)
-            if SpecialFields.ROW_ID.name in actions.source_keys:
-                source_names.append(SpecialFields.ROW_ID.name)
+        source_names = list(source_table.field_names)
+        if SpecialFields.ROW_ID.name in actions.source_keys:
+            source_names.append(SpecialFields.ROW_ID.name)
+        plan = actions.plan(source_names)
+        if _has_selected_read_view(source_table):
+            # Passing a snapshot ID to read_paimon would replace the source window.
+            reader = source_table.pin_read_view().new_read_builder().with_projection(plan.source_projection)
+            source_ds = reader.new_read().to_ray(reader.new_scan().plan())
         else:
-            source_ds = _normalize_source(source, catalog_options)
-            source_names = list(_source_schema_or_raise(source_ds).names)
-
-    plan = actions.plan(source_names)
-    if source_table is not None and _has_selected_read_view(source_table):
-        # Passing a snapshot ID to read_paimon would replace the source window.
-        reader = source_table.pin_read_view().new_read_builder().with_projection(plan.source_projection)
-        source_ds = reader.new_read().to_ray(reader.new_scan().plan())
-    elif source_table is not None:
-        snapshot = source_table.latest_snapshot()
-        source_ds = _normalize_source(
-            source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
-            projection=plan.source_projection,
-        )
+            snapshot = source_table.latest_snapshot()
+            source_ds = _normalize_source(
+                source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
+                projection=plan.source_projection,
+            )
 
     # Mutations always route against the complete target, even when the catalog
     # table also served as a windowed source.

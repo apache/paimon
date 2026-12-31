@@ -27,11 +27,6 @@ def check_merge_backend(table, source):
         raise ValueError('MERGE source and target tables must use the same execution backend')
 
 
-def _same_read_view(target_table, source):
-    return (_is_table_like(source) and _same_table(target_table, source)
-            and not _has_selected_read_view(target_table) and not _has_selected_read_view(source))
-
-
 def _has_selected_read_view(table):
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
@@ -44,9 +39,3 @@ def _has_selected_read_view(table):
 
 def _is_table_like(obj) -> bool:
     return isinstance(obj, Table)
-
-
-def _same_table(left, right) -> bool:
-    if left is right:
-        return True
-    return left.location() == right.location() and left.identifier == right.identifier

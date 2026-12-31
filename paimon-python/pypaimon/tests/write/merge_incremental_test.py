@@ -49,6 +49,30 @@ def test_merge_row_id_uses_same_table_source_window(tmp_path, options, delete):
     assert _rows(table) == ([first] if delete else [first, dict(second, value=100)])
 
 
+@pytest.mark.parametrize('source_kind', ['pinned', 'branch', 'other-catalog'])
+def test_row_id_merge_preserves_independent_source_rows(tmp_path, source_kind):
+    from pypaimon.common.identifier import Identifier
+
+    first = dict(id=1, value=10, name='first')
+    second = dict(id=2, value=20, name='second')
+    table = _table(tmp_path / 'target', [first])
+    if source_kind == 'branch':
+        catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'target')})
+        catalog.create_tag(table.identifier, 'base')
+        catalog.create_branch(table.identifier, 'dev', tag_name='base')
+        source = catalog.get_table(Identifier('db', 't', branch='dev'))
+    elif source_kind == 'other-catalog':
+        source = _table(tmp_path / 'other', [first])
+    else:
+        source = table.pin_read_view()
+    _write_rows(table, _SCHEMA, [second])
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().merge_into(
+        source, on=iter(['_ROW_ID']), when_matched=[WhenMatched.delete()])
+    builder.new_commit().commit(messages)
+    assert _rows(table) == [second]
+
+
 def test_merge_rejects_unknown_target_key_before_empty_target_insert(tmp_path):
     table = _table(tmp_path)
     source = pa.Table.from_pylist([dict(id=1, value=10, name='first')], schema=_SCHEMA)
