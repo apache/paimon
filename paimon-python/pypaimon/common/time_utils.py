@@ -80,6 +80,13 @@ def parse_duration(text: str) -> int:
 _NANOS_PER_MICRO = 1000
 
 
+def submicrosecond_nanos(value: datetime) -> int:
+    """Keep only the digits not already represented by datetime.microsecond."""
+    # pandas exposes the remainder, while some datetime subclasses expose
+    # the entire nanosecond fraction of the second.
+    return getattr(value, 'nanosecond', 0) % _NANOS_PER_MICRO
+
+
 def local_datetime_to_json_array(dt: datetime) -> List[int]:
     """Encode a naive ``datetime`` as Java ``LocalDateTime`` array form.
 

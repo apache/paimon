@@ -102,6 +102,18 @@ class TimestampTest(unittest.TestCase):
                 result = GenericRowDeserializer.from_bytes(serialized, fields)
                 self.assertEqual(result.values[0], TS_2025_04_08_10_30_00_123456)
 
+    def test_timestamp_with_nanoseconds_of_second(self):
+        class FullNanosecondDatetime(datetime):
+            nanosecond = 123456789
+
+        value = FullNanosecondDatetime(1970, 1, 1, microsecond=123456)
+        fields = [DataField(0, "ts", AtomicType("TIMESTAMP(9)"))]
+        serialized = GenericRowSerializer.to_bytes(GenericRow([value], fields, RowKind.INSERT))
+        self.assertEqual(456789, struct.unpack_from('<I', serialized, 12)[0])
+        actual = GenericRowDeserializer.from_bytes(serialized, fields).values[0]
+        self.assertEqual(123456, actual.microsecond)
+        self.assertEqual(789, actual.nanosecond)
+
     def test_timestamp_non_compact_null(self):
         fields = [DataField(0, "ts", AtomicType("TIMESTAMP(6)"))]
         row = GenericRow([None], fields, RowKind.INSERT)

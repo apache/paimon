@@ -23,6 +23,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, List, Union
 
+from pypaimon.common.time_utils import submicrosecond_nanos
 from pypaimon.data.decimal import Decimal as PaimonDecimal
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import MAX_DECIMAL128_PRECISION, AtomicType, DataField, DataType
@@ -88,7 +89,7 @@ def _datetime_to_millis_and_nanos(value: datetime):
     """
     epoch_seconds = calendar.timegm(value.timetuple())
     millis = epoch_seconds * 1000 + value.microsecond // 1000
-    nano_of_millisecond = (value.microsecond % 1000) * 1000 + getattr(value, 'nanosecond', 0)
+    nano_of_millisecond = (value.microsecond % 1000) * 1000 + submicrosecond_nanos(value)
     return millis, nano_of_millisecond
 
 

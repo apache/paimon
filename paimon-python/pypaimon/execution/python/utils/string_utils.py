@@ -17,6 +17,8 @@
 
 """Java text used by Python partition paths, schema validation and system tables."""
 
+from pypaimon.common.time_utils import submicrosecond_nanos
+
 
 def is_null_or_whitespace_only(value) -> bool:
     if value is None:
@@ -87,7 +89,7 @@ def render_object(value, data_type=None) -> str:
     if type_name.startswith('TIMESTAMP'):
         from pypaimon.table.row.generic_row import _normalize_ltz
         value = _normalize_ltz(value)
-        nanos = value.microsecond * 1000 + getattr(value, 'nanosecond', 0)
+        nanos = value.microsecond * 1000 + submicrosecond_nanos(value)
         text = '{:04d}-{:02d}-{:02d}T{:02d}:{:02d}'.format(
             value.year, value.month, value.day, value.hour, value.minute)
         if value.second or nanos:
