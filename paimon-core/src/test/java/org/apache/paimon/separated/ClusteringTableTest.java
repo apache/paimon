@@ -117,6 +117,13 @@ class ClusteringTableTest {
     }
 
     @Test
+    public void testLocalTableQueryNotSupported() {
+        assertThatThrownBy(() -> ((PrimaryKeyFileStoreTable) table).newLocalTableQuery())
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("pk-clustering-override");
+    }
+
+    @Test
     public void testPostponedDataAppearsInShardedStream() throws Exception {
         Identifier identifier = Identifier.create("default", "postpone");
         Schema schema =
