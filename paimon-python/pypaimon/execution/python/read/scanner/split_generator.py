@@ -20,10 +20,10 @@ from typing import Callable, List, Optional, Dict, Tuple
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.read.scan_distribution import shard_range
-from pypaimon.read.scan_distribution import validate_shard, validate_slice
-from pypaimon.read.split import Split
-from pypaimon.read.split import DataSplit
+from pypaimon.utils.sharding import shard_range
+from pypaimon.utils.sharding import validate_shard, validate_slice
+from pypaimon.table.source.split import Split
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 

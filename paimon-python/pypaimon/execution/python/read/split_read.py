@@ -66,7 +66,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import \
 from pypaimon.execution.python.read.reader.drop_delete_reader import DropDeleteRecordReader
 from pypaimon.execution.python.read.reader.empty_record_reader import EmptyFileRecordReader
 from pypaimon.execution.python.read.reader.field_bunch import BlobBunch, DataBunch, FieldBunch, VectorBunch
-from pypaimon.read.read_type import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices_for_table,
     descriptor_field_names_for_table, vector_field_indices)
 from pypaimon.execution.python.read.reader.filter_record_reader import FilterRecordReader
@@ -96,11 +96,12 @@ from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import
     ReducerMergeFunctionWrapper
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
-from pypaimon.read.split import DataSplit, Split
-from pypaimon.read.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit, Split
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.execution.python.read.scan_distribution import slice_row_ranges
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
@@ -1164,7 +1165,7 @@ class MergeFileSplitRead(SplitRead):
             split = split.data_split()
         elif isinstance(split, SlicedSplit):
             if split.shard_file_idx_map():
-                self.row_ranges = split.to_row_ranges(False)
+                self.row_ranges = slice_row_ranges(split, False)
             split = split.data_split()
         if self.row_ranges and len(split.files) > 1:
             raise NotImplementedError("Split-wide row ranges are unsupported for a multi-file primary-key merge")

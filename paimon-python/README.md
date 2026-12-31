@@ -709,7 +709,9 @@ Native planning and reads require a FUSE mount consistent with the catalog
 and a supported FileIO implementation. Select `native.enabled=false` when
 using a custom Python FileIO or a Python-only catalog loader.
 
-Explicit row ranges on data-evolution tables require `ReadBuilder.with_row_ranges()`.
+For Data Evolution tables, use `builder.new_scan().with_row_ranges(ranges).plan()`.
+The scan captures the range endpoints when configured. Call `with_row_ranges()`
+again to replace the selection. An empty list selects no rows.
 Watermark time travel and branch reads are supported; the resolved branch is
 checked before planning. Deletion-vector scans use schema-aware decoding of
 index manifests. Index paths follow

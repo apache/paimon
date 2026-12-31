@@ -45,6 +45,7 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
+    auth_transform.py           REST transform names used in authorization rules
     binary_io.py                Java data streams and Paimon BinaryArray encodings
     data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
     split_serializer.py         Cross-language SplitSerializer frames
@@ -54,16 +55,14 @@ pypaimon/
     predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
     read_projection.py          Reader fields, projected names and Arrow result schemas
+    read_support.py             Reader ownership and output helpers
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
     variant_read_type.py        Typed Variant projection metadata
-  read/                         Public read and scan APIs, plans and Arrow output
-    read_type.py                Typed field indices and compatibility exports
+  read/                         Public batch and streaming read APIs
+    read_builder.py             Shared projection, predicate and reader configuration
     scan_request.py             Scan options shared by TableScan and FileScanner
-    query_auth_split.py         Split and captured authorization result
-    read_support.py             Shared output, schema and reader ownership
-    datasource/                 Compatibility imports for serialized datasets
   write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
     merge_transform.py          Update schema and MERGE callback entry points
@@ -73,9 +72,16 @@ pypaimon/
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
   manifest/                     Reader contracts, manifest entries and schemas
-  table/source/
+  table/source/                 Scan plans, split models and source contracts
+    plan.py                     Plan types and access to captured splits
+    split.py                    Physical files and split metadata
+    indexed_split.py            Row ranges and scores
+    sliced_split.py             Per-file slices
+    query_auth_split.py         Split and captured authorization result
+  utils/sharding.py             Row bounds shared by scans and datasets
   table/system/                 System table schemas, SystemSplit and Arrow output
   torch/
+    factory.py                  TableRead.to_torch options and dataset selection
     dataset.py                  Map-style and streaming PyTorch datasets
     factory.py                  Dataset construction and option validation
   ray/
@@ -88,7 +94,7 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
-      stream_cursor.py          Open, restore and close checks for both streaming backends
+      stream_cursor.py          Polling, restore and progress for both streaming backends
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -209,23 +215,33 @@ direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
-Each `TableRead` binds one executor and keeps its requested projection. Python
+Batch and streaming builders share projection, filtering and reader creation.
+Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
+rebuild readers from the constructor fields, preserving update mode without
+copying the executor or subclass state. Python
 prepares the file layout and caches once. Each Arrow stream captures its limit
 and row kind when opened. Workers in one read share the authorization schema
 for that read. Only the Python scanner collects partition and bucket identities.
 Each backend accepts plans and explicit splits. Rust consumes SDK plans directly.
-Python resolves nested selections before applying authorization and preserves
-the row kind captured when the stream opened.
+Python decodes SDK splits inside selectors and resolves nested selections
+before applying authorization. Each stream retains its original row kind.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
 scanner keeps its own projection and follows the scanner's live settings until
-the receiving scan changes its configuration. This captures the current request,
-including mutable ranges and partition specs. Scanner hooks stay on the original
+the receiving scan changes its configuration. Scanner hooks stay on the original
 view. Each scan retains its executor across changes. A shallow copy captures
 the same settings and binds a new executor.
-Python uses the same captured request for authorization and file planning.
-It compares requests before reusing a private file scanner, so in-place changes
-to range containers refresh planning. Instance and subclass
+
+Use `with_row_ranges()` to replace a selection. The request captures range
+endpoints when configured and preserves an empty selection. Use `with_shard()`,
+`with_slice()`, `with_chunk_shuffle()` and `with_global_index_result()` to set
+the other selectors. A file scanner keeps no separate copy of the request,
+last snapshot or statistics. Read those results from the plan and
+`scan_with_stats()`. Pickle transfers the current scan configuration. Recreate
+scans and readers saved with older internal layouts.
+
+Python binds partition specs against the receiving table and uses the same
+request for authorization and file planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
 restores the scanner's methods when the operation finishes. Statistics are
 collected for one scan, including when the scanner is reused.

@@ -38,7 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException

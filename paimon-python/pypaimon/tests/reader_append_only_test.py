@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import split_partition
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_partition
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os

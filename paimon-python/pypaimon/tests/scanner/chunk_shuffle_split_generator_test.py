@@ -35,15 +35,15 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.chunk_shuffle_split_generator import (
     AppendChunkShuffleSplitGenerator,
     DataEvolutionChunkShuffleSplitGenerator,
     _LiveRowRangeSlicer,
 )
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import DataSplit, is_native_split, split_files, split_partition
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 

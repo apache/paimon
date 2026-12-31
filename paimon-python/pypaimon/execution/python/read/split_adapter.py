@@ -17,12 +17,24 @@
 
 """Decode SDK splits only when a Python reader consumes a native plan."""
 
+from copy import copy
 from dataclasses import replace
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import DataSplit, _DelegatingSplit, is_native_split
 
 
-def _python_split(table, split):
+def read_split(table, split):
+    # Decode only the SDK leaf. Keep selectors in the original order and never
+    # change a captured split that another reader may still use.
+    if isinstance(split, _DelegatingSplit):
+        inner = read_split(table, split._split)
+        if inner is split._split:
+            return split
+        wrapper = copy(split)
+        wrapper._split = inner
+        return wrapper
+    if not is_native_split(split):
+        return split
     from pypaimon.common.split_serializer import deserialize_split_v1
     return deserialize_split_v1(split.serialize(), table.partition_keys_fields, table.trimmed_primary_keys_fields)
 
@@ -30,9 +42,9 @@ def _python_split(table, split):
 def read_splits(table, splits):
     if hasattr(splits, 'splits'):
         splits = splits.splits()
-    if isinstance(splits, (list, tuple)) and not any(map(is_native_split, splits)):
+    if isinstance(splits, (list, tuple)) and all(isinstance(split, DataSplit) for split in splits):
         return splits
-    return [_python_split(table, split) if is_native_split(split) else split for split in splits]
+    return [read_split(table, split) for split in splits]
 
 
 def primary_key_plan(table, plan):
@@ -40,6 +52,6 @@ def primary_key_plan(table, plan):
     splits = plan.splits()
     if not any(is_native_split(s.data_split) for s in splits):
         return plan
-    sources = [replace(s, data_split=_python_split(table, s.data_split))
+    sources = [replace(s, data_split=read_split(table, s.data_split))
                if is_native_split(s.data_split) else s for s in splits]
     return type(plan)(plan.snapshot_id, sources, plan.snapshot())

@@ -18,13 +18,13 @@
 from collections import defaultdict
 from typing import List, Optional, Tuple
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.table.source.split import DataSplit, Split
 
 
 def _scores_for_ranges(score_getter, row_ranges):

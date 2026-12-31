@@ -49,7 +49,7 @@ from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition)
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
 

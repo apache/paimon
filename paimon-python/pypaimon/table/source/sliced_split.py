@@ -19,19 +19,18 @@
 SlicedSplit wraps a Split with file index ranges for shard/slice processing.
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
-from pypaimon.read.split import DataSplit, Split, _SelectedSplit
-from pypaimon.utils.range import Range
+from pypaimon.table.source.split import DataSplit, PlannedSplit, _SelectedSplit
 
 
 class SlicedSplit(_SelectedSplit):
     """
     Wrapper for Split that adds file-level slicing information.
-    
+
     This is used when a split needs to be further divided at the file level,
     storing the start and end row indices for each file in shard_file_idx_map.
-    
+
     Maps file_name -> (start_row, end_row) where:
     - start_row: starting row index within the file (inclusive)
     - end_row: ending row index within the file (exclusive)
@@ -40,7 +39,7 @@ class SlicedSplit(_SelectedSplit):
 
     def __init__(
         self,
-        data_split: 'Split',
+        data_split: PlannedSplit,
         shard_file_idx_map: Dict[str, Tuple[int, int]],
     ):
         super().__init__(data_split)
@@ -52,37 +51,25 @@ class SlicedSplit(_SelectedSplit):
     @property
     def row_count(self) -> int:
         if not self._shard_file_idx_map:
-            return self._data_split.row_count
-        return sum(end - start for _, start, end in self._file_slices())
+            return super().row_count
+        return sum(end - start for _, start, end in self.file_slices())
 
-    def _file_slices(self):
+    def file_slices(self):
         for file in self.files:
             start, end = self._shard_file_idx_map.get(file.file_name, (0, file.row_count))
             start = max(0, start)
             yield file, start, max(start, min(file.row_count, end))
 
-    def to_row_ranges(self, use_row_ids: bool) -> List[Range]:
-        ranges = []
-        offset = 0
-        for file, start, end in self._file_slices():
-            if start < end:
-                base = file.first_row_id if use_row_ids else offset
-                if base is None:
-                    raise ValueError("Row-tracked file '%s' is missing first_row_id" % file.file_name)
-                ranges.append(Range(base + start, base + end - 1))
-            offset += file.row_count
-        return ranges
-
     def merged_row_count(self):
         if not self._shard_file_idx_map:
-            return self._data_split.merged_row_count()
+            return self._split.merged_row_count()
         # Only raw append files have one output row per physical row. A
         # second selector needs the reader's coordinate system to intersect.
-        if not isinstance(self._data_split, DataSplit):
+        if not isinstance(self._split, DataSplit):
             return None
         count = self.row_count
-        if count == self._data_split.row_count:
-            return self._data_split.merged_row_count()
+        if count == self._split.row_count:
+            return self._split.merged_row_count()
         if not self.raw_convertible or any(d is not None for d in self.data_deletion_files or ()):
             return None
         return count
@@ -91,16 +78,16 @@ class SlicedSplit(_SelectedSplit):
         if not isinstance(other, SlicedSplit):
             return False
         return (
-            self._data_split == other._data_split
+            self._split == other._split
             and self._shard_file_idx_map == other._shard_file_idx_map
         )
 
     def __hash__(self):
         return hash((
-            id(self._data_split),
+            self._split,
             tuple(sorted(self._shard_file_idx_map.items())),
         ))
 
     def __repr__(self):
-        return (f"SlicedSplit(data_split={self._data_split}, "
+        return (f"SlicedSplit(data_split={self._split}, "
                 f"shard_file_idx_map={self._shard_file_idx_map})")

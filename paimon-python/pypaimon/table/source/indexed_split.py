@@ -24,8 +24,8 @@ tracking.
 
 from typing import List, Optional
 
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import Split, _SelectedSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import PlannedSplit, _SelectedSplit, is_native_split
 from pypaimon.utils.range import Range
 
 
@@ -33,7 +33,7 @@ class IndexedSplit(_SelectedSplit):
 
     def __init__(
         self,
-        data_split: 'Split',
+        data_split: PlannedSplit,
         row_ranges: List['Range'],
         scores: Optional[List[float]] = None,
     ):
@@ -55,7 +55,7 @@ class IndexedSplit(_SelectedSplit):
 
     def merged_row_count(self):
         # Nested selections need the table to resolve their intersection.
-        if isinstance(self._data_split, (_SelectedSplit, QueryAuthSplit)):
+        if has_nested_selection(self):
             return None
         # The selected ranges can overlap deletions. Their intersection is unknown.
         if any(file is not None for file in self.data_deletion_files or ()):
@@ -88,7 +88,7 @@ class IndexedSplit(_SelectedSplit):
         if not isinstance(other, IndexedSplit):
             return False
         return (
-            self._data_split == other._data_split
+            self._split == other._split
             and self._row_ranges == other._row_ranges
             and self._scores == other._scores
         )
@@ -96,20 +96,24 @@ class IndexedSplit(_SelectedSplit):
     def __hash__(self):
         scores_hash = tuple(self._scores) if self._scores else None
         return hash((
-            id(self._data_split),
+            self._split,
             tuple(self._row_ranges),
             scores_hash,
         ))
 
     def __repr__(self):
-        return (f"IndexedSplit(data_split={self._data_split}, "
+        return (f"IndexedSplit(data_split={self._split}, "
                 f"row_ranges={self._row_ranges}, scores={self._scores})")
 
 
 def has_nested_selection(split):
     if isinstance(split, QueryAuthSplit):
         split = split.split
-    return isinstance(split, _SelectedSplit) and isinstance(split.data_split(), (_SelectedSplit, QueryAuthSplit))
+    if not isinstance(split, _SelectedSplit):
+        return False
+    inner = split.data_split()
+    # The native leaf can carry its own row ranges and authorization.
+    return isinstance(inner, (_SelectedSplit, QueryAuthSplit)) or is_native_split(inner)
 
 
 def split_selections(split):

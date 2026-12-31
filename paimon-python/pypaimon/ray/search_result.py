@@ -21,13 +21,13 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, Optional
 import uuid
 
-from pypaimon.read.plan import resolve_read_input
+from pypaimon.table.source.plan import resolve_read_input
 from pypaimon.table.special_fields import SpecialFields
 
 if TYPE_CHECKING:
     from ray.data import Dataset
 
-    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.read.table_read import TableRead
 
 

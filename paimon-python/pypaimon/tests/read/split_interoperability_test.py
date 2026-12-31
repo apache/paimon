@@ -28,9 +28,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import python_split, split_ranges
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
@@ -280,8 +280,8 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(all(is_native_split(split) for split in native_plan.splits()))
 
     def test_read_indexed_split_starting_before_the_first_row(self):
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 
         self.cat.create_table('default.signed_bounds', Schema.from_pyarrow_schema(self.schema), False)
         self._write('signed_bounds', [{'k': k, 'v': str(k)} for k in range(3)])

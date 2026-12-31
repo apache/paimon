@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
@@ -318,8 +318,8 @@ def test_hidden_predicate_fields_are_authorized_in_initial_and_follow_up_frames(
 @pytest.mark.parametrize('selector', ['slice', 'index'])
 @pytest.mark.parametrize('native_reader', [False, True])
 def test_selected_authorized_changelog_preserves_row_kind(source, selector, native_reader):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
     from pypaimon.utils.range import Range
 
     plain, table, server, _ = source

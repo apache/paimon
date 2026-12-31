@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 import datetime

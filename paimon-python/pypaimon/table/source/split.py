@@ -17,7 +17,7 @@
 
 import sys
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.generic_row import GenericRow
@@ -98,53 +98,62 @@ class _DelegatingSplit(Split):
     """Selectors and authorization wrappers share the underlying file metadata."""
 
     @property
+    def row_count(self) -> int:
+        return self._split.row_count() if is_native_split(self._split) else self._split.row_count
+
+    @property
     def files(self) -> List[DataFileMeta]:
-        return self._split.files
+        return split_files(self._split)
 
     @property
     def partition(self) -> GenericRow:
-        return self._split.partition
+        return split_partition(self._split)
 
     @property
     def bucket(self) -> int:
-        return self._split.bucket
+        return self._split.bucket() if is_native_split(self._split) else self._split.bucket
 
     @property
     def file_paths(self):
+        if is_native_split(self._split):
+            from pypaimon.utils.path import to_file_io_path
+            return [to_file_io_path(file.path) for file in self._split.files()]
         return self._split.file_paths
 
     @property
     def file_size(self):
-        return self._split.file_size
+        return self._split.total_size() if is_native_split(self._split) else self._split.file_size
 
     @property
     def is_streaming(self):
+        if is_native_split(self._split):
+            return self._split.is_streaming()
         return getattr(self._split, 'is_streaming', False)
 
     @property
     def snapshot_id(self):
-        return self._split.snapshot_id
+        return self._split.snapshot_id() if is_native_split(self._split) else self._split.snapshot_id
 
     @property
     def raw_convertible(self):
-        return self._split.raw_convertible
+        return self._split.raw_convertible() if is_native_split(self._split) else self._split.raw_convertible
 
     @property
     def data_deletion_files(self):
+        if is_native_split(self._split):
+            files = self._split.deletion_files()
+            return files and [DeletionFile(*file) if file else None for file in files]
         return self._split.data_deletion_files
 
 
 class _SelectedSplit(_DelegatingSplit):
     """A row selector retains the original split and its selection coordinates."""
 
-    def __init__(self, data_split: Split):
-        self._data_split = data_split
+    def __init__(self, data_split: PlannedSplit):
+        self._split = data_split
 
-    def data_split(self) -> Split:
-        return self._data_split
-
-    # Keep the serialized _data_split attribute of existing selectors.
-    _split = property(data_split)
+    def data_split(self) -> PlannedSplit:
+        return self._split
 
 
 class DataSplit(Split):
@@ -184,29 +193,6 @@ class DataSplit(Split):
     @property
     def files(self) -> List[DataFileMeta]:
         return self._files
-
-    def filter_file(self, func: Callable[[DataFileMeta], bool]) -> Optional['DataSplit']:
-        """Evaluate each file once and keep its deletion vector at the same position."""
-        filtered_files = []
-        filtered_data_deletion_files = [] if self.data_deletion_files is not None else None
-        for i, file in enumerate(self._files):
-            if func(file):
-                filtered_files.append(file)
-                if filtered_data_deletion_files is not None:
-                    filtered_data_deletion_files.append(self.data_deletion_files[i])
-        if not filtered_files:
-            return None
-        return DataSplit(
-            files=filtered_files,
-            partition=self._partition,
-            bucket=self._bucket,
-            raw_convertible=self.raw_convertible,
-            data_deletion_files=filtered_data_deletion_files,
-            snapshot_id=self.snapshot_id,
-            is_streaming=self.is_streaming,
-            bucket_path=self.bucket_path,
-            total_buckets=self.total_buckets,
-        )
 
     @property
     def partition(self) -> GenericRow:

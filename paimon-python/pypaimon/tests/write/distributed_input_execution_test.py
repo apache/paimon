@@ -26,7 +26,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter, FixedBucketInputRouter
 
 

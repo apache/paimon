@@ -29,9 +29,9 @@ from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.scan_stats import ScanStats
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.table.source.split import DataSplit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile

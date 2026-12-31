@@ -22,7 +22,7 @@ from typing import List, Optional, Sequence, Union
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.predicate_utils import normalize_partition_predicate
+from pypaimon.common.predicate_utils import partition_selector
 
 
 class IndexRequest:
@@ -67,7 +67,7 @@ class IndexRequest:
         if self._partition_filter is not None:
             if not isinstance(self._partition_filter, Predicate):
                 raise ValueError("partition_filter requires a Predicate. Pass partition specs via partitions.")
-            return normalize_partition_predicate(self._partition_filter, self._table.partition_keys)
+            return partition_selector(self._table, self._partition_filter)
         if self._partitions is None:
             return None
 
