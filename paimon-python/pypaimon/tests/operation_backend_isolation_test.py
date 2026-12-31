@@ -224,7 +224,6 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
 @pytest.mark.parametrize('operation', [
     *SCAN_PLANS,
     pytest.param(lambda scan: scan.list_partition_entries(), id='list_partition_entries'),
-    pytest.param(lambda scan: scan.file_group_ranges(), id='file_group_ranges'),
 ])
 def test_unauthorized_scan_never_opens_manifests(search_table, operation):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException

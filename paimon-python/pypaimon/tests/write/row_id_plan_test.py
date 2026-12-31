@@ -211,10 +211,9 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         assert plan.snapshot_id() == 2
         assert plan.stats() is not None
         with patch('pypaimon_rust.TableScan.plan',
-                   side_effect=AssertionError('built a split plan for file metadata')):
-            ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
-        assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
-        routing = capture_row_id_plan(table, plan)
+                   side_effect=AssertionError('unexpected replan')):
+            routing = capture_row_id_plan(table, plan)
+        assert [(start, end) for start, end, _ in routing.groups()] == [(0, 1), (2, 2)]
         assert routing.first_row_ids() == [0, 2]
         shard = pickle.loads(pickle.dumps(routing.group_plan(1, 2)))
         assert shard.snapshot_id() == 2

@@ -78,11 +78,6 @@ def list_partition_entries(scan, *, include_level0=False):
     return scan.list_partition_entries()
 
 
-def file_group_ranges(scan):
-    from pypaimon.utils.range import Range
-    return [Range(start, end) for start, end in scan.file_group_ranges()]
-
-
 def scan_with_stats(scan):
     plan = scan.plan()
     return plan, ScanStats.from_native(plan.stats())

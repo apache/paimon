@@ -32,7 +32,6 @@ from pypaimon.execution.python.read.auth_support import (
 
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
-from pypaimon.utils.range import Range
 
 
 def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
@@ -236,14 +235,6 @@ class PythonTableScan:
     def ranged_splits(self, column):
         from pypaimon.execution.python.read.split_min_max import split_min_max
         return split_min_max(self._scan.table, self.plan(), column)
-
-    def file_group_ranges(self):
-        from pypaimon.execution.python.utils.range_helper import RangeHelper
-        files = [entry.file for entry in self.plan_files()]
-        groups = RangeHelper(lambda file: file.non_null_row_id_range()).merge_overlapping_ranges(files)
-        return sorted((Range(min(file.non_null_row_id_range().from_ for file in group),
-                             max(file.non_null_row_id_range().to for file in group))
-                       for group in groups), key=lambda item: item.from_)
 
     def explain(self):
         from pypaimon.execution.python.read.explain import explain

@@ -106,11 +106,6 @@ class TableScan(source.TableScan):
         backend = self.table._read
         return backend.planner.list_partition_entries(backend.metadata_scan(self), include_level0=include_level0)
 
-    def file_group_ranges(self):
-        """List overlapping row-ID ranges before projection, row selection and LIMIT."""
-        backend = self.table._read
-        return backend.planner.file_group_ranges(backend.metadata_scan(self))
-
     def group_by_bucket(self):
         """Group unrestricted splits by their physical bucket for a bucket join."""
         return self.table._read.planner.group_by_bucket(self._execution)
