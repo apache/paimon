@@ -262,7 +262,8 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, p
     table = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"}).get_table(
         "default.test_pk_vector_golden").copy({"read.batch-size": str(batch_size)})
     plan = source_plan(table)
-    source = plan.splits()[0].data_split
+    from pypaimon.tests.split_utils import python_split
+    source = python_split(plan.splits()[0].data_split)
     if deleted:
         vector = BitmapDeletionVector()
         vector.delete(1)

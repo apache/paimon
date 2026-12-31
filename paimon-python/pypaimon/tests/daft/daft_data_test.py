@@ -36,6 +36,7 @@ daft = pytest.importorskip("daft")
 from daft import col, lit
 
 from pypaimon.daft.daft_paimon import _read_table
+from pypaimon.table.source.split import split_partition
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
 
 
@@ -870,7 +871,7 @@ def test_partition_filter_prunes_at_plan_level(append_only_table):
 
     # pruning reduced the planned splits, and only the matching partition remains
     assert 0 < len(pruned) < len(all_splits)
-    assert all(s.partition.to_dict().get("dt") == "2024-01-02" for s in pruned)
+    assert all(split_partition(s).to_dict().get("dt") == "2024-01-02" for s in pruned)
 
 
 def test_row_and_partition_filters_both_reach_planning_predicate(append_only_table):
@@ -904,7 +905,7 @@ def test_row_and_partition_filters_both_reach_planning_predicate(append_only_tab
     assert state.planning_predicate.method == "and"
 
     pruned = source._scan_read_builder(table, state).new_scan().plan().splits()
-    assert pruned and all(s.partition.to_dict().get("dt") == "2024-01-02" for s in pruned)
+    assert pruned and all(split_partition(s).to_dict().get("dt") == "2024-01-02" for s in pruned)
 
 
 def test_isnull_partition_filter_keeps_null_partition(append_only_table):

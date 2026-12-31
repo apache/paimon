@@ -250,6 +250,7 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
 
 
 def test_ray_filters_each_file_store_message_once(tmp_path):
+    from unittest.mock import patch
     from pypaimon import CatalogFactory
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -259,9 +260,10 @@ def test_ray_filters_each_file_store_message_once(tmp_path):
     sink = PaimonDatasink(table)
     messages = sink.write([pa.table({'id': [1]})], None)
     message, = messages
-    message.is_empty = Mock(wraps=message.is_empty)
-    sink.on_write_complete([messages])
-    message.is_empty.assert_called_once_with()
+    # Native message instances have read-only methods.
+    with patch.object(type(message), 'is_empty', wraps=message.is_empty) as is_empty:
+        sink.on_write_complete([messages])
+    is_empty.assert_called_once_with()
     assert sink.commit_result.row_count == 1
 
 

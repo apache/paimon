@@ -70,7 +70,8 @@ def _table(tmp_path, mode, setting, file_format='parquet'):
 
 def _write(table, mode, data):
     if mode == 'row_id':
-        writer = _RowIdUpdateFileWriter(table, (), data.column_names)
+        from pypaimon.tests.table_utils import python_table
+        writer = _RowIdUpdateFileWriter(python_table(table), (), data.column_names)
         writer.write_batches(iter(data.to_batches()))
         return
     builder = table.new_batch_write_builder()

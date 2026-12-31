@@ -231,7 +231,8 @@ def test_indexed_search_lookup_uses_planned_snapshot(tmp_path):
 
     def record_plan(scan):
         result = plan(scan)
-        lookup_snapshots.append(result.snapshot_id)
+        from pypaimon.table.source.plan import plan_snapshot_id
+        lookup_snapshots.append(plan_snapshot_id(result))
         return result
 
     def append_before_lookup(execution, result):
