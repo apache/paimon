@@ -77,7 +77,6 @@ def _read(table):
 def test_blob_default_and_overrides_reach_core(
         tmp_path, method_name, split_count, blob_parallelism):
     from unittest.mock import Mock
-    from pypaimon.execution.native.read import builder as native_builder
 
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -94,29 +93,20 @@ def test_blob_default_and_overrides_reach_core(
     # Repeated real splits exercise Core grouping with fewer/more splits than
     # its BLOB worker budget, without manufacturing storage metadata.
     splits = splits * split_count
-    configured = []
-    configure = native_builder._configure_native_read_builder
-
-    def observe_builder(*args, **kwargs):
-        builder = Mock(wraps=configure(*args, **kwargs))
-        configured.append(builder)
-        return builder
-
-    with patch.object(native_builder, '_configure_native_read_builder', side_effect=observe_builder), \
+    read = read_builder.new_read()
+    execution = Mock(wraps=read._execution)
+    with patch.object(read, '_execution', execution), \
             patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                   side_effect=AssertionError('Python fallback')):
-        result = getattr(read_builder.new_read(), method_name)(
+        result = getattr(read, method_name)(
             splits, parallelism=128, blob_parallelism=blob_parallelism)
         if method_name != 'to_arrow':
             result = result.read_all()
     expected = _data().to_pylist() * split_count
     assert sorted(result.to_pylist(), key=lambda row: row['id']) == sorted(
         expected, key=lambda row: row['id'])
-    assert len(configured) == 1
-    if blob_parallelism is None:
-        configured[0].with_blob_parallelism.assert_not_called()
-    else:
-        configured[0].with_blob_parallelism.assert_called_once_with(blob_parallelism)
+    execution.read_arrow.assert_called_once()
+    assert execution.read_arrow.call_args[1]['blob_parallelism'] == blob_parallelism
 
 
 def _physical_files(tmp_path):
@@ -662,10 +652,13 @@ def test_iterator_blob_keeps_table_storage_after_reader_closes(tmp_path):
     with closing(builder.new_read().to_iterator(splits)) as rows:
         blob = next(rows).get_blob(1)
     assert blob.to_descriptor().length == 40
-    with patch('pypaimon.common.uri_reader.FileUriReader.new_input_stream',
-               side_effect=AssertionError('reopened a native BLOB through Python FileIO')):
+    from pypaimon.execution.native.file_io import RustFileIO
+    assert isinstance(blob.uri_reader.file_io, RustFileIO)
+    with patch.object(RustFileIO, 'open_blob', autospec=True,
+                      side_effect=RustFileIO.open_blob) as open_blob:
         assert blob.to_data() == bytes([1]) * 40
         descriptor = blob.to_descriptor()
+        open_blob.assert_called_once_with(blob.uri_reader.file_io, descriptor)
         with blob.uri_reader.new_input_stream(descriptor.uri) as stream:
             stream.seek(descriptor.offset)
             assert stream.read(40) == bytes([1]) * 40
