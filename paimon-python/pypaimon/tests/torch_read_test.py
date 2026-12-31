@@ -884,6 +884,17 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
                          bounded.__getitems__([2, 8, 3, 2]))
 
+    def test_lazy_dataset_serializes_scan_input_once(self):
+        table, _, _ = self._map_blob_source('default.lazy_worker')
+        builder = table.new_read_builder().with_projection(['id'])
+        plan = builder.new_scan().plan()
+        dataset = builder.new_read().to_torch(plan, streaming=False)
+        self.assertIsNotNone(dataset._row_id_index)
+        self.assertNotIn('splits', dataset.__getstate__())
+        restored = pickle.loads(pickle.dumps(dataset))
+        self.assertEqual(dataset[:], restored[:])
+        self.assertEqual(len(dataset), builder.new_read().to_arrow(plan).num_rows)
+
     def test_descriptor_cache_rejects_selected_rows_with_or_without_plan(self):
         table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_ranges')
         builder = table.new_read_builder().with_projection(['image', 'id'])
@@ -1441,7 +1452,7 @@ class TorchReadTest(unittest.TestCase):
 
         self.assertIsInstance(dataset._data, pa.Table)
         self.assertIsNone(dataset.table_read)
-        self.assertIsNone(dataset.splits)
+        self.assertIsNone(dataset._row_id_index)
         with patch.object(
                 TableRead, 'to_arrow', side_effect=AssertionError(
                     'materialized dataset must not read another batch')):

@@ -87,6 +87,7 @@ def records(batches):
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
 def test_index_lookup_preserves_duplicates_and_nulls(lookup, kind):
     table, _ = lookup
+    assert not hasattr(table.new_read_builder(), "new_indexed_lookup")
     table.create_global_index("col0", kind)
     lookup_batch = worker(table)
     try:

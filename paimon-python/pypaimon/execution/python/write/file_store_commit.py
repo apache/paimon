@@ -43,6 +43,7 @@ from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdExistenceConflict,
 )
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.execution.python.write.commit.row_id_conflict_rewriter import (
     RowIdConflictRewriter,
     RowIdRewriteResult,
@@ -57,18 +58,20 @@ from pypaimon.execution.python.partition_spec import partition_spec_filter
 logger = logging.getLogger(__name__)
 
 
-def _row_id_check_from_messages(messages: List[CommitMessage]) -> Optional[int]:
-    """Check conflicts from the earliest baseline, matching the native committer."""
+def _row_id_check_from_messages(messages: List[CommitMessage], data_evolution: bool) -> Optional[int]:
+    """A DE batch must share one nextRowId boundary for conflict detection."""
     check_from_snapshot = None
     for message in messages:
-        snapshot = message.check_from_snapshot
+        snapshot = conflict_baseline(message)
         if snapshot is None:
             continue
-        if snapshot < 0:
-            raise ValueError('Invalid row-id check snapshot: %s' % snapshot)
-        check_from_snapshot = (snapshot if check_from_snapshot is None
-                               else min(check_from_snapshot, snapshot))
-    if check_from_snapshot is not None:
+        if check_from_snapshot is not None:
+            if data_evolution and check_from_snapshot != snapshot:
+                raise ValueError(
+                    f'Commit messages have different row-id check snapshots: {check_from_snapshot} and {snapshot}')
+            snapshot = min(snapshot, check_from_snapshot)
+        check_from_snapshot = snapshot
+    if data_evolution and check_from_snapshot is not None:
         for message in messages:
             if message.check_from_snapshot is not None:
                 continue
@@ -197,7 +200,8 @@ class FileStoreCommit:
             return
 
         _reject_compact_increment(commit_messages)
-        check_from_snapshot = _row_id_check_from_messages(commit_messages)
+        check_from_snapshot = _row_id_check_from_messages(
+            commit_messages, self.conflict_detection.data_evolution_enabled)
         self._set_fixed_bucket_commit_check(commit_messages)
         # A committer can be reused; an untagged commit clears the prior baseline.
         self.conflict_detection._row_id_check_from_snapshot = check_from_snapshot
@@ -258,7 +262,8 @@ class FileStoreCommit:
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit the given commit messages in overwrite mode."""
         _reject_compact_increment(commit_messages)
-        check_from_snapshot = _row_id_check_from_messages(commit_messages)
+        check_from_snapshot = _row_id_check_from_messages(
+            commit_messages, self.conflict_detection.data_evolution_enabled)
         self._set_fixed_bucket_commit_check(commit_messages)
         self.conflict_detection._row_id_check_from_snapshot = check_from_snapshot
         logger.info(

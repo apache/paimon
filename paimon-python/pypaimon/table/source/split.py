@@ -34,20 +34,20 @@ def is_native_split(split):
     return isinstance(split, getattr(sys.modules.get('pypaimon_rust'), 'Split', ()))
 
 
-def split_files(split):
-    """Full file metadata for consumers that need Python stats or resolved paths."""
+def split_metadata(split):
+    """Expose Python properties only for consumers inspecting individual splits."""
     if is_native_split(split):
-        from pypaimon.execution.native.file_metadata import data_file
-        return [data_file(file, bucket_path=split.bucket_path()) for file in split.data_files()]
-    return split.files
+        from pypaimon.execution.native.file_metadata import SplitMetadata
+        return SplitMetadata(split)
+    return split
+
+
+def split_files(split):
+    return split_metadata(split).files
 
 
 def split_partition(split):
-    """Read typed partition values, including nulls, from a planned split."""
-    if is_native_split(split):
-        from pypaimon.execution.native.file_metadata import partition_row
-        return partition_row(split.partition_bytes(), split.partition_fields())
-    return split.partition
+    return split_metadata(split).partition
 
 
 class Split(ABC):
@@ -99,51 +99,43 @@ class _DelegatingSplit(Split):
 
     @property
     def row_count(self) -> int:
-        return self._split.row_count() if is_native_split(self._split) else self._split.row_count
+        return split_metadata(self._split).row_count
 
     @property
     def files(self) -> List[DataFileMeta]:
-        return split_files(self._split)
+        return split_metadata(self._split).files
 
     @property
     def partition(self) -> GenericRow:
-        return split_partition(self._split)
+        return split_metadata(self._split).partition
 
     @property
     def bucket(self) -> int:
-        return self._split.bucket() if is_native_split(self._split) else self._split.bucket
+        return split_metadata(self._split).bucket
 
     @property
     def file_paths(self):
-        if is_native_split(self._split):
-            from pypaimon.utils.path import to_file_io_path
-            return [to_file_io_path(file.path) for file in self._split.files()]
-        return self._split.file_paths
+        return split_metadata(self._split).file_paths
 
     @property
     def file_size(self):
-        return self._split.total_size() if is_native_split(self._split) else self._split.file_size
+        return split_metadata(self._split).file_size
 
     @property
     def is_streaming(self):
-        if is_native_split(self._split):
-            return self._split.is_streaming()
-        return getattr(self._split, 'is_streaming', False)
+        return getattr(split_metadata(self._split), 'is_streaming', False)
 
     @property
     def snapshot_id(self):
-        return self._split.snapshot_id() if is_native_split(self._split) else self._split.snapshot_id
+        return split_metadata(self._split).snapshot_id
 
     @property
     def raw_convertible(self):
-        return self._split.raw_convertible() if is_native_split(self._split) else self._split.raw_convertible
+        return split_metadata(self._split).raw_convertible
 
     @property
     def data_deletion_files(self):
-        if is_native_split(self._split):
-            files = self._split.deletion_files()
-            return files and [DeletionFile(*file) if file else None for file in files]
-        return self._split.data_deletion_files
+        return split_metadata(self._split).data_deletion_files
 
 
 class _SelectedSplit(_DelegatingSplit):

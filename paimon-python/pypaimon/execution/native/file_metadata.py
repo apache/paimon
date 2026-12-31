@@ -79,3 +79,58 @@ def index_file(value):
                                meta.extra_field_ids, meta.index_meta, meta.source_meta)
     return IndexFileMeta(value.index_type(), value.file_name(), value.file_size(), value.row_count(),
                          ranges, value.external_path(), meta)
+
+
+class SplitMetadata:
+    """Lazy property access for split diagnostics and explicit Python selections."""
+
+    __slots__ = ('_split',)
+
+    def __init__(self, split):
+        self._split = split
+
+    @property
+    def partition(self):
+        return partition_row(self._split.partition_bytes(), self._split.partition_fields())
+
+    @property
+    def files(self):
+        bucket = self._split.bucket_path()
+        return [data_file(file, bucket_path=bucket) for file in self._split.data_files()]
+
+    @property
+    def file_paths(self):
+        return [to_file_io_path(file.path) for file in self._split.files()]
+
+    @property
+    def data_deletion_files(self):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        files = self._split.deletion_files()
+        return files and [DeletionFile(*file) if file else None for file in files]
+
+    @property
+    def file_size(self):
+        return self._split.total_size()
+
+    @property
+    def row_count(self):
+        return self._split.row_count()
+
+    @property
+    def bucket(self):
+        return self._split.bucket()
+
+    @property
+    def is_streaming(self):
+        return self._split.is_streaming()
+
+    @property
+    def snapshot_id(self):
+        return self._split.snapshot_id()
+
+    @property
+    def raw_convertible(self):
+        return self._split.raw_convertible()
+
+    def merged_row_count(self):
+        return self._split.merged_row_count()

@@ -253,6 +253,20 @@ def test_worker_transform_is_serializable_after_compilation():
     assert restored(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
 
 
+@pytest.mark.parametrize('name', ['_ROW_ID', 't._ROW_ID'])
+def test_update_callback_can_read_row_id_only(name):
+    def assignment(rows):
+        assert rows.column_names == ['t._ROW_ID']
+        assert rows.schema.metadata == {b'unit': b'kWh'}
+        return rows['t._ROW_ID']
+
+    output = pa.schema([('_ROW_ID', pa.int64()), ('v', pa.int64())])
+    transform = transforms.for_updates([_update({'v': assignment})], [], output)
+    for value in (3, 7):
+        batch = pa.table({name: [value]}, metadata={'unit': 'kWh'})
+        assert transform(batch).to_pydict() == {'_ROW_ID': [value], 'v': [value]}
+
+
 @pytest.mark.parametrize('backend', ['native', 'python'])
 def test_self_update_callable_keeps_explicit_unqualified_projection(tmp_path, backend):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
@@ -265,6 +279,7 @@ def test_self_update_callable_keeps_explicit_unqualified_projection(tmp_path, ba
         calls.append(rows.column_names)
         assert rows['id'].to_pylist() == [2]
         assert rows['_ROW_ID'].to_pylist() == [1]
+        assert rows.schema.metadata == {b'unit': b'kWh'}
         return rows.column('value')
 
     schema = pa.schema([('id', pa.int64()), ('flag', pa.int64()), ('value', pa.int32()), ('unused', pa.string())])
@@ -277,7 +292,7 @@ def test_self_update_callable_keeps_explicit_unqualified_projection(tmp_path, ba
     assert plan.updates.target_columns == ['_ROW_ID', 'id', 'flag', 'value']
     assert not calls
     batch = pa.table({'_ROW_ID': [0, 1, 2], 'id': [1, 2, 3], 'flag': [0, 1, -1],
-                      'value': pa.array([3, 4, 5], type=pa.int32())})
+                      'value': pa.array([3, 4, 5], type=pa.int32())}, metadata={'unit': 'kWh'})
     updates, deletes = plan.self_merge_execution(batch)
     assert updates.to_pylist() == [{'_ROW_ID': 1, 'value': 4}]
     assert deletes.to_pylist() == [2]

@@ -23,11 +23,8 @@ from pypaimon.execution.native.read.builder import _with_snapshot, configure_sea
 
 def _native_full_text_builder(builder):
     table = builder._table
-    native = _with_snapshot(table, _native_table(table).new_full_text_search_builder(), search=builder)
+    native = _with_snapshot(table, _native_table(table).new_full_text_search_builder())
     native.with_query(builder._text_columns()[0].name, builder._query)
-    # Check before NULL folding can turn a mixed predicate into a partition-only filter.
-    if builder._filter is not None and native.is_primary_key_search():
-        raise NotImplementedError("Primary-key full-text search does not support non-partition filters yet.")
     if builder._limit is not None:
         native.with_limit(builder._limit)
     return configure_search_filters(native, builder)

@@ -25,13 +25,14 @@ import pyarrow as pa
 
 from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
+    restore_join_keys,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
 from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
 )
-from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema
 from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 from pypaimon.execution.python.write.merge_inputs import (
     _NormalizedClause, _normalize_on, _prepare_clauses,
@@ -269,7 +270,7 @@ def _matched(
     def _transform(batch):
         if self_merge:
             names = [f"{side}.{name}" for side in ("t", "s") for name in batch.column_names]
-            remaining = pa.Table.from_arrays(batch.columns * 2, names=names)
+            remaining = pa.Table.from_arrays(batch.columns * 2, names=names, metadata=batch.schema.metadata)
         else:
             remaining = restore_join_keys(batch, on_pairs)
         parts, deleted = [], []
@@ -284,7 +285,9 @@ def _matched(
             if not is_delete and updates:
                 callable_input = None
                 if requested and any(callable(v) and not isinstance(v, type) for v in spec.values()):
-                    callable_input = matched.select([f"t.{col}" for col in requested]).rename_columns(requested)
+                    callable_input = pa.Table.from_arrays(
+                        [matched.column(f"t.{col}") for col in requested],
+                        names=requested, metadata=batch.schema.metadata)
                 parts.append(vectorized_matched_transform(
                     matched, spec, on_pairs,
                     update_cols, row_id_name,
