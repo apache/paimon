@@ -28,7 +28,6 @@ from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
 
 from pypaimon.common.options.options import Options
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
     should_read as _should_read_source)
@@ -90,7 +89,7 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             index_type = VectorIndexOptions.resolve(
                 Options(dict(scan_table.table_schema.options)), None,
                 self._vector_column.name, default_metric=False).index_type
-        entries = IndexFileHandler(table=scan_table).scan(
+        entries = scan_table.metadata_reader().index_entries(
             snapshot,
             lambda entry: _matches(entry, self._vector_column.id, index_type,
                                    self._partition_filter))

@@ -77,9 +77,9 @@ def validate_restore_snapshot(owner, snapshot_id):
         raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
 
 
-def row_update(update, commit_identifier):
+def row_update(update):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(update, commit_identifier)
+    return PythonTableUpdate(update)
 
 
 def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
@@ -97,11 +97,6 @@ def predicate_update(request, predicate, assignments, commit_identifier, read_co
 def predicate_delete(request, predicate, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
     return PythonTableUpdate(request, commit_identifier, predicate).delete()
-
-
-def row_id_delete(request, row_ids, commit_identifier):
-    from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier).delete_by_row_id(row_ids)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, owner=None):
@@ -204,16 +199,25 @@ def check_update_access(table):
     _authorize_update(table)
 
 
-def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+def _index_partition_filter(request, predicate):
+    if predicate is None:
+        return None
+    from pypaimon.common.predicate_utils import rewrite_predicate_indices
+    return rewrite_predicate_indices(predicate, request._table.partition_keys_fields)
+
+
+def build_global_index(request, partition_filter, *, execute, **kwargs):
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-    return PythonGlobalIndexBuilder(request).build(
-        partition_filter, execution=execution, concurrency=concurrency,
-        ray_remote_args=ray_remote_args)
+    from pypaimon.execution.common.commit import commit_index_changes
+    messages = PythonGlobalIndexBuilder(request).build(_index_partition_filter(request, partition_filter), **kwargs)
+    return commit_index_changes(request._table, messages) if execute else messages
 
 
-def build_global_index_drop(request, partition_filter):
-    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
-    return execute(request, partition_filter)
+def build_global_index_drop(request, partition_filter, *, execute, dry_run=False):
+    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as build
+    from pypaimon.execution.common.commit import commit_index_changes
+    messages = build(request, _index_partition_filter(request, partition_filter))
+    return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run) if execute else messages
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *,

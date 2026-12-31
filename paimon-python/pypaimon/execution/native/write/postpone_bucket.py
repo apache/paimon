@@ -52,38 +52,27 @@ class NativePostponeBucketPlanner:
     """Keep Python plans serializable while Rust evaluates all input rows."""
 
     def __init__(self, table, known_num_buckets=None):
-        self.table = table
-        self._planner = None
+        from pypaimon_rust.datafusion import PostponeBucketPlanner
+
         native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)
-        self._plan = (known_num_buckets if isinstance(known_num_buckets, PostponeBucketPlan)
-                      else PostponeBucketPlan(known_num_buckets))
-        self._prepare(native_table)
-
-    def _prepare(self, native_table=None):
-        from pypaimon_rust.datafusion import PostponeBucketPlanner
-        if native_table is None:
-            native_table = _native_table(self.table)
-        self._planner = PostponeBucketPlanner(
-            native_table.schema(), self._plan.to_arrow(self.table))
-
-    def _ensure_planner(self):
-        if self._planner is None:
-            self._prepare()
-        return self._planner
+        if not isinstance(known_num_buckets, PostponeBucketPlan):
+            known_num_buckets = PostponeBucketPlan(known_num_buckets)
+        self._planner = PostponeBucketPlanner(native_table.schema(), known_num_buckets.to_arrow(table))
+        self._schema = _partition_schema(table).append(pa.field('row_count', pa.int64(), nullable=False))
+        self._schema = self._schema.append(pa.field('data_size', pa.int64(), nullable=False))
 
     def current_plan(self):
-        self._plan = _ArrowBucketPlan(self._ensure_planner().current_plan())
-        return self._plan
+        return _ArrowBucketPlan(self._planner.current_plan())
 
     def partition_statistics(self, data):
-        stats = pa.Table.from_batches([self._ensure_planner().input_statistics(data)])
+        stats = pa.Table.from_batches([self._planner.input_statistics(data)])
         # Ray needs unique names even when a partition key is called row_count.
         return stats.rename_columns([str(i) for i in range(stats.num_columns)])
 
     def combine_statistics(self, batches):
-        schema = self._statistics_schema()
+        schema = self._schema
         # Ray uses positional names to allow partition keys named row_count or data_size.
         partials = (pa.RecordBatch.from_arrays(batch.columns, schema=schema)
                     for table in batches for batch in table.to_batches())
@@ -92,33 +81,21 @@ class NativePostponeBucketPlanner:
     def input_partition_stats(self, data):
         # Only the standalone mapping API needs Python keys. Ray passes the
         # positional batches directly to Core, which combines worker totals.
-        stats = self._ensure_planner().input_statistics(data)
+        stats = self._planner.input_statistics(data)
         return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in stats.columns))}
-
-    def _statistics_schema(self):
-        schema = _partition_schema(self.table)
-        schema = schema.append(pa.field('row_count', pa.int64(), nullable=False))
-        schema = schema.append(pa.field('data_size', pa.int64(), nullable=False))
-        return schema
 
     def plan(self, partition_stats):
         if not isinstance(partition_stats, (pa.RecordBatch, pa.RecordBatchReader, pa.Table)):
             partition_stats = self._statistics_batch(partition_stats)
-        self._plan = _ArrowBucketPlan(self._ensure_planner().plan(partition_stats))
-        return self._plan
+        return _ArrowBucketPlan(self._planner.plan(partition_stats))
 
     def _statistics_batch(self, partition_stats):
-        schema = self._statistics_schema()
+        schema = self._schema
         columns = _partition_columns(partition_stats, list(schema)[:-2], 'Input statistics')
         columns.extend([
             pa.array([stats[i] for stats in partition_stats.values()], type=pa.int64())
             for i in range(2)])
         return pa.RecordBatch.from_arrays(columns, schema=schema)
-
-    def __getstate__(self):
-        state = dict(self.__dict__)
-        state['_planner'] = None
-        return state
 
     @staticmethod
     def _load_bucket_metadata(table, native_table=None):

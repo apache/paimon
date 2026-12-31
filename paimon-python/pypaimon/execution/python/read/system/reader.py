@@ -27,9 +27,9 @@ from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.execution.python.read.predicate import (
     Like, TESTERS, _timestamp_literal_in_field_units, predicate_to_arrow)
-from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
+from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
-from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
+from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices, unwrap_encoded_scalar
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 
@@ -168,7 +168,7 @@ def _timestamp_literals(field_type, literals, membership):
     fallback = []
     for value in literals:
         try:
-            value = _unwrap_encoded_scalar(value)
+            value = unwrap_encoded_scalar(value)
             if value is None or (isinstance(value, pyarrow.Scalar) and not value.is_valid):
                 nanos.append(None)
                 continue
@@ -190,7 +190,7 @@ def _timestamp_literals(field_type, literals, membership):
             # A datetime's UTC offset can be unrepresentable at a calendar boundary.
             pass
         if not membership:
-            return None, [_unwrap_encoded_scalar(v) for v in literals]
+            return None, [unwrap_encoded_scalar(v) for v in literals]
         fallback.append(value)
     return nanos, fallback
 

@@ -27,11 +27,9 @@ import pytest
 
 from pypaimon.tests.commit_utils import python_commit, python_message
 from pypaimon import CatalogFactory, Schema
-from pypaimon.index.dynamic_bucket import to_signed_int32, validate_bucket_id
 from pypaimon.execution.python.write.dynamic_bucket import (
-    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner,
+    DynamicBucketAssigner, _PartitionIndex, _iter_hashes, compute_assigner, to_signed_int32, validate_bucket_id,
 )
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -83,7 +81,7 @@ class DynamicBucketTest(unittest.TestCase):
     def _hash_indexes(table):
         snapshot = table.snapshot_manager().get_latest_snapshot()
         return [
-            entry for entry in IndexFileHandler(table).scan(snapshot)
+            entry for entry in table.metadata_reader().index_entries(snapshot)
             if entry.index_file.index_type == 'HASH'
         ]
 
@@ -257,10 +255,7 @@ class DynamicBucketTest(unittest.TestCase):
         entry = Mock()
         entry.bucket = 32768
 
-        with patch(
-            'pypaimon.execution.python.write.dynamic_bucket.IndexFileHandler'
-        ) as handler:
-            handler.return_value.scan.return_value = [entry]
+        with patch.object(assigner.table.metadata_reader(), 'index_entries', return_value=[entry]):
             with patch.object(
                 assigner, '_active_data_buckets', return_value=set()
             ):

@@ -288,16 +288,11 @@ def test_explain_keeps_masked_filter_candidates(table):
 
 
 @pytest.mark.parametrize('table', ['partitioned-append', 'partitioned-primary-key'], indirect=True)
-@pytest.mark.parametrize('file_scanner_selector', [False, True])
-def test_explicit_partition_filter_on_masked_key_is_rejected(table, file_scanner_selector):
+def test_explicit_partition_filter_on_masked_key_is_rejected(table):
     authorize(table, rules())
     predicate = PredicateBuilder(table.fields).equal('secret', 'alpha')
     builder = table.new_read_builder()
-    if file_scanner_selector:
-        scan = builder.new_scan()
-        scan.file_scanner.partition_key_predicate = predicate.new_index(0)
-    else:
-        scan = builder.with_partition_filter(predicate).new_scan()
+    scan = builder.with_partition_filter(predicate).new_scan()
     with pytest.raises(ValueError, match='partition filters cannot reference masked columns'):
         scan.plan()
 
@@ -313,9 +308,9 @@ def test_file_partition_selection_survives_masked_predicate_pruning(
     if derived_partition:
         predicate = predicates.and_predicates([predicate, predicates.equal('secret', 'alpha')])
     builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    if selected_partition is not None:
+        builder.with_partition_filter(predicates.equal('secret', selected_partition))
     scan = builder.new_scan()
-    scan.file_scanner.partition_key_predicate = (
-        None if selected_partition is None else predicates.equal('secret', selected_partition).new_index(0))
     plan = scan.plan()
     expected = ({'alpha'} if derived_partition else {'alpha', 'beta', 'gamma'})
     if selected_partition is not None:

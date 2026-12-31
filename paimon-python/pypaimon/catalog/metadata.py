@@ -18,8 +18,8 @@
 from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
+from pypaimon.common.java_string import is_blank
 from pypaimon.common.json_util import T, json_field
-from pypaimon.management.java_string import is_blank
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 

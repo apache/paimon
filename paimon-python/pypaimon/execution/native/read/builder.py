@@ -20,7 +20,8 @@
 import json
 from typing import List, Optional
 
-from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
+from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_utils import unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import DataField, RowType
@@ -45,7 +46,7 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     result = {
         'method': predicate.method,
         'field': predicate.field,
-        'literals': [_unwrap_encoded_scalar(value) for value in predicate.literals or []],
+        'literals': [unwrap_encoded_scalar(value) for value in predicate.literals or []],
     }
     if predicate.field_path:
         result['field'] = predicate.field_path[0]

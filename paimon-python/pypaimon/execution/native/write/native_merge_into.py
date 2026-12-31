@@ -20,7 +20,7 @@
 from pypaimon.execution.native.read.builder import _native_read_builder
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.write.merge_transform import normalize_on, prepare_clauses, validate_source_columns
-from pypaimon.execution.native.write.native_update import _new_update
+from pypaimon.execution.native.write.native_update import create_native_update
 
 
 def create_native_merge_into(table, source, on, matched, not_matched, commit_user, commit_identifier, *,
@@ -40,7 +40,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
     else:
         source = _normalize_memory_source(source)
 
-    writer = _new_update(table, commit_user, stream=stream, owner=owner)
+    writer = create_native_update(table, commit_user, stream=stream, owner=owner)
     kwargs = dict(commit_identifier=commit_identifier) if stream else {}
     return writer.merge_into(
         source, on=list(zip(target_keys, source_keys)), when_matched=actions, when_not_matched=inserts, **kwargs)

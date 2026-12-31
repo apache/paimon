@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.write.input_routing import NativeInputRouter
+from pypaimon_rust.datafusion import BucketRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.ray.shuffle import _make_bucket_udf
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
@@ -58,7 +58,7 @@ def test_ray_bucket_hashes_match_writer_for_reordered_subset(rest_client, bucket
                       side_effect=AssertionError('Python partitions')), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code', side_effect=AssertionError('Python hashes')):
         router = create_input_router(table)
-        assert isinstance(router, NativeInputRouter)
+        assert isinstance(router, BucketRouter)
         restored = pickle.loads(pickle.dumps(router))
         chunked = pa.concat_tables([pa.Table.from_batches([batch.slice(0, 2)]),
                                     pa.Table.from_batches([batch.slice(2, 2)])])
@@ -105,7 +105,7 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
     with patch.object(PostponeFixedBucketInputRouter, 'extract_partition_bucket_batch',
                       side_effect=AssertionError('Python postpone hashes')):
         router = create_input_router(table, plan)
-        assert isinstance(router, NativeInputRouter)
+        assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected_buckets
         # A worker reconstructs from the immutable plan without SDK pickling.
         assert pickle.loads(pickle.dumps(router)).route(batch).to_pylist() == expected_buckets
@@ -145,7 +145,7 @@ def test_nullable_noncompact_bucket_keys_match_java(rest_client, key_type, value
     assert expected[0] == expected[2] == null_bucket
     with patch.object(FixedBucketInputRouter, '_binary_row_hash_code', side_effect=AssertionError('Python hashes')):
         router = create_input_router(table)
-        assert isinstance(router, NativeInputRouter)
+        assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected
 
 
@@ -186,6 +186,6 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
     with patch.object(PostponeFixedBucketInputRouter, 'extract_partition_bucket_batch',
                       side_effect=AssertionError('Python bucket hashing')):
         router = create_input_router(table, plan)
-        assert isinstance(router, NativeInputRouter)
+        assert isinstance(router, BucketRouter)
         assert router.route(batch).to_pylist() == expected_buckets
         assert router.route(chunked).to_pylist() == expected_buckets

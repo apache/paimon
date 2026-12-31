@@ -21,6 +21,7 @@ Conflict detection for commit operations.
 
 import bisect
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -399,11 +400,10 @@ class ConflictDetection:
         ]
 
     def check_global_index_row_id_existence(self, base_entries, delta_index_entries=None):
-        if not self.data_evolution_enabled:
-            return None
-
         indexes_to_check = self.global_index_file_additions(delta_index_entries)
-        if not indexes_to_check:
+        if not indexes_to_check or self.table.is_primary_key_table:
+            return None
+        if not self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             return None
 
         data_ranges = {}

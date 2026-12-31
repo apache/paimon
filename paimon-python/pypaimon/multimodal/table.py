@@ -745,7 +745,7 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-        positions = builder.row_id_index.take_indices(batch.column(0), requested)
+        positions = builder.take_indices(batch.column(0), requested)
         return batch.take(positions).select(columns)
 
     def video_clip(self, frames):

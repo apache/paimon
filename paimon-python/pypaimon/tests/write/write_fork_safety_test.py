@@ -82,7 +82,7 @@ def _operation(tmp_path, operation):
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId', pure))
-                factory = 'create_native_row_id_delete'
+                factory = 'create_native_update'
                 invoke = lambda: TableDeleteByRowId(table)
             elif operation in ('update', 'batch-update'):
                 data = data.append_column('_ROW_ID', pa.array([0], pa.int64()))
@@ -101,7 +101,7 @@ def _operation(tmp_path, operation):
             elif operation == 'delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_delete'
+                factory = 'create_native_update'
                 invoke = lambda: updater.delete_by_row_id([0])
             elif operation == 'predicate-delete':
                 context.enter_context(patch(
@@ -171,7 +171,7 @@ def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
     native = Mock()
     native.merge_into.side_effect = failure
     from pypaimon.write.merge_types import WhenMatched
-    with patch('pypaimon.execution.native.write.native_merge_into._new_update',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), patch(
             'pypaimon.execution.python.write.merge_into.PythonTableMergeInto',
             side_effect=_PythonFallbackEntered) as pure:

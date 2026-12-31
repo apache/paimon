@@ -93,7 +93,7 @@ def test_ray_planning_uses_native_metadata_and_input_routing(
     native_table = _native_table(table)
     with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.input_routing._native_table',
+            patch('pypaimon.execution.native.table._native_table',
                   return_value=native_table), \
             patch('pypaimon.execution.native.write.postpone_bucket.NativePostponeBucketPlanner.plan',
                   return_value=PostponeBucketPlan(expected)), \
@@ -128,7 +128,7 @@ def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execut
     native_table = _native_table(table)
     with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.input_routing._native_table',
+            patch('pypaimon.execution.native.table._native_table',
                   return_value=_native_table(table)), \
             patch('pypaimon.ray.write._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.ray.write._write_primary_key_groups') as write:
@@ -166,7 +166,7 @@ def test_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_
     failure = TimeoutError('Ray task may have written files')
     with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=_native_table(table)), \
-            patch('pypaimon.execution.native.write.input_routing._native_table',
+            patch('pypaimon.execution.native.table._native_table',
                   return_value=_native_table(table)), \
             patch('pypaimon.ray.write._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.ray.write._write_primary_key_groups', side_effect=failure) as write:

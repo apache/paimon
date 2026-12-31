@@ -23,7 +23,7 @@ from copy import copy
 from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split, read_splits
+from pypaimon.execution.native.read.split_adapter import read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -33,7 +33,16 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
-    row_id_index = NativeRowIdReadIndex
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(splits)
+
+    @staticmethod
+    def take_indices(found, requested):
+        from pypaimon_rust import RowIdReadIndex
+        from pypaimon.utils.arrow_utils import as_array
+        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
 
     @staticmethod
     def selected_row_count(table, split):
@@ -99,14 +108,11 @@ class NativeReadBuilder(ReadBuilder):
         return NativeTableScan(scan)
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def stream_scan(table, **options):
         from pypaimon.execution.native.runtime import propagate_fork_safety_error
         try:
             from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-            return StreamTableScan(
-                scan.table, predicate=scan.predicate, read_type=scan._read_type,
-                poll_interval_ms=poll_interval_ms, bucket_filter=scan._bucket_filter,
-                consumer_id=scan._consumer_id)
+            return StreamTableScan(table, **options)
         except Exception as error:
             propagate_fork_safety_error(error)
             raise

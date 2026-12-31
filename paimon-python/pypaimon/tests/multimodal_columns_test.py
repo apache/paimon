@@ -749,7 +749,6 @@ def test_scan_accepts_flat_and_chunked_row_ids(frames):
     for selection in (ids, pa.chunked_array([ids]), pa.chunked_array([ids[:1], ids[1:]])):
         scan = read.new_scan().with_row_ranges(selection)
         assert sorted(read.new_read().to_arrow(scan.plan_all())["_ROW_ID"].to_pylist()) == [0, 4]
-        scan.file_scanner.with_row_ranges(selection)
         assert sorted(read.new_read().to_arrow(scan.plan())["_ROW_ID"].to_pylist()) == [0, 4]
 
     assert not read.new_scan().with_row_ranges(ids[:0]).plan_all().splits()

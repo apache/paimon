@@ -23,11 +23,13 @@ import pyarrow as pa
 RowIdInput = Union[Sequence[int], pa.Array, pa.ChunkedArray]
 
 
+def prepare_delete_row_ids(row_ids: RowIdInput):
+    """Coerce Python sequences once and let the backend consume Arrow chunks directly."""
+    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+        return row_ids
+    return normalize_row_ids(row_ids)
+
+
 def normalize_row_ids(row_ids: RowIdInput):
     from pypaimon.execution.common.row_input import normalize_row_ids as normalize
     return normalize(row_ids)
-
-
-def row_update_values(table, rows, row_ids_by_row, column_names):
-    from pypaimon.execution.common.row_input import row_update_values as values
-    return values(table, rows, row_ids_by_row, column_names)

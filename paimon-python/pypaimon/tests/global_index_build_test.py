@@ -63,7 +63,6 @@ from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer imp
     train_sample_ratio,
 )
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.schema.data_types import ArrayType, AtomicType, RowType
@@ -325,7 +324,7 @@ class GlobalIndexBuildTest(
         finally:
             commit.close()
         self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat'))
-        self.assertEqual([], IndexFileHandler(table).scan(None))
+        self.assertEqual([], table.metadata_reader().index_entries())
 
     @pytest.mark.usefixtures("index_catalog")
     def test_vector_build_preserves_field_option_formats(self):
@@ -386,14 +385,14 @@ class GlobalIndexBuildTest(
                     self.assertEqual(value, actual[key])
 
     @pytest.mark.usefixtures("index_catalog")
-    def test_build_preserves_captured_view_and_option_sources(self):
+    def test_build_preserves_option_sources(self):
         from pypaimon.execution.native.write import native_index_build
         from pypaimon.execution.native.table import _resolved_schema_json
         from unittest.mock import Mock
 
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
-            'ivf-pq.metric': 'l2'}))._copy_with_snapshot(None)
+            'ivf-pq.metric': 'l2'}))
         sdk = types.ModuleType('pypaimon_rust.datafusion')
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         for metric in ('cosine', None):
@@ -406,8 +405,7 @@ class GlobalIndexBuildTest(
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge:
                     self.assertEqual([], request.build())
                 captured = bridge.call_args[0][0]
-                self.assertTrue(hasattr(captured, '_read_snapshot'))
-                self.assertIsNone(captured._read_snapshot)
+                self.assertFalse(captured.is_snapshot_pinned())
                 schema = json.loads(_resolved_schema_json(captured))
                 actual = native.with_options.call_args[0][0]
                 if metric is None:
@@ -545,7 +543,7 @@ class GlobalIndexBuildTest(
                     commit.close()
                 # Both deleted keys and the live key belong to index coverage.
                 self.assertEqual(1, table.create_global_index('name', index_type=kind))
-                entries = [e for e in IndexFileHandler(table).scan(None) if e.index_file.index_type == kind]
+                entries = [e for e in table.metadata_reader().index_entries() if e.index_file.index_type == kind]
                 self.assertEqual(3, sum(e.index_file.row_count for e in entries))
                 self.assertEqual([(0, 2)], [(e.index_file.global_index_meta.row_range_start,
                                             e.index_file.global_index_meta.row_range_end) for e in entries])
@@ -609,7 +607,7 @@ class GlobalIndexBuildTest(
         snapshot = table.snapshot_manager().get_latest_snapshot()
         self.assertIsNotNone(snapshot.index_manifest)
 
-        entries = IndexFileHandler(table).scan(snapshot)
+        entries = table.metadata_reader().index_entries(snapshot)
         self.assertEqual(2, len(entries))
         self.assertEqual({'btree'}, {e.index_file.index_type for e in entries})
         self.assertEqual({0}, {e.index_file.global_index_meta.row_range_start for e in entries})
@@ -683,12 +681,12 @@ class GlobalIndexBuildTest(
         )
 
         self.assertEqual(2, table.drop_global_index('id', dry_run=True))
-        self.assertEqual(2, len(IndexFileHandler(table).scan(
+        self.assertEqual(2, len(table.metadata_reader().index_entries(
             table.snapshot_manager().get_latest_snapshot())))
 
         self.assertEqual(2, table.drop_global_index('id'))
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual([], IndexFileHandler(table).scan(latest_snapshot))
+        self.assertEqual([], table.metadata_reader().index_entries(latest_snapshot))
 
         index_read_builder = table_indexes.new_read_builder()
         index_table = index_read_builder.new_read().to_arrow(
@@ -740,7 +738,7 @@ class GlobalIndexBuildTest(
         )
         self.assertEqual(
             [],
-            IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot()),
+            table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot()),
         )
 
     def test_create_bitmap_global_index_from_python(self):
@@ -766,7 +764,7 @@ class GlobalIndexBuildTest(
 
         self.assertEqual(3, added)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = IndexFileHandler(table).scan(snapshot)
+        entries = table.metadata_reader().index_entries(snapshot)
         self.assertEqual(3, len(entries))
         self.assertEqual({'bitmap'}, {e.index_file.index_type for e in entries})
         self.assertEqual([1, 2, 2],
@@ -855,7 +853,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(1, table.create_global_index('id'))
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = IndexFileHandler(table).scan(snapshot)
+        entries = table.metadata_reader().index_entries(snapshot)
         self.assertEqual(1, len(entries))
         external_path = entries[0].index_file.external_path
         self.assertIsNotNone(external_path)
@@ -875,7 +873,7 @@ class GlobalIndexBuildTest(
         ))
         self.assertEqual(4, table.create_global_index('id', options={'sorted-index.records-per-file': '1'}))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        paths = [entry.index_file.external_path for entry in IndexFileHandler(table).scan(snapshot)]
+        paths = [entry.index_file.external_path for entry in table.metadata_reader().index_entries(snapshot)]
         self.assertTrue(all(table.file_io.exists(path) for path in paths))
         allocated = [path.rsplit('/', 1)[0] for path in paths]
         self.assertEqual(2, allocated.count(roots[0]))
@@ -897,12 +895,12 @@ class GlobalIndexBuildTest(
 
         self.assertEqual(2, table.create_global_index('id', options=options))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual(2, len(IndexFileHandler(table).scan(snapshot)))
+        self.assertEqual(2, len(table.metadata_reader().index_entries(snapshot)))
 
         self.assertEqual(0, table.create_global_index('id', options=options))
 
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
-        self.assertEqual(2, len(IndexFileHandler(table).scan(latest_snapshot)))
+        self.assertEqual(2, len(table.metadata_reader().index_entries(latest_snapshot)))
 
         self._write_arrow(table, pa.table(
             {
@@ -917,7 +915,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(1, table.create_global_index('id', options=options))
         latest_snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            IndexFileHandler(table).scan(latest_snapshot),
+            table.metadata_reader().index_entries(latest_snapshot),
             key=lambda entry: (
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.file_name,
@@ -936,7 +934,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(0, table.create_global_index('id', options=options))
         self.assertEqual(
             3,
-            len(IndexFileHandler(table).scan(
+            len(table.metadata_reader().index_entries(
                 table.snapshot_manager().get_latest_snapshot())),
         )
 
@@ -1035,7 +1033,7 @@ class GlobalIndexBuildTest(
         self.assertTrue(fake_writer.closed)
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        entries = IndexFileHandler(table).scan(snapshot)
+        entries = table.metadata_reader().index_entries(snapshot)
         self.assertEqual(1, len(entries))
         entry = entries[0]
         self.assertEqual('ivf-flat', entry.index_file.index_type)
@@ -1139,7 +1137,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            IndexFileHandler(table).scan(snapshot),
+            table.metadata_reader().index_entries(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(
@@ -1233,7 +1231,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            IndexFileHandler(table).scan(snapshot),
+            table.metadata_reader().index_entries(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(
@@ -1313,7 +1311,7 @@ class GlobalIndexBuildTest(
 
         snapshot = table.snapshot_manager().get_latest_snapshot()
         entries = sorted(
-            IndexFileHandler(table).scan(snapshot),
+            table.metadata_reader().index_entries(snapshot),
             key=lambda entry: entry.index_file.global_index_meta.row_range_start,
         )
         self.assertEqual(

@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write import cached_property
 from pypaimon.common.options.core_options import (

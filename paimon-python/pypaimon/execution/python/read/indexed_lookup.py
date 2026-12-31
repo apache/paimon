@@ -62,29 +62,28 @@ def new_indexed_lookup(table, key):
     with scanner:
         if scanner.unindexed_ranges(predicate, search_mode=GlobalIndexSearchMode.DETAIL):
             raise ValueError("Lookup index coverage is incomplete; rebuild it or use an ordinary Ray join")
-    return LookupIndex(table, key)
+    return LookupIndex(table, key, snapshot)
 
 
 class LookupIndex:
     """Cache shard metadata while bounding open readers independently of batch size."""
 
-    def __init__(self, table, key):
+    def __init__(self, table, key, snapshot):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
             is_supported_scalar_index,
         )
-        from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
         from pypaimon.execution.python.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.
         self.key = key
-        self._snapshot = table.resolve_snapshot()
-        self.table = table.copy_with_snapshot(self._snapshot)
+        self._snapshot = snapshot
+        self.table = table
         self.table.file_io = CachingFileIO(
             table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
         field_id = table.field_dict[key].id
-        self.files = [entry.index_file for entry in IndexFileHandler(table).scan(
+        self.files = [entry.index_file for entry in table.metadata_reader().index_entries(
             self._snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
             and entry.index_file.global_index_meta.index_field_id == field_id)]
 

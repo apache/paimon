@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write import cached_property
 from pypaimon.common.options.core_options import CoreOptions
@@ -148,7 +149,7 @@ class PythonTableWrite:
         if not isinstance(self.row_key_extractor, DynamicBucketRowKeyExtractor):
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
-        from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
+        from pypaimon.execution.python.write.dynamic_bucket import MAX_DYNAMIC_BUCKETS
         upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
                        else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:

@@ -29,11 +29,11 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.execution.native.write.native_update import create_native_delete, create_native_update
+from pypaimon.execution.native.write.native_update import create_native_update
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -64,10 +64,7 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
     with patch.object(PythonTableUpdateByRowId, '_load_existing_files_info',
                       side_effect=AssertionError('Python loaded the file index')):
         updater = update.new_update_by_row_id(commit_id) if stream else update.new_update_by_row_id()
-        assert isinstance(updater, TableUpdateByRowId)
-        assert isinstance(updater, NativeTableUpdateByRowId)
-        assert updater.commit_user == builder.commit_user
-        assert updater.commit_identifier == commit_id
+        assert isinstance(updater, RustTableUpdateByRowId)
         assert updater.commit_messages == []
         first = updater.update_columns(pa.table({'_ROW_ID': [0], 'age': [11]}), ['age'])
         messages = updater.update_row_columns(
@@ -134,8 +131,7 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     current = read.new_read().to_arrow(read.new_scan().plan().splits())
     selected = current.filter(pa.compute.equal(current['p'], 'a'))
     updater = update.new_update_by_row_id(3) if stream else update.new_update_by_row_id()
-    assert isinstance(updater, TableUpdateByRowId)
-    assert isinstance(updater, NativeTableUpdateByRowId)
+    assert isinstance(updater, RustTableUpdateByRowId)
     messages = updater.update_columns(selected.select(['p', '_ROW_ID']), ['p'])
     commit = builder.new_commit()
     commit.commit(messages, 3) if stream else commit.commit(messages)
@@ -220,7 +216,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_delete(pinned, builder.commit_user) is not None
+    assert create_native_update(pinned, builder.commit_user) is not None
 
     with patch.object(TableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete was selected')):
@@ -323,7 +319,7 @@ def test_batch_update_preserves_input_table_boundaries(tmp_path):
         pa.record_batch([pa.array([1], type=pa.int64()), pa.array([22])],
                         names=['_ROW_ID', 'age']),
     ])
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python batch update selected')):
         with pytest.raises(ValueError, match='overlapping first_row_ids.*0'):
             table.new_batch_write_builder().new_update().with_update_type(
@@ -370,7 +366,7 @@ def test_batch_update_preserves_input_table_boundaries(tmp_path):
         concurrent.new_commit().commit(changed.update_by_arrow_with_row_id(
             pa.Table.from_pydict({'_ROW_ID': [1], 'age': [23]})))
 
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python batch update selected')):
         staged = (table.new_batch_write_builder().new_update()
                   .with_update_type(['age'])
@@ -511,7 +507,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
 
     before = set(tmp_path.rglob('*.parquet'))
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
-    with patch('pypaimon.execution.native.write.native_update._new_update') as create, \
+    with patch('pypaimon.execution.native.write.native_update.create_native_update') as create, \
             patch.object(PythonTableUpsert, '_upsert_partition',
                          side_effect=AssertionError('retried as Python Arrow upsert')), \
             patch.object(PythonTableUpsert, '_upsert_row_partition',

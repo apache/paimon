@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List
+from typing import Iterable, List
 
 import pyarrow as pa
 
@@ -56,7 +56,7 @@ class TableUpdateByRowId:
         """Apply the same values to every target row ID."""
         return self.update_rows_columns([row], [row_ids], column_names)
 
-    def update_rows_columns(self, rows: List, row_ids_by_row: List[List[int]],
+    def update_rows_columns(self, rows: Iterable, row_ids_by_row: List[List[int]],
                             column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage one set of column values per group of target row IDs."""
         return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)

@@ -442,7 +442,7 @@ class StreamingCatchUpTest(unittest.TestCase):
         manager.get_latest_snapshot.return_value = _create_mock_snapshot(100)
         manager.find_next_scannable.side_effect = lambda start_id, *args, **kwargs: (
             _create_mock_snapshot(start_id), start_id + 1, 0)
-        scan = AsyncStreamingTableScan(table, prefetch_enabled=False, diff_threshold=1)
+        scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
         scan.restore(5)
         scan._create_follow_up_plan = lambda snapshot: Plan([Mock()], snapshot_id=snapshot.id)
         try:

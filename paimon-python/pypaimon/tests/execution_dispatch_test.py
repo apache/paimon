@@ -80,21 +80,14 @@ def test_write_error_cannot_trigger_python_replay():
         python_write.assert_not_called()
 
 
-def test_row_id_updater_keeps_the_public_return_type():
-    from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+def test_row_id_updater_returns_the_selected_executor():
+    from pypaimon.execution.native.write import builder
+    from pypaimon.write.table_update import StreamTableUpdate
 
-    native = object.__new__(NativeTableUpdateByRowId)
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-               return_value=native):
-        from pypaimon.execution.native.write import builder
-        table = SimpleNamespace(_write=builder)
-        from pypaimon.write.table_update import StreamTableUpdate
+    table = SimpleNamespace(_write=builder)
+    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id') as create:
         result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
-    assert result is native
-    assert not hasattr(result, '_execution')
-    assert isinstance(result, TableUpdateByRowId)
-    assert issubclass(NativeTableUpdateByRowId, TableUpdateByRowId)
+    assert result is create.return_value
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
@@ -108,7 +101,7 @@ def test_merge_failure_never_replays_python(phase):
 
     table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
     native = SimpleNamespace(merge_into=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_merge_into._new_update',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \
             patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:
@@ -174,20 +167,20 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Shared request loaded an executor: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.read.table_scan import TableScan
+from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.write.update_validation import check_update_access
 
 table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
-scan = TableScan(table, None, None)
-request = scan.with_shard(1, 3)._scan_request()
-assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
+scan = ReadBuilder(table).new_scan()
+request = scan.with_shard(1, 3)._request
+assert request.shard == (1, 3)
 try:
-    scan.file_scanner.with_shard(3, 3)
+    scan.with_shard(3, 3)
 except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-assert scan._scan_request() == request
+assert scan._request == request
 table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
 assert check_update_access(table) is table
 '''

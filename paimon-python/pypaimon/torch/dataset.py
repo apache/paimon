@@ -259,11 +259,11 @@ class TorchDataset(Dataset):
         return isinstance(split, DataSplit)
 
     def _compact_row_id_index(self):
-        if self.table_read.predicate is not None:
+        if self.table_read.predicate is not None or self._row_id_index.position_count() is None:
             return None
         self._has_auth_splits = False
         if is_native_plan(self.splits):
-            return self._row_id_index.positions()
+            return self._row_id_index
         for split in self.splits:
             auth = split_auth(split)
             if auth is not None:
@@ -273,7 +273,7 @@ class TorchDataset(Dataset):
             deletion_files = (split.deletion_files() if is_native_split(split) else split.data_deletion_files) or []
             if any(deletion is not None for deletion in deletion_files):
                 return None
-        return self._row_id_index.positions()
+        return self._row_id_index
 
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
@@ -295,7 +295,7 @@ class TorchDataset(Dataset):
             Total number of rows across all splits
         """
         if self._row_ids is not None:
-            size = len(self._row_ids)
+            size = len(self._row_ids) if isinstance(self._row_ids, pa.Array) else self._row_ids.position_count()
             limit = self.table_read.limit
             return size if limit is None else min(size, max(0, limit))
         return 0 if self._data is None else self._data.num_rows
@@ -332,7 +332,9 @@ class TorchDataset(Dataset):
 
         if self._data is not None:
             return self._read_cached_positions(normalized)
-        return self._read_row_ids(self._row_ids.take(normalized))
+        row_ids = (self._row_ids.take(normalized) if isinstance(self._row_ids, pa.Array)
+                   else self._row_ids.row_ids_at(normalized))
+        return self._read_row_ids(row_ids)
 
     def _read_cached_positions(self, positions):
         data = self._data.take(positions)
