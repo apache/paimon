@@ -51,7 +51,7 @@ def test_table_api_does_not_import_file_store_or_execution():
         assert Table is PublicTable
         assert 'pypaimon.execution.python.file_store_table' not in sys.modules
         assert 'pypaimon.read.read_builder' not in sys.modules
-        assert 'pypaimon.write.write_builder' not in sys.modules
+        assert 'pypaimon.execution.common.write' not in sys.modules
         assert not any(name.startswith('pypaimon.execution.') for name in sys.modules)
     """)
 

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import operator
 import uuid as uuid_module
 from dataclasses import dataclass, fields
 from typing import Optional
@@ -22,6 +23,14 @@ from typing import Optional
 from pypaimon.common.json_util import json_field, optional_json_field
 
 BATCH_COMMIT_IDENTIFIER = 0x7fffffffffffffff
+
+
+def validate_commit_identifier(value):
+    """Normalize Python integer-like values before preparing or publishing files."""
+    identifier = operator.index(value)
+    if not -(1 << 63) <= identifier < (1 << 63):
+        raise OverflowError('commit_identifier must fit in a signed 64-bit integer')
+    return identifier
 
 
 @dataclass

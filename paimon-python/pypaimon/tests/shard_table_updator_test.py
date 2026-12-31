@@ -32,9 +32,9 @@ class ShardUpdateValidationTest(unittest.TestCase):
 
     def test_empty_update_columns_are_rejected_before_selecting_a_backend(self):
         from pypaimon.execution.python.write import builder
-        from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
+        from pypaimon.execution.python.write.table_update import PythonBatchTableUpdate, PythonStreamTableUpdate
 
-        for update_type in (BatchTableUpdate, StreamTableUpdate):
+        for update_type in (PythonBatchTableUpdate, PythonStreamTableUpdate):
             with self.subTest(update_type=update_type.__name__):
                 table = SimpleNamespace(field_names=['value'], _write=builder)
                 update = update_type(table, 'writer').with_update_type([])

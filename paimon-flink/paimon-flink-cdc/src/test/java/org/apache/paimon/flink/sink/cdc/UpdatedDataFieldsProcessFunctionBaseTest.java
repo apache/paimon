@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink.cdc;
 
 import org.apache.paimon.flink.action.cdc.TypeMapping;
+import org.apache.paimon.flink.sink.cdc.UpdatedDataFieldsProcessFunctionBase.ConvertAction;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
@@ -36,7 +37,9 @@ import org.apache.paimon.types.VarCharType;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 
+import static org.apache.paimon.flink.sink.cdc.UpdatedDataFieldsProcessFunctionBase.canConvert;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /** IT cases for {@link UpdatedDataFieldsProcessFunctionBaseTest}. */
@@ -634,5 +637,69 @@ public class UpdatedDataFieldsProcessFunctionBaseTest {
                 UpdatedDataFieldsProcessFunctionBase.canConvert(
                         oldType, newType, TypeMapping.defaultMapping());
         assertEquals(UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION, convertAction);
+    }
+
+    @Test
+    public void testCanConvertAllowNonStringToString() {
+        TypeMapping allow =
+                new TypeMapping(
+                        Collections.singleton(
+                                TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
+
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.INT(), DataTypes.STRING(), TypeMapping.defaultMapping()));
+        assertEquals(
+                ConvertAction.EXCEPTION, canConvert(DataTypes.STRING(), DataTypes.INT(), null));
+
+        // Unbounded STRING accommodates primitive non-string types in both directions.
+        assertEquals(ConvertAction.CONVERT, canConvert(DataTypes.INT(), DataTypes.STRING(), allow));
+        assertEquals(ConvertAction.IGNORE, canConvert(DataTypes.STRING(), DataTypes.INT(), allow));
+        assertEquals(
+                ConvertAction.CONVERT, canConvert(DataTypes.DOUBLE(), DataTypes.STRING(), allow));
+        assertEquals(
+                ConvertAction.IGNORE, canConvert(DataTypes.STRING(), DataTypes.DOUBLE(), allow));
+
+        // Bounded VARCHAR requires sufficient width in both directions to avoid truncation.
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.INT(), new VarCharType(true, 2), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.INT(), new VarCharType(true, 10), allow));
+        assertEquals(
+                ConvertAction.CONVERT,
+                canConvert(DataTypes.INT(), new VarCharType(true, 11), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(new VarCharType(true, 10), DataTypes.INT(), allow));
+        assertEquals(
+                ConvertAction.IGNORE,
+                canConvert(new VarCharType(true, 11), DataTypes.INT(), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(new VarCharType(true, 11), DataTypes.DECIMAL(10, 2), allow));
+        assertEquals(
+                ConvertAction.IGNORE,
+                canConvert(new VarCharType(true, 12), DataTypes.DECIMAL(10, 2), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.DOUBLE(), new VarCharType(true, 20), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(new VarCharType(true, 20), DataTypes.DOUBLE(), allow));
+
+        // Constructed, BLOB, and incompatible non-string pairs remain rejected.
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(new ArrayType(true, DataTypes.INT()), DataTypes.STRING(), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.STRING(), new ArrayType(true, DataTypes.INT()), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION, canConvert(DataTypes.BLOB(), DataTypes.STRING(), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION, canConvert(DataTypes.STRING(), DataTypes.BLOB(), allow));
+        assertEquals(ConvertAction.EXCEPTION, canConvert(DataTypes.INT(), DataTypes.DATE(), allow));
     }
 }

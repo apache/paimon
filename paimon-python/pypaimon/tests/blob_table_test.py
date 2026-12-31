@@ -32,7 +32,7 @@ from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.row.blob import Blob
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 class _StreamingOnlyBlob(Blob):
@@ -317,7 +317,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         blob_writer.write_arrow(test_data)
 
         # Verify that a DedicatedFormatWriter was created internally
-        data_writers = blob_writer._execution.file_store_write.data_writers
+        data_writers = blob_writer.file_store_write.data_writers
         self.assertGreater(len(data_writers), 0)
 
         # Check that the writer is a DedicatedFormatWriter
@@ -362,7 +362,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.write_arrow(test_data)
 
         # Verify that a regular writer was created (not DedicatedFormatWriter)
-        data_writers = writer._execution.file_store_write.data_writers
+        data_writers = writer.file_store_write.data_writers
         self.assertGreater(len(data_writers), 0)
 
         # Check that the writer is NOT a DedicatedFormatWriter

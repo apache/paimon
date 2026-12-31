@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon.common.json_util import JSON, json_field, json_field_with_codec
 from pypaimon.common.memory_size import MemorySize
-from pypaimon.write import commit_options
+from pypaimon.execution.common import commit_options
 from pypaimon.common.options import ConfigOption, ConfigOptions, CoreOptions, Description, Options
 from pypaimon.common.time_utils import parse_duration, parse_duration_nanos
 

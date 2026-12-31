@@ -30,8 +30,7 @@ from pypaimon.common.data_file_meta_serializer import deserialize_data_file_meta
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import VERSION
+from pypaimon.execution.common.commit_message import VERSION, CommitMessage
 
 
 def _read_array_rows(data: bytes) -> List[bytes]:

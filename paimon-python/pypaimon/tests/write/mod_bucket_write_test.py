@@ -127,14 +127,14 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
         with ExitStack() as guard:
             if isinstance(table, RustTable):
                 guard.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.create_write_execution',
+                    'pypaimon.execution.python.write.builder.new_writer',
                     side_effect=AssertionError('fallback')))
                 guard.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.commit',
                                           side_effect=AssertionError('Python commit fallback')))
             else:
                 guard.enter_context(patch.object(
-                    writer._execution.row_key_extractor, '_extract_buckets_batch',
+                    writer.row_key_extractor, '_extract_buckets_batch',
                     side_effect=AssertionError('automatic routing')))
             writer.write_arrow(pa.table({'id': pa.array([17], pa.int32()), 'value': ['explicit']}), bucket=3)
             messages = writer.prepare_commit()
@@ -167,7 +167,7 @@ def test_mod_regular_and_precomputed_writes_share_buckets(
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(
-                    'pypaimon.execution.python.write.builder.create_write_execution',
+                    'pypaimon.execution.python.write.builder.new_writer',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',

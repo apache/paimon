@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.common.row_id import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
@@ -159,7 +159,7 @@ def test_historical_delete_does_not_delete_newer_rows(rest_client, stream, opera
     kwargs = dict(commit_identifier=37) if stream else {}
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
-            stack.enter_context(patch('pypaimon.write.table_delete.TableDeleteByRowId.delete',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId.delete',
                                       side_effect=AssertionError('Python historical delete fallback')))
         if operation == 'row_id':
             messages = update.delete_by_row_id([0, 0], **kwargs)

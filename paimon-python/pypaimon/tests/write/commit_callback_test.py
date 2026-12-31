@@ -27,14 +27,8 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.tests.commit_utils import callback_snapshot
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
-
-
-def _snapshot(context):
-    if isinstance(context, CommitCallbackContext):
-        return context.snapshot
-    from pypaimon.execution.native.metadata import _snapshot as decode
-    return decode(context.snapshot)
 
 
 class RecordingCallback(CommitCallback):
@@ -77,7 +71,7 @@ class CommitCallbackTest(unittest.TestCase):
         return self.catalog.get_table(f'default.{table_name}')
 
     def _lose_commit_response_once(self, table_commit):
-        real_commit = python_commit(table_commit).file_store_commit.snapshot_commit.commit
+        real_commit = python_commit(table_commit).snapshot_commit.commit
         attempts = []
 
         def commit_then_lose_response(
@@ -87,9 +81,9 @@ class CommitCallbackTest(unittest.TestCase):
                 base_snapshot_uuid, snapshot, statistics))
             raise TimeoutError('lost snapshot commit response')
 
-        python_commit(table_commit).file_store_commit.snapshot_commit.commit = (
+        python_commit(table_commit).snapshot_commit.commit = (
             commit_then_lose_response)
-        python_commit(table_commit).file_store_commit._commit_retry_wait = lambda _: None
+        python_commit(table_commit)._commit_retry_wait = lambda _: None
         return attempts
 
     def test_callback_invoked_on_commit(self):
@@ -112,7 +106,7 @@ class CommitCallbackTest(unittest.TestCase):
         self.assertEqual(1, len(callback.contexts))
         ctx = callback.contexts[0]
         self.assertEqual(1, ctx.snapshot_id)
-        self.assertEqual('APPEND', _snapshot(ctx).commit_kind)
+        self.assertEqual('APPEND', callback_snapshot(ctx).commit_kind)
         self.assertGreater(len(ctx.commit_entries), 0)
 
         table_write.close()
@@ -136,8 +130,8 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertEqual(3, _snapshot(ctx).delta_record_count)
-        self.assertEqual(3, _snapshot(ctx).total_record_count)
+        self.assertEqual(3, callback_snapshot(ctx).delta_record_count)
+        self.assertEqual(3, callback_snapshot(ctx).total_record_count)
 
         table_write.close()
         table_commit.close()
@@ -208,7 +202,7 @@ class CommitCallbackTest(unittest.TestCase):
         callback = RecordingCallback()
         table_commit.add_commit_callback(callback)
         attempts = self._lose_commit_response_once(table_commit)
-        python_commit(table_commit).file_store_commit.truncate_table(
+        python_commit(table_commit).truncate_table(
             BATCH_COMMIT_IDENTIFIER)
 
         self.assertEqual([2], attempts)
@@ -366,13 +360,13 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertIsNotNone(_snapshot(ctx).next_row_id)
+        self.assertIsNotNone(callback_snapshot(ctx).next_row_id)
         for entry in ctx.commit_entries:
             self.assertIsNotNone(entry.file.first_row_id)
 
         total_rows = sum(e.file.row_count for e in ctx.commit_entries)
         self.assertEqual(3, total_rows)
-        self.assertEqual(total_rows, _snapshot(ctx).next_row_id)
+        self.assertEqual(total_rows, callback_snapshot(ctx).next_row_id)
 
         table_write.close()
         table_commit.close()
@@ -406,8 +400,8 @@ class CommitCallbackTest(unittest.TestCase):
             for entry in ctx.commit_entries:
                 self.assertIsNotNone(entry.file.first_row_id)
                 self.assertGreaterEqual(entry.file.first_row_id, prev_next_row_id)
-            self.assertGreater(_snapshot(ctx).next_row_id, prev_next_row_id)
-            prev_next_row_id = _snapshot(ctx).next_row_id
+            self.assertGreater(callback_snapshot(ctx).next_row_id, prev_next_row_id)
+            prev_next_row_id = callback_snapshot(ctx).next_row_id
 
         table_write.close()
         table_commit.close()

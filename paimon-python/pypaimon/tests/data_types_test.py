@@ -380,6 +380,36 @@ class DataTypesTest(unittest.TestCase):
         avro_type = PyarrowFieldParser.to_avro_type(pa_type, "embedding")
         self.assertEqual(avro_type, {"type": "array", "items": "float"})
 
+    @parameterized.expand([
+        (nullable, element_nullable)
+        for nullable in (True, False)
+        for element_nullable in (True, False)
+    ])
+    def test_vector_element_nullability_roundtrip(self, nullable, element_nullable):
+        vector = VectorType(nullable, AtomicType("FLOAT", nullable=element_nullable), 3)
+        field = DataField(0, "embedding", vector)
+
+        arrow_field = PyarrowFieldParser.from_paimon_field(field)
+
+        self.assertEqual(arrow_field.nullable, nullable)
+        self.assertEqual(arrow_field.type.value_field.nullable, element_nullable)
+        self.assertEqual(PyarrowFieldParser.to_paimon_field(0, arrow_field), field)
+
+    def test_vector_read_schema_accepts_avro_batch(self):
+        from pypaimon.execution.python.read.reader.data_file_batch_reader import DataFileBatchReader
+        from pypaimon.schema.arrow_schema import read_arrow_schema
+
+        vector = VectorType(True, AtomicType("FLOAT"), 3)
+        schema = read_arrow_schema([DataField(0, "embedding", vector)])
+        reader = DataFileBatchReader.__new__(DataFileBatchReader)
+        reader.schema_map = {"embedding": schema.field("embedding")}
+        # Avro uses Arrow's default fixed-size list child name. Arrow 6 cannot cast a renamed child.
+        values = pa.array([[1.0, 2.0, 3.0], None], type=pa.list_(pa.float32(), 3))
+        batch = reader._align_batch_to_read_schema(["embedding"], [values], len(values))
+
+        self.assertEqual(batch.schema.field("embedding").type.value_field.name, "item")
+        self.assertTrue(batch.column(0).equals(values))
+
     def test_time_type(self):
         pa_type = PyarrowFieldParser.from_paimon_type(AtomicType("TIME"))
         self.assertEqual(pa_type, pa.time32('ms'))

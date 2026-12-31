@@ -32,11 +32,11 @@ from ray.data.extensions import ArrowTensorArray
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField, MultisetType
 from pypaimon.tests.commit_utils import message_files, python_messages
-from pypaimon.write.ray_datasink import PaimonDatasink
+from pypaimon.ray.datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.table_write import TableWrite
+from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.write import DistributedWrite
 
 
 def _write_result(write_returns):
@@ -291,16 +291,9 @@ class RaySinkTest(unittest.TestCase):
         )
 
         # Test serialization
-        datasink._writer_builder = Mock()
-        state = datasink.__getstate__()
-        self.assertIn('table', state)
-        self.assertIn('overwrite', state)
-        self.assertIn('static_partition', state)
-        self.assertIn('_writer_builder', state)
-
-        new_datasink = PaimonDatasink.__new__(PaimonDatasink)
-        new_datasink.__setstate__(state)
-        self.assertEqual(new_datasink.table, self.table)
+        import pickle
+        new_datasink = pickle.loads(pickle.dumps(datasink))
+        self.assertEqual(new_datasink.table.identifier, self.table.identifier)
         self.assertFalse(new_datasink.overwrite)
         self.assertIsNone(new_datasink.static_partition)
 
@@ -471,7 +464,7 @@ class RaySinkTest(unittest.TestCase):
             writer.abort.assert_called_once()
 
     def test_postpone_worker_uses_driver_bucket_plan_without_manifest_scan(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
+        from pypaimon.tests.commit_utils import bucket_plan
 
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -490,7 +483,7 @@ class RaySinkTest(unittest.TestCase):
         table = self.catalog.get_table(identifier)
         datasink = PaimonDatasink(
             table,
-            postpone_bucket_plan=PostponeBucketPlan({(): 2}),
+            postpone_bucket_plan=bucket_plan(table, {(): 2}),
         )
         data = pa.Table.from_pydict({
             'id': list(range(20)),
@@ -580,26 +573,25 @@ class RaySinkTest(unittest.TestCase):
         mock_commit.commit.assert_called_once_with([])
         mock_commit.close.assert_called_once()
 
-        # Test with messages and filtering empty messages
+        # The selected committer filters empty messages before publishing.
         datasink = PaimonDatasink(self.table, overwrite=False)
         datasink.on_write_start()
-        commit_msg1 = Mock(spec=CommitMessage)
-        commit_msg1.is_empty.return_value = False
-        commit_msg2 = Mock(spec=CommitMessage)
-        commit_msg2.is_empty.return_value = False
-        empty_msg = Mock(spec=CommitMessage)
-        empty_msg.is_empty.return_value = True
-
-        write_result = _write_result([[commit_msg1], [commit_msg2], [empty_msg]])
-
-        mock_commit = Mock()
-        datasink._writer_builder.new_commit = Mock(return_value=mock_commit)
-        datasink.on_write_complete(write_result)
-
-        mock_commit.commit.assert_called_once()
-        commit_args = mock_commit.commit.call_args[0][0]
-        self.assertEqual(len(commit_args), 2)  # Empty message filtered out
-        mock_commit.close.assert_called_once()
+        tasks = []
+        for i in (1, 2):
+            batch = pa.table({'id': [i], 'name': ['a'], 'value': [1.0]}, schema=self.pk_pa_schema)
+            tasks.append(datasink.write([batch], Mock(spec=TaskContext)))
+        empty = CommitMessage(partition=(), bucket=0, new_files=[])
+        commit = datasink._writer_builder.new_commit()
+        with patch.object(datasink._writer_builder, 'new_commit', return_value=commit), \
+                patch.object(commit, 'publisher') as publisher, \
+                patch.object(commit, 'close', wraps=commit.close) as close:
+            datasink.on_write_complete(_write_result(tasks + [[empty]]))
+            published = publisher.return_value.commit
+            published.assert_called_once()
+            messages = published.call_args[0][0]
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages, tasks[0] + tasks[1])
+            close.assert_called_once_with()
 
         # Test commit failure: abort should not be called
         datasink = PaimonDatasink(self.table, overwrite=False)
@@ -665,12 +657,12 @@ class RaySinkTest(unittest.TestCase):
 
     def test_table_write_ray_forwards_static_partition(self):
         dataset = Mock()
-        table_write = TableWrite.__new__(TableWrite)
+        table_write = DistributedWrite()
         table_write.table = self.table
         table_write.static_partition = {'dt': '2024-01-01'}
 
         with patch('pypaimon.ray.shuffle.maybe_apply_repartition') as mock_repartition, \
-                patch('pypaimon.write.ray_datasink.PaimonDatasink') as mock_datasink_cls:
+                patch('pypaimon.ray.datasink.PaimonDatasink') as mock_datasink_cls:
             mock_repartition.return_value = dataset
             datasink = mock_datasink_cls.return_value
 
@@ -690,12 +682,12 @@ class RaySinkTest(unittest.TestCase):
 
     def test_table_write_ray_static_partition_argument_overrides_builder(self):
         dataset = Mock()
-        table_write = TableWrite.__new__(TableWrite)
+        table_write = DistributedWrite()
         table_write.table = self.table
         table_write.static_partition = {'dt': '2024-01-01'}
 
         with patch('pypaimon.ray.shuffle.maybe_apply_repartition') as mock_repartition, \
-                patch('pypaimon.write.ray_datasink.PaimonDatasink') as mock_datasink_cls:
+                patch('pypaimon.ray.datasink.PaimonDatasink') as mock_datasink_cls:
             mock_repartition.return_value = dataset
 
             table_write.write_ray(

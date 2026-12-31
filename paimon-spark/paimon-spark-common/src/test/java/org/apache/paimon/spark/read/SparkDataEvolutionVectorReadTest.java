@@ -165,11 +165,11 @@ public class SparkDataEvolutionVectorReadTest {
     }
 
     @Test
-    public void testDistributedIndexRefinesAfterGlobalMerge() {
-        DistributedRefineSparkVectorRead read = new DistributedRefineSparkVectorRead();
+    public void testDistributedIndexRefinesAfterGlobalMerge() throws Exception {
+        DistributedRefineSparkVectorRead read = new DistributedRefineSparkVectorRead(createTable());
 
-        ScoredGlobalIndexResult result =
-                read.readIndexed(indexSplits("test-vector-ann", 4), new L2Indexer());
+        GlobalIndexResult result =
+                read.read(() -> new ArrayList<>(indexSplits("test-split-aware-vector", 4)));
 
         assertThat(read.sparkParallelism).isEqualTo(2);
         assertThat(read.rawSearchCandidateRows).containsExactly(0L, 2L);
@@ -344,9 +344,9 @@ public class SparkDataEvolutionVectorReadTest {
         private int sparkParallelism;
         private List<Long> rawSearchCandidateRows = Collections.emptyList();
 
-        private DistributedRefineSparkVectorRead() {
+        private DistributedRefineSparkVectorRead(FileStoreTable table) {
             super(
-                    null,
+                    table,
                     null,
                     null,
                     1,
@@ -557,6 +557,7 @@ public class SparkDataEvolutionVectorReadTest {
         private final boolean forReadCalled;
 
         private SplitAwareVectorIndexer(List<DataField> fields, boolean forReadCalled) {
+            super(forReadCalled ? "l2" : "cosine");
             this.fields = fields;
             this.forReadCalled = forReadCalled;
         }

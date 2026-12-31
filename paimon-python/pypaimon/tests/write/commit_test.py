@@ -23,19 +23,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import is_native_commit, message_files, python_message, python_messages
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
     validate_file_store_messages,
 )
-from pypaimon.write.table_write import StreamTableWrite
 
 
 def requires_native(test):
@@ -97,18 +97,16 @@ def _must_not_fallback(commit, method='commit'):
 @requires_native
 def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
-    from pypaimon.write.table_commit import messages_for_commit
 
     table = _table(tmp_path)
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
     empty, = to_native_commit_messages(table, [CommitMessage(('a',), 0, [])])
     with patch.object(type(message), 'is_empty', side_effect=AssertionError('per-message call')):
-        filtered = messages_for_commit(table, [empty, message])
+        filtered = to_native_commit_messages(table, [empty, message], publication=True)
         assert len(filtered) == 1 and filtered[0] is message
-        assert messages_for_commit(table, filtered) is filtered
     edited = python_message(message)
     with patch.object(edited, 'is_empty', return_value=True) as overridden:
-        assert messages_for_commit(table, [empty, edited]) == []
+        assert to_native_commit_messages(table, [empty, edited], publication=True) == []
         overridden.assert_called_once_with()
 
 
@@ -205,7 +203,7 @@ def test_commit_passes_native_messages_through_pickle_and_publication(tmp_path):
     try:
         with patch('pypaimon.execution.common.commit_rows.serialize_commit_message',
                    side_effect=AssertionError('serialized')), \
-                patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
+                patch('pypaimon.execution.python.write.commit_message_serializer.deserialize_commit_message',
                       side_effect=AssertionError('decoded')):
             assert type(messages[0]) is NativeMessage
             assert messages[0].bucket() == 0
@@ -276,7 +274,8 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     from dataclasses import replace
     from pypaimon_rust import CommitMessage as NativeMessage
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     prepared, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -297,14 +296,15 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     assert to_native_commit_messages(table, [native])[0] is native
     assert native.new_files_increment().new_index_files()[0].file_name() == entry.index_file.file_name
     assert native.compact_increment().deleted_index_files()[0].file_name() == 'compact_index_deletes'
-    assert serialize_commit_message(native, []) == body
+    assert native.serialize() == body
 
 
 @requires_native
 def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.common.commit_rows import serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, 'unpartitioned')
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -364,7 +364,7 @@ def test_overwrite_builder_api_is_batch_only(tmp_path):
     with pytest.raises(AttributeError):
         stream.overwrite({'pt': 'a'})
     with pytest.raises(TypeError):
-        StreamTableWrite(table, stream.commit_user, {'pt': 'a'})
+        stream.new_write({'pt': 'a'})
 
 
 @requires_native
@@ -584,7 +584,7 @@ def test_abort_removes_uncommitted_files(tmp_path, rest_client, overwrite):
 @pytest.mark.parametrize('serialized', [False, True])
 def test_python_written_escaped_partition_supports_native_abort(
         tmp_path, rest_client, serialized):
-    from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
+    from pypaimon.execution.python.write.commit_message_serializer import deserialize_commit_message
 
     table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
@@ -593,8 +593,8 @@ def test_python_written_escaped_partition_supports_native_abort(
     assert table.file_io.exists(file.file_path)
     assert '/pt=a%2Fb/' in file.file_path
     if serialized:
-        messages = [deserialize_commit_message(serialize_commit_message(message, table.partition_keys_fields),
-                                               table.partition_keys_fields) for message in messages]
+        messages = [deserialize_commit_message(message.serialize(), table.partition_keys_fields)
+                    for message in messages]
         validate_file_store_messages(table, messages)
 
     commit = builder.new_commit()
@@ -621,14 +621,18 @@ def test_commit_preparation_error_does_not_publish(tmp_path, failure):
         with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native) as create:
             if failure == 'construction':
                 create.side_effect = RuntimeError('unsupported FileIO')
-            with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
-                       side_effect=ValueError('unsupported payload')):
-                with pytest.raises(RuntimeError if failure == 'construction' else ValueError, match='unsupported'):
+                with pytest.raises(RuntimeError, match='unsupported FileIO'):
                     commit.commit(messages)
-        if failure == 'construction':
-            assert commit._execution is None
-        else:
-            assert commit._execution is native
+                create.assert_called_once()
+            else:
+                with patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
+                           side_effect=ValueError('unsupported payload')):
+                    with pytest.raises(ValueError, match='unsupported payload'):
+                        commit.commit(messages)
+                create.assert_not_called()
+        assert commit._execution is None
+        with pytest.raises(RuntimeError, match='one-time'):
+            commit.commit(messages)
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == []
@@ -772,12 +776,14 @@ def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
     native = Mock()
     try:
         messages = _prepare(builder, [{'id': 4, 'pt': 'a'}])
-        with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=native), \
+        with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
+                   return_value=native) as create, \
                 patch('pypaimon.execution.native.write.native_commit.to_native_commit_messages',
                       side_effect=ValueError('unsupported payload')):
             with pytest.raises(ValueError, match='unsupported payload'):
                 commit.commit(messages)
-        assert commit._execution is native
+        create.assert_not_called()
+        assert commit._execution is None
         native.commit.assert_not_called()
         native.abort.assert_not_called()
         assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}, {'id': 3, 'pt': None}]
