@@ -17,13 +17,13 @@
 
 import struct
 from contextlib import ExitStack, closing
-from functools import cached_property
 from itertools import chain, groupby
 from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.write import cached_property
 from pypaimon.common.options.core_options import (
     CoreOptions,
     GlobalIndexSearchMode,

@@ -21,7 +21,7 @@ from pypaimon.multimodal.lerobot.reader import _FRAME_AUTH_ERROR, _MISSING_FRAME
 
 
 def frame_reader(table, snapshot, columns):
-    from pypaimon.read.query_auth_split import split_auth
+    from pypaimon.table.source.query_auth_split import split_auth
     plan = table.new_read_builder().with_projection(columns).new_scan().plan()
     splits = plan.splits()
     if any(auth and (auth.filter or auth.column_masking) for auth in map(split_auth, splits)):
