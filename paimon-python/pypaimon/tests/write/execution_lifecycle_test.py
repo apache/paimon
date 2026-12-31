@@ -344,7 +344,7 @@ def test_stream_mutations_keep_stream_builder_without_an_update_projection(tmp_p
         update.update_by_arrow_with_row_id(batch, identifier)
         writer.update_by_arrow_with_row_id.assert_called_once_with(batch, identifier)
         update.new_update_by_row_id(identifier)
-        writer.new_update_by_row_id.assert_called_once_with(identifier)
+        writer.new_update_by_row_id.assert_called_once_with(identifier, blob_row_encoder=None)
         update.update_by_predicate(None, {'value': 12}, identifier)
         writer.update_by_predicate.assert_called_once_with(None, {'value': 12}, identifier, read_columns=[])
         update.delete_by_predicate(None, identifier)
@@ -362,7 +362,6 @@ def test_stream_mutations_keep_stream_builder_without_an_update_projection(tmp_p
 @pytest.mark.execution_defaults
 def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path):
     import pyarrow as pa
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
@@ -374,7 +373,7 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
                   side_effect=AssertionError('Python file index was built')):
         updater = table.new_batch_write_builder().new_update().new_update_by_row_id()
-        assert isinstance(updater, TableUpdateByRowId)
+        assert updater is builder.new_update.return_value.new_update_by_row_id.return_value
         updates = pa.table({'_ROW_ID': [0], 'value': [11]})
         assert updater.update_columns(updates, ['value']) is expected
     builder.new_update.return_value.new_update_by_row_id.return_value.update_columns.assert_called_once_with(
@@ -391,7 +390,7 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     expected = [object()]
     builder.new_update.return_value.merge_into.return_value = expected
     encoded_clause = object()
-    with patch('pypaimon.execution.native.write.native_merge_into._new_update',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                return_value=builder.new_update.return_value), \
             patch('pypaimon.execution.native.write.native_merge_into.prepare_clauses',
                   return_value=([encoded_clause], [], set())), \

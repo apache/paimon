@@ -38,7 +38,7 @@ _OPERATIONS = [
     ('upsert_by_key', 'upsert', None),
     ('update_by_predicate', 'predicate_update', 3),
     ('delete_by_predicate', 'predicate_delete', 2),
-    ('delete_by_row_id', 'row_id_delete', 2),
+    ('delete_by_row_id', 'row_update', 1),
     ('merge_into', 'merge_into', 6),
 ]
 _INVALID_IDENTIFIERS = [(1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError),
@@ -89,9 +89,8 @@ def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identif
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
     execute = getattr(execution, hook)
     if hook == 'row_update':
-        execute.return_value.update_by_arrow_with_row_id.return_value = ['prepared']
-    else:
-        execute.return_value = ['prepared']
+        execute = getattr(execute.return_value, method)
+    execute.return_value = ['prepared']
     assert _invoke(update, method, identifier) == ['prepared']
     args, kwargs = execute.call_args
     forwarded = args[position] if position is not None else kwargs['commit_identifier']

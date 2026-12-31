@@ -60,7 +60,7 @@ from pypaimon.execution.python.read.split_read import (
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
-from pypaimon.common.read_projection import ROW_KIND_COLUMN
+from pypaimon.common.read_projection import ROW_KIND_COLUMN, output_fields
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 logger = logging.getLogger(__name__)
@@ -182,13 +182,23 @@ class PythonTableRead:
             return fetch(ranges, limit, _session=session)
         return fetch(ranges, limit)
 
+    def read_row_ids(self, index, row_ids, *, blob_parallelism=None):
+        from pypaimon.table.special_fields import SpecialFields
+
+        requested = pyarrow.array(row_ids, type=pyarrow.int64())
+        data = self.request.to_arrow(index.select(requested), blob_parallelism=blob_parallelism)
+        id_column = SpecialFields.ROW_ID.name
+        projection = self.request.output_projection
+        if projection is not None:
+            id_column = next(name for name, path in projection.columns if path == [id_column])
+        return data.take(index.take_indices(data.column(id_column), requested))
+
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(row_ids, pyarrow.Array):
             row_ids = row_ids.to_pylist()
         splits = dataset._row_id_index.select(row_ids, exact=True)
-        if isinstance(dataset._row_ids, _RowIdRangeIndex):
+        if dataset._row_ids is dataset._row_id_index:
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)
             if rows is not None:
@@ -297,6 +307,7 @@ class PythonTableRead:
         return self._rows(splits, self._split_reader(splits, self.include_row_kind))
 
     def _rows(self, splits, create_reader):
+        fields = output_fields(self.read_type, self.output_projection)
         limit = self.limit
         count = 0
         for split in splits:
@@ -320,6 +331,8 @@ class PythonTableRead:
                         vector_field_indices=getattr(reader, 'vector_field_indices', None))
                 for batch in iter(reader.read_batch, None):
                     for row in iter(batch.next, None):
+                        if isinstance(row, OffsetRow):
+                            row.fields = fields
                         yield row
                         count += 1
                         if limit is not None and count >= limit:

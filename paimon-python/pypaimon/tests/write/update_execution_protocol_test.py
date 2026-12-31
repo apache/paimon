@@ -139,9 +139,9 @@ def test_prepared_native_updates_do_not_initialize_or_replay_python(tmp_path, op
     source = r'''
 import importlib.abc
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import pyarrow as pa
+from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
 
 class BlockPythonExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -174,10 +174,7 @@ method, args = {
     'upsert-arrow': ('upsert_by_key', (data, ['id'])),
     'upsert-rows': ('upsert_by_key', ([GenericRow([1, 10], table.fields)], ['id'])),
 }[operation]
-backend_method = {'predicate': 'update', 'delete-predicate': 'delete'}.get(operation, method)
-backend = SimpleNamespace(**{backend_method: execute})
-factory = ('native_update._new_update' if method == 'upsert_by_key' else 'builder.prepare_native')
-with patch('pypaimon.execution.native.write.' + factory, return_value=backend):
+with patch.object(RustBatchTableUpdate, method, execute):
     try:
         result = getattr(update, method)(*args)
     except OSError as caught:

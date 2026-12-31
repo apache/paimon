@@ -77,9 +77,9 @@ def validate_restore_snapshot(owner, snapshot_id):
         raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
 
 
-def row_update(update, commit_identifier):
+def row_update(update):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(update, commit_identifier)
+    return PythonTableUpdate(update)
 
 
 def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
@@ -97,11 +97,6 @@ def predicate_update(request, predicate, assignments, commit_identifier, read_co
 def predicate_delete(request, predicate, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
     return PythonTableUpdate(request, commit_identifier, predicate).delete()
-
-
-def row_id_delete(request, row_ids, commit_identifier):
-    from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier).delete_by_row_id(row_ids)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, owner=None):

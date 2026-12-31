@@ -31,7 +31,7 @@ from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -85,7 +85,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     _append(table, [3])
     with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
         worker = TableUpdateByRowId(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
-        assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+        assert isinstance(worker._execution, RustTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
         deletes = TableDeleteByRowId(worker_table, captured).delete([0])
     assert all(message_snapshot(message) == captured.snapshot_id() for message in updates + deletes)
@@ -102,7 +102,7 @@ def test_planned_deleted_row_rejected_before_output(tmp_path, native):
     table.new_batch_write_builder().new_commit().commit(TableDeleteByRowId(table).delete([0]))
     captured = capture_row_id_plan(table)
     worker = TableUpdateByRowId(table, 'deleted', BATCH_COMMIT_IDENTIFIER, captured)
-    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+    assert isinstance(worker._execution, RustTableUpdateByRowId) == native
     before = set(Path(tmp_path).rglob('*.parquet'))
     with pytest.raises(ValueError, match='deleted.*ROW_ID|deleted.*row ID'):
         worker.update_columns(pa.table({'_ROW_ID': [1, 0], 'value': [9, 9]}), ['value'])
@@ -123,7 +123,7 @@ def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, n
     assert view.table_schema.id == table.table_schema.id == 1
     assert view.resolve_snapshot().schema_id == 0
     worker = TableUpdateByRowId(table, 'new-field', BATCH_COMMIT_IDENTIFIER, captured)
-    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
+    assert isinstance(worker._execution, RustTableUpdateByRowId) == native
     messages = worker.update_columns(pa.table({'_ROW_ID': [0], 'extra': [7]}), ['extra'])
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()

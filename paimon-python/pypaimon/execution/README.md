@@ -438,8 +438,11 @@ types at that boundary.
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` / `TableWrite` |
 | Commit | `PythonTableCommit` | `NativeTableCommit` / `TableCommit` |
-| Row ID / predicate update, delete and key upsert | Python update executors | Native update adapters / `TableUpdate` |
-| Shard update | `ShardTableUpdator` | `NativeShardTableUpdator` / `ShardTableUpdater` |
+| Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
+| Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
+| Shard update | `ShardTableUpdator` | `ShardTableUpdator` / `ShardTableUpdater` |
+| Bucket routing | Python input routers | `BucketRouter` / `DynamicBucketAssignerRouter` |
+| Dynamic bucket assignment | `PythonDynamicBucketAssigner` | `DynamicBucketAssigner` |
 | Index build, drop and search | Python index/search executors | Native index/search adapters / Core index builders and readers |
 
 Both commit adapters expose `commit(messages, commit_identifier,
@@ -504,9 +507,10 @@ Rust accepts iterators of batches or named rows directly.
 Incremental row-ID updates share the same captured file groups and overlap
 checks across Arrow and row inputs. Row updates read only the selected values.
 Python upserts reuse named values for both updates and appends.
-Python execution expands and sorts the target IDs
-and separates live BLOB values. Native passes the rows and their ID groups
-to Rust, which encodes selected columns and orders matches within each file.
+Python execution expands and sorts the target IDs and separates live BLOB
+values. Native passes dictionaries or positional rows and their ID groups
+to Rust. Rust reads only selected columns, calls the Python encoder for live
+BLOB values when needed and orders matches within each file.
 Arrow inputs for deletes, routing and file group selection reach Rust with
 their original integer types and chunks. The Rust plan visits chunks in order
 and groups selections across chunk boundaries. Rust returns group anchors or
@@ -520,16 +524,19 @@ Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 complete read/update cycle before preparation and preserve prepared files when
 closed. This matters when deletion vectors hide physical rows. The selected
 executor owns the reader, writer, pending batches and read/update cycle state;
-the public facade only delegates these operations. Native passes simple column
-names to Rust. Nested paths, aliases and computed projections retain the
-read builder's output mapping.
+the public facade only delegates these operations. The Rust shard updater
+returns a PyArrow reader and applies the read builder's output mapping for
+nested paths, aliases and repeated fields.
 
-Python executors bind an explicit public context and retain its instance hooks;
-Native adapters own Rust handles. The context is not copied or hidden behind a
-generic proxy. Predicate/row-ID operations use bound executors, and prepared
-upsert and MERGE requests expose `upsert()` and `prepare_commit()` respectively
-on either backend. Private helper structure follows each implementation's
-algorithms.
+Python executors retain the public context and its instance hooks.
+For Arrow row-ID updates and deletes, Native uses the Rust SDK's
+`BatchTableUpdate` or `StreamTableUpdate` directly. The public update type
+selects the mode even when a worker restores the request without a cached
+column projection. Stream calls pass the commit identifier at execution time.
+The shared input layer converts Python sequences to integers for deletes.
+Predicate operations return commit messages directly from the selected backend.
+The Rust routers carry their schema and routing settings through pickle,
+including the bucket plan for postponed assignment.
 
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by

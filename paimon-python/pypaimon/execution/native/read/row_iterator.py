@@ -74,6 +74,7 @@ def native_rows(batches, table, fields):
         blob_field_indices=blob_field_indices(fields),
         descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
         vector_field_indices=vector_field_indices(fields))
+    row.fields = fields
     for batch in batches:
         for values in iter_rows(batch):
             row.replace(values)

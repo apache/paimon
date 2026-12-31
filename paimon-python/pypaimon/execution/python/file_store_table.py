@@ -40,6 +40,7 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
 
     @staticmethod
     def selected_row_count(table, split):

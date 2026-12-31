@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner, NativeDynamicBucketAssignerRouter
+from pypaimon_rust.datafusion import DynamicBucketAssigner as RustDynamicBucketAssigner, DynamicBucketAssignerRouter
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
@@ -86,13 +86,13 @@ def test_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(rest_clien
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Bucket restoration must not request SELECT')) as query:
         router = create_dynamic_bucket_assigner_router(table, 1, 1)
-        assert isinstance(router, NativeDynamicBucketAssignerRouter)
+        assert isinstance(router, DynamicBucketAssignerRouter)
         routed = pickle.loads(pickle.dumps(router)).route(chunked_input)
         assert routed.schema.names == ['assigner', 'key_hash']
         assert routed.column(0).to_pylist() == [0] * batch.num_rows
         assert routed.column(1).to_pylist() == [value - (1 << 32) if value >= 1 << 31 else value for value in hashes]
         assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot_id)
-        assert isinstance(assigner, NativeDynamicBucketAssigner)
+        assert isinstance(assigner, RustDynamicBucketAssigner)
         assert assigner.restore_snapshot_id == snapshot_id
         assert assigner.assign(chunked_input, routed.column(1)).to_pylist() == expected
         assert assigner.assign(chunked_input).to_pylist() == expected

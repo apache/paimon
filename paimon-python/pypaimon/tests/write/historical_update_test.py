@@ -32,9 +32,9 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
 
 _OPERATIONS = ['row_id', 'incremental', 'groups', 'predicate', 'shard', 'merge']
@@ -100,7 +100,7 @@ def _update(table, operation, stream):
             return update.update_by_arrow_batches_with_row_id(iter([changed]), **kwargs)
         if operation == 'incremental':
             updater = update.new_update_by_row_id(**kwargs)
-            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
+            assert isinstance(updater, RustTableUpdateByRowId) == isinstance(table, RustTable)
             return updater.update_columns(changed, ['value'])
         if operation == 'predicate':
             predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
@@ -111,7 +111,7 @@ def _update(table, operation, stream):
                 WhenMatched.update({'value': source_col('value')})], **kwargs)
         shard = update.new_shard_updator(0, 1)
         if isinstance(table, RustTable):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             seen = []
             for batch in shard.arrow_reader():
@@ -327,7 +327,7 @@ def test_captured_empty_update_view_stays_empty(rest_client, operation):
     else:
         shard = update.new_shard_updator(0, 1)
         if isinstance(rest_client, RustCatalog):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             assert list(shard.arrow_reader()) == []
             messages = shard.prepare_commit()

@@ -80,21 +80,14 @@ def test_write_error_cannot_trigger_python_replay():
         python_write.assert_not_called()
 
 
-def test_row_id_updater_keeps_the_public_return_type():
-    from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+def test_row_id_updater_returns_the_selected_executor():
+    from pypaimon.execution.native.write import builder
+    from pypaimon.write.table_update import StreamTableUpdate
 
-    native = object.__new__(NativeTableUpdateByRowId)
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-               return_value=native):
-        from pypaimon.execution.native.write import builder
-        table = SimpleNamespace(_write=builder)
-        from pypaimon.write.table_update import StreamTableUpdate
+    table = SimpleNamespace(_write=builder)
+    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id') as create:
         result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
-    assert result is native
-    assert not hasattr(result, '_execution')
-    assert isinstance(result, TableUpdateByRowId)
-    assert issubclass(NativeTableUpdateByRowId, TableUpdateByRowId)
+    assert result is create.return_value
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
@@ -108,7 +101,7 @@ def test_merge_failure_never_replays_python(phase):
 
     table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
     native = SimpleNamespace(merge_into=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_merge_into._new_update',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \
             patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:

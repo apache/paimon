@@ -64,23 +64,27 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
         fixture.close()
 
 
-@pytest.mark.parametrize('method,operation', [
-    ('update_by_arrow_with_row_id', 'update.row_id'),
-    ('update_by_arrow_batches_with_row_id', 'update.grouped'),
+@pytest.mark.parametrize('stream,method,operation', [
+    (False, 'update_by_arrow_with_row_id', 'update.row_id'),
+    (True, 'update_by_arrow_with_row_id', 'update.row_id'),
+    (False, 'update_by_arrow_batches_with_row_id', 'update.grouped'),
 ])
-def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, instrumentation, method, operation):
+def test_row_update_tracking_counts_only_nonempty_native_results(
+        monkeypatch, instrumentation, stream, method, operation):
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate as cls
+    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
-    monkeypatch.setattr(cls, method, lambda self, messages: messages)
+    cls = StreamTableUpdate if stream else BatchTableUpdate
+    args = (7,) if stream else ()
+    monkeypatch.setattr(cls, method, lambda self, messages, *args: messages)
     instrumentation._track_operations()
     update = getattr(cls, method)
     owner = SimpleNamespace(table=SimpleNamespace(_write=builder))
     messages = [object()]
-    assert update(owner, messages) is messages
-    assert update(owner, []) == []
+    assert update(owner, messages, *args) is messages
+    assert update(owner, [], *args) == []
     owner.table._write = object()
-    assert update(owner, messages) is messages
+    assert update(owner, messages, *args) is messages
     assert instrumentation._counts == {operation: 1}
 
 

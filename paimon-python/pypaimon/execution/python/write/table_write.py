@@ -15,11 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from functools import cached_property
 from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine

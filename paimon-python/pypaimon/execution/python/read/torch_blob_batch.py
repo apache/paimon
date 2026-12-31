@@ -259,7 +259,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     with descriptors._to_managed_arrow_batch_reader(dataset.splits, parallelism=1) as stream:
         for batch in stream:
             end = start + batch.num_rows
-            if end > len(dataset) or batch[key].to_pylist() != dataset._row_ids.take(range(start, end)):
+            if end > len(dataset) or batch[key].to_pylist() != dataset._row_id_index.row_ids_at(range(start, end)):
                 raise RuntimeError("Descriptor order differs from Dataset positions")
             start = end
             keys, offsets, lengths = [], [], []

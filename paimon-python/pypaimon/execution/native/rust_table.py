@@ -23,7 +23,7 @@ from copy import copy
 from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split, read_splits
+from pypaimon.execution.native.read.split_adapter import read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -33,7 +33,16 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
-    row_id_index = NativeRowIdReadIndex
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(splits)
+
+    @staticmethod
+    def take_indices(found, requested):
+        from pypaimon_rust import RowIdReadIndex
+        from pypaimon.utils.arrow_utils import as_array
+        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
 
     @staticmethod
     def selected_row_count(table, split):
