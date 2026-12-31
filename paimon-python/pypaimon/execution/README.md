@@ -96,6 +96,7 @@ pypaimon/
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
       commit.py                 Publication, callbacks and file increment filtering
+      commit_message.py         Mutable file increments for Python writers and native imports
       commit_options.py         Commit settings and retry limits shared with Ray
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -196,8 +197,9 @@ Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
 Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
 use the same selection boundary as builders while retaining their public class
-and subclass hooks. Native builders return a single adapter around the Rust writer. Direct
-construction preserves the public batch hooks on that same adapter. Python-only nested writers use explicit Python factories.
+and subclass hooks. Native builders return a single adapter around the Rust writer.
+Python builders return concrete batch, stream or postpone writers directly.
+Python MERGE and keyed upserts construct their nested Python writers in the executor.
 An operation that selected Python keeps its nested update/delete writers and
 writer-owned metadata restoration in Python, including MERGE actions and
 dynamic-bucket HASH validation. A committer that selected Python retains it
@@ -525,7 +527,9 @@ For Arrow row-ID updates and deletes, Native uses the Rust SDK's
 `BatchTableUpdate` or `StreamTableUpdate` directly. The public update type
 selects the mode even when a worker restores the request without a cached
 column projection. Stream calls pass the commit identifier at execution time.
-The shared input layer converts Python sequences to integers for deletes.
+Each backend converts Python sequences for row-ID deletes. Native passes the
+original iterable or Arrow chunks to Rust. The SDK validates update columns
+before binding a snapshot or a row-ID plan to an individual operation.
 Predicate operations return commit messages directly from the selected backend.
 The Rust routers carry their schema and routing settings through pickle,
 including the bucket plan for postponed assignment.

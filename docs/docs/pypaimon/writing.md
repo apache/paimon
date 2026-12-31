@@ -175,8 +175,8 @@ partitions. Appends reuse each existing partition's bucket count. Overwrites
 apply the configured count to the partitions being replaced.
 
 ```python
-builder = table.new_postpone_fixed_bucket_write_builder()
-writer = builder.new_write()
+fixed = table.copy({"postpone.default-bucket-num": "3"})
+write_builder = fixed.new_postpone_fixed_bucket_write_builder()
 ```
 
 Assign each partition and bucket pair to a single writer. Native writes
