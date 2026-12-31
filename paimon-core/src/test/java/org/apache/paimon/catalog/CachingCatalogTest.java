@@ -518,6 +518,48 @@ class CachingCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testMarkDonePartitionsInvalidatesPartitionCache() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier identifier = new Identifier("db", "tbl");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition pending = new Partition(spec, 0, 0, 0, 0, -1, false);
+        Partition done = new Partition(spec, 0, 0, 0, 0, -1, true);
+        when(wrapped.listPartitions(identifier))
+                .thenReturn(singletonList(pending), singletonList(done));
+
+        assertThat(catalog.listPartitions(identifier)).containsExactly(pending);
+        catalog.markDonePartitions(identifier, singletonList(spec));
+
+        Mockito.verify(wrapped).markDonePartitions(identifier, singletonList(spec));
+        assertThat(catalog.listPartitions(identifier)).containsExactly(done);
+    }
+
+    @Test
+    public void testLoadOverlappingMarkDonePartitionsIsNotCached() throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier identifier = new Identifier("db", "tbl");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition pending = new Partition(spec, 0, 0, 0, 0, -1, false);
+        Partition done = new Partition(spec, 0, 0, 0, 0, -1, true);
+        when(wrapped.listPartitions(identifier))
+                .thenAnswer(
+                        invocation -> {
+                            // the mark happens after the listing was read, before it is cached
+                            catalog.markDonePartitions(identifier, singletonList(spec));
+                            return singletonList(pending);
+                        })
+                .thenReturn(singletonList(done));
+
+        catalog.listPartitions(identifier);
+
+        assertThat(catalog.listPartitions(identifier)).containsExactly(done);
+    }
+
+    @Test
     public void testCreatePartitionsInvalidatesPartitionCache() throws Exception {
         Catalog wrapped = Mockito.mock(Catalog.class);
         TestableCachingCatalog catalog =

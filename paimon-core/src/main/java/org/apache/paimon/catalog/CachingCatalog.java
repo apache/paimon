@@ -501,6 +501,19 @@ public class CachingCatalog extends DelegateCatalog {
     }
 
     @Override
+    public void markDonePartitions(Identifier identifier, List<Map<String, String>> partitions)
+            throws TableNotExistException {
+        wrapped.markDonePartitions(identifier, partitions);
+        if (partitionCache != null) {
+            synchronized (partitionCacheLock) {
+                // also stops a pending load from caching the listing it read before the mark
+                partitionLoadTokens.invalidate(identifier);
+                partitionCache.invalidate(identifier);
+            }
+        }
+    }
+
+    @Override
     public void invalidateTable(Identifier identifier) {
         invalidateCache(identifier);
         // clear all branches of this table
