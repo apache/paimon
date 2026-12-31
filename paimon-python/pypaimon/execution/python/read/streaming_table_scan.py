@@ -15,19 +15,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import asyncio
 import os
 import operator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import AsyncGenerator, Callable, Iterator, List, Optional
+from typing import Callable, List, Optional
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import ChangelogProducer, CoreOptions
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.common.predicate import Predicate
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.execution.python.read.auth_support import authorize, prune_scanner_by_auth, wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -42,7 +43,7 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.bucket_mode import BucketMode
 
 
-class AsyncStreamingTableScan:
+class AsyncStreamingTableScan(StreamCursor):
     """
     Async streaming table scan for continuous reads from Paimon tables.
 
@@ -76,7 +77,7 @@ class AsyncStreamingTableScan:
         """Initialize the streaming table scan."""
         self.table = table
         self.predicate = predicate
-        self.poll_interval = poll_interval_ms / 1000.0
+        super().__init__(poll_interval_ms)
 
         # Bucket filter for parallel consumption
         self._bucket_filter = bucket_filter
@@ -88,7 +89,6 @@ class AsyncStreamingTableScan:
         # Prefetching configuration
         self._prefetch_enabled = prefetch_enabled
         self._prefetch_future: Optional[Future] = None
-        self._prefetch_snapshot_id: Optional[int] = None
         self._lookahead_skips = 0
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
         self._lookahead_size = 10  # How many snapshots to look ahead
@@ -114,21 +114,9 @@ class AsyncStreamingTableScan:
 
         # State tracking
         self._next_snapshot_id: Optional[int] = None
-        self._pending_consumer_snapshot: Optional[int] = None
-        self._pending_consumer_owner = None
         self._consumer_restored = False
         self._watermark: Optional[int] = None
-        self._closed = False
-        self._generation = 0
         self._missing_snapshot_polls = 0
-
-    @property
-    def next_snapshot_id(self):
-        return self.checkpoint()
-
-    @next_snapshot_id.setter
-    def next_snapshot_id(self, next_snapshot_id):
-        self.restore(next_snapshot_id)
 
     def checkpoint(self):
         """Return the next snapshot to consume, without acknowledging it."""
@@ -138,24 +126,19 @@ class AsyncStreamingTableScan:
         """Return the watermark of the last successfully planned frame."""
         return self._watermark
 
-    def restore(self, next_snapshot_id=None):
+    def _restore(self, next_snapshot_id):
         """Restore a checkpoint, or reset to the initial/consumer position."""
-        self._require_open()
         next_snapshot_id = self._snapshot_id(next_snapshot_id)
         if next_snapshot_id is not None and next_snapshot_id < 1:
             raise ValueError("next snapshot id must be positive")
-        self._generation += 1
         self._discard_prefetch()
         self._next_snapshot_id = next_snapshot_id
         self._consumer_restored = next_snapshot_id is not None
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
         self._lookahead_skips = 0
         self._missing_snapshot_polls = 0
 
-    def notify_checkpoint_complete(self, next_snapshot):
+    def _notify_checkpoint_complete(self, next_snapshot):
         """Persist progress only after the caller has processed its plan."""
-        self._require_open()
         next_snapshot = self._snapshot_id(next_snapshot)
         if self._consumer_manager and self._consumer_id and next_snapshot is not None:
             if next_snapshot < 1:
@@ -163,22 +146,21 @@ class AsyncStreamingTableScan:
             self._consumer_manager.reset_consumer(
                 self._consumer_id, Consumer(next_snapshot=next_snapshot))
 
-    def plan(self):
+    def _plan(self, generation):
         """Plan one available frame; return None instead of waiting for data.
 
         Initial state may be empty. Empty follow-up frames and irrelevant
         commits advance the checkpoint without emitting a frame, as in Java
         and Rust. A planning failure leaves the selected snapshot retryable.
         """
-        self._require_open()
         if self._next_snapshot_id is None and not self._consumer_restored:
             if self._consumer_manager:
                 consumer = self._consumer_manager.consumer(self._consumer_id)
+                self._check_generation(generation)
                 if consumer is not None:
-                    self.restore(consumer.next_snapshot)
+                    self._restore(consumer.next_snapshot)
             self._consumer_restored = True
         if self._next_snapshot_id is None:
-            generation = self._generation
             latest = self._snapshot_manager.get_latest_snapshot()
             if latest is None:
                 self.__auth_query()
@@ -190,11 +172,9 @@ class AsyncStreamingTableScan:
             return plan
 
         while True:
-            generation = self._generation
             if self._prefetch_future is not None:
                 future = self._prefetch_future
                 self._prefetch_future = None
-                self._prefetch_snapshot_id = None
                 result = future.result()
             else:
                 result = self._fetch_plan_with_lookahead(self._next_snapshot_id)
@@ -216,47 +196,6 @@ class AsyncStreamingTableScan:
             else:
                 self._missing_snapshot_polls = 0
 
-    async def stream(self) -> AsyncGenerator[Plan, None]:
-        """Poll plan(), acknowledging each yielded frame on iterator resume."""
-        owner = object()
-        try:
-            while True:
-                self._flush_pending_consumer()
-                checkpoint = self.checkpoint()
-                plan = self.plan()
-                if plan is None:
-                    next_snapshot = self.checkpoint()
-                    if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._stage_consumer(owner)
-                        self._flush_pending_consumer()
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                self._stage_consumer(owner)
-                yield plan
-        except (GeneratorExit, asyncio.CancelledError):
-            if self._pending_consumer_owner is owner:
-                self._pending_consumer_snapshot = None
-                self._pending_consumer_owner = None
-                self._discard_prefetch()
-            raise
-
-    def stream_sync(self) -> Iterator[Plan]:
-        """Synchronously poll the same scan, closing its async iterator."""
-        loop = asyncio.new_event_loop()
-        iterator = self.stream()
-        try:
-            while True:
-                yield loop.run_until_complete(iterator.__anext__())
-        finally:
-            try:
-                loop.run_until_complete(iterator.aclose())
-            finally:
-                loop.close()
-
-    def _require_open(self):
-        if self._closed:
-            raise RuntimeError("stream scan is closed")
-
     @staticmethod
     def _snapshot_id(value):
         if value is None:
@@ -265,11 +204,6 @@ class AsyncStreamingTableScan:
         if not -(1 << 63) <= value < (1 << 63):
             raise OverflowError("snapshot id is outside the signed 64-bit range")
         return value
-
-    def _check_generation(self, generation):
-        self._require_open()
-        if generation != self._generation:
-            raise RuntimeError("stream scan was restored during planning")
 
     def _check_missing_snapshot(self):
         # Java NextSnapshotFetcher and Rust periodically distinguish delayed
@@ -291,7 +225,6 @@ class AsyncStreamingTableScan:
     def _discard_prefetch(self):
         future = self._prefetch_future
         self._prefetch_future = None
-        self._prefetch_snapshot_id = None
         if future is not None:
             future.cancel()
 
@@ -299,40 +232,15 @@ class AsyncStreamingTableScan:
         """Discard speculative work when a public polling iterator stops."""
         self._discard_prefetch()
 
-    def close(self):
+    def _close(self):
         """Discard speculative work without acknowledging pending rows.
 
         Running Python I/O cannot be interrupted. Its detached result cannot
         advance the checkpoint or be reused after close/restore.
         """
-        if self._closed:
-            return
-        self._closed = True
-        self._generation += 1
         self._discard_prefetch()
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
         if self._prefetch_executor is not None:
             self._prefetch_executor.shutdown(wait=False)
-
-    def _stage_consumer(self, owner) -> None:
-        """Stage next_snapshot_id to be written to disk on the next generator resume."""
-        self._pending_consumer_owner = owner
-        if self._consumer_manager and self._consumer_id and self.next_snapshot_id is not None:
-            self._pending_consumer_snapshot = self.next_snapshot_id
-
-    def _flush_pending_consumer(self) -> None:
-        """Flush the staged consumer position to disk.
-
-        Called at the resume point after each yield — i.e. when the caller calls
-        __anext__() to request the next plan, which happens after the caller's loop
-        body (to_arrow + sink write) has completed. This gives at-least-once semantics:
-        the consumer file is only advanced after the caller has processed the prior plan.
-        """
-        if self._consumer_manager and self._consumer_id and self._pending_consumer_snapshot is not None:
-            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._pending_consumer_snapshot = None
-            self._pending_consumer_owner = None
 
     def __apply_auth(self, plan) -> Plan:
         return wrap_plan_with_auth(self.__auth_query(), plan)
@@ -345,7 +253,6 @@ class AsyncStreamingTableScan:
         if self._prefetch_future is not None or self._prefetch_executor is None:
             return  # Already prefetching or executor not available
 
-        self._prefetch_snapshot_id = snapshot_id
         # Submit to thread pool - this starts immediately, not when event loop runs
         self._prefetch_future = self._prefetch_executor.submit(
             self._fetch_plan_with_lookahead,
@@ -372,7 +279,7 @@ class AsyncStreamingTableScan:
 
     def _create_follow_up_scanner(self) -> FollowUpScanner:
         """Create the appropriate follow-up scanner based on changelog-producer option."""
-        changelog_producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
+        changelog_producer = self.table.options.get(py_options.CHANGELOG_PRODUCER)
         if changelog_producer == ChangelogProducer.NONE:
             return DeltaFollowUpScanner()
         else:
@@ -388,8 +295,8 @@ class AsyncStreamingTableScan:
     def _only_read_real_buckets(self) -> bool:
         # Java DataTableStreamScan leaves postpone pending data visible only
         # when there is no changelog producer to emit it after assignment.
-        return (self.table.options.bucket() == BucketMode.POSTPONE_BUCKET.value
-                and self.table.options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE)
+        return (self.table.options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
+                and self.table.options.get(py_options.CHANGELOG_PRODUCER) != ChangelogProducer.NONE)
 
     def __create_initial_plan_raw(self, snapshot, auth_result=None):
         def all_manifests():
@@ -402,13 +309,13 @@ class AsyncStreamingTableScan:
             limit=None
         )
         starting_scanner.only_read_real_buckets = self._only_read_real_buckets()
-        producer = self.table.options.get(CoreOptions.CHANGELOG_PRODUCER)
+        producer = self.table.options.get(py_options.CHANGELOG_PRODUCER)
         if producer == ChangelogProducer.LOOKUP:
             # L0 will produce its changelog after lookup compaction, so the
             # initial state must contain only the already compacted levels.
             starting_scanner.level_filter = lambda level: level > 0
         elif producer == ChangelogProducer.FULL_COMPACTION:
-            options = self.table.options.options.to_map()
+            options = self.table.options.to_map()
             levels = options.get('num-levels')
             if levels is None:
                 # Java CoreOptions.numLevels uses incrementSafely(trigger).
@@ -457,6 +364,8 @@ class AsyncStreamingTableScan:
         entries = self._manifest_file_manager.read_entries_parallel(
             manifest_files,
             manifest_entry_filter=require_add,
+            # Native readers verify transported authorized files against the snapshot.
+            drop_stats=not self.table.options.query_auth_enabled,
             max_workers=max_workers
         )
 

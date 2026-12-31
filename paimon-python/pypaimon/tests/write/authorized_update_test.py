@@ -28,6 +28,7 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -415,7 +416,10 @@ def test_native_update_uses_only_rust_authorization(rest_catalog):
     table = _table(catalog)
     with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
                side_effect=AssertionError('Python authorization')):
-        assert create_native_update(table, 'test', ['value']).table is table
+        from pypaimon_rust import BatchTableUpdate
+        update = create_native_update(table, 'test', ['value'])
+        assert isinstance(update.writer, BatchTableUpdate)
+        assert update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]}))
 
 
 def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):
@@ -672,10 +676,10 @@ def test_historical_schema_updates_keep_whole_table_authorization(
         if policy == 'whole':
             messages = operate()
             assert messages
-            assert all(message.check_from_snapshot in (None, snapshot.id) for message in messages)
-            assert any(message.check_from_snapshot == snapshot.id for message in messages)
+            assert all(message_snapshot(message) in (None, snapshot.id) for message in messages)
+            assert any(message_snapshot(message) == snapshot.id for message in messages)
             if operation in ('upsert', 'row-upsert', 'merge'):
-                assert any(message.check_from_snapshot is None for message in messages)
+                assert any(message_snapshot(message) is None for message in messages)
         else:
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 operate()

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.special_fields import SpecialFields
 
@@ -22,7 +23,7 @@ from pypaimon.table.special_fields import SpecialFields
 def resolve_write_fields(schema, write_cols):
     """Resolve file write paths in their historical schema, matching Java ROW paths."""
     if write_cols is None:
-        fields = schema.data_file_fields(None) if hasattr(schema, 'data_file_fields') else schema.fields
+        fields = data_file_fields(schema) if hasattr(schema, 'options') else schema.fields
         return [field for field in fields if not SpecialFields.is_system_field(field.name)]
     top_fields = {field.name: field for field in schema.fields}
     result = []

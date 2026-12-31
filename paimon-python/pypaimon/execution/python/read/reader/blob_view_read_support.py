@@ -33,7 +33,7 @@ def needs_blob_inline_convert(table) -> bool:
         return True
     if not view_fields:
         return False
-    if CoreOptions.blob_as_descriptor(table.options):
+    if table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
         return True
     return table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
 
@@ -47,7 +47,7 @@ def wrap_record_reader_with_blob_inline_convert(
     from pypaimon.execution.python.read.reader.auth_masking_reader import (
         BatchToRecordReaderAdapter, RecordReaderToBatchAdapter)
     from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import BlobInlineConvertReader
-    from pypaimon.read.reader.field_indices import (
+    from pypaimon.common.read_projection import (
         blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 
     schema = PyarrowFieldParser.from_paimon_schema(read_fields)

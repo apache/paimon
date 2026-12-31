@@ -45,30 +45,61 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
+    auth_transform.py           REST transform names used in authorization rules
+    binary_io.py                Java data streams and Paimon BinaryArray encodings
+    data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
+    split_serializer.py         Cross-language SplitSerializer frames
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
+    predicate_utils.py          Literal normalization and predicate binding
+    projection_parser.py        Column paths, aliases and projection expressions
+    read_projection.py          Reader fields, projected names and Arrow result schemas
+    read_support.py             Reader ownership and output helpers
     uri_reader.py               HTTP and file readers for BLOB references
-  read/                         Public read/scan APIs, Arrow output and explain
-    query_auth_split.py         Split and captured authorization result
-    read_support.py             Shared output, schema and reader ownership
-    read_explain.py             ExplainResult construction and rendering
-    datasource/                 Public Ray/Torch framework adapters
-  write/                        Public write/update/commit APIs and shared inputs
-    input_adapter.py            Pandas transport and distributed input conversion
-    merge_transform.py          Shared Arrow assignments and callable inputs
-    ray_datasink.py              Ray worker writes and coordinator commits
+  diagnostics/                  EXPLAIN results, rendering and scan counters
+  schema/
+    variant_read_type.py        Typed Variant projection metadata
+  read/                         Public batch and streaming read APIs
+    read_builder.py             Shared projection, predicate and reader configuration
+    scan_request.py             Scan options shared by TableScan and FileScanner
+  write/                        Public write/update/commit APIs and compatibility imports
+    input_adapter.py            Distributed bucket routing factories
+    merge_transform.py          Update schema and MERGE callback entry points
+    ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata and input routing
   manifest/                     Reader contracts, manifest entries and schemas
-  table/source/
+  table/source/                 Scan plans, split models and source contracts
+    plan.py                     Plan types and access to captured splits
+    split.py                    Physical files and split metadata
+    indexed_split.py            Row ranges and scores
+    sliced_split.py             Per-file slices
+    query_auth_split.py         Split and captured authorization result
+  utils/sharding.py             Row bounds shared by scans and datasets
   table/system/                 System table schemas, SystemSplit and Arrow output
+  torch/
+    factory.py                  TableRead.to_torch options and dataset selection
+    dataset.py                  Map-style and streaming PyTorch datasets
+    factory.py                  Dataset construction and option validation
   ray/
+    datasource.py               Ray read tasks
+    split_provider.py           Catalog and preplanned split providers
+    write.py                    Write planning, group tasks and partition statistics
+    write_schema.py             Conversion from Ray blocks to the target Arrow schema
+    write_task.py               Worker writes, coordinator commits and snapshot reporting
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
+      stream_cursor.py          Polling, restore and progress for both streaming backends
+      commit.py                 Commit identity, callbacks and file increment filtering
+      commit_rows.py            Java v14 commit message encoding and binary metadata rows
+      merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
+      merge_inputs.py           MERGE clauses and source column validation
+      pandas_input.py           DataFrame conversion using the writer's column layout
+      row_input.py              Named row values, upsert iterators and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -78,14 +109,18 @@ pypaimon/
         external_path_provider.py Placement of new data and index files
         options.py              Python catalog, storage and per-field options
         table_options.py        Python scan, writer, cache and index settings
-      schema/                   Type casts and field defaults
+      schema/                   Type casts, field defaults, column directives and physical schemas
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
+      utils/                    Typed paths, numeric and calendar conversions, batches and 32-bit bitmaps
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        explain.py              Split summaries and pruning counts from Python scans
+        projection.py           Flat file-reader fields and nested Arrow extraction
+        push_down.py            Predicate pruning and Arrow filter eligibility
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits
@@ -99,7 +134,10 @@ pypaimon/
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
-      globalindex/              Index file codecs, readers, writers and build algorithms
+        commit_message_serializer.py Java v14 commit message decoding
+        merge_transform.py      Projection planning and first-match clause evaluation
+        merge_assignment.py     Arrow assignment and callable evaluation
+      globalindex/              Index file codecs, option translation, readers and writers
       index/                    Primary-key index definitions, source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
@@ -126,8 +164,8 @@ The public factory selects the backend before loading a built-in catalog.
 `CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
 An entry overrides the built-in catalog with the same name. Removing the entry
 restores the default selection based on `native.enabled`. Native passes the
-metastore to Rust, including JDBC. Python execution handles Python and custom
-catalog constructors.
+metastore to Rust, including JDBC connections for SQLite, MySQL and PostgreSQL.
+Set `native.enabled=false` to use Python DB-API drivers for JDBC catalogs.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 
@@ -175,18 +213,41 @@ the table's execution mode. The public builders share this behavior with
 direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
-Each scan retains its selected executor until its configuration changes. The
-Python executor owns its private file scanner and applies public file-level
-configuration. Installing, replacing or removing scanner execution hooks
-invalidates that executor. Explicit instance and subclass hooks require a
-Python table and run after authorization.
-The Python executor also compares captured requests before reusing its scanner,
-so in-place changes to range containers refresh planning without selecting a
-different backend or retaining an earlier authorization scope.
+
+Batch and streaming builders share projection, filtering and reader creation.
+Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
+rebuild readers from the constructor fields, preserving update mode without
+copying the executor or subclass state. Python
+prepares the file layout and caches once. Each Arrow stream captures its limit
+and row kind when opened. Workers in one read share the authorization schema
+for that read. Only the Python scanner collects partition and bucket identities.
+Each backend accepts plans and explicit splits. Rust consumes SDK plans directly.
+Python decodes SDK splits inside selectors and resolves nested selections
+before applying authorization. Each stream retains its original row kind.
+
+`TableScan` and its file scanner share one request. A scan that borrows another
+scanner keeps its own projection and follows the scanner's live settings until
+the receiving scan changes its configuration. Scanner hooks stay on the original
+view. Each scan retains its executor across changes. A shallow copy captures
+the same settings and binds a new executor.
+
+Use `with_row_ranges()` to replace a selection. The request captures range
+endpoints when configured and preserves an empty selection. Use `with_shard()`,
+`with_slice()`, `with_chunk_shuffle()` and `with_global_index_result()` to set
+the other selectors. A file scanner keeps no separate copy of the request,
+last snapshot or statistics. Read those results from the plan and
+`scan_with_stats()`. Pickle transfers the current scan configuration. Recreate
+scans and readers saved with older internal layouts.
+
+Python binds partition specs against the receiving table and uses the same
+request for authorization and file planning. Instance and subclass
+hooks require a Python table. The executor binds them after authorization and
+restores the scanner's methods when the operation finishes. Statistics are
+collected for one scan, including when the scanner is reused.
 Scanner hooks delegate base calls to the current Python scanner, preserving its
 snapshot and statistics when nested hooks change configuration. Unchanged query
 scopes reuse their grant and wrap the plan once. Adding protected filter fields
-requires a new grant; explicit raw-file calls still require whole-table permission.
+requires a new grant. Explicit raw-file calls still require whole-table permission.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
@@ -210,20 +271,42 @@ Python builds primary-key index definitions and selects index sources in
 `execution/python/index`. Native search builders ask Rust whether a query
 uses primary-key file positions or global row IDs, even when the plan is empty.
 The public adapters wrap the resulting plans and scores in `table/source`.
+Each raw vector split carries its scalar-only ranges through edits, reordering
+and serialization. Rust recomputes the plan's filter from these ranges. Rows
+requested for scoring by any raw split still participate in the search.
+
+The Vindex adapter calls `search_scored` to keep shard-local hits in Rust as
+`ScoredRowIds`. The SDK's `search` method still returns dictionaries.
+`OffsetGlobalIndexReader` applies the shard offset once for single and batch
+queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
+including for a shard starting at zero. Emptiness checks, offsets and top-k
+selection stay in Rust and preserve the read snapshot. Once a caller obtains the
+mutable bitmap, future operations use its current contents. Python execution
+owns the paimon-vindex writer options and the full-text SDK metadata codec.
+The public query types share one conversion from global to shard-local row IDs.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
-numeric, calendar and metadata text helpers stay in `utils`; Native read and
-commit adapters use them without importing Python cast executors. Array value
-conversion belongs to Python execution. The schema manager validates local
+metadata text and local time conversions stay in `utils`. Python execution
+owns numeric formatting, calendar arithmetic, array value conversion and
+batch construction for its readers. The schema manager validates local
 type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
 
-Physical MAP/VARIANT codecs and Blob View resolution belong to Python
-execution. Public value objects, schema/spec parsing and selected-key metadata
-stay in `data`. Table MERGE action selection belongs to the selected backend.
-Standalone Arrow condition filtering, SQL rewriting, callable transport and
-shared Arrow assignment adapters stay in `write`.
+Public MAP projections and VARIANT values remain in `data`. The Python
+executor owns Parquet shredding schemas, physical field IDs, offset handling
+and column comment conversion. Native execution uses the Rust schema and
+file reader. Table MERGE action selection belongs to the selected backend.
+Python execution evaluates standalone Arrow assignments and SQL conditions.
+Native MERGE passes a table source's read builder directly to Rust, which resolves
+its schema and metadata columns on the selected snapshot. Both executors use
+`execution/common/merge_inputs.py` for clause normalization and
+`execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
+
+Ray routes Data Evolution updates by the first row ID of each captured file
+group. The worker passes the complete group and its snapshot to the updater.
+Deletion vectors are shared within a partition and bucket, so deletes keep
+their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Dynamic bucket HASH index publication and writer-owned pending state belong
 to the Python writer. The shared input bucket assigner remains in `index`:
@@ -240,7 +323,10 @@ aggregate and MAP field helpers. Python formats tag retention for display.
 Both backends parse durations in nanoseconds.
 Only callers that ask for milliseconds round the result.
 
-Shared path factories resolve existing files using their recorded locations.
+Shared table paths cover metadata directories and recorded locations.
+Each backend resolves typed partition values and canonical bucket paths.
+Native commits pass the serialized partition directly to Rust, including
+when transporting a prepared message from a worker.
 Python writers select external data and index paths in
 `execution/python/common/external_path_provider.py`. Each Python index build
 or bucket index writer owns its directory rotation. Native writes use Rust
@@ -266,10 +352,22 @@ Python readers compile row filters in `execution/python/read/arrow_predicate`.
 Lance export shares the JSON mask parser to identify BLOB sources.
 Native execution evaluates the rules in Rust.
 
-Framework adapters keep their actual implementation in their original modules,
-including their public class identities, serialization and worker closures.
-Local and Ray MERGE take their executors from the target table. Ray prepares
-the update, delete and insert transforms before sending work to workers.
+The Ray datasink keeps its public class and serialization hooks. Ray tasks
+write blocks and report logical row counts. The coordinator filters empty
+increments once and records the snapshot from the commit callback. Rust
+filters batches of intact native messages. Edited messages and custom hooks
+use their current Python values. Format tables validate every message.
+Local and Ray MERGE use the target table's executor. A mixed UPDATE and
+DELETE joins the target and source once. Ray routes the joined rows by target
+file group so each worker can validate the selected actions before staging
+updates. Only deletion IDs continue to bucket routing. Self-merges read the
+captured group once and return references to the deletion batches.
+
+Native primary-key batch searches pass all selections to Rust. Compatible
+lookups share reads of overlapping files and retain per-query row limits.
+Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
+The backend reads visible children and restores row boundaries and MAP keys.
+
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters
 before projection and limit. Native readers pass these operations to Rust.
@@ -294,6 +392,15 @@ Native search results carry the Rust selection through pickle. Workers reuse
 the snapshot, scores and physical positions with their own table scan. Accessing
 mutable splits or row IDs transfers the selection to the caller, whose edits
 must be reflected by the next scan.
+For unscored selections the Native adapter passes a serialized 64-bit Roaring
+bitmap to Rust. Rust reads contiguous runs directly. `Table.select_split`
+intersects inclusive row ranges and half-open file slices with the captured
+files and any existing selection. The table determines whether the ranges
+use physical positions or tracked row IDs. The result is a new `Split` that
+can be read, counted, serialized or passed to `Plan` and `RowIdReadIndex`
+directly. The original split stays unchanged. File order, scores for retained
+rows, deletion vectors and authorization are preserved. Multi-file primary-key
+merges reject nonempty split-wide ranges because each run uses file-local positions.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never
@@ -326,13 +433,18 @@ snapshot_properties=None)`, `abort(messages)`,
 Message conversion happens during preparation; publication uses the selected
 executor's prepared messages. Batch/stream binding details stay in the Native
 adapter, and overwrite details stay in each backend.
+Native messages retain their Rust representation through publication and
+serialization. For edited metadata the adapter supplies individual file and
+index rows to Rust, avoiding a round trip through a version 14 message body.
 
-Both batch scanners expose `plan(auth_result=None)`, `plan_all()` and
-`scan_with_stats(auth_result=None)`. Both readers expose `read_rows(splits)` and
-`read_batches(splits, schema, parallelism=None, blob_parallelism=1,
-ordered=False)`. Output materialization and Python parallel-read helpers are
-separate from this execution protocol. Native read adaptation calls its own
-helpers directly; TableRead does not mirror private Native methods.
+Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
+Each backend obtains the authorization for its own scan. Both readers expose
+`read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
+blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
+batch arguments. The public streaming scans and both cursors share polling,
+cancellation and checkpoint acknowledgement. Each cursor owns its generation
+and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
+late restore cannot reopen a closed cursor.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;
@@ -367,12 +479,34 @@ persisted explicitly or after the caller resumes a yielded plan. Cancelling a
 yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
+Row and Pandas inputs use the selected writer's routing columns and required
+fields. Native obtains this layout once from the Rust table. Projected rows
+read only selected and routing values. Python passes the same values through
+bucket assignment and dedicated column writers. Shared adapters in
+`execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.
+Rust accepts iterators of batches or named rows directly.
+Incremental row-ID updates share the same captured file groups and overlap
+checks across Arrow and row inputs. Row updates read only the selected values.
+Python upserts reuse named values for both updates and appends.
+Python execution expands and sorts the target IDs
+and separates live BLOB values. Native passes the rows and their ID groups
+to Rust, which encodes selected columns and orders matches within each file.
+Arrow inputs for deletes, routing and file group selection reach Rust with
+their original integer types and chunks. The Rust plan visits chunks in order
+and groups selections across chunk boundaries. Rust returns group anchors or
+worker plans directly, retaining the snapshot and captured grants. Python
+execution prepares its own integer arrays for lookup. Rust update, delete
+and shard writers reuse the sorted groups in a captured plan. Workers check
+authorization and snapshot ownership again before using those groups.
+
 Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a
 complete read/update cycle before preparation and preserve prepared files when
 closed. This matters when deletion vectors hide physical rows. The selected
 executor owns the reader, writer, pending batches and read/update cycle state;
-the public facade only delegates these operations.
+the public facade only delegates these operations. Native passes simple column
+names to Rust. Nested paths, aliases and computed projections retain the
+read builder's output mapping.
 
 Python executors bind an explicit public context and retain its instance hooks;
 Native adapters own Rust handles. The context is not copied or hidden behind a

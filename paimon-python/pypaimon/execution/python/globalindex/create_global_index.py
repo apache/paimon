@@ -76,7 +76,7 @@ class PythonGlobalIndexBuilder:
         self._index_columns = list(request._index_columns)
         self._index_type = request._index_type
         self._user_options = dict(request._user_options)
-        self._options = Options({**self._table.options.options.to_map(), **self._user_options})
+        self._options = Options({**self._table.options.to_map(), **self._user_options})
 
         if (
             self._index_type not in _SORTED_INDEX_IDENTIFIERS
@@ -103,7 +103,7 @@ class PythonGlobalIndexBuilder:
         else:
             self._options = IndexOptions(self._options).global_index_options(self._index_type, column)
         self._core_options = CoreOptions(self._options)
-        if not self._table.options.row_tracking_enabled():
+        if not self._table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError(
                 "Table '%s' must enable 'row-tracking.enabled=true' before "
                 "creating global index." % self._table.identifier
@@ -119,7 +119,7 @@ class PythonGlobalIndexBuilder:
     def _resolve_vector_build_options(self, column):
         # Keep flat procedure overrides separate from the table's field JSON.
         # A procedure can also replace a field JSON definition in the defaults.
-        table_values = dict(self._table.options.options.to_map())
+        table_values = dict(self._table.options.to_map())
         field_keys = IndexOptions._field_index_option_keys(self._index_type, column)
         for key, value in self._user_options.items():
             if value is None:
@@ -147,7 +147,7 @@ class PythonGlobalIndexBuilder:
         # Global index files live in bucket 0 and are keyed by the table-wide
         # _ROW_ID, so every index type needs an unaware-bucket table. Check the
         # table options: caller options only tune the index build.
-        bucket = self._table.options.bucket()
+        bucket = self._table.options.get(CoreOptions.BUCKET)
         if bucket != -1:
             raise ValueError(
                 "Global index only supports unaware-bucket tables "
@@ -156,9 +156,9 @@ class PythonGlobalIndexBuilder:
             )
 
     def _validate_generic_index_table(self) -> None:
-        if (self._table.options.deletion_vectors_enabled()
+        if (self._table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
                 and not (self._index_type in VINDEX_IDENTIFIERS
-                         and self._table.options.data_evolution_enabled())):
+                         and self._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))):
             raise ValueError(
                 "Global index build with deletion vectors requires a native "
                 "vector index on a data-evolution table. Table '%s', index type '%s'."
@@ -319,7 +319,7 @@ class PythonGlobalIndexBuilder:
                 "Option 'global-index.row-count-per-shard' must be greater than 0."
             )
 
-        parallelism = self._core_options.get(CoreOptions.GLOBAL_INDEX_BUILD_PARALLELISM)
+        parallelism = self._core_options.get(py_options.GLOBAL_INDEX_BUILD_PARALLELISM)
         if parallelism <= 0:
             raise ValueError(
                 "Option 'global-index.build.parallelism' must be greater than 0."
@@ -467,16 +467,10 @@ class PythonGlobalIndexBuilder:
                 "%s/%s" % (index_path.rstrip("/"), file_name))
 
     def _delete_uncommitted_indexes(self, messages) -> None:
-        path_factory = self._table.path_factory().global_index_path_factory()
+        paths = self._table.path_factory()
         for message in messages:
             for index_add in message.index_adds:
-                index_file = index_add.index_file
-                file_path = (
-                    index_file.external_path
-                    if index_file.external_path is not None
-                    else path_factory.to_path(index_file.file_name)
-                )
-                self._table.file_io.delete_quietly(file_path)
+                self._table.file_io.delete_quietly(paths.index_file_path(index_add.index_file))
 
     def _create_generic_index_writer(self, index_path: str, index_field):
         if self._index_type in VINDEX_IDENTIFIERS:

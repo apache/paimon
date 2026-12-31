@@ -22,43 +22,82 @@ from typing import Any, Optional, Sequence, Tuple, Union
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import (
-    _get_all_fields,
-    predicate_for_physical_fields, predicate_matches_physical_names,
-    rewrite_predicate_indices, trim_and_transform_predicate, trim_predicate_by_fields)
-from pypaimon.read.scan_distribution import validate_shard, validate_slice
+from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
 
 
-def capture_row_ranges(ranges):
-    if ranges is None or isinstance(ranges, pa.Array):
-        return ranges
-    return tuple((r.from_, r.to) for r in ranges)
+def scan_option(name):
+    """Expose one field of the immutable request on either public scan view."""
+    def get(view):
+        return getattr(view._active_request, name)
+
+    def set_value(view, value):
+        view._configure(**{name: value})
+
+    return property(get, set_value)
+
+
+class ScanOptions:
+    """Fluent updates shared by TableScan and its file-level view."""
+
+    predicate = scan_option('read_predicate')
+    limit = scan_option('read_limit')
+
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        validate_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self._active_request.start_pos_of_this_subtask is not None:
+            raise ValueError("with_shard and with_slice cannot be used simultaneously")
+        return self._configure(idx_of_this_subtask=idx_of_this_subtask,
+                               number_of_para_subtasks=number_of_para_subtasks)
+
+    def with_slice(self, start_pos, end_pos):
+        validate_slice(start_pos, end_pos)
+        _check_slice_table(self.table)
+        if self._active_request.idx_of_this_subtask is not None:
+            raise ValueError("with_slice and with_shard cannot be used simultaneously")
+        return self._configure(start_pos_of_this_subtask=start_pos, end_pos_of_this_subtask=end_pos)
+
+    def with_global_index_result(self, result):
+        if self._active_request.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
+
+    def with_row_ranges(self, row_ranges):
+        """Capture inclusive ranges or an Arrow int64 array of individual row IDs."""
+        _check_row_range_table(self.table)
+        if row_ranges is None:
+            raise ValueError("row_ranges cannot be None")
+        if self._active_request.global_index_result is not None:
+            raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+        if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+            if row_ranges.type != pa.int64():
+                raise TypeError("Expected int64 row IDs")
+            if row_ranges.null_count:
+                raise ValueError("Row IDs cannot contain nulls")
+            ranges = as_array(row_ranges)
+        else:
+            ranges = tuple((r.from_, r.to) for r in row_ranges)
+        return self._configure(row_ranges=ranges)
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        if not isinstance(seed, int):
+            raise ValueError("chunk_shuffle seed must be an int")
+        if not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int")
+        return self._configure(chunk_shuffle=(seed, chunk_size))
 
 
 @dataclass(frozen=True)
 class ScanRequest:
     """One scan preparation's configuration, without an execution backend.
 
-    Scanner filters may have been changed by authorization or callers using
-    the public ``file_scanner``. Keep the reader's original predicate and LIMIT
-    separate from those effective scanner settings. Row ranges and projection
-    lists are copied into tuples; shared predicate and index-result values
-    retain their public identities.
+    The reader owns the projection. Any filters adjusted by authorization
+    stay on the executing scanner. Row ranges are captured at configuration time.
     """
 
-    is_primary_key_table: bool = False
-    partition_keys: Tuple[str, ...] = ()
-    predicate: Optional[Predicate] = None
-    user_predicate: Optional[Predicate] = None
-    partition_key_predicate: Optional[Union[Predicate, dict]] = None
-    explicit_partition_filter: bool = False
-    auth_has_non_partition_filter: bool = False
-    limit: Optional[int] = None
-    data_evolution: bool = False
-    deletion_vectors_enabled: bool = False
     idx_of_this_subtask: Optional[int] = None
     number_of_para_subtasks: Optional[int] = None
     start_pos_of_this_subtask: Optional[int] = None
@@ -68,137 +107,36 @@ class ScanRequest:
     row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
+    # Keep explicit selectors in the caller's layout. Each planner derives
+    # partition pruning from the row predicate when this is absent.
     partition_filter: Optional[Union[Predicate, dict]] = None
-    read_type: Optional[Tuple[DataField, ...]] = None
+    read_type: Optional[Sequence[DataField]] = None
     # None lets the planner choose each filter independently.
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
+    update_read: bool = False
 
-    @classmethod
-    def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):
-        return cls(
-            is_primary_key_table=table.is_primary_key_table,
-            partition_keys=tuple(table.partition_keys or ()),
-            predicate=predicate,
-            user_predicate=predicate,
-            partition_key_predicate=(scan_partition_predicate(table, predicate, partition_predicate)
-                                     if partition_predicate is not None else None),
-            explicit_partition_filter=partition_predicate is not None,
-            limit=limit,
-            data_evolution=table.options.data_evolution_enabled(),
-            deletion_vectors_enabled=table.options.deletion_vectors_enabled(),
-        )
+    def snapshot(self):
+        """Freeze mutable scanner inputs before handing them to a planner or another scan."""
+        selector, fields = self.partition_filter, self.read_type
+        if not isinstance(selector, dict) and (fields is None or isinstance(fields, tuple)):
+            return self
+        return replace(self, partition_filter=dict(selector) if isinstance(selector, dict) else selector,
+                       read_type=tuple(fields) if fields is not None else None)
 
-    @staticmethod
-    def from_custom_scanner(scan, scanner):
-        """Snapshot an externally supplied scanner without sharing its mutable ranges."""
-        row_ranges = getattr(scanner, '_row_ranges', None)
-        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
-        return ScanRequest(
-            is_primary_key_table=scan.table.is_primary_key_table,
-            partition_keys=tuple(scan.table.partition_keys or ()),
-            predicate=scanner.predicate,
-            user_predicate=scanner._user_predicate,
-            partition_key_predicate=scanner.partition_key_predicate,
-            explicit_partition_filter=scanner._explicit_partition_filter,
-            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
-            limit=scanner.limit,
-            data_evolution=scanner.data_evolution,
-            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
-            idx_of_this_subtask=scanner.idx_of_this_subtask,
-            number_of_para_subtasks=scanner.number_of_para_subtasks,
-            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
-            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
-            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
-            global_index_result=scanner._global_index_result,
-            row_ranges=capture_row_ranges(row_ranges),
-            read_predicate=scan.predicate,
-            read_limit=scan.limit,
-            partition_filter=scan.partition_predicate,
-            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
-        )
-
-    def with_shard(self, index, count):
-        validate_shard_selection(index, count, self.start_pos_of_this_subtask)
-        return replace(self, idx_of_this_subtask=index, number_of_para_subtasks=count)
-
-    def with_slice(self, start, end):
-        validate_slice_selection(start, end, self.is_primary_key_table, self.idx_of_this_subtask)
-        return replace(self, start_pos_of_this_subtask=start, end_pos_of_this_subtask=end)
-
-    def with_global_index_result(self, result):
-        validate_global_index_selection(self.row_ranges)
-        return replace(self, global_index_result=result)
-
-    def with_row_ranges(self, row_ranges):
-        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self.global_index_result)
-        return replace(self, row_ranges=capture_row_ranges(ranges))
-
-    def with_chunk_shuffle(self, seed, chunk_size):
-        validate_chunk_shuffle(seed, chunk_size)
-        return replace(self, chunk_shuffle=(seed, chunk_size))
+    def validate_selection(self, table):
+        """A borrowed request must also be valid for the receiving table."""
+        if self.start_pos_of_this_subtask is not None:
+            _check_slice_table(table)
+        if self.row_ranges is not None:
+            _check_row_range_table(table)
 
 
-def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
-    """Mirror Java ``SnapshotReaderImpl.hasNonPartitionFilter``."""
-    if predicate is None:
-        return False
-    if not predicate_matches_physical_names(predicate):
-        return True
-    partition_keys = set(partition_keys or [])
-    return not _get_all_fields(predicate).issubset(partition_keys)
-
-
-def scan_partition_predicate(table, predicate, partition_predicate):
-    """Bind the public partition selection without constructing a scanner."""
-    if isinstance(partition_predicate, dict):
-        return partition_predicate
-    if partition_predicate is None:
-        physical = predicate_for_physical_fields(predicate, table.fields)
-        return trim_and_transform_predicate(physical, table.field_names, table.partition_keys)
-    return rewrite_predicate_indices(
-        trim_predicate_by_fields(partition_predicate, table.partition_keys),
-        table.partition_keys_fields)
-
-
-def validate_shard_selection(index, count, slice_start):
-    validate_shard(index, count)
-    if slice_start is not None:
-        raise ValueError("with_shard and with_slice cannot be used simultaneously")
-
-
-def validate_slice_selection(start, end, is_primary_key_table, shard_index):
-    validate_slice(start, end)
-    if is_primary_key_table:
+def _check_slice_table(table):
+    if table.is_primary_key_table:
         raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
-    if shard_index is not None:
-        raise ValueError("with_slice and with_shard cannot be used simultaneously")
 
 
-def validate_global_index_selection(row_ranges):
-    if row_ranges is not None:
-        raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
-
-
-def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
-    if not data_evolution:
+def _check_row_range_table(table):
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("Row ranges are only supported for data evolution tables")
-    if row_ranges is None:
-        raise ValueError("row_ranges cannot be None")
-    if global_index_result is not None:
-        raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
-
-    if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
-        if row_ranges.type != pa.int64():
-            raise TypeError("Expected int64 row IDs")
-        if row_ranges.null_count:
-            raise ValueError("Row IDs cannot contain nulls")
-        return as_array(row_ranges)
-    return list(row_ranges)
-
-
-def validate_chunk_shuffle(seed, chunk_size):
-    if not isinstance(seed, int):
-        raise ValueError("chunk_shuffle seed must be an int")
-    if not isinstance(chunk_size, int) or chunk_size <= 0:
-        raise ValueError("chunk_shuffle chunk_size must be a positive int")

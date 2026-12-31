@@ -19,24 +19,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 
-def reader_from_generator(schema, batches):
-    """Own a Python generator so that closing a multimodal reader releases its input."""
-    if not hasattr(pa.RecordBatchReader, 'from_stream'):
-        # Older PyArrow releases on Python 3.6 and 3.7 cannot import C streams.
-        from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
-        return _ClosableArrowBatchReader.from_batches(schema, batches)
-    # from_batches alone retains the generator after close(). Importing its
-    # C stream makes close() release the generator even if the reader is kept.
-    return pa.RecordBatchReader.from_stream(pa.RecordBatchReader.from_batches(schema, batches))
-
-
-def as_array(column):
-    """Return one Arrow array, reusing the buffer when the column is already contiguous."""
-    if isinstance(column, pa.ChunkedArray):
-        return column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
-    return column
-
-
 def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
     """Build a zero-column batch without losing its logical row count."""
     empty_struct = pa.Array.from_buffers(
@@ -44,32 +26,11 @@ def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
     return pa.RecordBatch.from_struct_array(empty_struct).replace_schema_metadata(metadata)
 
 
-# Internal provenance: Arrow represents BlobData and BlobRef as the same bytes
-# type. Payloads may themselves parse as references, so inspecting their bytes
-# cannot distinguish them. Remove this marker before exposing output batches.
-_ROW_BLOB_DATA = b'paimon.row-sidecar.blob-data'
-
-
-def is_blob_data(field):
-    return _ROW_BLOB_DATA in (field.metadata or {})
-
-
-def as_blob_data(field):
-    metadata = dict(field.metadata or {})
-    metadata[_ROW_BLOB_DATA] = b'true'
-    return field.with_metadata(metadata)
-
-
-def clear_blob_data(batch):
-    if not any(is_blob_data(field) for field in batch.schema):
-        return batch
-    fields = []
-    for field in batch.schema:
-        metadata = dict(field.metadata or {})
-        metadata.pop(_ROW_BLOB_DATA, None)
-        fields.append(field.with_metadata(metadata or None))
-    return pa.RecordBatch.from_arrays(
-        batch.columns, schema=pa.schema(fields, metadata=batch.schema.metadata))
+def as_array(column):
+    """Return one Arrow array, reusing the buffer when the column is already contiguous."""
+    if isinstance(column, pa.ChunkedArray):
+        return column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
+    return column
 
 
 _FIX_MAP_CAST = 20 <= int(pa.__version__.split('.')[0]) <= 25
@@ -166,3 +127,11 @@ def cast_arrow(data, target, safe: bool = True):
     if isinstance(data, pa.ChunkedArray):
         return pa.chunked_array([cast_arrow(chunk, target, safe=safe) for chunk in data.chunks], type=target)
     return _prepare_array(data).cast(target, safe=safe)
+
+
+def convert_rows_to_arrow_batch(row_tuples: list, schema: pa.Schema) -> pa.RecordBatch:
+    if not schema:
+        return zero_column_batch(len(row_tuples), schema.metadata)
+    arrays = [pa.array([row[i] for row in row_tuples], type=field.type)
+              for i, field in enumerate(schema)]
+    return pa.RecordBatch.from_arrays(arrays, schema=schema)

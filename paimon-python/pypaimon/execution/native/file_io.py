@@ -58,8 +58,8 @@ class RustFileIO(FileIO):
         from pypaimon_rust import data
         return data
 
-    def _read_blob_batch(self, inputs, parallelism):
-        return self._io.read_blobs(inputs, parallelism=parallelism)
+    def _read_blob_batch(self, inputs, parallelism, **kwargs):
+        return self._io.read_blobs(inputs, parallelism=parallelism, **kwargs)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
@@ -150,6 +150,7 @@ class RustSourceFileIO:
     def __init__(self, options):
         self._options = options
         self._filesystems = {}
+        self._cached = None
 
     @staticmethod
     def to_filesystem_path(path):
@@ -182,5 +183,18 @@ class RustSourceFileIO:
         io, path = self._resolve(path)
         return io.new_input_stream(path)
 
+    def new_cached_input_stream(self, path, file_size, capacity, block_size):
+        if self._cached is None:
+            self._cached = RustSourceFileIO({
+                **self._options,
+                "local-cache.enabled": "true",
+                "local-cache.max-size": str(capacity),
+                "local-cache.block-size": str(block_size),
+                "local-cache.whitelist": "data",
+            })
+        io, path = self._cached._resolve(path)
+        return io.new_input_stream(path, file_size=file_size)
+
     def close(self):
+        self._cached = None
         self._filesystems.clear()

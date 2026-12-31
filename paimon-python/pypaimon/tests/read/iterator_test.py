@@ -24,9 +24,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -180,7 +182,7 @@ class _Batches:
 
 def _batch(read, ids, kinds=None):
     # The SDK stream has already applied the output projection and aliases.
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     return pa.record_batch([
         pa.array(kinds or ['+I'] * len(ids)), pa.array(ids, type=pa.int32())], schema=schema)
 
@@ -247,22 +249,19 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     batches = _Batches([_batch(read, [1, 2]), _batch(read, [3])])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as native, \
             patch(
-                'pypaimon.execution.native.read.split_adapter.native_split_from_python',
-                side_effect=lambda split, **kwargs: split), \
-            patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python fallback')
     ):
         result = _rows(read, splits + splits)
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
-    transported = [getattr(split, '_native_split', split) for split in splits + splits]
     config, received = native.call_args.args
-    assert config.table is read.table and received == transported
+    assert config.table is read.table and received == splits + splits
     assert config.limit == 3
     assert native.call_args.kwargs['parallelism'] == 1
     assert native.call_args.kwargs['ordered'] is True
-    assert config.include_row_kind is True
+    assert config is read and not config.include_row_kind
+    assert native.call_args.kwargs['internal_rows'] is True
     assert batches.closed
     assert read.limit == 3
 
@@ -278,7 +277,9 @@ def test_iterator_uses_native_splits_without_checking_python_file_names(tmp_path
     table, _ = _table(tmp_path)
     builder = table.new_read_builder().with_projection(['id'])
     splits = builder.new_scan().plan().splits()
-    with patch.object(splits[1].files[0], 'file_name', 'part.unsupported'):
+    assert all(is_native_split(s) for s in splits)
+    with patch('pypaimon.execution.native.file_metadata.data_file',
+               side_effect=AssertionError("expanded native files")):
         rows = _rows(builder.new_read(), splits)
     assert sorted(row[0] for row, _ in rows) == [1, 2, 3]
 
@@ -524,7 +525,7 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
 def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+    from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog

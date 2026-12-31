@@ -43,8 +43,16 @@ for name in (
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
     'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
+    'pypaimon.data.map_shared_shredding', 'pypaimon.data.variant_shredding',
+    'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',
+    'pypaimon.globalindex.vindex_options', 'pypaimon.globalindex.full_text_options',
+    'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
+    'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
+    'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
+    'pypaimon.write.merge_transform', 'pypaimon.write.row_utils',
 ):
     importlib.import_module(name)
+assert not {'pypaimon.torch.dataset', 'pypaimon.ray.datasource'}.intersection(sys.modules)
 import pypaimon.globalindex as indexes
 for name in indexes.__all__:
     getattr(indexes, name)
@@ -55,6 +63,9 @@ assert not {'write_avro', 'write_orc', 'write_parquet', '_resolve_coalesce_limit
 predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id', 1)
 assert predicate.field == 'id'
 assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(predicate)))
+from pypaimon.ray import lit, source_col, target_col
+from pypaimon.write import merge_types
+assert (lit, source_col, target_col) == (merge_types.lit, merge_types.source_col, merge_types.target_col)
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''

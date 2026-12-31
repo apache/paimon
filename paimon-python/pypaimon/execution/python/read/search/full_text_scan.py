@@ -74,8 +74,8 @@ class DataEvolutionFullTextScan(FullTextScan):
                 and _supports_full_text_search(entry.index_file.index_type)
             )
 
-        from pypaimon.read.push_down_utils import _get_all_fields
-        filter_names = _get_all_fields(self._filter) if self._filter is not None else set()
+        from pypaimon.common.predicate_utils import predicate_field_names
+        filter_names = predicate_field_names(self._filter) if self._filter is not None else set()
         filter_ids = {field.id for field in self._table.fields if field.name in filter_names}
 
         def selected(entry):

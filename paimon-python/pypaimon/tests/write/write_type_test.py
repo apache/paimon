@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
@@ -103,8 +104,8 @@ def test_upstream_bucket_subset_omits_hash_columns_without_leaking_full_input(
                 assert _files(table) == before
             writer.write_arrow(data, bucket=2)
             messages = _finish(builder, writer)
-        assert [message.bucket for message in messages] == [2]
-        assert all(file.write_cols == columns for message in messages for file in message.new_files)
+        assert [message.bucket for message in python_messages(messages)] == [2]
+        assert all(file.write_cols == columns for message in messages for file in message_files(message))
         assert _rows(table) == [dict(id=None, pt=7 if partitioned else None, value=42)]
     finally:
         writer.close()
@@ -153,7 +154,7 @@ def test_complete_reordered_append_type_keeps_field_identity_and_copies_column_n
             columns.reverse()
             writer.write_arrow(data)
             messages = _finish(builder, writer)
-        assert all(file.write_cols == expected_columns for message in messages for file in message.new_files)
+        assert all(file.write_cols == expected_columns for message in messages for file in message_files(message))
         assert _rows(table) == [dict(id=1, pt=7, value=42)]
     finally:
         writer.close()
@@ -181,8 +182,8 @@ def test_full_input_routes_before_projecting_unwritten_routing_fields(
             assert _files(table) == before
             writer.write_arrow(data)
             messages = _finish(builder, writer)
-        assert {tuple(message.partition): message.bucket for message in messages} == expected_buckets
-        assert all(file.write_cols == list(columns) for message in messages for file in message.new_files)
+        assert {tuple(message.partition): message.bucket for message in python_messages(messages)} == expected_buckets
+        assert all(file.write_cols == list(columns) for message in messages for file in message_files(message))
         assert _rows(table) == [dict(id=None, pt=7, value=42), dict(id=None, pt=None, value=43)]
     finally:
         writer.close()
@@ -213,8 +214,8 @@ def test_rows_route_with_unwritten_columns_without_requiring_other_fields(
             writer.with_write_type(['value'])
             writer.write_row(row)
             messages = _finish(builder, writer)
-        assert [(tuple(message.partition), message.bucket) for message in messages] == [((7,), buckets[0])]
-        assert all(file.write_cols == ['value'] for message in messages for file in message.new_files)
+        assert [(message.partition, message.bucket) for message in python_messages(messages)] == [((7,), buckets[0])]
+        assert all(file.write_cols == ['value'] for message in messages for file in message_files(message))
         assert _rows(table) == [dict(id=None, pt=7, value=42, unwritten=None)]
         blob.new_input_stream.assert_not_called()
         blob.to_descriptor.assert_not_called()
@@ -241,7 +242,7 @@ def test_upstream_bucket_partial_overwrite_preserves_other_partitions(rest_catal
             writer.with_write_type(['value', 'pt'])
             writer.write_arrow(pa.table({'value': [42], 'pt': [7]}), bucket=2)
             messages = _finish(builder, writer)
-        assert [message.bucket for message in messages] == [2]
+        assert [message.bucket for message in python_messages(messages)] == [2]
         assert _rows(table) == [dict(id=2, pt=8, value=20), dict(id=None, pt=7, value=42)]
     finally:
         writer.close()

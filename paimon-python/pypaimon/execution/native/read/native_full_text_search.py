@@ -36,7 +36,6 @@ def _native_full_text_builder(builder):
 
 def native_full_text_search(builder):
     native = _native_full_text_builder(builder)
-    table = builder._table
     primary_key = native.is_primary_key_search()
     result = native.execute()
-    return _result(table, result, primary_key)
+    return _result(result, primary_key)

@@ -24,22 +24,22 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
     build_not_matched_insert_ds,
     build_self_merge_delete_ds,
     _SelfMergeUpdatePlan,
+    _MatchedJoin,
     build_self_merge_update_plan,
     distributed_delete_apply,
     distributed_self_merge_update_apply,
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
@@ -51,6 +51,11 @@ from pypaimon.ray.partitioning import (
 __all__ = ["merge_into", "WhenMatched", "WhenNotMatched"]
 
 logger = logging.getLogger(__name__)
+
+
+DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING: ConfigOption[bool] = ConfigOption(
+    "data-evolution.merge-into.file-pruning", bool, default_value=True,
+    description="Whether MERGE INTO can prune files using matched conditions.")
 
 
 @dataclass(frozen=True)
@@ -153,23 +158,23 @@ def _prepare(
     target, source, catalog_options, when_matched, when_not_matched, on,
     read_columns=None,
 ):
-    target_on_cols, source_on_cols = _normalize_on(on)
-
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
     check_update_access(table)
-    if not table.options.data_evolution_enabled():
+    transforms = table._write.merge_transforms()
+    target_on_cols, source_on_cols = transforms.normalize_on(on)
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
         )
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             f"merge_into requires 'row-tracking.enabled' = 'true' on '{target}'."
         )
     if any(c.delete for c in when_matched) and not (
-        table.options.deletion_vectors_enabled(False)
+        table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
     ):
         raise ValueError(
             f"merge_into DELETE requires 'deletion-vectors.enabled' = "
@@ -178,14 +183,14 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    matched_specs, not_matched_specs = _prepare_clauses(
-        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
-    )
     read_columns = tuple(dict.fromkeys(read_columns or ()))
+    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
+        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge, read_columns,
+    )
     has_callable = any(
         callable(value) and not isinstance(value, type)
-        for clause in matched_specs
-        for value in clause.spec.values()
+        for clause in when_matched if not clause.delete and clause.update != '*'
+        for value in clause.update.values()
     )
     if read_columns and not has_callable:
         raise ValueError("read_columns requires a callable SET value.")
@@ -206,11 +211,10 @@ def _prepare(
         else:
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
-    _validate_source_columns(table, source_names, source_on_cols, matched_specs, not_matched_specs)
+    transforms.validate_source_columns(table, source_names, source_on_cols, required)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
-    transforms = table._write.merge_transforms()
     plan = transforms.plan_merge(
         full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
         matched_specs, not_matched_specs, read_columns,
@@ -230,7 +234,7 @@ def _prepare(
         is_self_merge=is_self_merge,
         self_merge_scan_predicate=(
             transforms.scan_predicate(plan, table.fields)
-            if is_self_merge and table.options.get(CoreOptions.DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
+            if is_self_merge and table.options.get(DATA_EVOLUTION_MERGE_INTO_FILE_PRUNING) else None
         ),
         read_columns=read_columns,
     )
@@ -273,7 +277,7 @@ def _build_datasets(
                 snapshot_id=base_snapshot_id, scan_predicate=ctx.self_merge_scan_predicate,
                 read_columns=ctx.read_columns,
             )
-        if deletes is not None:
+        elif deletes is not None:
             delete_ds = build_self_merge_delete_ds(
                 target_identifier=target, clauses=matched_specs, projection=deletes,
                 catalog_options=ctx.catalog_options, snapshot_id=base_snapshot_id,
@@ -282,8 +286,8 @@ def _build_datasets(
             )
         return update_ds, delete_ds, insert_ds
 
-    # Each action can read a different projection. Keep the ordered WHEN
-    # clauses on both matched paths so the first match consumes the row.
+    # The update projection already includes every WHEN condition. Route
+    # the joined rows once so a worker sees all actions for any target row.
     def matched_ds(projection, transform):
         return build_matched_ds(
             target_identifier=target, source_ds=source_ds,
@@ -294,9 +298,12 @@ def _build_datasets(
         )
 
     on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
-    if updates is not None:
+    if updates is not None and deletes is not None:
+        update_ds = _MatchedJoin(matched_ds(updates, None),
+                                 transforms.for_matched(matched_specs, on_pairs, updates.output_schema))
+    elif updates is not None:
         update_ds = matched_ds(updates, transforms.for_updates(matched_specs, on_pairs, updates.output_schema))
-    if deletes is not None:
+    elif deletes is not None:
         delete_ds = matched_ds(deletes, transforms.for_deletes(matched_specs, on_pairs, deletes.output_schema))
     if plan.inserts is not None:
         insert_ds = build_not_matched_insert_ds(
@@ -316,15 +323,12 @@ def _execute_and_commit(
     delete_num_partitions=None,
     materialize_matched_before_routing=False,
 ):
-    collect_action_row_ids = update_ds is not None and delete_ds is not None
     commit_messages: list = []
 
     update_msgs: list = []
     num_updated = 0
-    update_row_ids = []
     delete_msgs: list = []
     num_deleted = 0
-    delete_row_ids = []
     num_inserted = 0
     insert_msgs: list = []
     self_merge_update = isinstance(update_ds, _SelfMergeUpdatePlan)
@@ -342,16 +346,15 @@ def _execute_and_commit(
     try:
         if update_ds is not None:
             if isinstance(update_ds, _SelfMergeUpdatePlan):
-                update_msgs, num_updated, update_row_ids = (
+                update_msgs, num_updated, matched_deletes = (
                     distributed_self_merge_update_apply(
                         update_ds,
                         num_partitions=update_num_partitions,
                         ray_remote_args=ray_remote_args,
-                        collect_row_ids=collect_action_row_ids,
                     )
                 )
             else:
-                update_msgs, num_updated, update_row_ids = (
+                update_msgs, num_updated, matched_deletes = (
                     distributed_update_apply(
                         update_ds, table, updates.output_schema,
                         num_partitions=update_num_partitions,
@@ -360,16 +363,18 @@ def _execute_and_commit(
                             base_snapshot.id
                             if base_snapshot is not None else None
                         ),
-                        collect_row_ids=collect_action_row_ids,
                         materialize_before_routing=(
                             materialize_matched_before_routing
                         ),
                     )
                 )
+            if matched_deletes is not None:
+                delete_ds = matched_deletes
+                delete_num_partitions = update_num_partitions
             commit_messages.extend(update_msgs)
 
         if delete_ds is not None:
-            delete_msgs, num_deleted, delete_row_ids = distributed_delete_apply(
+            delete_msgs, num_deleted = distributed_delete_apply(
                 delete_ds, table,
                 num_partitions=delete_num_partitions,
                 ray_remote_args=ray_remote_args,
@@ -377,15 +382,11 @@ def _execute_and_commit(
                     base_snapshot.id
                     if base_snapshot is not None else None
                 ),
-                collect_row_ids=collect_action_row_ids,
                 materialize_before_routing=(
                     materialize_matched_before_routing
                 ),
             )
             commit_messages.extend(delete_msgs)
-
-        if collect_action_row_ids:
-            _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids)
 
         if insert_ds is not None:
             insert_msgs = distributed_write_collect_msgs(
@@ -393,13 +394,7 @@ def _execute_and_commit(
                 ray_remote_args=ray_remote_args, concurrency=concurrency,
             )
             commit_messages.extend(insert_msgs)
-            num_inserted = sum(
-                f.row_count
-                for m in insert_msgs
-                for f in m.written_files()
-                if not DataFileMeta.is_blob_file(f.file_name)
-                and not DataFileMeta.is_vector_file(f.file_name)
-            )
+            num_inserted = sum(message.new_files_row_count() for message in insert_msgs)
 
         all_msgs: list = list(commit_messages)
         if all_msgs:
@@ -467,14 +462,16 @@ def _require_ray_join() -> None:
 def _reraise_inner(err: BaseException) -> None:
     """Unwrap only RayTaskError layers and preserve ordinary exception chains."""
     try:
-        from ray.exceptions import RayTaskError
+        from ray.exceptions import RayTaskError, UserCodeException
     except ImportError:
         raise err
 
     inner = err
     while isinstance(inner, RayTaskError):
         cause = getattr(inner, "cause", None)
-        if cause is None or cause is inner:
+        # Ray Data sometimes ships only a generic UDF error as the cause.
+        # The outer task error still carries the actual worker traceback.
+        if cause is None or cause is inner or isinstance(cause, UserCodeException):
             break
         inner = cause
     if inner is err:
@@ -482,20 +479,6 @@ def _reraise_inner(err: BaseException) -> None:
     if getattr(inner, "__cause__", None) is not None:
         raise inner
     raise inner from err
-
-
-def _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids) -> None:
-    import pyarrow.compute as pc
-
-    chunks = []
-    for ids in (update_row_ids, delete_row_ids):
-        chunks.extend(ids.chunks if isinstance(ids, pa.ChunkedArray) else [pa.array(ids, type=pa.int64())])
-    actions = pa.chunked_array(chunks, type=pa.int64())
-    if pc.count_distinct(actions).as_py() != len(actions):
-        raise ValueError(
-            "MERGE matched multiple source rows to the same target "
-            "_ROW_ID. Deduplicate the source before merging."
-        )
 
 
 def _normalize_source(

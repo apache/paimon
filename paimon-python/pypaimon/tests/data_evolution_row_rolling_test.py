@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.common.uri_reader import FileUriReader
 from pypaimon.table.row.blob import Blob, BlobDescriptor, VideoFrameDescriptor
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
@@ -134,7 +135,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         tw = wb.new_write()
         tw.write_arrow(data)
         msgs = tw.prepare_commit()
-        files = [f for m in msgs for f in m.new_files]
+        files = [f for m in msgs for f in message_files(m)]
         wb.new_commit().commit(msgs)
         tw.close()
         return files
@@ -148,7 +149,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
             writer.write_arrow(data.slice(offset, length))
             offset += length
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         wb.new_commit().commit(messages)
         writer.close()
         return files

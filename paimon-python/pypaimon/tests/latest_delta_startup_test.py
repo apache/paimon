@@ -20,6 +20,9 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_streaming
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -87,7 +90,7 @@ def test_latest_delta_reads_only_the_latest_commit(catalog):
 
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id == latest.id
+    assert plan_snapshot_id(plan) == latest.id
     assert rows == [{'id': 3, 'v': 'new'}, {'id': 4, 'v': 'new'}]
 
 
@@ -97,14 +100,14 @@ def test_latest_delta_ignores_a_non_append_latest_commit(catalog):
 
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id == latest.id
+    assert plan_snapshot_id(plan) == latest.id
     assert rows == []
 
 
 def test_latest_delta_on_empty_table_is_empty(catalog):
     plan, rows = _read(catalog)
 
-    assert plan.snapshot_id is None
+    assert plan_snapshot_id(plan) is None
     assert rows == []
 
 
@@ -163,7 +166,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
         writer, commit = builder.new_write().with_write_type(columns), builder.new_commit()
         try:
             writer.write_arrow(data.select(columns))
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if 'id' not in columns:
                 for message in messages:
                     for file in message.new_files:
@@ -180,8 +183,8 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     if isinstance(table, RustTable):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
-    assert plan.snapshot_id == 2
-    assert all(s.is_streaming for s in plan.splits())
+    assert plan_snapshot_id(plan) == 2
+    assert all(split_streaming(s) for s in plan.splits())
     assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
         '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [2, 2],

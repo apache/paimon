@@ -22,9 +22,10 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split import Split
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.split import Split
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -105,8 +106,8 @@ def select_indexed_splits(
 
 class PythonRowIdReadIndex:
     def __init__(self, splits):
-        self.splits = splits
-        self.ranges = [row_ranges_for_split(split) for split in splits]
+        self.splits = [normalize_file_slices(split, True) for split in splits]
+        self.ranges = [row_ranges_for_split(split) for split in self.splits]
         self.index = SplitRangeIndex(self.ranges)
 
     def __contains__(self, row_id):

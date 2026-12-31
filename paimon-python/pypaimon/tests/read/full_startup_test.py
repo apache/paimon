@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
@@ -105,7 +106,7 @@ def test_full_batch_startup_reads(source, mode, method, filtered):
             rows = [dict(zip(names, (row.get_field(index) for index in range(len(row)))))
                     for row in read.to_iterator(plan.splits())]
     historical = mode == 'from-snapshot-full'
-    assert plan.snapshot_id == (first if historical else first + 1)
+    assert plan_snapshot_id(plan) == (first if historical else first + 1)
     expected = ([{'value': 'second'}] if not historical else []) if filtered else (
         [{'id': 1, 'value': 'first'}] + ([] if historical else [{'id': 2, 'value': 'second'}]))
     assert sorted(rows, key=lambda row: row.get('id', 0)) == expected
@@ -160,7 +161,7 @@ def test_full_startup_empty_table(rest_catalog, mode):
                 side_effect=AssertionError('Python read')
             ))
         plan = scan.plan()
-        assert plan.snapshot_id is None
+        assert plan_snapshot_id(plan) is None
         assert plan.splits() == []
         assert read.to_arrow(plan.splits()).num_rows == 0
         assert list(read.to_iterator(plan.splits())) == []

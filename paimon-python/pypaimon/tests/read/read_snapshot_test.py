@@ -24,6 +24,7 @@ import pickle
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead, BatchVectorSearchReadImpl
@@ -285,7 +286,7 @@ def test_primary_key_vector_search_uses_captured_metadata(pk_vector_table, view)
                                       side_effect=AssertionError('Python primary-key vector read')):
         result = search(native)
         read = native.new_read_builder()
-        assert read.new_scan().plan().snapshot_id == (snapshot.id if view == 'tag' else None)
+        assert plan_snapshot_id(read.new_scan().plan()) == (snapshot.id if view == 'tag' else None)
         rows = read.new_read().to_arrow(result.splits)
     assert result.snapshot_id == expected.snapshot_id
     assert [(position.bucket, position.data_file_name, position.row_position) for position in result.positions] == [

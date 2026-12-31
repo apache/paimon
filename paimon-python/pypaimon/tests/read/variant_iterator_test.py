@@ -27,6 +27,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
+from pypaimon.common.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -210,7 +211,7 @@ def test_variant_iterator_preserves_row_kinds(variant_builder):
     builder, _ = variant_builder
     read = builder.new_read()
     kinds = ['+I', '-U', '+U', '-D']
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     batch = pa.RecordBatch.from_pylist([
         {'rowkind': kind, 'score': 1.25, 'identifier': index + 1,
          'score_copy': 1.25, 'good': 2.5, 'identifier_copy': index + 1}

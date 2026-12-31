@@ -22,7 +22,7 @@ from functools import cached_property
 import pyarrow as pa
 
 from pypaimon.execution.native.table import _native_table
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.execution.common.bucket_plan import _partition_schema, _partition_columns
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
@@ -96,8 +96,7 @@ class NativePostponeBucketPlanner:
         return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in stats.columns))}
 
     def _statistics_schema(self):
-        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
-        schema = PyarrowFieldParser.from_paimon_schema(fields)
+        schema = _partition_schema(self.table)
         schema = schema.append(pa.field('row_count', pa.int64(), nullable=False))
         schema = schema.append(pa.field('data_size', pa.int64(), nullable=False))
         return schema
@@ -110,13 +109,9 @@ class NativePostponeBucketPlanner:
 
     def _statistics_batch(self, partition_stats):
         schema = self._statistics_schema()
-        partitions = list(partition_stats)
-        if any(len(partition) != len(schema) - 2 for partition in partitions):
-            raise ValueError('Input statistics partition arity does not match the table schema')
-        columns = [pa.array([partition[i] for partition in partitions], type=field.type)
-                   for i, field in enumerate(list(schema)[:-2])]
+        columns = _partition_columns(partition_stats, list(schema)[:-2], 'Input statistics')
         columns.extend([
-            pa.array([partition_stats[partition][i] for partition in partitions], type=pa.int64())
+            pa.array([stats[i] for stats in partition_stats.values()], type=pa.int64())
             for i in range(2)])
         return pa.RecordBatch.from_arrays(columns, schema=schema)
 

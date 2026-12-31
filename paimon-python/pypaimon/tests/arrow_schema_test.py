@@ -26,7 +26,8 @@ import pyarrow.parquet as pq
 from parameterized import parameterized
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible, cast_arrow_read_table, normalize_arrow_strings
+from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, cast_arrow_read_table
 from pypaimon.write.table_write import TableWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 

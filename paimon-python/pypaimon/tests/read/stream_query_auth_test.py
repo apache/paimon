@@ -24,12 +24,12 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.read.streaming_table_scan import StreamTableScan
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
@@ -163,7 +163,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     assert _rows(builder, plan) == [{'_row_kind': '+I', 'name': 'BOB'}]
     assert scan.checkpoint() == 2
     assert selections and set(selections[-1]) == {'id', 'name'}
-    consumer = ConsumerManager(table.file_io, table.table_path)
+    consumer = table.consumer_manager()
     assert consumer.consumer('auth-progress') is None
     scan.notify_checkpoint_complete(2)
     assert consumer.consumer('auth-progress').next_snapshot == 2
@@ -175,7 +175,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     assert consumer.consumer('auth-progress').next_snapshot == 2
     filtered = scan.plan()
     if filtered is not None:
-        assert filtered.snapshot_id == 2
+        assert plan_snapshot_id(filtered) == 2
         assert _rows(builder, filtered) == []
     assert scan.checkpoint() == 3
     # No new data does not bypass a revoked permission.
@@ -213,7 +213,7 @@ def test_pinned_incremental_worker_keeps_bounds_and_uses_current_grant(source):
     restored = pickle.loads(captured)
     builder = restored.new_read_builder().with_projection(['id', 'name'])
     plan = builder.new_scan().plan()
-    assert plan.snapshot_id == 2
+    assert plan_snapshot_id(plan) == 2
     rows = builder.new_read().to_arrow(pickle.loads(pickle.dumps(plan.splits()))).to_pylist()
     assert sorted(rows, key=lambda row: row['id']) == [{'id': 3, 'name': 'CAROL'}, {'id': 4, 'name': 'DAVE'}]
 
@@ -312,6 +312,33 @@ def test_hidden_predicate_fields_are_authorized_in_initial_and_follow_up_frames(
     snapshot = _write(plain, [{'id': 4, 'name': 'dave', 'p': 'a'}])
     assert _rows(builder, _frame(builder, snapshot)) == [{'_row_kind': '+I', 'id': 4}]
     assert selections and all(set(select) == {'id', 'name'} for select in selections)
+
+
+@pytest.mark.parametrize('source', ['pk'], indirect=True)
+@pytest.mark.parametrize('selector', ['slice', 'index'])
+@pytest.mark.parametrize('native_reader', [False, True])
+def test_selected_authorized_changelog_preserves_row_kind(source, selector, native_reader):
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
+    from pypaimon.utils.range import Range
+
+    plain, table, server, _ = source
+    snapshot = _write(plain, [
+        {'id': 1, 'name': 'alice', 'p': 'a'}, {'id': 1, 'name': 'zed', 'p': 'a'},
+    ], [RowKind.UPDATE_BEFORE, RowKind.UPDATE_AFTER])
+    server.table_query_auth_store[table.identifier.get_full_name()] = _policy('LESS_THAN', 3)
+    builder = _builder(python_table(table), ['name'])
+    authorized, = _frame(builder, snapshot).splits()
+    if selector == 'slice':
+        selected = SlicedSplit(authorized, {authorized.files[0].file_name: (0, 1)})
+    else:
+        selected = IndexedSplit(authorized, [Range(0, 0)])
+    reader = (_builder(table, ['name']) if native_reader else builder).new_read()
+    expected = [{'_row_kind': '-U', 'name': 'ALICE'}]
+    assert reader.to_arrow([selected]).to_pylist() == expected
+    with reader.to_arrow_batch_reader([selected]) as batches:
+        reader.include_row_kind = False
+        assert batches.read_all().to_pylist() == expected
 
 
 @pytest.mark.parametrize('projection', [['name'], []])

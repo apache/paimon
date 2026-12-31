@@ -49,7 +49,7 @@ from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition)
 from pypaimon.table.source.vector_search_builder import VectorSearchBuilderImpl
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
 
@@ -251,7 +251,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             schema = TableSchema(
                 fields=[field],
                 options={"global-index.search-mode": mode})
-            table = SimpleNamespace(table_schema=schema)
+            table = _search_table(schema)
             with self.subTest(mode=mode), self.assertRaisesRegex(
                     NotImplementedError, "only supports the FAST"):
                 PrimaryKeyFullTextRead(
@@ -344,9 +344,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertFalse(_allowed(split, "data.parquet", 0))
 
     def test_pk_vector_refine_factor_overflow_is_rejected_before_search(self):
-        table = SimpleNamespace(options=SimpleNamespace(
-            options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-            family_index_search_mode=lambda option: GlobalIndexSearchMode.FAST))
+        table = SimpleNamespace(options=CoreOptions.from_dict({
+            "global-index.ivf-pq.index-columns": "embedding", "vector-index.search-mode": "fast"}))
         reader = PrimaryKeyVectorRead(
             table, 2147483647, DataField(1, "embedding", AtomicType("VECTOR(1)")),
             [0.0], options={"ivf.refine_factor": "2"})
@@ -368,9 +367,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 (GlobalIndexSearchMode.FAST, 0),
                 (GlobalIndexSearchMode.FULL, 1),
                 (GlobalIndexSearchMode.DETAIL, 1)):
-            table = SimpleNamespace(options=SimpleNamespace(
-                options=Options({"global-index.ivf-pq.index-columns": "embedding"}),
-                family_index_search_mode=lambda option, mode=mode: mode))
+            table = SimpleNamespace(options=CoreOptions.from_dict({
+                "global-index.ivf-pq.index-columns": "embedding", "vector-index.search-mode": mode.value}))
             reader = PrimaryKeyVectorRead(table, 1, field, [0.0])
             with self.subTest(mode=mode), mock.patch.object(
                     reader, "_raw_candidates", return_value=[]) as raw_candidates:

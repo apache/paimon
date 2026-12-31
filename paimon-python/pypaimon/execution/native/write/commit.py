@@ -71,7 +71,6 @@ class NativeTableCommit:
     def _register_callbacks(self, table, callbacks):
         if callbacks and not self._callbacks_registered:
             from pypaimon.execution.native.write.native_commit import native_commit_callback
-
             self._native_commit.add_commit_callback(native_commit_callback(table, callbacks))
             self._callbacks_registered = True
 
@@ -85,7 +84,8 @@ def prepare_native_commit(owner, messages):
 
     if owner._execution is None:
         batch = isinstance(owner, BatchTableCommit)
-        native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch)
+        native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch,
+                                      context=vars(owner).get('_write_context'))
         owner._execution = NativeTableCommit(native, is_batch=batch)
     native_messages = to_native_commit_messages(owner.table, messages)
     # Callbacks may be registered after the native committer is created.

@@ -23,12 +23,59 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_row_and_arrow_updates_share_one_file_group_index(tmp_path, stream):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('label', pa.string())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
+    table = catalog.get_table('default.t')
+    seed = table.new_batch_write_builder()
+    writer, commit = seed.new_write(), seed.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 2, 3], 'v': [1, 2, 3], 'label': ['a', 'b', 'c']}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update()
+    updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+    updater.update_columns(pa.table({'_ROW_ID': [1], 'v': [20]}), ['v'])
+    paths = set(tmp_path.rglob('*.parquet'))
+    with pytest.raises(ValueError, match='overlapping first_row_ids'):
+        updater.update_row_columns(GenericRow([10], [table.field_dict['v']]), [0], ['v'])
+    assert set(tmp_path.rglob('*.parquet')) == paths
+
+    class ProjectedRow(GenericRow):
+        def get_field(self, pos):
+            assert pos == 2, 'read an unselected field'
+            return super().get_field(pos)
+
+    rows = [ProjectedRow([0, 0, label], table.fields) for label in ('both', object(), None)]
+    messages = updater.update_rows_columns(rows, [[2, 0], [], [1]], ['label', 'label'])
+    with pytest.raises(ValueError, match='overlapping first_row_ids'):
+        updater.update_columns(pa.table({'_ROW_ID': [0], 'label': ['again']}), ['label'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages, 7) if stream else commit.commit(messages)
+    finally:
+        commit.close()
+    read = table.new_read_builder()
+    result = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+    assert result.to_pydict() == {'id': [1, 2, 3], 'v': [1, 20, 3], 'label': ['both', None, 'both']}
 
 
 def test_direct_row_id_update_caches_executor_and_delegates_messages():
@@ -41,10 +88,11 @@ def test_direct_row_id_update_caches_executor_and_delegates_messages():
         update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
         assert update.update_columns(data, ['value']) is messages
         assert update.commit_messages is execution.commit_messages
-        update._write_row_columns(data, ['value'], {'value': [10]})
+        row = object()
+        assert update.update_row_columns(row, [2, 0], ['value']) is execution.update_rows_columns.return_value
         prepare.assert_called_once_with(table, 'user', BATCH_COMMIT_IDENTIFIER, None)
     execution.update_columns.assert_called_once_with(data, ['value'])
-    execution._write_row_columns.assert_called_once_with(data, ['value'], {'value': [10]})
+    execution.update_rows_columns.assert_called_once_with([row], [[2, 0]], ['value'])
     assert not hasattr(update, '_merge_update_with_original')
     assert not hasattr(update, '_write_by_first_row_id')
 
@@ -61,7 +109,8 @@ def test_direct_row_id_execution_error_never_initializes_python():
 
 def test_direct_delete_caches_executor_and_preserves_execution_error():
     execution = Mock()
-    with patch('pypaimon.write.table_delete.create_row_id_delete_execution', return_value=execution) as prepare, \
+    prepare_delete = 'pypaimon.write.table_delete.create_row_id_delete_execution'
+    with patch(prepare_delete, return_value=execution.delete) as prepare, \
             patch.object(PythonTableDeleteByRowId, '__init__', side_effect=AssertionError('Python initialized')):
         table = Mock()
         delete = TableDeleteByRowId(table)
@@ -89,7 +138,9 @@ def test_selected_python_row_id_coordinator_reuses_captured_index():
 def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
     table = Mock()
     anchor = Mock(file_name='data.parquet')
-    plan = Mock(snapshot_id=7, groups=[(0, 2, Mock(files=[anchor]))])
+    plan = Mock()
+    plan.snapshot_id.return_value = 7
+    plan.groups.return_value = [(0, 2, Mock(files=[anchor]))]
     with patch.object(PythonTableDeleteByRowId, '_scan_anchor_ranges', side_effect=AssertionError('replanned')):
         snapshot_id, anchors = PythonTableDeleteByRowId(table, plan)._load_anchor_ranges()
         assert snapshot_id == 7
@@ -134,11 +185,16 @@ class Execution:
     def update_columns(self, data, columns):
         assert data['_ROW_ID'].to_pylist() == [3] and columns == ['value']
         return self.commit_messages
-    def delete(self, row_ids):
+    def delete_by_row_id(self, row_ids):
         assert row_ids == [3]
         return self.commit_messages
 
-native_update.create_native_update_by_row_id = lambda *args: Execution()
+def create_update(table, user, identifier, plan, *, stream, owner):
+    assert user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
+    assert plan is None and stream is None and owner is None
+    return Execution()
+
+native_update.create_native_update_by_row_id = create_update
 native_update.create_native_row_id_delete = lambda *args: Execution()
 from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, identifier=object(),

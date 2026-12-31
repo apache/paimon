@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import islice
 
+from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
@@ -29,8 +30,8 @@ from pypaimon.table.source.primary_key_scored_result import (
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_scores)
-from pypaimon.read.split import DataSplit
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
@@ -57,10 +58,11 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             return self._with_executor(executor).read_plan(plan)
         if not isinstance(plan, PrimaryKeyVectorScanPlan):
             raise ValueError("Primary-key vector read requires a PrimaryKeyVectorScanPlan.")
+        plan = primary_key_plan(self._table, plan)
         self._scoring_queries = {}
         self._index_metric = None
         index_type = VectorIndexOptions.resolve(
-            self._table.options.options, None, self._vector_column.name, default_metric=False).index_type
+            self._table.options, None, self._vector_column.name, default_metric=False).index_type
         indexed_limit = self._indexed_search_limit(index_type)
         if indexed_limit > 2147483647:
             raise ValueError(
@@ -136,8 +138,6 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         Walk the candidate ranges in physical read order to pair each vector
         with its original position across Arrow batches.
         """
-        from pypaimon.execution.python.read.split_read import _RerankSplit
-
         sources = [split.data_split for split in plan.splits()]
         result = PrimaryKeyScoredResult(plan.snapshot_id, sources, candidates)
         read_table = self._table
@@ -152,7 +152,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
             prefix = (_partition_bytes(data.partition), data.bucket, data.files[0].file_name)
             ranges = split.row_ranges()
             keys = (prefix + (p,) for r in ranges for p in range(r.from_, r.to + 1))
-            for batch in reader.to_arrow([_RerankSplit(data, ranges)]).to_batches():
+            for batch in reader.to_arrow([split]).to_batches():
                 batch_keys = list(islice(keys, batch.num_rows))
                 if len(batch_keys) != batch.num_rows:
                     raise ValueError("Primary-key vector rerank read unexpected row.")
@@ -192,7 +192,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
     def _raw_candidates(self, plan):
         metric = self._search_metric(
             VectorIndexOptions.resolve(
-                self._table.options.options, None, self._vector_column.name, default_metric=False).index_type)
+                self._table.options, None, self._vector_column.name, default_metric=False).index_type)
         query = self._scoring_query(self._query_vector, metric)
         for split, data_file, positions, vectors in self._raw_batches(plan):
             for position, score in zip(positions, _iter_arrow_scores(vectors, query)):

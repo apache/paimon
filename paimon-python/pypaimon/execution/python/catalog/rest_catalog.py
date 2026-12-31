@@ -58,7 +58,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.config import CatalogOptions, FuseOptions
+from pypaimon.execution.python.common.options import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.function import Function, FunctionChange
@@ -71,7 +71,6 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table import table_factory
 from pypaimon.execution.python.table.format.format_table import FormatTable, Format
 from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
@@ -976,7 +975,8 @@ class RESTCatalog(PythonCatalog):
                catalog_environment: CatalogEnvironment
                ) -> Table:
         """Create a table with dynamic options and a catalog environment."""
-        return table_factory.create_table(
+        from pypaimon.execution.python.file_store_table import FileStoreTable
+        return FileStoreTable(
             file_io, catalog_environment.identifier, table_path, table_schema, catalog_environment)
 
     def auth_table_query(self, identifier: Identifier,

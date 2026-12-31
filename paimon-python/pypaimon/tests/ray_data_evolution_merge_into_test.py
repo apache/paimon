@@ -32,11 +32,13 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
+from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.write import authorized_update_test as auth_test
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.ray import (
     WhenMatched, WhenNotMatched, merge_into, read_paimon,
     source_col, target_col, lit,
@@ -147,7 +149,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         write_builder = table.new_batch_write_builder()
         writer = write_builder.new_write()
         writer.write_arrow(current)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         self.assertEqual(len(messages), 1)
         self.assertEqual(len(messages[0].new_files), 1)
         messages[0].new_files = [
@@ -280,7 +282,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self._write(source, source_data)
         source_table = self.catalog.get_table(source)
         splits = source_table.new_read_builder().new_scan().plan().splits()
-        compressed_size = sum(split.file_size for split in splits)
+        compressed_size = sum(file.file_size for split in splits for file in split_files(split))
         self.assertLess(compressed_size * 10, source_data.nbytes)
 
         real_resolve = m._resolve_num_partitions
@@ -346,9 +348,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 m, '_build_datasets',
                 return_value=(update_ds, delete_ds, None),
         ) as build_datasets, patch.object(
-                m, 'distributed_update_apply', return_value=([], 0, []),
+                m, 'distributed_update_apply', return_value=([], 0, None),
         ) as update_apply, patch.object(
-                m, 'distributed_delete_apply', return_value=([], 0, []),
+                m, 'distributed_delete_apply', return_value=([], 0),
         ) as delete_apply, patch(
                 'ray.cluster_resources', return_value={'CPU': 320},
         ):
@@ -2367,6 +2369,47 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertIn('multiple source rows', str(ctx.exception))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
+    def test_mixed_merge_joins_once_and_preserves_first_match(self):
+        options = dict(self.de_options)
+        options['deletion-vectors.enabled'] = 'true'
+        target = self._create_table(options=options)
+        self._write(target, self._source((1, 2)))
+        self._write(target, self._source((3, 4)))
+        source = self._source((1, 2, 3, 4, 4))
+        source = source.set_column(2, 'age', pa.array([11, -2, -3, 0, 42], type=pa.int32()))
+        from pypaimon.ray import data_evolution_merge_into as merge
+        with patch.object(merge, "build_matched_ds", wraps=merge.build_matched_ds) as join:
+            result = merge_into(
+                target=target, source=source, catalog_options=self.catalog_options, on=['id'],
+                when_matched=[
+                    WhenMatched.delete(condition='s.age < 0'),
+                    WhenMatched.update({'age': source_col('age')}, condition='s.age != 0'),
+                ],
+                num_partitions=_TEST_NUM_PARTITIONS,
+            )
+        join.assert_called_once()
+        self.assertEqual(result['num_matched'], 4)
+        output = self._read_sorted(target)
+        self.assertEqual(output['id'], [1, 4])
+        self.assertEqual(output['age'], [11, 42])
+
+    @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
+    def test_mixed_merge_empty_join_or_no_selected_actions(self):
+        options = dict(self.de_options)
+        options['deletion-vectors.enabled'] = 'true'
+        target = self._create_table(options=options)
+        self._write(target, self._source((1, 2)))
+        for ids in [(3,), (1, 2)]:
+            result = merge_into(
+                target=target, source=self._source(ids), catalog_options=self.catalog_options, on=['id'],
+                when_matched=[WhenMatched.delete(condition='s.age < 0'),
+                              WhenMatched.update({'age': lit(7)}, condition='s.age > 100')],
+                num_partitions=_TEST_NUM_PARTITIONS,
+            )
+            self.assertEqual(result['num_matched'], 0)
+        self.assertEqual(self._read_sorted(target)['id'], [1, 2])
+
+    @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_multi_clause_duplicate_update_delete_raises(self):
         options = dict(self.de_options)
         options['deletion-vectors.enabled'] = 'true'
@@ -2610,7 +2653,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             stale_paths.extend(
                 file.file_path
                 for message in result[0]
-                for file in message.new_files
+                for file in message_files(message)
             )
             self._compact_all_data_files(table)
             return result
@@ -2763,8 +2806,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         def capture_new_commit(write_builder):
             commit = real_new_commit(write_builder)
             if (
-                    write_builder.table.options
-                    .data_evolution_row_id_conflict_rewrite_max_size() == 0
+                    commit_options.rewrite_max_size(write_builder.table.options) == 0
             ):
                 coordinator_commit_users.append(write_builder.commit_user)
             return commit
@@ -2856,8 +2898,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             commit = real_new_commit(write_builder)
             if (
                     injected[0]
-                    or write_builder.table.options
-                    .data_evolution_row_id_conflict_rewrite_max_size() != 0
+                    or commit_options.rewrite_max_size(write_builder.table.options) != 0
             ):
                 return commit
 
@@ -2941,7 +2982,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             staging_paths.extend(
                 file.external_path or file.file_path
                 for message in result[0]
-                for file in message.new_files
+                for file in message_files(message)
             )
             replacement = pa.Table.from_pydict(
                 {
@@ -3288,15 +3329,15 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                     'for_updates',
                     side_effect=tracked_build_transform,
             ):
-                messages, count, row_ids = (
+                messages, count, deletes = (
                     join_module._apply_self_merge_update_group(
-                        context, next(plan.row_id_plan.iter_groups()), True,
+                        context, plan.row_id_plan.for_group(0),
                     )
                 )
 
             self.assertEqual(batch_sizes, [2, 2, 2])
             self.assertEqual(count, 3)
-            self.assertEqual(pa.chunked_array(row_ids, type=pa.int64()).to_pylist(), [1, 3, 5])
+            self.assertIsNone(deletes)
         finally:
             # Do not delete staged messages: another commit attempt may use them.
             pass
@@ -3343,7 +3384,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             before.update(os.path.join(root, name) for name in files)
 
         # The worker plan captures its paths before the public groups are materialized.
-        path = plan.row_id_plan.groups[-1][2].files[0].file_path
+        path = split_files(plan.row_id_plan.groups()[-1][2])[0].file_path
         os.rename(path, path + '.missing')
         try:
             with self.assertRaises(ray.exceptions.RayTaskError):
@@ -3530,9 +3571,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_rejects_invalid_result(self):
-        from pypaimon.ray.data_evolution_merge_transform import (
-            _resolve_spec_array,
-        )
+        from pypaimon.execution.python.write.merge_assignment import _resolve_spec_array
 
         batch = pa.table({'t.age': pa.array([10], type=pa.int32())})
         callable_input = pa.table({
@@ -3562,9 +3601,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_preserves_chunked_result(self):
-        from pypaimon.ray.data_evolution_merge_transform import (
-            _resolve_spec_array,
-        )
+        from pypaimon.execution.python.write.merge_assignment import _resolve_spec_array
 
         batch = pa.table({'t.age': pa.array([10, 20], type=pa.int32())})
         callable_input = pa.table({
@@ -4564,7 +4601,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_matched_update_selects_needed_source_cols(self):
         from pypaimon.ray.data_evolution_merge_join import build_matched_ds
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4622,7 +4659,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_matched_ds,
         )
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4685,7 +4722,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_not_matched_insert_ds,
         )
-        from pypaimon.ray.data_evolution_merge_transform import SourceColumnRef
+        from pypaimon.write.merge_types import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([

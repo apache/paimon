@@ -20,12 +20,13 @@ import shutil
 import tempfile
 import unittest
 
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.read_projection import OutputProjection
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.datasource.split_provider import (
+from pypaimon.ray.split_provider import (
     CatalogSplitProvider,
     PreResolvedSplitProvider,
 )
@@ -85,7 +86,12 @@ class SplitProviderTest(unittest.TestCase):
 
         splits = provider.splits()
         self.assertGreater(len(splits), 0)
-        self.assertIs(provider.splits(), splits)  # cached
+        # Native plans materialize new Python handles only on explicit split access.
+        self.assertIs(provider.read_input(), provider._splits_cached)
+        if isinstance(provider.read_input(), list):
+            self.assertIs(provider.splits(), splits)
+        else:
+            self.assertEqual([s.serialize() for s in provider.splits()], [s.serialize() for s in splits])
         self.assertIsNotNone(provider.read_type())
         self.assertIsNone(provider.predicate())
         self.assertFalse(provider.include_row_kind())
@@ -259,7 +265,7 @@ class SplitProviderTest(unittest.TestCase):
             dynamic_options={'blob-as-descriptor': 'true'},
         )
         table = provider.table()
-        self.assertTrue(table.options.blob_as_descriptor())
+        self.assertTrue(table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
 
     def test_dynamic_options_rejects_tt_conflict(self):
         args = dict(table_identifier=self.identifier,

@@ -140,7 +140,9 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory, canonical_data_file_path
+from pypaimon.execution.native.metadata import RustTablePaths
+from pypaimon.common.options import CoreOptions
+from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 fields = [DataField(0, 'nested', RowType(False, [
     DataField(1, 'values', ArrayType(False, AtomicType('INT', nullable=False)))]))]
@@ -151,13 +153,20 @@ assert schema.field('nested').type.field('values').type.value_field.nullable
 assert pa.array([{'values': [1, None]}, None], type=schema.field('nested').type).to_pylist() == [
     {'values': [1, None]}, None]
 
-factory = FileStorePathFactory(
-    '/warehouse', ['amount', 'created'], '__DEFAULT_PARTITION__', False, index_file_in_data_file_dir=True,
-    partition_types=[AtomicType('DECIMAL(10,2)'), AtomicType('TIMESTAMP(6)')])
-table = SimpleNamespace(path_factory=lambda: factory)
 partition = (Decimal('2.30'), datetime(2024, 1, 2, 3, 4, 5, 123456))
-path = canonical_data_file_path(table, partition, 0, 'data.parquet')
-assert '/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0/' in path
+fields = [DataField(0, 'amount', AtomicType('DECIMAL(10,2)')),
+          DataField(1, 'created', AtomicType('TIMESTAMP(6)'))]
+def bucket_path(raw, bucket):
+    assert tuple(GenericRowDeserializer.from_bytes(raw, fields).values) == partition
+    assert bucket == 0
+    return '/warehouse/from-rust/bucket-0'
+table = SimpleNamespace(table_path='/warehouse', partition_keys=['amount', 'created'],
+                        partition_keys_fields=fields,
+                        options=CoreOptions.from_dict({'index-file-in-data-file-dir': 'true'}),
+                        _native_table=lambda: SimpleNamespace(bucket_path=bucket_path))
+factory = RustTablePaths(table)
+table.path_factory = lambda: factory
+path = '/warehouse/from-rust/bucket-0/data.parquet'
 index = SimpleNamespace(file_name='index-1', external_path=None)
 assert factory.bucket_index_path(partition, 0, index) == path.rsplit('/', 1)[0] + '/index-1'
 index.external_path = '/previous-external-root/index-1'
@@ -203,10 +212,13 @@ from pypaimon.execution.native.metadata import RustChangelogManager, RustConsume
 from pypaimon.changelog import ChangelogManager
 from pypaimon.consumer import ConsumerManager
 from pypaimon.tag import TagManager
-table = Mock(table_path='/warehouse/db/t')
+table = Mock(spec=['table_path', 'current_branch'], table_path='/warehouse/db/t/')
 table.current_branch.return_value = 'dev'
-assert isinstance(RustTagManager(table), TagManager)
+tags = RustTagManager(table)
+assert isinstance(tags, TagManager)
+assert tags.tag_path('saved') == '/warehouse/db/t/branch/branch-dev/tag/tag-saved'
 assert isinstance(RustConsumerManager(table), ConsumerManager)
+table.file_io = Mock()
 assert isinstance(RustChangelogManager(table), ChangelogManager)
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """

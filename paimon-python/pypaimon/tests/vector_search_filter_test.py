@@ -27,7 +27,7 @@ import struct
 import sys
 import types
 import unittest
-from typing import List, Optional
+from typing import List
 from unittest import mock
 
 import pytest
@@ -37,7 +37,7 @@ from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchM
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
@@ -121,13 +121,7 @@ class _StubTable:
         return types.SimpleNamespace(get_latest_snapshot=lambda: None)
 
     def path_factory(self):
-        class _P:
-            def global_index_path_factory(self_inner):
-                class _G:
-                    def index_path(self_g):
-                        return "/tmp/unused"
-                return _G()
-        return _P()
+        return types.SimpleNamespace(index_path=lambda: "/tmp/unused")
 
     def copy(self, options):
         return self
@@ -216,8 +210,7 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
             return _Plan(self._row_ids)
 
     class _Read:
-        def _resolve_parallelism(self, runtime, num_splits):
-            return 1
+        table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
         def to_arrow(self, splits):
             row_ids = list(splits)
@@ -370,13 +363,9 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
     def test_live_rows_noops_without_deletion_vectors(self):
         from pypaimon.execution.python.read.search import global_index_live_row_filter
 
-        class _Options:
-            def deletion_vectors_enabled(self_inner, default=False):
-                return False
-
         class _Table:
             _copy_with_snapshot = FileStoreTable._copy_with_snapshot
-            options = _Options()
+            options = CoreOptions.from_dict({'deletion-vectors.enabled': 'false'})
 
             def new_read_builder(self_inner):
                 raise AssertionError("non-DV table must not be scanned")
@@ -384,15 +373,11 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertIsNone(global_index_live_row_filter.live_rows(_Table()))
 
     def test_live_rows_subtracts_deletion_vector_positions(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 
         calls = {}
-
-        class _Options:
-            def deletion_vectors_enabled(self_inner, default=False):
-                return True
 
         class _File:
             first_row_id = 10
@@ -428,7 +413,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
 
         class _Table:
             _copy_with_snapshot = FileStoreTable._copy_with_snapshot
-            options = _Options()
+            options = CoreOptions.from_dict({'deletion-vectors.enabled': 'true'})
             table_schema = _StubSchema()
             file_io = object()
 
@@ -466,7 +451,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertEqual([10, 12, 14], rows.to_list())
 
     def test_live_rows_does_not_readd_deleted_rows_across_overlapping_files(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 
@@ -502,13 +487,9 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
             def new_scan(self_inner):
                 return _Scan()
 
-        class _Options:
-            def deletion_vectors_enabled(self_inner, default=False):
-                return True
-
         class _Table:
             _copy_with_snapshot = FileStoreTable._copy_with_snapshot
-            options = _Options()
+            options = CoreOptions.from_dict({'deletion-vectors.enabled': 'true'})
             file_io = object()
 
             def copy_without_time_travel(self_inner, options):
@@ -578,6 +559,23 @@ class VectorReaderFactoryTest(unittest.TestCase):
 class VectorOptionsTest(unittest.TestCase):
     """VectorSearch options compatibility."""
 
+    def test_shard_filters_share_inclusive_offsets(self):
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.full_text_search import FullTextSearch
+
+        first = (1 << 32) - 2
+        include = RoaringBitmap64()
+        include.add_range(first - 1, first + 4)
+        for query in (VectorSearch([1., 2.], 1, "v"),
+                      BatchVectorSearch([[1., 2.], [3., 4.]], 1, "v"),
+                      FullTextSearch("text", "term", 1)):
+            self.assertIs(query.offset_range(first, first + 2), query)
+            filtered = query.with_include_row_ids(include)
+            self.assertEqual(filtered.offset_range(first, first + 2).include_row_ids.to_list(), [0, 1, 2])
+            self.assertTrue(filtered.offset_range(0, 1).include_row_ids.is_empty())
+            self.assertIs(filtered.include_row_ids, include)
+        self.assertEqual(include.cardinality(), 6)
+
     def test_offset_range_preserves_options(self):
         search = VectorSearch(
             vector=[1.0, 0.0],
@@ -620,7 +618,7 @@ class FullTextIndexOptionsTest(unittest.TestCase):
     """Native full-text option metadata."""
 
     def test_empty_metadata_uses_empty_options(self):
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         options = NativeFullTextIndexOptions.deserialize(b"")
 
@@ -628,7 +626,7 @@ class FullTextIndexOptionsTest(unittest.TestCase):
         self.assertEqual(b"{}", options.serialize())
 
     def test_options_are_passed_through(self):
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         options = NativeFullTextIndexOptions.from_options({
             "full-text.tokenizer": "ngram",
@@ -1640,7 +1638,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                     raw_ranges = [row_range for split in splits if isinstance(split, RawVectorSearchSplit)
                                   for row_range in split.row_ranges]
                     self.assertEqual(expected, raw_ranges)
-                    self.assertEqual(original_options, table.options.options.to_map())
+                    self.assertEqual(original_options, table.options.to_map())
 
     def test_fast_vector_mode_limits_scalar_fallback_to_vector_coverage(self):
         from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
@@ -3095,8 +3093,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
                     "_ROW_ID": pa.array([5, 6], type=pa.int64()),
                 })
 
-            def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
-                return 1
+            table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
             def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]
@@ -3242,7 +3239,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table = _StubTable(fields=[embedding_field], entries=[])
         table.table_schema.options = {
             CoreOptions.SCAN_TAG_NAME.key(): "tag-1",
-            CoreOptions.SCAN_TIMESTAMP.key(): "2026-08-03 12:00:00",
+            py_options.SCAN_TIMESTAMP.key(): "2026-08-03 12:00:00",
         }
         read_table = _StubTable(fields=[embedding_field], entries=[])
         _install_raw_vector_read_builder(
@@ -3263,7 +3260,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             CoreOptions.SCAN_MODE.key(): "from-snapshot",
             CoreOptions.SCAN_SNAPSHOT_ID.key(): "7",
             CoreOptions.SCAN_TAG_NAME.key(): None,
-            CoreOptions.SCAN_TIMESTAMP.key(): None,
+            py_options.SCAN_TIMESTAMP.key(): None,
         })
         self.assertIs(read_table._read_snapshot, snapshot)
 

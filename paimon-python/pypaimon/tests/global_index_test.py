@@ -370,18 +370,13 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
                 )
             )
 
-            baseline_scan = read_builder.new_scan()
-            baseline_scanner = baseline_scan._planner()._file_scanner()
-            baseline_scanner._global_index_result = index_plan
-            baseline_scanner.predicate_for_stats = None
+            baseline_scan = read_builder.new_scan().with_global_index_result(index_plan)
+            baseline_scan._execution._file_scanner().predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
-            scan = read_builder.new_scan()
-            scan._planner()._file_scanner()._global_index_result = index_plan
-            plan = scan.plan()
+            plan = read_builder.new_scan().with_global_index_result(index_plan).plan()
 
-            stats_scan = read_builder.new_scan()
-            stats_scan._planner()._file_scanner()._global_index_result = index_plan
+            stats_scan = read_builder.new_scan().with_global_index_result(index_plan)
             stats_plan, stats = stats_scan.scan_with_stats()
 
             self.assertEqual(
@@ -452,11 +447,8 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
         scanner = FileScanner.__new__(FileScanner)
         scanner.file_creation_time_millis = None
-        scanner.idx_of_this_subtask = None
-        scanner.start_pos_of_this_subtask = None
         scanner.manifest_scanner = unittest.mock.MagicMock(
             return_value=([], unittest.mock.Mock(id=3)))
-        scanner._global_index_result = None
         scanner._eval_global_index = unittest.mock.MagicMock(
             return_value=_GlobalIndexPlanningResult(
                 GlobalIndexResult.from_range(Range(1, 1)),

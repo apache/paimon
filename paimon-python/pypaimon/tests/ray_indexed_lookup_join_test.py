@@ -226,7 +226,7 @@ def test_lookup_uses_only_rust_index_execution(lookup, kind):
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
             patch.object(lookup_module, "LookupIndex", side_effect=AssertionError("Python index scan")):
-        with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+        with patch("pypaimon_rust.Plan.splits",
                    side_effect=AssertionError("Expanded the lookup plan")), closing(worker(table)) as actor:
             assert records(actor(SOURCE)) == Counter({
                 (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
@@ -289,7 +289,7 @@ def test_lookup_bounds_index_file_descriptors(lookup, kind):
     catalog = CatalogFactory.create(options)
     catalog.create_table("default.partitioned", Schema.from_pyarrow_schema(
         SCHEMA, partition_keys=["value"], options={
-            **table.options.options.to_map(), "global-index.thread-num": "1", "read.parallelism": "1"}), False)
+            **table.options.to_map(), "global-index.thread-num": "1", "read.parallelism": "1"}), False)
     table = catalog.get_table("default.partitioned")
     write_rows(table, [{"col0": key, "value": str(key)} for key in range(80)])
     table.create_global_index("col0", kind)
@@ -516,7 +516,7 @@ def test_repeated_lookup_reuses_index_blocks(lookup, kind, shards, key, expected
     table, options = lookup
     catalog = CatalogFactory.create(options)
     catalog.create_table("default.cached", Schema.from_pyarrow_schema(
-        SCHEMA, partition_keys=["value"], options=table.options.options.to_map()), False)
+        SCHEMA, partition_keys=["value"], options=table.options.to_map()), False)
     table = catalog.get_table("default.cached")
     write_rows(table, [{"col0": value, "value": str(partition)}
                        for partition in range(shards) for value in [1, 3]])

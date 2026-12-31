@@ -16,6 +16,5 @@
 # under the License.
 
 from pypaimon.table.format.format import Format
-from pypaimon.table.format.format_data_split import FormatDataSplit
 
-__all__ = ["Format", "FormatDataSplit"]
+__all__ = ["Format"]

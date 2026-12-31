@@ -28,13 +28,17 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import python_split, split_ranges
+from pypaimon.table.source.split import is_native_split, split_files
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.split_adapter import (native_split_from_python)
+from pypaimon.execution.native.read.split_adapter import plan_split
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import BlobDescriptor, BlobViewStruct
 from pypaimon.table.table import Table
@@ -94,7 +98,7 @@ class PlanIntegrationTest(unittest.TestCase):
             from pypaimon.execution.native.read.plan import NativeTableScan
             self.assertFalse(isinstance(scan._execution, NativeTableScan))
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
-        return plan.snapshot_id, sorted(rows, key=lambda r: r['k'])
+        return plan_snapshot_id(plan), sorted(rows, key=lambda r: r['k'])
 
     def _assert_matches(self, name, expect_native=True):
         sid_n, rows_n = self._plan_and_read(name, native=False)
@@ -137,7 +141,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 ]))
                 plan = builder.new_scan().plan()
                 self.assertTrue(builder.explain().native_planned)
-                self.assertTrue(all(getattr(split, '_native_split', None) is not None
+                self.assertTrue(all(is_native_split(split)
                                     for split in plan.splits()))
                 self.assertEqual(self._native_rows(builder, plan),
                                  [{'k': 2, '_ROW_ID': 1}])
@@ -167,7 +171,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('native fallback')):
             plan = scan.plan()
-        self.assertEqual(plan.snapshot_id, 2)
+        self.assertEqual(plan_snapshot_id(plan), 2)
         self.assertEqual(sorted(builder.new_read().to_arrow(plan.splits()).to_pylist(),
                                 key=lambda row: row['k']),
                          [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
@@ -252,12 +256,12 @@ class PlanIntegrationTest(unittest.TestCase):
         plan = scan.plan()
         self.assertTrue(plan.splits())
         self.assertTrue(all(
-            getattr(split, '_native_split', None) is None
+            not is_native_split(split)
             for split in plan.splits()))
 
         with patch(
-                'pypaimon.execution.native.read.split_adapter.native_split_from_python',
-                wraps=native_split_from_python) as bridge, patch(
+                'pypaimon.execution.native.read.split_adapter.plan_split',
+                wraps=plan_split) as bridge, patch(
                     'pypaimon.execution.native.read.table_read.native_read',
                     wraps=native_read) as rust_read, patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -267,6 +271,25 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertEqual(rows, [{'k': 1}, {'k': 2}, {'k': 3}])
         self.assertEqual(bridge.call_count, len(plan.splits()))
         self.assertGreaterEqual(rust_read.call_count, 1)
+
+        native_plan = builder.new_scan().plan()
+        python_read = self._python_table('python_plan_native_read').new_read_builder().with_projection(['k']).new_read()
+        self.assertEqual(python_read.to_arrow(native_plan).to_pylist(), rows)
+        with python_read.to_arrow_batch_reader(native_plan.splits()) as batches:
+            self.assertEqual(batches.read_all().to_pylist(), rows)
+        self.assertTrue(all(is_native_split(split) for split in native_plan.splits()))
+
+    def test_read_indexed_split_starting_before_the_first_row(self):
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
+
+        self.cat.create_table('default.signed_bounds', Schema.from_pyarrow_schema(self.schema), False)
+        self._write('signed_bounds', [{'k': k, 'v': str(k)} for k in range(3)])
+        builder = self.cat.get_table('default.signed_bounds').new_read_builder().with_projection(['k'])
+        split, = builder.new_scan().plan().splits()
+        frame = serialize_split_v1(IndexedSplit(python_split(split), [Range(-1, 1)]))
+        restored = deserialize_split_v1(frame, [])
+        self.assertEqual(builder.new_read().to_arrow([restored]).to_pylist(), [{'k': 0}, {'k': 1}])
 
     @unittest.skipUnless(native_runtime_available(),
                          'pypaimon-rust not installed')
@@ -293,6 +316,8 @@ class PlanIntegrationTest(unittest.TestCase):
 
         self.assertEqual(rows, [{'k': 20, 'v': 'b'}])
         self.assertGreaterEqual(rust_read.call_count, 1)
+        python_read = self._python_table('python_indexed_native_read').new_read_builder().new_read()
+        self.assertEqual(python_read.to_arrow(plan.splits()).to_pylist(), rows)
 
     def test_query_auth_uses_python_plan_and_reader(self):
         self.cat.create_table(
@@ -421,6 +446,9 @@ class PlanIntegrationTest(unittest.TestCase):
                 plan.splits()).to_pylist()
 
         self.assertEqual(native, normal)
+        python_read = self._python_table('native_read_pk').new_read_builder().new_read()
+        merged = sorted((r.get_field(0), r.get_field(1)) for r in python_read.to_iterator(plan.splits()))
+        self.assertEqual(merged, [(1, 'a'), (2, 'new'), (3, 'c')])
         self.assertEqual(
             {row['_row_kind'] for row in with_row_kind}, {'+I'})
         self.assertEqual(
@@ -738,7 +766,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 plan = scan.plan()
             # Parallel reads with a limit can return any subset; compare planned order serially.
             rows = builder.new_read().to_arrow(plan.splits(), parallelism=1).to_pylist()
-            return plan.snapshot_id, sorted(rows, key=lambda row: (row['k'], row['v'], row['p']))
+            return plan_snapshot_id(plan), sorted(rows, key=lambda row: (row['k'], row['v'], row['p']))
 
         selections = [{'shard': (i, 3)} for i in range(3)] + [
             {'slice_': (0, 6)}, {'slice_': (4, 10)}, {'slice_': (10, 18)},
@@ -826,7 +854,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in blob_plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         descriptor_table = native_table.copy({'blob-as-descriptor': 'true'})
@@ -876,7 +904,7 @@ class PlanIntegrationTest(unittest.TestCase):
             schema=pa.schema([('f0', pa.int32()), ('f1', pa.string())])))
         right.write_arrow(pa.Table.from_pydict(
             {'f2': ['y']}, schema=pa.schema([('f2', pa.string())])))
-        messages = left.prepare_commit() + right.prepare_commit()
+        messages = python_messages(left.prepare_commit() + right.prepare_commit())
         for message in messages:
             for data_file in message.new_files:
                 data_file.first_row_id = 2
@@ -924,7 +952,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         with patch(
@@ -980,7 +1008,7 @@ class PlanIntegrationTest(unittest.TestCase):
         self.assertTrue(any(
             data_file.file_name.endswith('.blob')
             for split in plan.splits()
-            for data_file in split.files
+            for data_file in split_files(split)
         ))
 
         with patch(
@@ -1021,7 +1049,7 @@ class PlanIntegrationTest(unittest.TestCase):
         native_table = table
         builder = native_table.new_read_builder().with_limit(1)
         plan = builder.new_scan().plan()
-        self.assertTrue(all(getattr(split, '_native_split', None) is not None
+        self.assertTrue(all(is_native_split(split)
                             for split in plan.splits()))
 
         with patch(
@@ -1058,7 +1086,7 @@ class PlanIntegrationTest(unittest.TestCase):
                 builder.with_filter(builder.new_predicate_builder().equal(field, value))
                 plan = builder.new_scan().plan()
                 self.assertTrue(builder.explain().native_planned)
-                self.assertTrue(all(getattr(split, '_native_split', None) is not None
+                self.assertTrue(all(is_native_split(split)
                                     for split in plan.splits()))
                 self.assertEqual(self._native_rows(builder, plan),
                                  [{'id': 2, 'payload': b'selected'}])
@@ -1194,7 +1222,7 @@ class PlanIntegrationTest(unittest.TestCase):
             native_table = table
             builder = native_table.new_read_builder().with_limit(1)
             plan = builder.new_scan().plan()
-            self.assertTrue(all(getattr(split, '_native_split', None) is not None
+            self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
 
             with patch(
@@ -1238,7 +1266,7 @@ class PlanIntegrationTest(unittest.TestCase):
             builder = native_table.new_read_builder().with_limit(1)
             builder.with_filter(builder.new_predicate_builder().equal('id', 2))
             plan = builder.new_scan().plan()
-            self.assertTrue(all(getattr(split, '_native_split', None) is not None
+            self.assertTrue(all(is_native_split(split)
                                 for split in plan.splits()))
             with patch('pypaimon.execution.native.read.table_read.native_read',
                        wraps=native_read) as native:
@@ -1307,20 +1335,19 @@ class PlanIntegrationTest(unittest.TestCase):
         ])
         table = self.cat.get_table('default.de_range_t')
         builder = table.new_read_builder()
-        scan = builder.new_scan().with_global_index_result(
-            GlobalIndexResult.from_range(Range(1, 1)))
-
-        self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
-        with patch(
-                'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
-                side_effect=AssertionError("fallback")):
+        selection = GlobalIndexResult.from_ranges([Range(1, 1), Range((1 << 32) - 1, (1 << 32) + 1)])
+        with patch.object(type(selection.results()), '__iter__', side_effect=AssertionError("expanded row IDs")), \
+                patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
+                      side_effect=AssertionError("fallback")):
+            scan = builder.new_scan().with_global_index_result(selection)
+            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
             plan = scan.plan()
         rows = self._native_rows(builder, plan)
 
         self.assertEqual(rows, [{'k': 2, 'v': 'b'}])
         self.assertEqual(
             [(range_.from_, range_.to)
-             for range_ in plan.splits()[0].row_ranges()],
+             for range_ in split_ranges(plan.splits()[0])],
             [(1, 1)],
         )
 
@@ -1398,7 +1425,7 @@ class PlanIntegrationTest(unittest.TestCase):
         native_rows = native_builder.new_read().to_arrow(
             native_plan.splits()).to_pylist()
 
-        self.assertEqual(native_plan.snapshot_id, 1)
+        self.assertEqual(plan_snapshot_id(native_plan), 1)
         self.assertEqual(native_rows, normal_rows)
         self.assertEqual(native_rows, [{'k': 1, 'v': 'a'}])
         self.assertTrue(native_builder.explain().native_planned)

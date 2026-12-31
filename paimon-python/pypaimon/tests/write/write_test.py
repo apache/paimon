@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -66,16 +67,12 @@ def test_write_is_default_and_can_be_disabled():
 
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
-def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
+def test_native_writer_validates_dynamic_sequence_fields(tmp_path, streaming, sequence):
     table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
-    # A usable native backend must not bypass validation. This also runs when
-    # the optional Rust extension is absent.
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=object()) as native:
-        with pytest.raises(ValueError):
-            builder.new_write()
-        native.assert_not_called()
+    with pytest.raises(ValueError, match="Sequence field"):
+        builder.new_write()
 
 
 @pytest.mark.parametrize('type_,order,supported', [
@@ -114,9 +111,9 @@ def test_batch_native_write_commits_through_both_committers(
         writer.write_arrow(pa.Table.from_batches([_batch([2], ['b'])]))
         messages = writer.prepare_commit()
         assert messages and sum(file.row_count for msg in messages
-                                for file in msg.new_files) == 2
+                                for file in msg.written_files()) == 2
         assert all(file.file_path and table.file_io.exists(file.file_path)
-                   for msg in messages for file in msg.new_files)
+                   for msg in messages for file in message_files(msg))
         commit = builder.new_commit()
         try:
             commit.commit(messages)
@@ -186,7 +183,7 @@ def test_vortex_vector_write(rest_client, streaming):
                    side_effect=AssertionError('Vortex fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
-        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.new_files)
+        assert any(f.file_name.endswith('.vector.vortex') for msg in messages for f in msg.written_files())
         commit = builder.new_commit()
         try:
             commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -217,7 +214,7 @@ def test_escaped_partition_file_path_and_abort(tmp_path, rest_client, directory)
     try:
         writer.write_arrow_batch(_batch([1], ['a/b']))
         messages = writer.prepare_commit()
-        file = messages[0].new_files[0]
+        file = message_files(messages[0])[0]
         assert 'pt=a%2Fb/bucket-0' in file.file_path
         assert table.file_io.exists(file.file_path)
 
@@ -361,7 +358,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
         proxy.commit.assert_called_once()
         writer.abort()
         assert all(table.file_io.exists(file.file_path)
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message_files(message))
         if failure != 'before-publication':
             assert _rows(table) == [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
         else:
@@ -414,7 +411,7 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
                 for row in data.to_pylist():
                     writer.write_row(GenericRow([row[field.name] for field in fields], fields))
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
-        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message.new_files)
+        assert all(file.write_cols == ['pt', 'id'] for message in messages for file in message_files(message))
         commit = builder.new_commit()
         try:
             commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -484,7 +481,7 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
                 {'payload': [b'first', None, b'third']},
                 schema=pa.schema([schema.field('payload')]),
             ))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         files = [file for message in messages for file in message.new_files]
         assert len(files) == 1 and files[0].file_name.endswith('.blob')
         assert files[0].row_count == 3 and files[0].write_cols == ['payload']
@@ -552,7 +549,7 @@ def test_custom_prefix_uses_native_writer(tmp_path, primary_key):
         messages = writer.prepare_commit()
         assert messages
         assert all(file.file_name.startswith('custom-')
-                   for message in messages for file in message.new_files)
+                   for message in messages for file in message.written_files())
         builder.new_commit().commit(messages)
     finally:
         writer.close()

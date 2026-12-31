@@ -58,6 +58,15 @@ public class RoaringBitmap32 {
         roaringBitmap.add(x);
     }
 
+    /** Adds an inclusive range of physical positions. */
+    public void addRange(Range range) {
+        if (range.from == range.to) {
+            add(Math.toIntExact(range.from));
+        } else {
+            roaringBitmap.add(range.from, range.to + 1);
+        }
+    }
+
     public void and(RoaringBitmap32 other) {
         roaringBitmap.and(other.roaringBitmap);
     }

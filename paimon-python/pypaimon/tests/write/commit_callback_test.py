@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.tests.commit_utils import message_files, python_commit
 import os
 import shutil
 import tempfile
@@ -161,7 +161,7 @@ class CommitCallbackTest(unittest.TestCase):
         expected_paths = sorted(
             file.file_path
             for message in messages
-            for file in message.new_files
+            for file in message_files(message)
         )
         table_commit.commit(messages)
 
@@ -274,7 +274,7 @@ class CommitCallbackTest(unittest.TestCase):
             data_paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
 
             with self.assertRaises(RuntimeError) as context:

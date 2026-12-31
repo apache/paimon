@@ -23,7 +23,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.python.write.merge_transform import for_inserts
-from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
+from pypaimon.execution.python.write.merge_transform import build_delete_schema
+from pypaimon.write.merge_transform import build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
 pytestmark = pytest.mark.python_only

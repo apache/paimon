@@ -24,7 +24,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.utils.range import Range
 
 
@@ -41,9 +41,10 @@ class RowIdFileIndex:
 
     @classmethod
     def from_captured_plan(cls, plan) -> "RowIdFileIndex":
-        groups = plan.groups
+        groups = plan.groups()
+        snapshot_id = plan.snapshot_id()
         return cls(
-            snapshot_id=plan.snapshot_id,
+            snapshot_id=snapshot_id if snapshot_id is not None else -1,
             first_row_ids=[start for start, _, _ in groups],
             first_row_id_index={start: (split, split.files) for start, _, split in groups},
             valid_row_id_ranges=Range.sort_and_merge_overlap(

@@ -37,6 +37,23 @@ from pypaimon.ray import range_join
 rjmod = importlib.import_module("pypaimon.ray.range_join")
 
 
+def test_orc_char_bounds_keep_matching_range():
+    from types import SimpleNamespace
+
+    from pypaimon.execution.python.read.split_min_max import _split_key_range
+    from pypaimon.schema.data_types import AtomicType, DataField
+
+    row = SimpleNamespace(fields=[DataField(0, "k", AtomicType("CHAR(4)"))], get_field=lambda i: "AB  ")
+    stats = SimpleNamespace(min_values=row, max_values=row)
+    file = SimpleNamespace(external_path="data.ORC", file_name="data.parquet", key_stats=stats, value_stats=stats)
+    split = SimpleNamespace(files=[file])
+    lo, hi = _split_key_range(split, 0, pa.string(), {})
+    assert (lo, hi) == (None, None)
+    assert rjmod._overlaps(lo, hi, "AB", "AB ")
+    file.external_path = None
+    assert _split_key_range(split, 0, pa.string(), {}) == ("AB  ", "AB  ")
+
+
 class RayRangeJoinTest(unittest.TestCase):
     """Range-aligned join must equal a global inner join, cutting the key space from
     per-file min/max stats so each range is read/joined in its own task (no shuffle)."""
@@ -336,11 +353,10 @@ class RayRangeJoinTest(unittest.TestCase):
             self.assertEqual(got, [("100", "v100"), ("42", "v42"), ("5", "v5")])
 
     def test_reread_budget_bounds_wide_and_unknown_splits(self):
-        Split = collections.namedtuple("Split", "files")
-        File = collections.namedtuple("File", "row_count file_size")
+        Split = collections.namedtuple("Split", "row_count file_size")
 
         def rng(lo, hi, rows=100, size=100):
-            return (Split([File(rows, size)]), lo, hi)
+            return (Split(rows, size), lo, hi)
 
         # _total_reads = bytes x ranges a split overlaps.
         self.assertEqual(rjmod._total_reads([rng(0, 10)], [], [(None, 5), (5, None)]), 200)
@@ -348,7 +364,7 @@ class RayRangeJoinTest(unittest.TestCase):
         wide_row = [rng(0, 10, rows=1, size=1000)]
         self.assertEqual(rjmod._total_reads(wide_row, [], [(None, 5), (5, None)]), 2000)
         # All-unknown collapses to a single range.
-        unknown = [(Split([File(100, 100)]), None, None)]
+        unknown = [(Split(100, 100), None, None)]
         self.assertEqual(len(rjmod._bounded_ranges(unknown, unknown, 8)), 1)
         # Wide known splits (each overlaps many ranges) are bounded by the budget.
         wide = [rng(0, 100), rng(0, 100), rng(0, 100), rng(0, 100)]
@@ -378,10 +394,37 @@ class RayRangeJoinTest(unittest.TestCase):
         ], options={"metadata.stats-mode": "full"})
 
         with mock.patch("pyarrow.parquet.read_metadata",
-                        side_effect=AssertionError("footer should not be read")):
+                        side_effect=AssertionError("footer should not be read")), \
+                mock.patch("pypaimon_rust.Split.data_files",
+                           side_effect=AssertionError("materialized file metadata")):
             ranged, _ = rjmod._plan_ranged_splits(
                 "default.rj_manifest", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
+
+        planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()._execution
+        for _ in range(2):
+            bounds = planner.ranged_splits("k")
+            self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])
+
+    @pytest.mark.execution_defaults
+    def test_orc_char_primary_key_keeps_both_ranges(self):
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        # Each partition contributes a split. A cut at padded "AB  " would drop the decoded "AB".
+        name = "default.rj_orc_char"
+        catalog = CatalogFactory.create(self.catalog_options)
+        catalog.create_table(name, Schema(
+            fields=[DataField(0, "c", AtomicType("CHAR(4)", False)), DataField(1, "p", AtomicType("INT", False))],
+            partition_keys=["p"], primary_keys=["p", "c"], options={"bucket": "1", "file.format": "orc"}), False)
+        builder = catalog.get_table(name).new_batch_write_builder()
+        writer = builder.new_write()
+        writer.write_arrow(pa.table({"c": ["AB  ", "CD  "], "p": pa.array([0, 1], type=pa.int32())}))
+        builder.new_commit().commit(writer.prepare_commit())
+        writer.close()
+
+        joined = range_join(name, name, self.catalog_options, on="c",
+                            left_projection=["c"], right_projection=["c"], num_ranges=2)
+        self.assertEqual(sorted(row["c"] for row in joined.take_all()), ["AB", "CD"])
 
     def test_key_stats_avoid_footer_reads(self):
         schema = pa.schema([("k", pa.int64()), ("v", pa.string())])
@@ -461,7 +504,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
     def test_masked_range_col_untrusted(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         schema = pa.schema([("k", pa.int64())])
         name = "default.rj_masked"
@@ -473,7 +516,8 @@ class RayRangeJoinTest(unittest.TestCase):
             None, {"k": "CAST(0 AS BIGINT)"})
         masked = [QueryAuthSplit(split, auth) for split in splits]
 
-        self.assertFalse(rjmod._range_stats_trusted(table, masked, "k"))
+        from pypaimon.execution.python.read.split_min_max import _range_stats_trusted
+        self.assertFalse(_range_stats_trusted(table, masked, "k"))
 
     def test_partition_key_validation(self):
         loc = pa.schema([("k", pa.int64()), ("v", pa.string())])

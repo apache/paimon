@@ -17,6 +17,8 @@
 
 """End-to-end coverage of the optional native batch row-ID update bridge."""
 
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
@@ -72,7 +74,7 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
             GenericRow(['B'], fields=[table.field_dict['name']]), [1], ['name'])
         assert len(first) == 1
         assert len(messages) == len(updater.commit_messages) == 2
-        assert all(message.check_from_snapshot == snapshot_id for message in messages)
+        assert all(message_snapshot(message) == snapshot_id for message in messages)
         staged = set(tmp_path.rglob('*.parquet'))
         with pytest.raises(ValueError, match='overlapping first_row_ids'):
             updater.update_columns(pa.table({'_ROW_ID': [1], 'age': [99]}), ['age'])
@@ -185,7 +187,7 @@ def test_batch_row_id_update_uses_rust_and_python_commit(tmp_path):
         messages = update.update_by_arrow_with_row_id(changed)
     assert messages
     assert all(file.file_path and table.file_io.exists(file.file_path)
-               for message in messages for file in message.new_files)
+               for message in messages for file in message_files(message))
     update_builder.new_commit().commit(messages)
 
     read_builder = table.new_read_builder()
@@ -224,7 +226,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
                       side_effect=AssertionError('Python delete was selected')):
         delete_builder = table.new_batch_write_builder()
         messages = delete_builder.new_update().delete_by_row_id([0, 2, 2])
-        assert messages and sum(len(message.index_adds) for message in messages) == 1
+        assert messages and sum(message.added_index_count() for message in messages) == 1
         delete_builder.new_commit().commit(messages)
 
         predicate_builder = table.new_read_builder().new_predicate_builder()
@@ -373,11 +375,11 @@ def test_batch_update_preserves_input_table_boundaries(tmp_path):
         staged = (table.new_batch_write_builder().new_update()
                   .with_update_type(['age'])
                   .update_by_arrow_batches_with_row_id(interleaved_tables()))
-    assert staged and all(message.check_from_snapshot == read_snapshot_id
+    assert staged and all(message_snapshot(message) == read_snapshot_id
                           for message in staged)
     # Keep staged files: the outcome of a concurrent commit can be unknown.
     assert all(table.file_io.exists(file.physical_path())
-               for message in staged for file in message.new_files)
+               for message in staged for file in message_files(message))
 
 
 def test_predicate_update_invokes_callable_by_file_group(tmp_path):
@@ -490,7 +492,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
+    with patch('pypaimon.execution.native.write.native_update.upsert_by_key', side_effect=NotImplementedError), \
             patch('pypaimon.execution.native.write.native_update.create_native_update',
                   side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -507,14 +509,14 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
         'age': [201, 201, 26, 30, 40, 50, 60],
     }
 
-    from pypaimon.execution.native.write.native_update import NativeTableUpsert
     before = set(tmp_path.rglob('*.parquet'))
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
-    with patch.object(NativeTableUpsert, 'upsert', side_effect=RuntimeError('core upsert failed')), \
+    with patch('pypaimon.execution.native.write.native_update._new_update') as create, \
             patch.object(PythonTableUpsert, '_upsert_partition',
                          side_effect=AssertionError('retried as Python Arrow upsert')), \
             patch.object(PythonTableUpsert, '_upsert_row_partition',
                          side_effect=AssertionError('retried as Python row upsert')):
+        create.return_value.upsert_by_key.side_effect = RuntimeError('core upsert failed')
         with pytest.raises(RuntimeError, match='core upsert failed'):
             builder.new_update().upsert_by_key(more_updates, ['id'])
         with pytest.raises(RuntimeError, match='core upsert failed'):
@@ -734,7 +736,6 @@ def test_row_upsert_uses_public_operation_with_composite_null_keys(tmp_path, str
 @pytest.mark.parametrize('case', ['partial', 'float-key', 'empty-columns'])
 def test_row_upsert_input_capabilities(tmp_path, case):
     from pypaimon.table.row.generic_row import GenericRow
-    from pypaimon.execution.native.write.native_update import NativeTableUpsert
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([
@@ -761,9 +762,7 @@ def test_row_upsert_input_capabilities(tmp_path, case):
         ]]
     if case == 'empty-columns':
         before = set(tmp_path.rglob('*.parquet'))
-        with patch.object(NativeTableUpsert, 'upsert',
-                          side_effect=AssertionError('Empty row update became all columns')), \
-                pytest.raises(ValueError, match='column_names cannot be empty'):
+        with pytest.raises(ValueError, match='column_names cannot be empty'):
             builder.new_update().with_update_type([]).upsert_by_key(rows, ['id'])
         assert set(tmp_path.rglob('*.parquet')) == before
         read = table.new_read_builder()
@@ -955,7 +954,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
 @pytest.mark.parametrize('operation', ['row', 'predicate'])
 def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, operation):
     from pypaimon.execution.native.table import _native_table
-    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate, NativePredicateTableUpdate
+    from pypaimon_rust import CommitMessage
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
     part_type = {'float': pa.float32(), 'double': pa.float64(), 'external-binary': pa.binary()}.get(
@@ -985,27 +984,16 @@ def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, op
     builder.new_commit().commit(writer.prepare_commit())
     if layout != 'canonical':
         writer.close()
-    native_calls = []
-    wrapper = NativeBatchTableUpdate if operation == 'row' else NativePredicateTableUpdate
-    method = 'update_by_arrow_with_row_id' if operation == 'row' else 'update'
-    original = getattr(wrapper, method)
-
-    def track(*args, **kwargs):
-        native_calls.append(operation)
-        return original(*args, **kwargs)
-
-    # Check a second update too: outputs must remain readable and all supported
-    # partition layouts must continue using native updates.
-    with patch.object(wrapper, method, track):
-        for value in [11, 12]:
-            builder = table.new_batch_write_builder()
-            if operation == 'row':
-                messages = builder.new_update().update_by_arrow_with_row_id(
-                    pa.table({'_ROW_ID': [0, 1], 'value': pa.array([value, value], pa.int32())}))
-            else:
-                messages = builder.new_update().update_by_predicate(None, {'value': value})
-            builder.new_commit().commit(messages)
-            read = table.new_read_builder()
-            actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
-            assert actual.to_pydict() == {'id': [1, 2], 'part': parts, 'value': [value, value]}
-    assert len(native_calls) == 2
+    # Both updates must stay native and produce readable files in the existing layout.
+    for value in [11, 12]:
+        builder = table.new_batch_write_builder()
+        if operation == 'row':
+            messages = builder.new_update().update_by_arrow_with_row_id(
+                pa.table({'_ROW_ID': [0, 1], 'value': pa.array([value, value], pa.int32())}))
+        else:
+            messages = builder.new_update().update_by_predicate(None, {'value': value})
+        assert messages and all(isinstance(message, CommitMessage) for message in messages)
+        builder.new_commit().commit(messages)
+        read = table.new_read_builder()
+        actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+        assert actual.to_pydict() == {'id': [1, 2], 'part': parts, 'value': [value, value]}

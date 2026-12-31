@@ -98,12 +98,6 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         self.assertEqual("s.deleted = TRUE", delete.condition)
         self.assertTrue(delete.delete)
 
-    def test_ray_merge_rejects_mixed_update_delete_duplicate_row_ids(self):
-        import pypaimon.ray.data_evolution_merge_into as ray_merge
-
-        with self.assertRaisesRegex(ValueError, "multiple source rows"):
-            ray_merge._validate_disjoint_action_row_ids([7], [7])
-
     def _mock_ray_commit_table(self):
         table = Mock()
         write_builder = Mock()
@@ -112,34 +106,18 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         write_builder.new_commit.return_value = table_commit
         return table, table_commit
 
-    def test_ray_execute_validates_mixed_update_delete_duplicate_row_ids(self):
+    def test_ray_execute_stops_before_commit_on_worker_action_conflict(self):
         import pypaimon.ray.data_evolution_merge_into as ray_merge
 
-        update_msg = object()
-        delete_msg = object()
         table, _ = self._mock_ray_commit_table()
-
-        with patch.object(
-                ray_merge,
-                "distributed_update_apply",
-                return_value=([update_msg], 1, [7])
-        ), patch.object(
-                ray_merge,
-                "distributed_delete_apply",
-                return_value=([delete_msg], 1, [7])
-        ):
+        with patch.object(ray_merge, "distributed_update_apply", side_effect=ValueError("multiple source rows")), \
+                patch.object(ray_merge, "distributed_delete_apply") as delete:
             with self.assertRaisesRegex(ValueError, "multiple source rows"):
                 ray_merge._execute_and_commit(
-                    table=table,
-                    update_ds=object(),
-                    delete_ds=object(),
-                    insert_ds=None,
-                    updates=Mock(output_schema=pa.schema([("_ROW_ID", pa.int64()), ("age", pa.int32())])),
-                    base_snapshot=None,
-                    num_partitions=1,
-                    ray_remote_args=None,
-                    concurrency=None,
+                    table=table, update_ds=object(), delete_ds=None, insert_ds=None,
+                    updates=Mock(), base_snapshot=None, num_partitions=1, ray_remote_args=None, concurrency=None,
                 )
+        delete.assert_not_called()
         table.new_batch_write_builder.assert_not_called()
 
     def test_ray_execute_preserves_messages_on_later_branch_failure(self):
@@ -151,7 +129,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         with patch.object(
                 ray_merge,
                 "distributed_update_apply",
-                return_value=([update_msg], 1, [])
+                return_value=([update_msg], 1, None)
         ), patch.object(
                 ray_merge,
                 "distributed_delete_apply",
@@ -180,7 +158,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         with patch.object(
                 ray_merge,
                 "distributed_update_apply",
-                return_value=([update_msg], 1, [])
+                return_value=([update_msg], 1, None)
         ), patch.object(
                 ray_merge,
                 "distributed_write_collect_msgs",
@@ -210,7 +188,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
         with patch.object(
                 ray_merge,
                 "distributed_update_apply",
-                return_value=([update_msg], 1, [])
+                return_value=([update_msg], 1, None)
         ):
             with self.assertRaisesRegex(RuntimeError, "commit failed"):
                 ray_merge._execute_and_commit(
@@ -493,7 +471,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
             when_matched=[WhenMatched.delete()],
         )
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         self.assertEqual(
             {
                 "id": [1],

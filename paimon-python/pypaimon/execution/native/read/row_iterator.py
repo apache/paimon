@@ -17,12 +17,16 @@
 
 """Adapt already filtered native batches to the existing InternalRow view."""
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
-from pypaimon.read.reader.field_indices import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
+
+
+_ROW_KIND_BYTES = {kind.to_string(): kind.value for kind in RowKind}
 
 
 class NativeUriReader(FileUriReader):
@@ -54,7 +58,7 @@ def native_rows(batches, table, fields):
     source = table.fields
     # Native Arrow reads have already resolved descriptor columns in payload
     # mode, just as the Python row reader's BlobInlineConvertReader does.
-    descriptors = table.options.blob_as_descriptor()
+    descriptors = table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
     descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
                       if descriptors else set())
 
@@ -66,12 +70,15 @@ def native_rows(batches, table, fields):
         return BlobData(raw)
 
     row = OffsetRow(
-        None, 0, len(fields), blob_decoder=decode_blob,
+        None, 1, len(fields), blob_decoder=decode_blob,
         blob_field_indices=blob_field_indices(fields),
         descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
         vector_field_indices=vector_field_indices(fields))
     for batch in batches:
         for values in iter_rows(batch):
-            row.replace(values[1:])
-            row.set_row_kind_byte(RowKind.from_string(values[0]).value)
+            row.replace(values)
+            try:
+                row.set_row_kind_byte(_ROW_KIND_BYTES[values[0]])
+            except KeyError:
+                raise ValueError(f"Unknown row kind string: {values[0]}") from None
             yield row

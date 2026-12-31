@@ -27,11 +27,13 @@ import pytest
 from pypaimon import CatalogFactory
 from pypaimon import Schema
 from pypaimon.common.predicate import Predicate
+from pypaimon.tests.split_utils import python_split
+from pypaimon.table.source.split import Split, split_files, split_partition
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.read import push_down_utils
-from pypaimon.read.split import Split
+from pypaimon.execution.python.read.push_down import remove_row_id_filter, trim_predicate_by_fields
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -60,7 +62,7 @@ def test_array_predicate_read(tmp_path, mode, monkeypatch):
             if columns:
                 writer.with_write_type(columns)
             writer.write_arrow(rows)
-            messages = writer.prepare_commit()
+            messages = python_messages(writer.prepare_commit())
             if columns:
                 for message in messages:
                     for file in message.new_files:
@@ -177,7 +179,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict({'id': [0, 1, 2]}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if mode == 'pk-raw':
             for message in messages:
                 message.new_files = [replace(file, level=1) for file in message.new_files]
@@ -198,23 +200,24 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
     for id_, expected in [(0, [0]), (1, []), (2, [2])]:
         read = table.new_read_builder()
         read.with_filter(read.new_predicate_builder().equal('id', id_))
-        plan = read.new_scan().plan()
+        splits = read.new_scan().plan().splits()
         if mode in ('pk-merge', 'first-row'):
             # A single unique L0 file can be planned raw; exercise the merge
             # reader explicitly as overlapping runs and PK indexes do.
-            for split in plan.splits():
+            splits = [python_split(s) for s in splits]
+            for split in splits:
                 split.raw_convertible = False
-        assert read.new_read().to_arrow(plan.splits()).column('id').to_pylist() == expected
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
     if mode != 'append':
         from copy import copy
-        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
         from pypaimon.utils.range import Range
 
         # PK indexes select physical positions in one source file. Exercise
         # range filtering both with and without a DV, including a deleted hit.
         original = table.new_read_builder().new_scan().plan().splits()[0]
         for with_dv in (False, True):
-            split = copy(original)
+            split = copy(python_split(original))
             split.raw_convertible = False
             if not with_dv:
                 split.data_deletion_files = None
@@ -308,7 +311,7 @@ def test_read_arrow_scalar_literals(scalar_predicate_table, row_filter):
         read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
         splits = read.new_scan().plan().splits()
         if expected == [2]:
-            assert sum(len(split.files) for split in splits) == (1 if stats == 'full' else 2)
+            assert sum(len(split_files(split)) for split in splits) == (1 if stats == 'full' else 2)
         assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
         assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
     assert equal.literals[0] is scalar
@@ -340,7 +343,7 @@ def test_read_timestamp_scalar_literals(scalar_predicate_table, row_filter):
         read = table.new_read_builder().with_filter(predicate).with_projection(['id'])
         splits = read.new_scan().plan().splits()
         if expected == [2] and stats == 'full':
-            assert sum(len(split.files) for split in splits) == 1
+            assert sum(len(split_files(split)) for split in splits) == 1
         assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
         assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
 
@@ -350,7 +353,7 @@ def test_timestamp_scalar_prunes_parquet_row_groups(scalar_predicate_table):
 
     table, data, _ = scalar_predicate_table
     read = table.new_read_builder()
-    files = [f.physical_path() for split in read.new_scan().plan().splits() for f in split.files]
+    files = [f.physical_path() for split in read.new_scan().plan().splits() for f in split_files(split)]
     assert len(files) == 2
     read.with_filter(read.new_predicate_builder().equal('ts', data.column('ts')[2]))
     expr = predicate_to_arrow(read._predicate, data.schema)
@@ -607,7 +610,7 @@ class ReaderPredicateTest(unittest.TestCase):
         read_builder.with_filter(predicate)
         splits: list[Split] = read_builder.new_scan().plan().splits()
         self.assertEqual(len(splits), 1)
-        self.assertEqual(splits[0].partition.to_dict().get("pt"), 1003)
+        self.assertEqual(split_partition(splits[0]).to_dict().get("pt"), 1003)
 
     @pytest.mark.python_only
     def test_arrow_scalar_partition_filter(self):
@@ -618,7 +621,7 @@ class ReaderPredicateTest(unittest.TestCase):
             read = self.table.new_read_builder()
             getattr(read, method)(predicate)
             splits = read.new_scan().plan().splits()
-            self.assertEqual([s.partition.to_dict()['pt'] for s in splits], [1003])
+            self.assertEqual([split_partition(s).to_dict()['pt'] for s in splits], [1003])
             self.assertEqual(read.new_read().to_arrow(splits).column('a').to_pylist(), [3])
         self.assertIs(predicate.literals[0], scalar)
 
@@ -635,7 +638,7 @@ class ReaderPredicateTest(unittest.TestCase):
         p1 = predicate_builder.between('pt', 1002, 1003)
         p2 = predicate_builder.and_predicates([predicate_builder.equal('pt', 1003), predicate_builder.equal('a', 3)])
         predicate = predicate_builder.and_predicates([p1, p2])
-        pred = push_down_utils.trim_predicate_by_fields(predicate, self.table.partition_keys)
+        pred = trim_predicate_by_fields(predicate, self.table.partition_keys)
         self.assertEqual(len(pred.literals), 2)
         self.assertEqual(pred.literals[0].field, 'pt')
         self.assertEqual(pred.literals[1].field, 'pt')
@@ -647,7 +650,7 @@ class ReaderPredicateTest(unittest.TestCase):
         ]
         pb = PredicateBuilder(fields)
         and_pred = pb.and_predicates([pb.equal('_ROW_ID', 1), pb.greater_than('f0', 5)])
-        result = push_down_utils.remove_row_id_filter(and_pred)
+        result = remove_row_id_filter(and_pred)
         self.assertIsNotNone(result)
         self.assertEqual(result.field, 'f0')
         self.assertEqual(result.method, 'greaterThan')
@@ -655,7 +658,7 @@ class ReaderPredicateTest(unittest.TestCase):
             pb.equal('_ROW_ID', 1),
             pb.greater_than('f0', 5),
         ])
-        result = push_down_utils.remove_row_id_filter(or_mixed)
+        result = remove_row_id_filter(or_mixed)
         self.assertIsNotNone(result)
         self.assertEqual(result.method, 'or')
         self.assertEqual(len(result.literals), 2)
@@ -665,12 +668,12 @@ class ReaderPredicateTest(unittest.TestCase):
             pb.equal('_ROW_ID', 1),
             pb.equal('_ROW_ID', 2),
         ])
-        self.assertIsNone(push_down_utils.remove_row_id_filter(or_row_id))
+        self.assertIsNone(remove_row_id_filter(or_row_id))
         or_no_row_id = pb.or_predicates([
             pb.greater_than('f0', 5),
             pb.less_than('f0', 10),
         ])
-        result = push_down_utils.remove_row_id_filter(or_no_row_id)
+        result = remove_row_id_filter(or_no_row_id)
         self.assertIsNotNone(result)
         self.assertEqual(result.method, 'or')
         self.assertEqual(len(result.literals), 2)

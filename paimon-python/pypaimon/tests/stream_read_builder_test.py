@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 
 from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
@@ -120,7 +120,7 @@ class TestStreamReadBuilderValidation:
         })
         scan = builder.new_streaming_scan()
         assert [field.name for field in scan._read_type] == ['id', 'payload']
-        with patch('pypaimon.read.stream_read_builder.TableRead') as read:
+        with patch('pypaimon.read.read_builder.TableRead') as read:
             builder.new_read()
         assert read.call_args.kwargs['output_projection'] == OutputProjection([
             ('id_alias', ['id']), ('ratio', ['payload', '0'])], True)

@@ -20,7 +20,9 @@ import re
 import sys
 from typing import Set
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 
 _COL_REF_PATTERN = re.compile(r'\b([st])\.(\w+)\b')
@@ -73,30 +75,38 @@ def extract_columns(condition: str) -> Set[str]:
             for m in _COL_REF_PATTERN.finditer(stripped)}
 
 
-def _filter_subquery(ctx, batch: pa.Table, condition: str) -> pa.Table:
-    # Real relation aliases let DataFusion resolve local names and correlated
-    # references. A local "s.id" is distinct from an outer s.id. Join only
-    # by the position in this batch and recover input order after filtering.
-    import pyarrow.compute as pc
-
+def _condition_mask(batch: pa.Table, rewritten: str) -> pa.Array:
+    datafusion = _load_datafusion()
+    ctx = datafusion.SessionContext()
+    # Use a position name absent from both the input and the condition so a
+    # misspelled reference cannot accidentally match the bookkeeping column.
     position = '__merge_position'
-    while any(name.split('.', 1)[-1] == position for name in batch.column_names):
+    names = {name.split('.', 1)[-1] for name in batch.column_names}
+    condition = rewritten.lower()
+    while position in names or position in condition:
         position += '_'
-    indices = pa.array(range(batch.num_rows), type=pa.int64())
-    rows = batch.append_column(position, indices)
+    rows = batch.append_column(position, pa.array(np.arange(batch.num_rows, dtype=np.int64)))
     ctx.register_record_batches('_batch', [[part] for part in rows.to_batches()])
     query = f'SELECT _batch.{position} FROM _batch'
-    for alias in ('s', 't'):
-        columns = []
-        for name in batch.column_names:
-            if name.startswith(alias + '.'):
-                field = name[2:].replace('"', '""')
-                columns.append(f'"{alias}.{field}" AS "{field}"')
-        if columns:
-            projection = ', '.join(columns)
-            query += f' JOIN (SELECT {position}, {projection} FROM _batch) {alias} USING ({position})'
-    selected = ctx.sql(f'{query} WHERE {condition}').to_arrow_table().column(0)
-    return batch.filter(pc.is_in(indices, value_set=selected))
+    if has_subquery(rewritten):
+        # Relation aliases distinguish correlated references from names
+        # declared inside a subquery.
+        for alias in ('s', 't'):
+            columns = []
+            for name in batch.column_names:
+                if name.startswith(alias + '.'):
+                    field = name[2:].replace('"', '""')
+                    columns.append(f'"{alias}.{field}" AS "{field}"')
+            if columns:
+                projection = ', '.join(columns)
+                query += f' JOIN (SELECT {position}, {projection} FROM _batch) {alias} USING ({position})'
+
+    # Let WHERE enforce predicate semantics. Only positions cross back from
+    # DataFusion, so payload offsets and input order survive repartitioning.
+    selected = ctx.sql(f'{query} WHERE {rewritten}').to_arrow_table().column(0)
+    mask = np.zeros(batch.num_rows, dtype=bool)
+    mask[selected.to_numpy()] = True
+    return pa.array(mask)
 
 
 def filter_batch(
@@ -104,31 +114,20 @@ def filter_batch(
 ) -> pa.Table:
     if batch.num_rows == 0:
         return batch
-    datafusion = _load_datafusion()
     rewritten = condition if _pre_rewritten else rewrite_condition(condition)
-    config = datafusion.SessionConfig().set(
-        "datafusion.optimizer.enable_round_robin_repartition", "false"
-    )
-    ctx = datafusion.SessionContext(config)
-    if has_subquery(rewritten):
-        return _filter_subquery(ctx, batch, rewritten)
-    input_batches = batch.to_batches()
-    # Use one batch per partition and rebuild from partitioned batches so
-    # DataFusion neither concatenates 32-bit offsets nor reorders the input.
-    ctx.register_record_batches(
-        "_batch", [[record_batch] for record_batch in input_batches]
-    )
-    result = ctx.sql(
-        f'SELECT * FROM _batch WHERE {rewritten}'
-    )
-    output_batches = [
-        record_batch
-        for partition in result.collect_partitioned()
-        for record_batch in partition
-    ]
-    if not output_batches:
-        return batch.schema.empty_table()
-    return pa.Table.from_batches(output_batches)
+    return batch.filter(_condition_mask(batch, rewritten))
+
+
+def partition_batch(batch, condition):
+    """Evaluate WHEN once, keeping NULL and false rows for later clauses."""
+    if condition is None or batch.num_rows == 0:
+        return batch, batch.slice(0, 0)
+    mask = _condition_mask(batch, condition)
+    if not pc.any(mask).as_py():
+        return batch.slice(0, 0), batch
+    if pc.all(mask).as_py():
+        return batch, batch.slice(0, 0)
+    return batch.filter(mask), batch.filter(pc.invert(mask))
 
 
 def apply_condition(

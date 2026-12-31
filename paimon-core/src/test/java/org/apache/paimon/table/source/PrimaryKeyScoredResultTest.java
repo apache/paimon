@@ -32,9 +32,21 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for snapshot-scoped scored physical primary-key results. */
 class PrimaryKeyScoredResultTest {
+
+    @Test
+    void testTopKDoesNotConvertPhysicalPositionsToGlobalRowIds() {
+        PrimaryKeyScoredResult result =
+                new PrimaryKeyScoredResult(7, Collections.emptyList(), Collections.emptyList());
+
+        assertThatThrownBy(() -> result.topK(0))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("physical file positions");
+        assertThatThrownBy(() -> result.topK(1)).isInstanceOf(UnsupportedOperationException.class);
+    }
 
     @Test
     void testMaterializesDeterministicFileSplitsAndAlignedScores() {

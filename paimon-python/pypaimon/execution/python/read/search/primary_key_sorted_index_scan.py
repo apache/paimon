@@ -15,11 +15,14 @@
 # limitations under the License.
 
 import logging
+from concurrent.futures import wait
 from dataclasses import dataclass
+from itertools import groupby
 
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluator
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _map_future
+from pypaimon.globalindex.global_index_reader import GlobalIndexReader
+from pypaimon.execution.python.globalindex.futures import map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import _create_inner_readers
 from pypaimon.common.options.core_options import CoreOptions
@@ -117,9 +120,25 @@ def plan(snapshot_id, data_splits, definitions, index_entries):
 def evaluate(index_plan, fields, predicate, definitions, reader_factory):
     definitions_by_field = {definition.field_id: definition for definition in definitions}
     evaluated = []
+
+    def bucket(file_plan):
+        split = file_plan.source_split
+        return _bucket_key(split.partition, split.bucket)
+
+    # Preserve split order and release each bucket's readers before opening the next.
+    for _, files in groupby(index_plan.files, key=bucket):
+        evaluated.extend(_evaluate_bucket(files, fields, predicate, definitions_by_field, reader_factory))
+    return EvaluatedPlan(index_plan.snapshot_id, tuple(evaluated))
+
+
+def _evaluate_bucket(files, fields, predicate, definitions_by_field, reader_factory):
     shared_readers = {}
     try:
-        for file_plan in index_plan.files:
+        for file_plan in files:
+            if not file_plan.source_split.raw_convertible or not file_plan.groups:
+                yield EvaluatedFile(file_plan, None)
+                continue
+
             def readers_function(field):
                 definition = definitions_by_field.get(field.id)
                 group = file_plan.groups.get(field.id)
@@ -144,27 +163,22 @@ def evaluate(index_plan, fields, predicate, definitions, reader_factory):
                 result = None
             finally:
                 evaluator.close()
-            evaluated.append(EvaluatedFile(file_plan, result))
+            yield EvaluatedFile(file_plan, result)
     finally:
         for reader in shared_readers.values():
             try:
                 reader.close()
             except Exception as exc:
                 LOG.warning("Failed to close primary-key sorted-index reader: %s", exc)
-    return EvaluatedPlan(index_plan.snapshot_id, tuple(evaluated))
 
 
-def reader_factory(table):
-    path_factory = table.path_factory()
+def reader_factory(table, executor):
+    paths = table.path_factory()
 
     def create(file_plan, definition, payloads):
         field = next(field for field in table.fields if field.id == definition.field_id)
-        if path_factory.index_file_in_data_file_dir:
-            index_path = path_factory.bucket_path(
-                tuple(file_plan.source_split.partition.values),
-                file_plan.source_split.bucket)
-        else:
-            index_path = path_factory.global_index_path_factory().index_path()
+        split = file_plan.source_split
+        index_path = paths.bucket_index_directory(tuple(split.partition.values), split.bucket)
         io_metas = [
             GlobalIndexIOMeta(
                 payload.file_name, payload.file_size,
@@ -173,7 +187,7 @@ def reader_factory(table):
         ]
         readers = _create_inner_readers(
             definition.index_type, table.file_io, index_path,
-            field, io_metas, options=CoreOptions(definition.options))
+            field, io_metas, executor=executor, options=CoreOptions(definition.options))
         if len(readers) != 1:
             raise ValueError("Expected exactly one primary-key sorted-index reader.")
         return readers[0]
@@ -215,9 +229,9 @@ class _SharedGlobalIndexReader(GlobalIndexReader):
     def localize(self, future, source_index):
         partitions = self._localized_results.get(future)
         if partitions is None:
-            partitions = _map_future(future, self._partition_by_source)
+            partitions = map_future(future, self._partition_by_source)
             self._localized_results[future] = partitions
-        return _map_future(partitions, lambda results: results[source_index])
+        return map_future(partitions, lambda results: results[source_index])
 
     def _partition_by_source(self, result):
         source_count = len(self._source_offsets) - 1
@@ -244,6 +258,11 @@ class _SharedGlobalIndexReader(GlobalIndexReader):
         return [GlobalIndexResult.create(partition) for partition in partitions]
 
     def close(self):
+        # A later leaf can fail synchronously after an earlier read was submitted.
+        # Let those reads finish before closing their input streams.
+        pending = [f for f in self._results.values() if not f.done()]
+        if pending:
+            wait(pending)
         self._wrapped.close()
 
 
@@ -251,16 +270,6 @@ def _delegate(name):
     def method(self, *args):
         return self._localize(getattr(self._wrapped, name)(*args))
     return method
-
-
-for _method in (
-    "visit_equal", "visit_not_equal", "visit_less_than", "visit_less_or_equal",
-    "visit_greater_than", "visit_greater_or_equal", "visit_is_null",
-    "visit_is_not_null", "visit_in", "visit_not_in", "visit_starts_with",
-    "visit_ends_with", "visit_contains", "visit_like", "visit_between",
-    "visit_not_between",
-):
-    setattr(_FileLocalGlobalIndexReader, _method, _delegate(_method))
 
 
 def _shared_delegate(name):
@@ -276,6 +285,7 @@ for _method in (
     "visit_ends_with", "visit_contains", "visit_like", "visit_between",
     "visit_not_between",
 ):
+    setattr(_FileLocalGlobalIndexReader, _method, _delegate(_method))
     setattr(_SharedGlobalIndexReader, _method, _shared_delegate(_method))
 
 

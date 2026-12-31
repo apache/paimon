@@ -20,6 +20,7 @@ import uuid
 import pyarrow as pa
 from typing import Optional, Tuple, Dict
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file
@@ -254,7 +255,7 @@ class BlobWriter(AppendOnlyDataWriter):
             max_value_stats = [None]
             value_null_counts = [0]
 
-        if self.options.data_evolution_enabled(False):
+        if self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             # Like Java, every rolled file starts at 0, so commit assigns the
             # snapshot id to all of them.
             min_seq, max_seq = self._append_file_sequence_range(row_count)

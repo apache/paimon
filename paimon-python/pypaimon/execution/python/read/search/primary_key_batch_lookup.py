@@ -23,11 +23,11 @@ import pyarrow as pa
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import should_read
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, _partition_bytes, _ranges,
 )
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 def _take(rows, indices):

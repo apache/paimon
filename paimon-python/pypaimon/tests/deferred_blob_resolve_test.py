@@ -20,6 +20,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from copy import copy
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -32,7 +33,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import D
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.format_blob_reader import (BlobRecordIterator)
 from pypaimon.table.row.blob import BlobDescriptor, BlobRef
 
@@ -227,6 +228,23 @@ class DeferredBlobResolveTest(unittest.TestCase):
         parallel_read.assert_not_called()
         self.assertEqual(1, result.num_rows)
         self.assertEqual(1, counting_file_io.blobs_fetched)
+
+    def test_limit_on_copied_read_does_not_prefetch_discarded_payloads(self):
+        table = self._create_table(
+            "defer_copied_limit", partition_keys=["sample_id"],
+            sample_ids=["a"] * 5 + ["b"] * 5)
+        table.file_io = _BlobCountingFileIO(table.file_io)
+        builder = table.new_read_builder()
+        splits = builder.new_scan().plan().splits()
+        self.assertEqual([5, 5], [split.merged_row_count() for split in splits])
+        original = builder.new_read()
+        limited = copy(original)
+        limited.limit = 2
+
+        result = limited.to_arrow(splits, parallelism=2)
+        self.assertEqual(2, result.num_rows)
+        self.assertEqual(2, table.file_io.blobs_fetched)
+        self.assertEqual(_ROW_COUNT, original.to_arrow(splits, parallelism=2).num_rows)
 
     def test_limit_covering_all_rows_preserves_parallelism(self):
         table = self._create_table(

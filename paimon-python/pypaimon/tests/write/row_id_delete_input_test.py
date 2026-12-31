@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_delete import TableDeleteByRowId
@@ -84,7 +84,7 @@ def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
                    else worker_table.new_batch_write_builder())
         update = builder.new_update()
         messages = update.delete_by_row_id(row_ids, 7) if entry == 'stream' else update.delete_by_row_id(row_ids)
-    assert messages and all(message.check_from_snapshot == 1 for message in messages)
+    assert messages and all(message_snapshot(message) == 1 for message in messages)
     _commit(table, messages)
     assert _ids(table) == [0, 2]
     assert TableDeleteByRowId(worker_table).delete(row_ids) == []
@@ -114,13 +114,13 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
     _commit(table, TableDeleteByRowId(table).delete([0]))
     worker_table = table
     captured = capture_row_id_plan(worker_table)
-    captured = captured.for_split(next(split for start, _, split in captured.groups if start == 4))
+    captured = captured.for_split(next(split for start, _, split in captured.groups() if start == 4))
     _append(table, [6])
     with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
         messages = TableDeleteByRowId(worker_table, captured).delete(
             pa.chunked_array([[4], [], [4]], type=pa.int32()))
-    assert all(message.check_from_snapshot == 3 for message in messages)
-    assert sum(len(message.index_deletes) for message in messages) == 1
+    assert all(message_snapshot(message) == 3 for message in messages)
+    assert sum(message.deleted_index_count() for message in messages) == 1
     _commit(table, messages)
     assert _ids(table) == [1, 2, 3, 5, 6]
 
@@ -128,22 +128,22 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
 @pytest.mark.parametrize('row_ids', [pa.array([], type=pa.int32()), pa.chunked_array([], type=pa.int64()), []])
 @pytest.mark.execution_defaults
 def test_empty_delete_keeps_native_execution_selected(table, row_ids):
+    from pypaimon.execution.native.write.native_update import create_native_delete
 
-    class EmptyNativeDelete:
-        def delete_by_row_id(self, ids):
-            assert len(ids) == 0
-            return []
-
-    with patch('pypaimon.execution.native.write.builder.prepare_native', return_value=EmptyNativeDelete()), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_delete',
+               wraps=create_native_delete) as select, \
             patch('pypaimon.execution.python.write.table_update.PythonTableUpdate',
                   side_effect=AssertionError('Python loaded')):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
+        select.assert_called_once()
 
 
 @pytest.mark.execution_defaults
-def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
-    original = pa.chunked_array([pa.array([99, 1, 3], type=pa.int64()).slice(1),
-                                 pa.array([0], type=pa.int64())])
+@pytest.mark.parametrize('dtype', [pa.int16(), pa.uint32(), pa.int64()])
+def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
+    from pypaimon.execution.native.write.native_update import NativeTableUpdate
+    original = pa.chunked_array([pa.array([99, 1, 3], type=dtype).slice(1),
+                                 pa.array([0], type=dtype)])
     visited = []
 
     class ArrowOnlyDelete:
@@ -155,8 +155,11 @@ def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
             visited.append(ids)
             return []
 
-    assert NativeBatchTableUpdate(table, ArrowOnlyDelete()).delete_by_row_id(original) == []
-    assert len(visited) == 1
+    with patch('pypaimon.execution.native.write.native_update.create_native_delete',
+               return_value=NativeTableUpdate(table, ArrowOnlyDelete())):
+        assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
+        assert TableDeleteByRowId(table).delete(original) == []
+    assert len(visited) == 2
 
 
 def test_sequence_callers_keep_integer_coercion():

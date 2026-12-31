@@ -23,6 +23,7 @@ bounds participate in every range and are filtered in memory.
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.table.source.split import is_native_split
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table,
@@ -39,93 +40,14 @@ _MAX_RANGES = 512
 _REREAD_BUDGET = 2
 
 
-def _stats_range(stats, field_id, key_type):
-    """Read matching field-id/type bounds from manifest stats."""
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    min_row, max_row = stats.min_values, stats.max_values
-    min_fields = getattr(min_row, "fields", []) or []
-    max_fields = getattr(max_row, "fields", []) or []
-    idx = next((i for i, field in enumerate(min_fields) if field.id == field_id), None)
-    if idx is None or idx >= len(max_fields) or max_fields[idx].id != field_id:
-        return None
-    try:
-        stored_type = PyarrowFieldParser.from_paimon_type(min_fields[idx].type)
-        max_type = PyarrowFieldParser.from_paimon_type(max_fields[idx].type)
-        if stored_type != key_type or max_type != key_type:
-            return None
-        lo, hi = min_row.get_field(idx), max_row.get_field(idx)
-    except Exception:
-        return None
-    return None if lo is None or hi is None else (lo, hi)
-
-
-def _file_stats_range(file, field_id, key_type):
-    """Prefer key stats, then value stats."""
-    return (_stats_range(file.key_stats, field_id, key_type)
-            or _stats_range(file.value_stats, field_id, key_type))
-
-
-def _file_identity(file):
-    # External paths disambiguate imported files.
-    return file.external_path or file.file_name
-
-
-def _manifest_stats_by_file(files, field_id, key_type):
-    by_file, ambiguous = {}, set()
-    for file in files:
-        rng = _file_stats_range(file, field_id, key_type)
-        if rng is None:
-            continue
-        identity = _file_identity(file)
-        previous = by_file.get(identity)
-        if previous is not None and previous != rng:
-            ambiguous.add(identity)
-        else:
-            by_file[identity] = rng
-    for identity in ambiguous:
-        by_file.pop(identity, None)
-    return by_file
-
-
-def _split_key_range(split, field_id, key_type, manifest_stats):
-    """A split can be pruned only when all its files have usable bounds."""
-    lo, hi = None, None
-    for file in split.files:
-        bounds = (_file_stats_range(file, field_id, key_type)
-                  or manifest_stats.get(_file_identity(file)))
-        if bounds is None:
-            return None, None
-        lo = bounds[0] if lo is None else min(lo, bounds[0])
-        hi = bounds[1] if hi is None else max(hi, bounds[1])
-    return lo, hi
-
-
-def _range_stats_trusted(table, splits, range_col):
-    """Whether stored bounds still enclose the read value."""
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-
-    masked = any(isinstance(s, QueryAuthSplit) and s.auth_result.column_masking
-                 and range_col in s.auth_result.column_masking for s in splits)
-    # Merge engines may rewrite non-PK values.
-    return not masked and not (
-        table.primary_keys and range_col not in table.primary_keys)
-
-
 def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partitions=None):
     """Plan ``(split, min, max)`` entries on the driver."""
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.schema.data_types import PyarrowFieldParser
     table = get_table(table_id, catalog_options, None, "range_join")
     schema_id = table.schema().id
     table = pin_latest_snapshot(table)
     if table is None:
         return [], schema_id
-    key_type = PyarrowFieldParser.from_paimon_schema(
-        table.fields).field(range_col).type
-
-    key_field_id = next(f.id for f in table.fields if f.name == range_col)
-
     rb = table.new_read_builder()
     if partitions:
         # Build the partition predicate before projection, so its field list still has
@@ -136,15 +58,7 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
              for c, v in partitions.items()]))
     if projection is not None:
         rb = rb.with_projection(projection)
-    plan = rb.new_scan().plan()
-    splits = list(plan.splits())
-    # Merges or masking can move values beyond stored bounds.
-    if not _range_stats_trusted(table, splits, range_col):
-        return [(s, None, None) for s in splits], schema_id
-    files = table.metadata_reader().bind_split_stats(splits, plan.snapshot_id)
-    manifest_stats = _manifest_stats_by_file(files, key_field_id, key_type)
-    return [(split, *_split_key_range(split, key_field_id, key_type, manifest_stats))
-            for split in splits], schema_id
+    return rb.new_scan()._execution.ranged_splits(range_col), schema_id
 
 
 def _cut_points(ranged_sides, num_ranges):
@@ -154,7 +68,7 @@ def _cut_points(ranged_sides, num_ranges):
         for split, lo, hi in ranged:
             if lo is None:
                 continue
-            rows = sum(f.row_count for f in split.files)
+            rows = _split_rows(split)
             points.append((lo, rows / 2.0))
             points.append((hi, rows / 2.0))
     if not points:
@@ -174,12 +88,12 @@ def _cut_points(ranged_sides, num_ranges):
 
 
 def _split_rows(split):
-    return sum(f.row_count for f in split.files)
+    return split.row_count() if is_native_split(split) else split.row_count
 
 
 def _split_bytes(split):
     # Re-read cost is bytes, not rows: a wide-row split is cheap by rows, costly by I/O.
-    return sum(f.file_size for f in split.files)
+    return split.total_size() if is_native_split(split) else split.file_size
 
 
 def _total_reads(l_ranged, r_ranged, ranges):

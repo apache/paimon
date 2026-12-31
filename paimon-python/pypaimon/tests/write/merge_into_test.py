@@ -75,6 +75,39 @@ def _rows(table):
                   key=lambda row: row['id'] if row['id'] is not None else -1)
 
 
+@pytest.mark.python_only
+def test_empty_source_skips_target_scan_and_join(tmp_path):
+    table = _table(tmp_path, [dict(id=1, value=10, name='old')])
+    source = pa.table({'id': [], 'value': [], 'name': []})
+    update = table.new_batch_write_builder().new_update()
+    with patch('pypaimon.execution.python.write.merge_into._read_table',
+               side_effect=AssertionError('empty source triggered a target scan')):
+        for clause in [WhenMatched.update({'value': 's.value'}), WhenMatched.delete()]:
+            assert update.merge_into(source, on=['id'], when_matched=[clause]) == []
+        assert update.merge_into(source, on=['id'], when_not_matched=[WhenNotMatched('*')]) == []
+
+
+@pytest.mark.python_only
+@pytest.mark.parametrize("insert", [False, True])
+def test_mixed_actions_share_one_target_read(tmp_path, insert):
+    from pypaimon.execution.python.write import merge_into as execution
+
+    table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
+    added = dict(id=3, value=3, name='new')
+    source = pa.Table.from_pylist([dict(id=1, value=1), dict(id=2, value=2), added], schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    with patch.object(execution, '_read_table', wraps=execution._read_table) as read, \
+            patch.object(execution, '_join_with_row_indices', wraps=execution._join_with_row_indices) as join:
+        messages = builder.new_update().merge_into(
+            source, on=['id'], when_matched=[
+                WhenMatched.delete('s.value = 1'), WhenMatched.update({'value': 's.value'})],
+            when_not_matched=[WhenNotMatched('*')] if insert else [])
+    read.assert_called_once()
+    assert join.call_count == (2 if insert else 1)
+    builder.new_commit().commit(messages)
+    assert _rows(table) == [dict(id=2, value=2, name='keep')] + ([added] if insert else [])
+
+
 def test_merge_updates_and_inserts_without_python_join(tmp_path):
     table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
     source = pa.Table.from_pylist([dict(id=1, value=11, name='new'), dict(id=3, value=30, name='insert')],
@@ -88,6 +121,27 @@ def test_merge_updates_and_inserts_without_python_join(tmp_path):
     builder.new_commit().commit(messages)
     assert _rows(table) == [dict(id=1, value=11, name='old'), dict(id=2, value=20, name='keep'),
                             dict(id=3, value=30, name='insert')]
+
+
+def test_projected_upsert_and_merge_share_builder_but_capture_independent_snapshots(tmp_path):
+    table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
+    builder = table.new_batch_write_builder().with_commit_user('job')
+    update = builder.new_update().with_update_type(['value'])
+    source = pa.Table.from_pylist([dict(id=1, value=11, name='new'), dict(id=3, value=30, name='insert')],
+                                  schema=_SCHEMA)
+    # MERGE has its own assignment list. It must not inherit the upsert projection.
+    with patch('pypaimon.execution.native.write.builder._WriteContext',
+               side_effect=AssertionError('recreated the configured builder')):
+        messages = update.merge_into(
+            source.rename_columns(['key', 'value', 'name']), on={'id': 'key'},
+            when_matched=[WhenMatched.update({'name': 's.name', 'value': 't.value'})],
+            when_not_matched=[WhenNotMatched({'value': 's.value', 'name': lit('s.name')})])
+        builder.new_commit().commit(messages)
+        assert _rows(table) == [dict(id=1, value=10, name='new'), dict(id=2, value=20, name='keep'),
+                                dict(id=3, value=30, name='s.name')]
+        builder.new_commit().commit(update.upsert_by_key(source, ['id']))
+    assert _rows(table) == [dict(id=1, value=11, name='new'), dict(id=2, value=20, name='keep'),
+                            dict(id=3, value=30, name='s.name')]
 
 
 def test_duplicate_source_is_rejected_before_action_conditions(tmp_path):
@@ -527,7 +581,8 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
         writer.close()
     # Java's path wins even if an incorrectly laid-out file has the same name.
     for message in messages:
-        wrong_bucket = source.path_factory().bucket_path(tuple(message.partition), message.bucket)
+        data_root = source.path_factory().data_file_path()
+        wrong_bucket = f"{data_root}/pa#rt={message.partition[0]}/bucket-{message.bucket}"
         for file in message.new_files:
             if not file.external_path:
                 with source.file_io.new_output_stream(wrong_bucket + '/' + file.file_name) as output:

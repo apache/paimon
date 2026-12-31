@@ -19,23 +19,23 @@
 """Select the first matching MERGE action for each Python input row."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.execution.python.write.merge_condition import (
-    _load_datafusion, extract_columns, has_subquery, rewrite_condition,
-)
-from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
-from pypaimon.write.merge_transform import (
-    build_delete_schema,
-    build_update_schema,
+from pypaimon.execution.python.write.merge_assignment import (
     cast_to_schema,
-    restore_join_keys,
-    vectorized_delete_transform,
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
+from pypaimon.execution.python.write.merge_condition import (
+    _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
+)
+from pypaimon.execution.python.write.merge_inputs import (  # noqa: F401
+    _normalize_on as normalize_on, _validate_source_columns as validate_source_columns,
+)
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 
 
 def _condition_columns(clauses, source_names, target_names=None):
@@ -78,6 +78,12 @@ class _MergePlan:
     inserts: Optional[_MergeProjection]
     source_projection: List[str]
     matched_conditions: List[Optional[str]]
+
+
+def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge, read_columns=()):
+    from pypaimon.execution.python.write.merge_inputs import _prepare_clauses, required_source_columns
+    updates, appends = _prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge)
+    return updates, appends, required_source_columns(updates, appends)
 
 
 def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
@@ -152,11 +158,11 @@ def scan_predicate(plan, fields):
     return PredicateBuilder.or_predicates(predicates) if predicates else None
 
 
-def for_updates(
+def _matched(
     clauses: List[_NormalizedClause],
     on_pairs: List[Tuple[str, str]],
     output_schema: pa.Schema,
-    callable_input_columns: Optional[Sequence[str]] = None,
+    callable_input_columns=None, *, updates, deletes,
 ):
     row_id_name, *update_cols = output_schema.names
     prepared_clauses = []
@@ -166,26 +172,21 @@ def for_updates(
             rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten, clause.delete))
 
-    _filter_batch = None
     if any(r is not None for _, r, _ in prepared_clauses):
         _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = restore_join_keys(batch, on_pairs)
-        parts = []
+        parts, deleted = [], []
         for spec, rewritten, is_delete in prepared_clauses:
             if remaining.num_rows == 0:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
+            matched, remaining = partition_batch(remaining, rewritten)
             if matched.num_rows == 0:
                 continue
-            if not is_delete:
+            if is_delete and deletes:
+                deleted.extend(matched.column(f"t.{row_id_name}").chunks)
+            if not is_delete and updates:
                 callable_input = None
                 if (callable_input_columns is not None
                         and any(callable(value) and not isinstance(value, type)
@@ -201,68 +202,31 @@ def for_updates(
                     output_schema,
                     callable_input=callable_input,
                 ))
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return output_schema.empty_table()
-        return pa.concat_tables(parts)
+        ids = pa.chunked_array(deleted, type=pa.int64())
+        if not updates:
+            return pa.Table.from_arrays([ids], schema=output_schema)
+        selected = pa.concat_tables(parts) if parts else output_schema.empty_table()
+        if not deletes:
+            return selected
+        import pyarrow.compute as pc
+        actions = pa.chunked_array(selected.column(row_id_name).chunks + deleted, type=pa.int64())
+        if pc.count_distinct(actions).as_py() != len(actions):
+            raise ValueError("MERGE matched multiple source rows to the same target _ROW_ID")
+        return selected, ids.combine_chunks()
 
     return _transform
 
 
-def for_deletes(
-    clauses: List[_NormalizedClause],
-    on_pairs: List[Tuple[str, str]],
-    output_schema: pa.Schema,
-):
-    row_id_name = output_schema.names[0]
-    prepared_clauses = []
-    for clause in clauses:
-        rewritten = None
-        if clause.condition is not None:
-            rewritten = rewrite_condition(clause.condition)
-        prepared_clauses.append((rewritten, clause.delete))
+def for_matched(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=True)
 
-    _filter_batch = None
-    if any(r is not None for r, _ in prepared_clauses):
-        _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
-    def _transform(batch: pa.Table) -> pa.Table:
-        remaining = restore_join_keys(batch, on_pairs)
-        parts = []
-        for rewritten, is_delete in prepared_clauses:
-            if remaining.num_rows == 0:
-                break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True,
-                )
-            else:
-                matched = remaining
-            if matched.num_rows > 0 and is_delete:
-                parts.append(
-                    vectorized_delete_transform(
-                        matched, row_id_name, output_schema,
-                    )
-                )
-            if rewritten is not None and matched.num_rows < remaining.num_rows:
-                not_cond = f"COALESCE(NOT ({rewritten}), TRUE)"
-                remaining = _filter_batch(
-                    remaining, not_cond, _pre_rewritten=True,
-                )
-            else:
-                remaining = remaining.slice(0, 0)
-        if not parts:
-            return output_schema.empty_table()
-        return pa.concat_tables(parts)
+def for_updates(clauses, on_pairs, output_schema, callable_input_columns=None):
+    return _matched(clauses, on_pairs, output_schema, callable_input_columns, updates=True, deletes=False)
 
-    return _transform
+
+def for_deletes(clauses, on_pairs, output_schema):
+    return _matched(clauses, on_pairs, output_schema, updates=False, deletes=True)
 
 
 def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
@@ -274,10 +238,8 @@ def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
             rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten))
 
-    _filter_batch = None
     if any(r is not None for _, r in prepared_clauses):
         _load_datafusion()
-        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = batch
@@ -285,36 +247,9 @@ def for_inserts(clauses: List[_NormalizedClause], output_schema: pa.Schema):
         for spec, rewritten in prepared_clauses:
             if remaining.num_rows == 0:
                 break
-            if rewritten is not None:
-                matched = _filter_batch(
-                    remaining, rewritten, _pre_rewritten=True
-                )
-                if matched.num_rows > 0:
-                    parts.append(
-                        vectorized_insert_transform(
-                            matched,
-                            spec,
-                            target_field_names,
-                            output_schema,
-                        )
-                    )
-                if matched.num_rows < remaining.num_rows:
-                    not_cond = "COALESCE(NOT ({}), TRUE)".format(rewritten)
-                    remaining = _filter_batch(
-                        remaining, not_cond, _pre_rewritten=True
-                    )
-                else:
-                    remaining = remaining.slice(0, 0)
-            else:
-                parts.append(
-                    vectorized_insert_transform(
-                        remaining,
-                        spec,
-                        target_field_names,
-                        output_schema,
-                    )
-                )
-                remaining = remaining.slice(0, 0)
+            matched, remaining = partition_batch(remaining, rewritten)
+            if matched.num_rows:
+                parts.append(vectorized_insert_transform(matched, spec, target_field_names, output_schema))
         if not parts:
             return output_schema.empty_table()
         return cast_to_schema(pa.concat_tables(parts), output_schema)

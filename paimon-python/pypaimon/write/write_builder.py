@@ -15,11 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import uuid
 from abc import ABC
 from typing import Optional
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table import Table, sink
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
@@ -31,7 +29,7 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
         self.table = table
-        self.commit_user = self._create_commit_user()
+        self.commit_user = table._write.new_commit_user(table)
         self.restore_snapshot_id = None
 
     def new_write(self) -> TableWrite:
@@ -45,11 +43,9 @@ class WriteBuilder(ABC):
 
     def with_restore_snapshot(self, snapshot_id: int):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
-        from pypaimon.table.bucket_mode import BucketMode
-        if BucketMode.from_table(self.table) != BucketMode.HASH_DYNAMIC:
-            raise ValueError('Restore snapshots are only valid for HASH_DYNAMIC tables')
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
+        self.table._write.validate_restore_snapshot(self, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 
@@ -61,18 +57,10 @@ class WriteBuilder(ABC):
         applications. Configure it before creating operations; existing
         operations retain the identity they were created with.
         """
+        if not isinstance(commit_user, str):
+            raise TypeError('commit_user must be a string')
         self.commit_user = commit_user
         return self
-
-    def _create_commit_user(self):
-        commit_user_prefix = self.table.options.get(CoreOptions.COMMIT_USER_PREFIX)
-        if commit_user_prefix is not None:
-            return f"{commit_user_prefix}_{uuid.uuid4()}"
-        else:
-            return str(uuid.uuid4())
-
-    def _new_writer(self, *args, **kwargs):
-        return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
@@ -89,9 +77,13 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         return self
 
     def new_write(self) -> sink.BatchTableWrite:
-        return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> BatchTableUpdate:
+        """Create a batch updater. Updates cannot use an overwrite builder."""
+        if self.static_partition is not None:
+            raise ValueError('BatchTableUpdate does not support overwrite')
         return BatchTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> BatchTableCommit:
@@ -101,28 +93,11 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 class StreamWriteBuilder(WriteBuilder):
 
     def new_write(self) -> StreamTableWrite:
-        return self._new_writer(stream=True, restore_snapshot_id=self.restore_snapshot_id)
+        return self.table._write.new_writer(
+            self.table, self.commit_user, stream=True, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> StreamTableUpdate:
         return StreamTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> StreamTableCommit:
         return StreamTableCommit(self.table, self.commit_user)
-
-
-def _new_update_by_row_id(
-        table, commit_user: str, commit_identifier: int,
-        _precomputed_files_info=None):
-    """Build an internal updater with an operation's existing commit identity."""
-    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-
-    if commit_identifier == BATCH_COMMIT_IDENTIFIER:
-        return (table.new_batch_write_builder()
-                .with_commit_user(commit_user)
-                .new_update()
-                .new_update_by_row_id(_precomputed_files_info))
-    return (table.new_stream_write_builder()
-            .with_commit_user(commit_user)
-            .new_update()
-            .new_update_by_row_id(
-                commit_identifier, _precomputed_files_info))

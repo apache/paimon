@@ -17,6 +17,7 @@
 
 """Native MAP shared-shredding writes must preserve Java's physical contract."""
 
+from pypaimon.tests.commit_utils import message_files, python_message
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
@@ -28,7 +29,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.data.map_shared_shredding import is_shared_shredding, parse_shared_shredding_metadata
+from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding, parse_shared_shredding_metadata
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -105,7 +106,7 @@ def test_map_layout_and_cross_read(tmp_path, mode, policy, stream):
         {'id': 6, 'pt': 'p', 'metrics': None},
     ]
     messages = _write(table, schema, rows, stream)
-    files = [file for msg in messages for file in msg.new_files]
+    files = [file for msg in messages for file in message_files(msg)]
     assert len(files) == 1
     physical = pq.ParquetFile(files[0].file_path).read()
     field = physical.schema.field('metrics')
@@ -141,7 +142,7 @@ def test_map_adapts_width_after_completed_files(tmp_path, mode):
     messages = _write(table, schema, rows)
     widths = {}
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             physical = pq.ParquetFile(file.file_path).read()
             widths[physical.column('id')[0].as_py()] = parse_shared_shredding_metadata(
                 physical.schema.field('metrics'))[1]
@@ -219,8 +220,8 @@ def test_pk_map_merge_and_input_changelog(tmp_path, engine):
         {'id': 1, 'pt': 'p', 'metrics': [('a', 3), ('c', None)]},
     ])
     for message in messages:
-        assert message.changelog_files
-        for file in message.new_files + message.changelog_files:
+        assert python_message(message).changelog_files
+        for file in message_files(message) + python_message(message).changelog_files:
             assert is_shared_shredding(pq.read_schema(file.file_path).field('metrics'))
             # The two physical KV system columns must not shift value statistics.
             assert len(file.value_stats.null_counts) == len(file.value_stats_cols or schema.names)
@@ -257,7 +258,7 @@ def test_map_row_id_update_keeps_physical_layout(tmp_path, native_update):
     with guard if native_update else nullcontext():
         messages = builder.new_update().with_update_type(['metrics']).update_by_arrow_with_row_id(update)
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert is_shared_shredding(pq.read_schema(file.file_path).field('metrics'))
     commit = builder.new_commit()
     try:
@@ -314,7 +315,7 @@ def test_map_predicate_update_and_upsert(tmp_path, stream, operation):
             messages = (update.update_by_predicate(predicate, {'metrics': assignment}, 2, **kwargs) if stream
                         else update.update_by_predicate(predicate, {'metrics': assignment}, **kwargs))
     for message in messages:
-        for file in message.new_files:
+        for file in message_files(message):
             assert is_shared_shredding(pq.read_schema(file.file_path).field('metrics'))
     commit = builder.new_commit()
     try:

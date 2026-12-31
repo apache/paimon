@@ -520,19 +520,18 @@ class BlobStore:
             )
         if has_reference:
             descriptor = _coerce_descriptor(obj)
-            uri_reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
-            return Blob.from_descriptor(uri_reader, descriptor)
-        if not has_body:
-            raise ValueError("Blob object spec requires 'body', 'descriptor', or 'uri'.")
-        body = obj.get("body")
-        if isinstance(body, Blob):
+        elif has_body:
+            body = obj["body"]
+            if not isinstance(body, Blob):
+                return BlobData(_body_to_bytes(body))
             try:
                 descriptor = body.to_descriptor()
             except RuntimeError:
                 return body
-            uri_reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
-            return Blob.from_descriptor(uri_reader, descriptor)
-        return BlobData(_body_to_bytes(body))
+        else:
+            raise ValueError("Blob object spec requires 'body', 'descriptor', or 'uri'.")
+        reader = self._raw_table.file_io.uri_reader_factory.create(descriptor.uri)
+        return Blob.from_descriptor(reader, descriptor)
 
     def _selected_columns(
             self,

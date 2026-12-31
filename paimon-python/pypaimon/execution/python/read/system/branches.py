@@ -20,7 +20,7 @@ from typing import List, Optional
 import pyarrow
 
 from pypaimon.branch.branch_manager import BranchManager
-from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 
 
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")

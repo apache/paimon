@@ -32,6 +32,7 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.execution.python.read.predicate import (
     AlwaysFalse, AlwaysTrue, TESTERS, evaluate, matches_stats, predicate_to_arrow)
 from pypaimon.common.predicate import Predicate
@@ -144,7 +145,7 @@ def _random_format():
 
 @pytest.mark.parametrize('value', [True, False])
 def test_constant_predicate(value):
-    from pypaimon.read.push_down_utils import predicate_field_names
+    from pypaimon.common.predicate_utils import predicate_field_names
 
     pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
     assert isinstance(TESTERS[pred.method], AlwaysTrue if value else AlwaysFalse)
@@ -229,7 +230,7 @@ def test_append_read_with_nan_stats(tmp_path, upper_bound):
 
     read.with_filter(read.new_predicate_builder().is_nan('d'))
     splits = read.new_scan().plan().splits()
-    assert sum(len(split.files) for split in splits) == 1
+    assert sum(len(split_files(split)) for split in splits) == 1
     values = read.new_read().to_arrow(splits).column('d').to_pylist()
     assert len(values) == 1 and math.isnan(values[0])
 
@@ -288,7 +289,7 @@ def test_not_like_and_is_nan_read(tmp_path, mode, score_type):
         builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
         splits = builder.new_scan().plan().splits()
         if mode == 'append' and ids:
-            assert sum(len(split.files) for split in splits) == 1
+            assert sum(len(split_files(split)) for split in splits) == 1
         assert sorted(builder.new_read().to_arrow(splits).column('id').to_pylist()) == ids
         assert sorted(row.get_field(0) for row in builder.new_read().to_iterator(all_splits)) == ids
 
@@ -447,7 +448,7 @@ class PredicateTest(unittest.TestCase):
                     self.assertTrue(read.to_arrow_batch_reader(splits).read_all().equals(result))
 
     def test_exclude_predicate_with_fields(self):
-        from pypaimon.read.push_down_utils import exclude_predicate_with_fields
+        from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
         pb = self.catalog.get_table('default.test_append').new_read_builder().new_predicate_builder()
         f0 = pb.is_null('f0')
         f1 = pb.is_null('f1')
@@ -790,13 +791,13 @@ class PredicateTest(unittest.TestCase):
                 commit.close()
 
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(sum(len(split.files) for split in splits), 3)
+        self.assertEqual(sum(len(split_files(split)) for split in splits), 3)
         pb = table.new_read_builder().new_predicate_builder()
         for condition in ("name LIKE 'pro-%'", pb.like('name', 'pro-%'), pb.startswith('name', 'pro-')):
             with self.subTest(condition=condition):
                 read = table.new_read_builder().with_filter(condition).with_projection(['id'])
                 splits = read.new_scan().plan().splits()
-                self.assertEqual(sum(len(split.files) for split in splits), 2)
+                self.assertEqual(sum(len(split_files(split)) for split in splits), 2)
                 ids = read.new_read().to_arrow(splits).column('id').to_pylist()
                 self.assertEqual(sorted(ids), [1, 2, 7, 8])
 
@@ -1181,8 +1182,8 @@ class PredicateTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_filter(g1)
         splits = read_builder.new_scan().plan().splits()
         self.assertEqual(len(splits), 2)
-        self.assertEqual(splits[0].partition.to_dict()["dt2"], 2)
-        self.assertEqual(splits[1].partition.to_dict()["dt2"], 2)
+        self.assertEqual(split_partition(splits[0]).to_dict()["dt2"], 2)
+        self.assertEqual(split_partition(splits[1]).to_dict()["dt2"], 2)
 
         # test filter by stats
         predicate_builder = table.new_read_builder().new_predicate_builder()
@@ -1203,29 +1204,31 @@ class PredicateTest(unittest.TestCase):
         # expect to filter out `p1, 2 -> 2g, 2g` and `p2, 1 -> 3f, 3f`
         count = 0
         for split in splits:
-            if split.partition.values == ["p1", 2]:
+            partition = split_partition(split).values
+            files = split_files(split)
+            if partition == ["p1", 2]:
                 count += 1
-                self.assertEqual(len(split.files), 1)
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                self.assertEqual(len(files), 1)
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == 1 and min_values["key2"] == "e"
                                 and max_values["key1"] == 4 and max_values["key2"] == "h")
-            elif split.partition.values == ["p2", 2]:
+            elif partition == ["p2", 2]:
                 count += 1
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == 5 and min_values["key2"] == "a"
                                 and max_values["key1"] == 8 and max_values["key2"] == "d")
-            elif split.partition.values == ["p1", 1]:
+            elif partition == ["p1", 1]:
                 count += 1
-                min_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.min_values.data,
+                min_values = GenericRowDeserializer.from_bytes(files[0].key_stats.min_values.data,
                                                                table.primary_keys_fields).to_dict()
-                max_values = GenericRowDeserializer.from_bytes(split.files[0].key_stats.max_values.data,
+                max_values = GenericRowDeserializer.from_bytes(files[0].key_stats.max_values.data,
                                                                table.primary_keys_fields).to_dict()
                 self.assertTrue(min_values["key1"] == max_values["key1"] == 7
-                                and max_values["key2"] == max_values["key2"] == "b")
+                                and min_values["key2"] == max_values["key2"] == "b")
         self.assertEqual(count, 3)

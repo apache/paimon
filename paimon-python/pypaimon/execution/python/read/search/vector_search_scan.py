@@ -56,7 +56,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
     def scan(self, *, partition_entries=None):
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.read.push_down_utils import _get_all_fields
+        from pypaimon.common.predicate_utils import predicate_field_names
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         vector_column = self._vector_column
@@ -65,7 +65,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         # index files for pre-filtering.
         filter_field_ids = set()
         if self._filter is not None:
-            referenced = _get_all_fields(self._filter)
+            referenced = predicate_field_names(self._filter)
             field_by_name = {f.name: f for f in self._table.fields}
             for name in referenced:
                 field = field_by_name.get(name)
@@ -150,9 +150,9 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
         # Java's DataEvolutionVectorScan overlays query options before resolving
         # the family search modes, without changing the table's configuration.
-        effective_options = dict(self._table.options.options.to_map())
+        effective_options = dict(self._table.options.to_map())
         effective_options.update(self._options)
-        effective_core = CoreOptions(Options(effective_options))
+        effective_core = CoreOptions(effective_options)
         vector_search_mode = py_options.vector_index_search_mode(effective_core)
         raw_row_ranges = DataEvolutionGlobalIndexCoverage(
             self._table,
@@ -243,7 +243,7 @@ def _vector_index_type(vector_column, index_files):
 
 
 def _configured_vector_index_type(table, vector_column, options):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     values = dict(table_options.to_map()) if table_options is not None else {}
     values.update(options)
     return VectorIndexOptions.resolve(Options(values), None, vector_column.name, default_metric=False).index_type

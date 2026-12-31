@@ -24,8 +24,10 @@ from uuid import uuid4
 import pyarrow as pa
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, is_blob_file_field
-from pypaimon.table.row.blob import Blob, BlobDescriptor
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
+from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
+from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor, BlobRef
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 
 
 class _BlobRowReader:
@@ -58,10 +60,11 @@ class NativeBlobRows:
     the core cannot reuse an unrelated Python stream.
     """
 
-    def __init__(self, fallback=None):
+    def __init__(self, file_io):
+        self.file_io = file_io
         self.readers = {}
         self._consumed = set()
-        self.fallback = fallback
+        self.fallback = None
 
     def _supports_uri(self, uri):
         # Ordinary descriptors retain the core FileIO/HTTP path. A configured
@@ -93,19 +96,23 @@ class NativeBlobRows:
     def column(self, table, name, value):
         return _BlobColumn(self, table, name, value)
 
-    def encode_rows(self, table, rows, fields):
+    def row_encoder(self, table, fields):
         """Register live streams without consuming them. Rust builds columns in batches."""
         descriptors = table.options.blob_descriptor_fields()
         views = table.options.blob_view_fields()
-        for field in fields:
-            name = field.name
-            for row in rows:
+
+        def encode(row):
+            for field in fields:
+                name = field.name
                 if name not in row or row[name] is None:
                     continue
                 if name in descriptors or name in views:
                     row[name] = inline_blob_value(row[name], name in descriptors, name in views)
                 elif not isinstance(row[name], bytes):
                     row[name] = self.encode(row[name], field.type)
+            return row
+
+        return encode
 
     def to_batch(self, table, rows, names):
         """Transport existing row values; core owns physical input validation."""
@@ -171,6 +178,19 @@ class NativeBlobRows:
             if any(value is placeholder for placeholder in (
                     Blob.PLACE_HOLDER, Blob.ARRAY_PLACE_HOLDER, Blob.MAP_PLACE_HOLDER)):
                 raise ValueError('Blob placeholders are reserved for unchanged rows.')
+            # A literal payload with descriptor magic must stay opaque. An application
+            # reader or a different storage owner must retain its own stream as well.
+            if type(value) is BlobData:
+                from pypaimon_rust.data import contains_blob_descriptor
+                if not contains_blob_descriptor(value.data):
+                    return value.data
+            if type(value) in (BlobRef, _NativeBlobRef) and self.fallback is None:
+                reader = value.uri_reader
+                descriptor = value.to_descriptor()
+                if type(descriptor) is BlobDescriptor and (
+                        type(reader) is HttpUriReader or (
+                            type(reader) in (FileUriReader, NativeUriReader) and reader.file_io is self.file_io)):
+                    return descriptor.serialize()
             uri = 'pypaimon-blob-row://' + uuid4().hex
             self.readers[uri] = _BlobRowReader(value)
             return BlobDescriptor(uri, 0, -1).serialize()

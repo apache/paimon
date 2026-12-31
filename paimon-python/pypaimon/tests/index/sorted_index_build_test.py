@@ -26,12 +26,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
@@ -41,7 +41,6 @@ from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.table_commit import BatchTableCommit
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -109,11 +108,11 @@ def _assert_index_source(files, snapshot_id, schema_id):
 
 
 def _message_files(messages):
-    return [entry.index_file for message in messages for entry in message.index_adds]
+    return [entry.index_file for message in python_messages(messages) for entry in message.index_adds]
 
 
 def _path(table, file):
-    return file.external_path or table.path_factory().global_index_path_factory().to_path(file.file_name)
+    return table.path_factory().index_file_path(file)
 
 
 def _ids(table, predicate=None):
@@ -216,7 +215,7 @@ def test_build_is_unpublished_and_messages_work_with_either_committer(rest_catal
     _append(table, ROWS)
     before = table.snapshot_manager().get_latest_snapshot()
     messages = _build(table, kind)
-    assert messages and all(not message.new_files and message.index_adds for message in messages)
+    assert messages and all(not message.written_files() and message.added_index_count() for message in messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before.id
     assert _files(table) == []
     for file in _message_files(messages):
@@ -251,7 +250,7 @@ def test_partition_selection_and_incremental_coverage(rest_catalog, kind, select
               {'partitions': [{'pt': 0}, {'pt': 1}]} if selection == 'union' else {'partitions': {'pt': 1}})
     first = _build(table, kind, column='id', **kwargs)
     expected_partitions = {(None,)} if selection == 'null' else {(0,), (1,)} if selection == 'union' else {(1,)}
-    assert {message.partition for message in first} == expected_partitions
+    assert {message.partition for message in python_messages(first)} == expected_partitions
     _commit(table, first)
     assert _build(table, kind, column='id', **kwargs) == []
     _append(table, [{'id': 6, 'name': 'a', 'pt': 1}, {'id': 7, 'name': 'z', 'pt': 0}])
@@ -385,7 +384,7 @@ def test_binding_can_build_and_execute_separate_indexes(rest_catalog):
     builder = native.new_global_index_build_builder().with_index_column('name')
     prepared = builder.build()
     assert all(message.serialize() for message in prepared)
-    _commit(table, from_native_commit_messages(table, prepared))
+    _commit(table, prepared)
     assert builder.execute() == 0
     builder.with_index_type('bitmap').with_options({'sorted-index.records-per-range': '100'})
     assert builder.execute() == 1
@@ -411,7 +410,7 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    messages = _build(table, kind)
+    messages = python_messages(_build(table, kind))
     for file in _message_files(messages):
         meta = file.global_index_meta
         source = DataEvolutionIndexSourceMeta.deserialize(meta.source_meta)
@@ -427,7 +426,7 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
     # Ordered bitmap probes need the build schema to verify the dictionary
     # ordering. With an unknown schema Core scans the original rows instead.
-    assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == (
+    assert any(split.row_ranges() is not None for split in plan.splits()) == (
         kind != 'bitmap' or source_schema_id >= 0)
     assert _ids(table, predicate) == [1, 5]
 
@@ -539,7 +538,7 @@ def test_partition_set_predicates_follow_java_null_semantics(rest_catalog, kind,
     from pypaimon.common.predicate import Predicate
     predicate = Predicate(method, 2, 'pt', literals)
     messages = _build(table, kind, partition_filter=predicate)
-    assert {message.partition for message in messages} == partitions
+    assert {message.partition for message in python_messages(messages)} == partitions
 
 
 @pytest.mark.execution_defaults
@@ -642,7 +641,7 @@ def test_deleted_column_deltas_and_removed_source_ranges_reject_staged_index(
             commit.close()
     else:
         deletions = [CommitMessage(partition=message.partition, bucket=message.bucket, new_files=[],
-                                   deleted_files=message.new_files) for message in updates]
+                                   deleted_files=message.new_files) for message in python_messages(updates)]
         _commit(table, deletions)
     with pytest.raises(Exception, match='Global index (source|row ID existence) conflict'):
         _commit(table, messages)
@@ -654,7 +653,7 @@ def test_malformed_or_future_index_source_is_rejected(rest_catalog, source):
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    messages = _build(table, 'btree')
+    messages = python_messages(_build(table, 'btree'))
     for file in _message_files(messages):
         file.global_index_meta.source_meta = source
     with pytest.raises(Exception, match='source metadata|source snapshot'):

@@ -26,20 +26,20 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.plan import Plan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.schema.data_types import DataField
 
 
 class TableScan(ABC):
     @abstractmethod
-    def plan(self) -> "Plan":
+    def plan(self) -> "ScanPlan":
         """Plan the splits to pass to the corresponding reader."""
 
     def list_partition_entries(self):
         """Return physical file statistics for each selected partition."""
         raise NotImplementedError("This scan does not support partition listing")
 
-    def plan_all(self) -> "Plan":
+    def plan_all(self) -> "ScanPlan":
         """Plan a full read. Scans with access policies must authorize all columns."""
         return self.plan()
 
@@ -52,10 +52,8 @@ class TableRead(ABC):
     def to_arrow_batch_reader(self, splits) -> "pyarrow.RecordBatchReader":
         """Return a batch reader. Implementations can override this to stream the splits."""
         import pyarrow
-        from pypaimon.read.plan import Plan
-        if isinstance(splits, Plan):
-            splits = splits.splits()
-        table = self.to_arrow(splits)
+        from pypaimon.table.source.plan import resolve_read_input
+        table = self.to_arrow(resolve_read_input(splits))
         return pyarrow.ipc.RecordBatchReader.from_batches(table.schema, table.to_batches())
 
     def to_pandas(self, splits) -> "pandas.DataFrame":
@@ -83,7 +81,7 @@ class ReadBuilder(ABC):
     def with_projection(self, projection: Union[List[str], Dict[str, str]]) -> "ReadBuilder":
         """Select columns by name, optionally mapping output names to source columns."""
         if isinstance(projection, dict):
-            from pypaimon.read.read_type import OutputProjection
+            from pypaimon.common.read_projection import OutputProjection
             if not projection or not all(isinstance(k, str) and k and isinstance(v, str) and v
                                          for k, v in projection.items()):
                 raise ValueError("Expected a non-empty mapping of output names to column names")

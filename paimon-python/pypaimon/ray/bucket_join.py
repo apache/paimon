@@ -23,6 +23,7 @@ Ray task with no global shuffle -- the no-shuffle alternative to ``ray.data.join
 
 from typing import Any, Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table as _shared_get_table,
@@ -40,7 +41,7 @@ __all__ = ["bucket_join"]
 def _bucketing(table):
     # Resolved bucket keys (a PK table without an explicit bucket-key buckets by its
     # trimmed primary key) plus the bucket function: same key co-locates only under both.
-    return (table.options.bucket(),
+    return (table.options.get(CoreOptions.BUCKET),
             list(table.schema().bucket_keys),
             table.options().get("bucket-function.type", "default"))
 
@@ -58,16 +59,14 @@ def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total
     """
     table = _get_table(table_id, catalog_options)  # fresh, latest schema
     schema_id = table.schema().id
+    if table.options.get(CoreOptions.BUCKET) != expected_total_buckets:
+        raise ValueError("Bucket count changed before planning (rescale in progress)")
     table = pin_latest_snapshot(table)
     if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    plan = scan._planner().plan_for_bucket_join(expected_total_buckets)
-    by_bucket = {}
-    for s in plan.splits():
-        by_bucket.setdefault(s.bucket, []).append(s)
-    return by_bucket, schema_id
+    return scan._execution.group_by_bucket(), schema_id
 
 
 def _read_splits(table_id, catalog_options, projection, splits, schema_id):

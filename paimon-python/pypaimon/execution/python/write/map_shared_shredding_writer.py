@@ -23,9 +23,10 @@ from collections import deque
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.common.options import field_option, map_storage_layout
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.execution.python.schema.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
 )
@@ -105,7 +106,7 @@ class MapSharedShreddingWriter:
         if self._row_group_bytes <= 0:
             raise ValueError('file.block-size must be positive')
         self._validate_compression("file.compression", options.get(py_options.FILE_COMPRESSION))
-        if options.bucket() == BucketMode.POSTPONE_BUCKET.value:
+        if options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "MAP shared-shredding does not support postpone bucket mode.")
         if any(_contains_type(field.type, _is_variant)
@@ -225,7 +226,7 @@ class MapSharedShreddingWriter:
         prefix = "fields."
         suffix = ".map.storage-layout"
         result = set()
-        for key in self._options.options.to_map():
+        for key in self._options.to_map():
             if key.startswith(prefix) and key.endswith(suffix):
                 result.add(key[len(prefix):-len(suffix)])
         return result

@@ -28,7 +28,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan as NativeStreamScan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan, StreamTableScan
 
 
@@ -72,15 +72,13 @@ def test_standard_constructor_arguments_and_defaults_remain_stable(public, execu
 def test_all_streaming_entrypoints_select_native_without_python_resources(table, entrypoint):
     selected = table
     core = Mock()
-    expected = Plan([], 7)
+    expected = core.plan.return_value
     with ExitStack() as stack:
         for resource in ('FileScanner', 'ManifestListManager', 'ManifestFileManager'):
             target = 'pypaimon.execution.python.read.streaming_table_scan.' + resource
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
         stack.enter_context(patch(
             'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.read.streaming_table_scan._from_native_plan', return_value=expected))
         scan = _create(selected, entrypoint)
         try:
             assert isinstance(scan._execution, NativeStreamScan)
@@ -166,9 +164,9 @@ def test_polling_honors_public_control_overrides_and_cancellation(public, synchr
         def notify_checkpoint_complete(self, next_snapshot):
             acknowledgements.append(next_snapshot)
 
-    execution = Mock()
-    with patch('pypaimon.read.streaming_table_scan.create_streaming_scan', return_value=execution):
-        scan = CustomScan(object())
+    table = Mock()
+    execution = table._read_builder_type.stream_scan.return_value
+    scan = CustomScan(table)
 
     async def consume():
         iterator = scan.stream()

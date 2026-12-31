@@ -17,20 +17,19 @@
 
 """Public streaming scans selecting Python or Native execution."""
 
-import asyncio
-from typing import AsyncGenerator, Callable, Iterator, Optional
+from typing import Callable, Optional
 
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.execution.common.stream_cursor import StreamPolling
 
 
-class _StreamingScan:
+class _StreamingScan(StreamPolling):
     """Public lifecycle and polling over one prepared streaming executor."""
 
-    def _initialize(self, table, predicate, read_type, poll_interval_ms,
-                    bucket_filter, consumer_id, prefetch_enabled=True,
-                    diff_threshold=10):
+    def __init__(self, table, predicate, read_type, poll_interval_ms,
+                 bucket_filter, consumer_id, prefetch_enabled=True, diff_threshold=10):
+        super().__init__(poll_interval_ms)
         options = getattr(table, 'options', None)
         if (options is not None
                 and options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA):
@@ -39,23 +38,10 @@ class _StreamingScan:
         self.table = table
         self.predicate = predicate
         self._read_type = read_type
-        self.poll_interval = poll_interval_ms / 1000.0
         self._bucket_filter = bucket_filter
         self._consumer_id = consumer_id
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
-        self._closed = False
-        self._generation = 0
-        self._execution = create_streaming_scan(
+        self._execution = table._read_builder_type.stream_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
-
-    @property
-    def next_snapshot_id(self):
-        return self.checkpoint()
-
-    @next_snapshot_id.setter
-    def next_snapshot_id(self, next_snapshot_id):
-        self.restore(next_snapshot_id)
 
     def checkpoint(self):
         """Return the next snapshot to consume, without acknowledging it."""
@@ -67,84 +53,23 @@ class _StreamingScan:
 
     def restore(self, next_snapshot_id=None):
         """Restore a checkpoint, or reset to the configured starting position."""
-        self._require_open()
         self._execution.restore(next_snapshot_id)
-        self._generation += 1
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
+        self._pending = None
 
     def notify_checkpoint_complete(self, next_snapshot):
         """Persist progress only after the caller has processed its plan."""
-        self._require_open()
         self._execution.notify_checkpoint_complete(next_snapshot)
 
     def plan(self):
         """Plan one available frame without changing execution backends."""
-        self._require_open()
-        generation = self._generation
-        plan = self._execution.plan()
-        self._require_open()
-        if generation != self._generation:
-            raise RuntimeError("stream scan was restored during planning")
-        return plan
+        return self._execution.plan()
 
-    def _flush_pending_consumer(self):
-        if self._pending_consumer_snapshot is not None:
-            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._pending_consumer_snapshot = None
-            self._pending_consumer_owner = None
-
-    async def stream(self) -> AsyncGenerator[Plan, None]:
-        """Poll public controls and acknowledge a yielded frame on resume."""
-        owner = object()
-        try:
-            while True:
-                self._flush_pending_consumer()
-                checkpoint = self.checkpoint()
-                plan = self.plan()
-                if plan is None:
-                    next_snapshot = self.checkpoint()
-                    if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._pending_consumer_snapshot = next_snapshot
-                        self._pending_consumer_owner = owner
-                        self._flush_pending_consumer()
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                self._pending_consumer_snapshot = self.checkpoint()
-                self._pending_consumer_owner = owner
-                yield plan
-        except (GeneratorExit, asyncio.CancelledError):
-            if self._pending_consumer_owner is owner:
-                self._pending_consumer_snapshot = None
-                self._pending_consumer_owner = None
-                self._execution.cancel_prefetch()
-            raise
-
-    def stream_sync(self) -> Iterator[Plan]:
-        """Synchronously poll this scan and close its asynchronous iterator."""
-        loop = asyncio.new_event_loop()
-        iterator = self.stream()
-        try:
-            while True:
-                yield loop.run_until_complete(iterator.__anext__())
-        finally:
-            try:
-                loop.run_until_complete(iterator.aclose())
-            finally:
-                loop.close()
-
-    def _require_open(self):
-        if self._closed:
-            raise RuntimeError("stream scan is closed")
+    def cancel_prefetch(self):
+        self._execution.cancel_prefetch()
 
     def close(self):
-        """Stop polling without acknowledging rows still owned by the caller."""
-        if self._closed:
-            return
-        self._closed = True
-        self._generation += 1
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
+        """Stop polling without acknowledging a frame still owned by the caller."""
+        self._pending = None
         self._execution.close()
 
 
@@ -167,7 +92,7 @@ class AsyncStreamingTableScan(_StreamingScan):
         diff_threshold: int = 10,
         consumer_id: Optional[str] = None
     ):
-        self._initialize(
+        super().__init__(
             table, predicate, None, poll_interval_ms, bucket_filter, consumer_id,
             prefetch_enabled, diff_threshold)
 
@@ -177,12 +102,7 @@ class StreamTableScan(_StreamingScan):
 
     def __init__(self, table, predicate=None, read_type=None, poll_interval_ms=1000,
                  bucket_filter=None, consumer_id=None):
-        self._initialize(table, predicate, read_type, poll_interval_ms,
-                         bucket_filter, consumer_id)
+        super().__init__(table, predicate, read_type, poll_interval_ms, bucket_filter, consumer_id)
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
-
-
-def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True, diff_threshold=10):
-    return scan.table._read_builder_type.stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold)

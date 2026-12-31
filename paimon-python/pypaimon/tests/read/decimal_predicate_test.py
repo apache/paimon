@@ -100,7 +100,8 @@ def _read(table, predicate, projection=('id',)):
         builder.with_filter(predicate)
     plan = builder.new_scan().plan()
     if isinstance(table, RustTable):
-        assert plan.stats().native_planned
+        from pypaimon_rust import Plan
+        assert isinstance(plan, Plan)
     reader = builder.new_read()
     with ExitStack() as stack:
         if isinstance(table, RustTable):

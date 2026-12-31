@@ -32,7 +32,6 @@ from pypaimon.execution.python.manifest.centroid_index_groups import centroid_ro
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
@@ -280,7 +279,7 @@ class IndexManifestFile(IndexManifestFileReader):
         return self.write(combined)
 
     def write(self, entries: List[IndexManifestEntry]) -> str:
-        file_name = f"{FileStorePathFactory.INDEX_MANIFEST_PREFIX}{uuid.uuid4()}"
+        file_name = f"index-manifest-{uuid.uuid4()}"
         path = f"{self.manifest_path}/{file_name}"
         records = [self._to_avro_record(e) for e in entries]
         try:

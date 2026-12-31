@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
     from pypaimon.multimodal.table import MultimodalTable
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
 
 ray = pytest.importorskip("ray")
 ray_cluster = fixtures.ray_cluster
@@ -125,7 +125,7 @@ def test_lookup_read_sizing(
     blocks: Optional[int], read_concurrency: int,
 ) -> None:
     from pypaimon.ray.search_result import _read_lookup_splits
-    from pypaimon.read.plan import Plan
+    from pypaimon.execution.python.read.plan import Plan
 
     reader = Mock()
     splits: List["Split"] = [Mock(file_size=size) for size in sizes]
