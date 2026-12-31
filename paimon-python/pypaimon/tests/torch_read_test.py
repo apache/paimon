@@ -1089,6 +1089,7 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
+            self.assertIsInstance(alt._data, pa.Table)
             self.assertIsNone(alt._scalar_cache)
             self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
         with self.assertRaises(ValueError):

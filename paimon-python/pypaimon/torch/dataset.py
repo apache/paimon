@@ -33,14 +33,7 @@ import pyarrow.compute as pc
 import torch
 from torch.utils.data import Dataset, IterableDataset
 
-try:
-    from functools import cached_property
-except ImportError:
-    from cached_property import cached_property
-
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.source.plan import is_native_plan
-from pypaimon.table.source.query_auth_split import split_auth
 from pypaimon.common.read_support import close_read_source
 from pypaimon.utils.sharding import shard_range
 from pypaimon.common.read_projection import OutputProjection
@@ -248,14 +241,6 @@ class TorchDataset(Dataset):
         if execution is not None:
             return execution.lookup_index(self.table_read, self.splits)
 
-    @cached_property
-    def _has_auth_splits(self):
-        # Only explicit get_by_row_ids calls need to distinguish an unrestricted
-        # grant from a scan that carried no authorization at all.
-        if is_native_plan(self.splits):
-            return self.splits.summary().has_auth
-        return any(split_auth(split) is not None for split in self.splits)
-
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
             return read.to_arrow(splits)
@@ -337,8 +322,7 @@ class TorchDataset(Dataset):
         """
         if (self._row_ids is None or isinstance(self._row_ids, pa.Array)
                 or self.table_read.limit is not None
-                or self.table_read.table.options.query_auth_enabled
-                or self._has_auth_splits):
+                or self.table_read.table.options.query_auth_enabled):
             raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
         if isinstance(row_ids, (str, bytes, bytearray)):
             raise TypeError("Expected an iterable of integer row IDs")

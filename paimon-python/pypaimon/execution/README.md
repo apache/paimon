@@ -230,8 +230,9 @@ A row-tracked scan can pass Arrow row IDs directly to the Rust read builder.
 The scan returns a set of visible rows. Ordered batch sampling applies the
 requested order and repetitions after the scan. A window dataset reuses the
 input checked when it built the window index. Torch asks the execution engine
-for a lookup index. Scored splits and masked row IDs require full reads.
-Filters and deletions can require a separate read of the visible IDs.
+for a lookup index. The dataset reads the projected rows up front for scored
+splits, untracked files and any query authorization. Ordinary filters and
+deletions can require a separate read of the visible IDs.
 
 Batch and streaming builders share projection, filtering and reader creation.
 Each `TableRead` binds one executor. Ray workers and Torch row-ID readers

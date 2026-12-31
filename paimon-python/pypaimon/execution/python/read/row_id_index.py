@@ -26,7 +26,7 @@ import pyarrow as pa
 from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.table.source.indexed_split import IndexedSplit
-from pypaimon.table.source.query_auth_split import QueryAuthSplit, column_masking, split_auth
+from pypaimon.table.source.query_auth_split import QueryAuthSplit, split_auth
 from pypaimon.table.source.split import DataSplit, Split
 from pypaimon.utils.range import Range
 
@@ -109,14 +109,14 @@ class PythonRowIdReadIndex:
     @classmethod
     def for_lookup(cls, splits):
         for split in splits:
-            if "_ROW_ID" in column_masking(split):
-                return None
-            if isinstance(split, QueryAuthSplit):
-                split = split.split
             if isinstance(split, IndexedSplit):
                 if split.scores() is not None:
                     return None
-            elif not isinstance(split, DataSplit):
+                split = split.data_split()
+            # Protected reads cannot project the system row ID.
+            if not isinstance(split, DataSplit):
+                return None
+            if any(f.row_count and f.first_row_id is None for f in split.files):
                 return None
         return cls(splits)
 
