@@ -26,17 +26,18 @@ if TYPE_CHECKING:
     from pypaimon.ray.datasink import PaimonWriteResult
 
 
-def bucket_plan_batch(table, counts):
-    """Encode partition values in schema order followed by the resolved bucket count."""
-    import pyarrow as pa
-    from pypaimon.common.read_projection import table_arrow_schema
-
-    fields = [table.field_dict[name] for name in table.partition_keys]
-    schema = table_arrow_schema(table, fields)
-    columns = [pa.array([key[i] for key in counts], type=field.type) for i, field in enumerate(schema)]
-    columns.append(pa.array(list(counts.values()), type=pa.int32()))
-    return pa.RecordBatch.from_arrays(
-        columns, schema=schema.append(pa.field('total_buckets', pa.int32(), nullable=False)))
+def validate_bucket_plan(table, bucket_plan):
+    """Check the explicit partition layout before either backend creates a writer."""
+    if not isinstance(bucket_plan, dict):
+        raise TypeError('Bucket plan must be a dict mapping partition tuples to bucket counts')
+    arity = len(table.partition_keys)
+    for partition, count in bucket_plan.items():
+        if not isinstance(partition, tuple):
+            raise TypeError('Bucket plan partition keys must be tuples')
+        if len(partition) != arity:
+            raise ValueError('Bucket plan partition arity does not match the table schema')
+        if isinstance(count, bool) or not isinstance(count, int) or not 0 < count <= 2147483647:
+            raise ValueError('Bucket count must be a positive 32-bit integer')
 
 
 def require_format_columns(table, names):

@@ -20,6 +20,7 @@ import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.common.commit_message import CommitMessage
+from pypaimon.execution.common.write import validate_bucket_plan
 from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
 from pypaimon.execution.python.write.table_write import PythonBatchTableWrite
 from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
@@ -37,8 +38,10 @@ class PythonPostponeFixedBucketWriteBuilder(PythonBatchWriteBuilder):
         super().__init__(table)
         self._bucket_plan = bucket_plan
 
-    def with_bucket_plan(self, bucket_plan):
-        self._bucket_plan = bucket_plan.as_dict(self.table)
+    def with_bucket_plan(self, bucket_plan: Dict[tuple, int]):
+        """Set the bucket count for each partition tuple in partition key order."""
+        validate_bucket_plan(self.table, bucket_plan)
+        self._bucket_plan = dict(bucket_plan)
         return self
 
     def new_write(self):

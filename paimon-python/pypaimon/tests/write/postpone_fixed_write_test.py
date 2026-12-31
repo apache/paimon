@@ -58,8 +58,9 @@ def _rows(table):
 
 
 def _write(table, rows, plan=None, overwrite=False):
-    builder = (table._write.postpone_write_builder(table, plan) if plan is not None
-               else table.new_postpone_fixed_bucket_write_builder())
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    if plan is not None:
+        builder.with_bucket_plan(plan)
     if overwrite:
         builder.overwrite()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -123,9 +124,9 @@ def test_postpone_mixed_batch_preserves_existing_partition_order(tmp_path, nativ
 def test_fixed_buckets_are_visible_to_both_readers(
         tmp_path, rest_client, explicit_plan):
     table = _table(tmp_path, {}, rest_client)
-    plan = bucket_plan(table, {('a/b',): 3, ('b',): 5}) if explicit_plan else None
-    builder = (table._write.postpone_write_builder(table, plan) if plan is not None
-               else table.new_postpone_fixed_bucket_write_builder())
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    if explicit_plan:
+        builder.with_bucket_plan({('a/b',): 3, ('b',): 5})
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     expected = [dict(id=i, p=p, v=i * 10) for p in ['a/b', 'b'] for i in range(12)]
@@ -208,10 +209,49 @@ def test_default_bucket_validation_is_not_silently_ignored(tmp_path, count):
         table.new_postpone_fixed_bucket_write_builder().new_write()
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_explicit_bucket_plan_validation(tmp_path, native):
+    table = _table(tmp_path, catalog=CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native}))
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    with pytest.raises(TypeError, match='dict'):
+        builder.with_bucket_plan([(('a',), 3)])
+    with pytest.raises(TypeError, match='tuple'):
+        builder.with_bucket_plan({'a': 3})
+    for key in [(), ('a', 'b')]:
+        with pytest.raises(ValueError, match='arity'):
+            builder.with_bucket_plan({key: 3})
+    for count in [0, -1, 2 ** 31, True, 1.5, '2', None]:
+        with pytest.raises(ValueError, match='positive 32-bit integer'):
+            builder.with_bucket_plan({('a',): count})
+    assert table.latest_snapshot() is None
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('keys, partition', [([], ()), (['v', 'p'], (10, 'a'))])
+def test_explicit_bucket_plan_uses_partition_key_order(tmp_path, native, keys, partition):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+    table = _table(tmp_path, catalog=catalog, partition_keys=keys)
+    message, = _write(table, [(1, 'a', 10)], plan={partition: 5})
+    message = python_message(message)
+    assert (message.partition, message.total_buckets) == (partition, 5)
+    assert _rows(table) == [dict(id=1, p='a', v=10)]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_empty_bucket_plan_does_not_enable_inference(tmp_path, native):
+    table = _table(tmp_path, catalog=CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native}))
+    writer = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan({}).new_write()
+    try:
+        with pytest.raises(Exception, match='Missing bucket plan|does not contain an input partition'):
+            writer.write_arrow_batch(_batch([(1, 'a', 10)]))
+        assert table.latest_snapshot() is None
+    finally:
+        writer.abort()
+
+
 def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
-    from pypaimon.write.postpone_bucket import PostponeBucketPlan
     table = _table(tmp_path)
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(PostponeBucketPlan({('a',): 2}))
+    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan({('a',): 2})
     writer = builder.new_write()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     try:
@@ -361,15 +401,9 @@ def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
 
 
 def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
-    from pypaimon.write.postpone_bucket import PostponeBucketPlan
     schema = pa.schema([('id', pa.int32()), ('total_buckets', pa.string()), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema, partition_keys=['total_buckets'])
-    plan = PostponeBucketPlan({('a',): 3})
-    encoded = plan.to_arrow(table)
-    assert encoded.column(0).to_pylist() == ['a']
-    assert encoded.column(1).to_pylist() == [3]
-    assert PostponeBucketPlan(encoded).as_dict() == plan.as_dict()
-    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan({('a',): 5})
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)
@@ -377,7 +411,7 @@ def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
             [dict(id=1, total_buckets='a', v=10)], schema=schema))
         messages = writer.prepare_commit()
         assert [python_message(m).partition for m in messages] == [('a',)]
-        assert {m.total_buckets() for m in messages} == {3}
+        assert {m.total_buckets() for m in messages} == {5}
         commit.commit(messages)
     finally:
         writer.close()
@@ -608,15 +642,15 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
     type_, values = types[kind]
     schema = pa.schema([('id', pa.int32()), ('p', type_), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema)
-    plan = bucket_plan(table, {(value,): i + 2 for i, value in enumerate(values)})
-    builder = table._write.postpone_write_builder(table, plan)
+    plan = {(value,): i + 2 for i, value in enumerate(values)}
+    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
     writer, commit = builder.new_write(), builder.new_commit()
     expected = [dict(id=i, p=value, v=i * 10) for i, value in enumerate(values)]
     try:
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)
         writer.write_arrow(pa.Table.from_pylist(expected, schema=schema))
         messages = writer.prepare_commit()
-        assert {python_message(m).partition: m.total_buckets() for m in messages} == plan_counts(plan)
+        assert {python_message(m).partition: m.total_buckets() for m in messages} == plan
         commit.commit(messages)
         copied = table
         assert _rows(copied) == expected
