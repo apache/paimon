@@ -16,7 +16,7 @@
 # under the License.
 from typing import Any, Dict
 
-from pypaimon.management.java_string import is_blank, utf8_length
+from pypaimon.common.java_string import is_blank, utf8_length
 
 
 class ColumnMask:
@@ -42,8 +42,10 @@ class ColumnMask:
         return self._transform
 
     def to_dict(self) -> Dict[str, Any]:
-        return {self.FIELD_ON_COLUMN: self._on_column, self.FIELD_TRANSFORM: self._transform}
+        from pypaimon.execution.python.rest.management import column_mask_to_dict
+        return column_mask_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ColumnMask":
-        return cls(data.get(cls.FIELD_ON_COLUMN), data.get(cls.FIELD_TRANSFORM))
+        from pypaimon.execution.python.rest.management import column_mask_from_dict
+        return column_mask_from_dict(cls, data)

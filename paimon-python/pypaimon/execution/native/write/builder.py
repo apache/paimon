@@ -326,15 +326,14 @@ def check_update_access(table):
     table._native_table()._authorize_update()
 
 
-def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+def build_global_index(request, partition_filter, **kwargs):
     from pypaimon.execution.native.write.native_index_build import build_native_global_index
-    return prepare_native(build_native_global_index, request, partition_filter,
-                          execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
+    return prepare_native(build_native_global_index, request, partition_filter, **kwargs)
 
 
-def build_global_index_drop(request, partition_filter):
+def build_global_index_drop(request, partition_filter, **kwargs):
     from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-    return prepare_native(build_native_global_index_drop, request, partition_filter)
+    return prepare_native(build_native_global_index_drop, request, partition_filter, **kwargs)
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *,

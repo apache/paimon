@@ -46,22 +46,11 @@ def drop_global_index(
         partition_filter=partition_filter,
         partitions=partitions,
     )
-    messages = dropper.build()
-    dropped = sum(message.deleted_index_count() for message in messages)
-    if dry_run or not messages:
-        return dropped
-
-    write_builder = table.new_batch_write_builder()
-    commit = write_builder.new_commit()
-    try:
-        commit.commit(messages)
-    finally:
-        commit.close()
-    return dropped
+    return dropper._run(table._write.build_global_index_drop, execute=True, dry_run=dry_run)
 
 
 class GlobalIndexDropper(IndexRequest):
-    """Small Python dropper for global index manifest entries."""
+    """Prepare index deletions without committing them."""
 
     def __init__(
         self,
@@ -74,16 +63,4 @@ class GlobalIndexDropper(IndexRequest):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
     def build(self) -> List[BatchCommitMessage]:
-        partition_filter = self._resolve_partition_filter()
-        return build_global_index_drop(self, partition_filter)
-
-
-def build_global_index_drop(request, partition_filter):
-    if partition_filter is not None:
-        constant = partition_filter.constant_value()
-        if constant is False:
-            return []
-        if constant is True:
-            partition_filter = None
-
-    return request._table._write.build_global_index_drop(request, partition_filter)
+        return self._run(self._table._write.build_global_index_drop)

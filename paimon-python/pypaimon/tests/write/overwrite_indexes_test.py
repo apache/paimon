@@ -30,7 +30,6 @@ from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.tests.write.commit_semantics_test import _publication
 
 
@@ -72,7 +71,7 @@ def _indexed_table(catalog, index_type):
         _write(table, _ROWS)
     if index_type == 'btree':
         assert table.create_global_index('id') == 2
-    entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    entries = table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
     assert {entry.index_file.index_type for entry in entries} == {index_type}
     assert {entry.partition.values[0] for entry in entries} == {'a', 'b'}
     return table
@@ -128,7 +127,7 @@ def test_overwrite_retires_only_matching_index_metadata(rest_catalog, index_type
     table = _indexed_table(catalog, index_type)
     before = table.snapshot_manager().get_latest_snapshot()
     original_rows = _rows(table)
-    original_indexes = IndexFileHandler(table).scan(before)
+    original_indexes = table.metadata_reader().index_entries(before)
     paths = _index_paths(table, original_indexes)
     builder = table.new_batch_write_builder()
     if operation == 'overwrite':
@@ -146,7 +145,7 @@ def test_overwrite_retires_only_matching_index_metadata(rest_catalog, index_type
                 writer.write_arrow(pa.Table.from_pylist([dict(id=10, pt='a', region='us')], schema=_SCHEMA))
                 commit.commit(writer.prepare_commit())
         latest = table.snapshot_manager().get_latest_snapshot()
-        remaining = IndexFileHandler(table).scan(latest)
+        remaining = table.metadata_reader().index_entries(latest)
         old_names = {entry.index_file.file_name for entry in original_indexes if entry.partition.values[0] == 'a'}
         assert not old_names.intersection(entry.index_file.file_name for entry in remaining)
         if operation == 'truncate-table':
@@ -194,7 +193,7 @@ def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog,
                 else:
                     _delete(storage, [1])
                 snapshot = storage.snapshot_manager().get_latest_snapshot()
-                concurrent.extend(IndexFileHandler(storage).scan(snapshot))
+                concurrent.extend(storage.metadata_reader().index_entries(snapshot))
         return publish(method, data, identifier, branch)
 
     try:
@@ -203,7 +202,7 @@ def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog,
             commit.truncate_partitions([{'pt': 'a'}])
         assert attempts == [original.id + 1, original.id + 2]
         latest = table.snapshot_manager().get_latest_snapshot()
-        remaining = IndexFileHandler(table).scan(latest)
+        remaining = table.metadata_reader().index_entries(latest)
         assert {entry.partition.values[0] for entry in remaining} == {'b'}
         assert {entry.index_file.file_name for entry in remaining} == {
             entry.index_file.file_name for entry in concurrent if entry.partition.values[0] == 'b'}
@@ -221,7 +220,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
     catalog, _ = rest_catalog
     table = _indexed_table(catalog, 'btree')
     before = table.snapshot_manager().get_latest_snapshot()
-    before_indexes = IndexFileHandler(table).scan(before)
+    before_indexes = table.metadata_reader().index_entries(before)
     if index_change == 'delete':
         index_messages = GlobalIndexDropper(table, 'id', partitions={'pt': 'b'}).build()
     else:
@@ -254,7 +253,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
             callback.call.assert_called_once()
             assert all(tuple(entry.partition.values) == ('a', 'us')
                        for entry in callback.call.call_args[0][0].commit_entries)
-            remaining = IndexFileHandler(table).scan(latest)
+            remaining = table.metadata_reader().index_entries(latest)
             if index_change == 'delete':
                 assert remaining == []
             else:
@@ -262,7 +261,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
                 assert {entry.partition.values[0] for entry in remaining} == {'b'}
         else:
             assert latest == before
-            assert IndexFileHandler(table).scan(latest) == before_indexes
+            assert table.metadata_reader().index_entries(latest) == before_indexes
             assert _rows(table) == _ROWS
             callback.call.assert_not_called()
         assert all(table.file_io.exists(path) for path in index_paths)
@@ -319,7 +318,7 @@ def test_stale_global_index_delete_fails_before_publication(rest_catalog, mismat
         elif mismatch == 'source-meta':
             meta.global_index_meta.source_meta = b'different'
     before = table.snapshot_manager().get_latest_snapshot()
-    before_indexes = IndexFileHandler(table).scan(before)
+    before_indexes = table.metadata_reader().index_entries(before)
     commit = table.new_batch_write_builder().new_commit()
     callback = Mock()
     commit.add_commit_callback(callback)
@@ -328,7 +327,7 @@ def test_stale_global_index_delete_fails_before_publication(rest_catalog, mismat
                 (RuntimeError, ValueError), match='does not exist|metadata does not match'):
             commit.commit(changes)
         assert table.snapshot_manager().get_latest_snapshot() == before
-        assert IndexFileHandler(table).scan(before) == before_indexes
+        assert table.metadata_reader().index_entries(before) == before_indexes
         callback.call.assert_not_called()
         assert all(table.file_io.exists(path) for path in paths)
         assert _rows(table) == _ROWS
@@ -351,7 +350,7 @@ def test_global_index_delete_recovers_lost_response_before_rechecking_current_fi
         assert attempts == [200]
         latest = table.snapshot_manager().get_latest_snapshot()
         assert latest.id == before.id + 1
-        assert {entry.partition.values[0] for entry in IndexFileHandler(table).scan(latest)} == {'b'}
+        assert {entry.partition.values[0] for entry in table.metadata_reader().index_entries(latest)} == {'b'}
         callback.call.assert_called_once()
         context = callback.call.call_args[0][0]
         assert context.snapshot == latest

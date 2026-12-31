@@ -66,10 +66,9 @@ def indexed_row_ranges(
     index_field_id: int,
     index_type: str,
 ) -> List[Range]:
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
     ranges = []
-    for entry in IndexFileHandler(table).scan(snapshot):
+    for entry in table.metadata_reader().index_entries(snapshot):
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None

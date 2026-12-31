@@ -73,7 +73,7 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(private_scanner, au
         writer._sequence_read_table = lambda: table
         assert writer._load_seq_number_stats(()) == {3: 9, 4: 7}
     elif operation == 'dynamic':
-        with patch('pypaimon.index.dynamic_bucket.bucket_read_builder', return_value=builder):
+        with patch('pypaimon.execution.python.write.bucket_metadata.bucket_read_builder', return_value=builder):
             assert dynamic_bucket_data_buckets(table, (), object()) == {3, 4}
     else:
         assert PythonPostponeBucketPlanner._load_bucket_metadata(table) == {('a',): 8}

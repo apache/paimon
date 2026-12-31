@@ -33,7 +33,6 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.read.scan_request import ScanRequest
@@ -41,7 +40,6 @@ from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.write.table_commit import BatchTableCommit
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
@@ -97,7 +95,7 @@ def _commit(table, messages):
 
 
 def _files(table):
-    return [entry.index_file for entry in IndexFileHandler(table).scan(None)]
+    return [entry.index_file for entry in table.metadata_reader().index_entries()]
 
 
 def _assert_index_source(files, snapshot_id, schema_id):
@@ -436,17 +434,17 @@ def test_commit_response_failure_keeps_published_index_files(rest_catalog, kind)
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    original = BatchTableCommit.commit
-    published = []
+    from pypaimon.execution.native.write import native_index_build
+    original = native_index_build.build_native_global_index
 
-    def publish_then_raise(commit, messages, *args, **kwargs):
-        published.extend(_message_files(messages))
-        original(commit, messages, *args, **kwargs)
+    def publish_then_raise(*args, **kwargs):
+        original(*args, **kwargs)
         raise OSError('commit response lost')
 
-    with patch.object(BatchTableCommit, 'commit', publish_then_raise):
+    with patch.object(native_index_build, 'build_native_global_index', publish_then_raise):
         with pytest.raises(OSError, match='commit response lost'):
             table.create_global_index('name', index_type=kind)
+    published = _files(table)
     assert published and all(table.file_io.exists(_path(table, file)) for file in published)
     assert table.snapshot_manager().get_latest_snapshot().id == 2
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]

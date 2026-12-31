@@ -26,7 +26,6 @@ import pytest
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
@@ -67,7 +66,7 @@ def _rows(table):
 def _hash_counts(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     counts = {}
-    for entry in IndexFileHandler(table).scan(snapshot):
+    for entry in table.metadata_reader().index_entries(snapshot):
         if entry.index_file.index_type == 'HASH':
             counts.setdefault(tuple(entry.partition.values), []).append(entry.index_file.row_count)
     return {partition: sorted(values) for partition, values in counts.items()}

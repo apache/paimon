@@ -173,7 +173,7 @@ def test_projection_type_and_auth_validation(lookup):
 
 
 def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
-    from pypaimon.index.index_file_handler import IndexFileHandler
+    from pypaimon.table.metadata_reader import TableMetadataReader
     table, _ = lookup
     entries = [SimpleNamespace(index_file=SimpleNamespace(index_type="fm", global_index_meta=object()),
                                partition=None)]
@@ -181,7 +181,7 @@ def test_unsupported_indexes_do_not_satisfy_preflight(lookup):
     def scan(handler, snapshot, entry_filter=None):
         return [entry for entry in entries if entry_filter is None or entry_filter(entry)]
 
-    with patch.object(IndexFileHandler, "scan", scan):
+    with patch.object(TableMetadataReader, "index_entries", scan):
         with pytest.raises(ValueError, match="BTree or Bitmap"):
             _prepare_lookup(table, "col0")
 
