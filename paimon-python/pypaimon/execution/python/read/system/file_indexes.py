@@ -22,6 +22,7 @@ from typing import Optional
 import pyarrow
 
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.table_paths import manifest_data_file_path
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
@@ -93,7 +94,7 @@ def _index_rows(table, metadata, entry, file_filter):
         return
 
     partition = _render_partition(entry.partition)
-    file_path = metadata.data_file_path(entry)
+    file_path = manifest_data_file_path(metadata.path_factory(), entry)
     if file_filter is not None:
         row = GenericRow([partition, entry.bucket, file_path], _FILE_FIELDS)
         if not evaluate(file_filter, row):

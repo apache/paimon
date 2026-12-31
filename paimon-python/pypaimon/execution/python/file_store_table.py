@@ -656,16 +656,6 @@ class FileStoreTableMetadata(TableMetadataReader):
     def partition_spec(self, partition) -> dict:
         return self.path_factory().partition_spec(tuple(partition.values))
 
-    def data_file_path(self, entry) -> str:
-        if entry.file.external_path is not None:
-            return entry.file.external_path
-        # Display the logical bucket path before filesystem URI conversions.
-        from pypaimon.utils.path import resolve_path
-        relative = self.path_factory().relative_bucket_path(
-            tuple(entry.partition.values), int(entry.bucket))
-        bucket = resolve_path(self._table.location(), relative)
-        return bucket.rstrip('/') + '/' + entry.file.file_name
-
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 

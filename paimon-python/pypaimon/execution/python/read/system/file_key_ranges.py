@@ -18,6 +18,7 @@
 import pyarrow
 
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.table_paths import manifest_data_file_path
 from pypaimon.execution.python.read.system.files import (
     _render_key,
     _render_partition,
@@ -46,11 +47,12 @@ def build_rows(table, predicate) -> pyarrow.Table:
         "first_row_id": [],
     }
 
+    paths = table.path_factory()
     for entry in entries:
         meta = entry.file
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
-        rows["file_path"].append(table.metadata_reader().data_file_path(entry))
+        rows["file_path"].append(manifest_data_file_path(paths, entry))
         rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))

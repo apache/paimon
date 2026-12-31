@@ -88,9 +88,6 @@ class RustTableMetadata(TableMetadataReader):
         from pypaimon.table.row.generic_row import GenericRowSerializer
         return dict(self._table._native_table().partition_spec(GenericRowSerializer.to_bytes(partition)))
 
-    def data_file_path(self, entry):
-        return entry.file.external_path or entry.file.logical_path or entry.file.file_path
-
     def load_system_table(self, name):
         from pypaimon.execution.native.read.system_table import RustSystemTable
         return RustSystemTable(self._table, name)

@@ -20,6 +20,7 @@ from typing import Any, List, Optional
 import pyarrow
 
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.table_paths import manifest_data_file_path
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.utils.string_utils import render_object, render_value
 from pypaimon.utils.path import format_identifier
@@ -130,7 +131,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
         meta = entry.file
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
-        rows["file_path"].append(metadata.data_file_path(entry))
+        rows["file_path"].append(manifest_data_file_path(metadata.path_factory(), entry))
         rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))

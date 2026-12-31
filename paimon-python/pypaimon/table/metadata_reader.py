@@ -90,6 +90,3 @@ class TableMetadataReader:
 
     def partition_spec(self, partition) -> dict:
         raise NotImplementedError
-
-    def data_file_path(self, entry) -> str:
-        raise NotImplementedError

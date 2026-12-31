@@ -239,10 +239,13 @@ An explicit snapshot ID selects the historical fields using the snapshot already
 loaded by the metadata reader. Pinning the head preserves the current read schema.
 Use the `$files` system table for live data files and `$manifests` for data manifests.
 Native system tables read through Rust. Python execution merges snapshot entries
-in `ManifestFileManager`. The CLI reads physical metadata directly through the selected
-backend. `table list-manifests` retains base, delta and changelog labels, and
-`table manifest` preserves ADD and DELETE entries in file order.
-Python owns its Avro codecs and commit conflict merging.
+in `ManifestFileManager` and owns its Avro codecs and commit conflict merging.
+The two raw manifest commands use Python Avro readers with the configured
+table's FileIO, including Native FileIO. `table list-manifests` shares the
+`$manifests` schema and row conversion but reads the selected lists separately
+to retain their names and base, delta or changelog labels. `table manifest`
+reads a named file directly to preserve ADD and DELETE entries in file order.
+
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.
 

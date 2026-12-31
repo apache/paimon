@@ -21,11 +21,10 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
-def manifest_entries(table, entries, *, native=None):
+def manifest_entries(table, entries):
     if not entries:
         return []
-    if native is None:
-        native = table._native_table()
+    native = table._native_table()
     fields = table.partition_keys_fields
     result = []
     for entry, path in zip(entries, native.data_file_paths(entries)):
