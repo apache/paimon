@@ -19,6 +19,7 @@
 package org.apache.paimon.flink.sink.cdc;
 
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -30,6 +31,7 @@ import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -78,6 +80,24 @@ class CdcRecordUtilsTest {
         assertThat(row.getBinary(1)).containsExactly(encoded.getBytes(StandardCharsets.UTF_8));
         assertThat(row.getBinary(2)).containsExactly("中文".getBytes(StandardCharsets.UTF_8));
         assertThat(row.getBinary(3)).containsExactly((byte) 1, (byte) 2);
+    }
+
+    @Test
+    void testInstantIntoLocalZonedTimestampColumn() {
+        CdcRecord record =
+                new CdcRecord(
+                        RowKind.INSERT,
+                        Collections.singletonMap("ts", "1969-12-31T23:59:59.123456Z"));
+        for (int precision : new int[] {0, 3, 6}) {
+            List<DataField> fields =
+                    Collections.singletonList(
+                            new DataField(
+                                    0, "ts", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision)));
+            String expected =
+                    "1969-12-31T23:59:59.123456".substring(0, precision == 0 ? 19 : 20 + precision);
+            assertThat(CdcRecordUtils.projectAsInsert(record, fields).getTimestamp(0, precision))
+                    .isEqualTo(Timestamp.fromInstant(Instant.parse(expected + "Z")));
+        }
     }
 
     @Test

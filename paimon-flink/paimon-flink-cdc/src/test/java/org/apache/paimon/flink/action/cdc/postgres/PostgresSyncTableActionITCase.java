@@ -472,7 +472,9 @@ public class PostgresSyncTableActionITCase extends PostgresActionITCaseBase {
         try (Statement statement = getStatement(DATABASE_NAME)) {
             statement.executeUpdate(
                     "INSERT INTO timestamptz_table VALUES "
-                            + "(3, '1969-12-31 23:59:59.5+00', '1969-12-31 23:59:59.5+00')");
+                            + "(3, '1969-12-31 23:59:59.5+00', '1969-12-31 23:59:59.5+00'), "
+                            // both are 01:30 in America/New_York
+                            + "(4, '2025-11-02 01:30:00-04', '2025-11-02 01:30:00-05')");
         }
 
         RowType rowType =
@@ -488,7 +490,8 @@ public class PostgresSyncTableActionITCase extends PostgresActionITCaseBase {
                 Arrays.asList(
                         "+I[1, 2023-03-23T06:30:05.123456, 2023-03-23T06:30:05.123]",
                         "+I[2, NULL, NULL]",
-                        "+I[3, 1969-12-31T23:59:59.500, 1969-12-31T23:59:59.500]"),
+                        "+I[3, 1969-12-31T23:59:59.500, 1969-12-31T23:59:59.500]",
+                        "+I[4, 2025-11-02T05:30, 2025-11-02T06:30]"),
                 getFileStoreTable(),
                 rowType,
                 Collections.singletonList("pk"));

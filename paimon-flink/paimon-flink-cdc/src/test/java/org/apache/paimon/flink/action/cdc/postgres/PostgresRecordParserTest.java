@@ -21,6 +21,8 @@ package org.apache.paimon.flink.action.cdc.postgres;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.flink.action.cdc.CdcSourceRecord;
+import org.apache.paimon.flink.action.cdc.ComputedColumn;
+import org.apache.paimon.flink.action.cdc.ComputedColumnUtils;
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.flink.sink.cdc.CdcRecordUtils;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
@@ -34,8 +36,10 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -144,13 +148,45 @@ public class PostgresRecordParserTest {
 
         assertThat(findField(record, "ts_col").type())
                 .isEqualTo(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6).nullable());
-        GenericRow row =
-                CdcRecordUtils.toGenericRow(
-                                record.toRichCdcRecord().toCdcRecord(),
-                                record.cdcSchema().fields(),
-                                true)
-                        .get();
-        assertThat(row.getTimestamp(1, 6)).isEqualTo(Timestamp.fromInstant(Instant.parse(instant)));
+        assertThat(toRow(record).getTimestamp(1, 6))
+                .isEqualTo(Timestamp.fromInstant(Instant.parse(instant)));
+    }
+
+    /** Verifies that both passes of the hour that is repeated when DST ends keep their instant. */
+    @Test
+    public void testZonedTimestampFieldInRepeatedHour() throws Exception {
+        TimeZone defaultTimeZone = TimeZone.getDefault();
+        try {
+            // both are 01:30 in New York
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            for (String instant :
+                    Arrays.asList("2025-11-02T05:30:00.123456Z", "2025-11-02T06:30:00.123456Z")) {
+                GenericRow row = toRow(parse(zonedTimestampJson(instant)).get(0));
+                assertThat(row.getTimestamp(1, 6))
+                        .isEqualTo(Timestamp.fromInstant(Instant.parse(instant)));
+            }
+        } finally {
+            TimeZone.setDefault(defaultTimeZone);
+        }
+    }
+
+    /** Verifies that computed columns see timestamptz in the server time zone. */
+    @Test
+    public void testComputedColumnOnZonedTimestampField() throws Exception {
+        List<ComputedColumn> computedColumns =
+                ComputedColumnUtils.buildComputedColumns(
+                        Collections.singletonList("ts_hour=hour(ts_col)"),
+                        Collections.singletonList(
+                                new DataField(
+                                        0, "ts_col", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))));
+        RichCdcMultiplexRecord record =
+                parse(
+                                zonedTimestampJson("2023-03-23T06:30:05.123456Z"),
+                                TypeMapping.defaultMapping(),
+                                computedColumns)
+                        .get(0);
+
+        assertThat(record.toRichCdcRecord().toCdcRecord().data()).containsEntry("ts_hour", "15");
     }
 
     /** Verifies that the {@code to-string} mode still shows timestamptz in the server time zone. */
@@ -175,12 +211,18 @@ public class PostgresRecordParserTest {
 
     private List<RichCdcMultiplexRecord> parse(String json, TypeMapping typeMapping)
             throws Exception {
+        return parse(json, typeMapping, Collections.emptyList());
+    }
+
+    private List<RichCdcMultiplexRecord> parse(
+            String json, TypeMapping typeMapping, List<ComputedColumn> computedColumns)
+            throws Exception {
         Configuration config = new Configuration();
         config.set(PostgresSourceOptions.SERVER_TIME_ZONE, "Asia/Tokyo");
         PostgresRecordParser parser =
                 new PostgresRecordParser(
                         config,
-                        Collections.emptyList(),
+                        computedColumns,
                         typeMapping,
                         new org.apache.paimon.flink.action.cdc.CdcMetadataConverter[0]);
         List<RichCdcMultiplexRecord> out = new ArrayList<>();
@@ -199,6 +241,12 @@ public class PostgresRecordParserTest {
                                                 + fieldName
                                                 + "' not found in schema: "
                                                 + record.cdcSchema().fields()));
+    }
+
+    private static GenericRow toRow(RichCdcMultiplexRecord record) {
+        return CdcRecordUtils.toGenericRow(
+                        record.toRichCdcRecord().toCdcRecord(), record.cdcSchema().fields(), true)
+                .get();
     }
 
     private static String zonedTimestampJson(String value) {
