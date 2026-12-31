@@ -116,12 +116,10 @@ class NativeTableScan:
         return self.plan().group_by_bucket()
 
     def group_by_range(self, other, key, other_key, count, maximum):
-        from pypaimon_rust import Plan
         left, right = self.plan(), other.plan()
         if not left or not right:
             return []
-        return Plan.group_by_range([(left, key), (right, other_key)],
-                                   min(maximum, count or max(len(left), len(right))))
+        return left.group_by_range(right, key, other_key, min(maximum, count or max(len(left), len(right))))
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range

@@ -234,14 +234,28 @@ def test_lookup_uses_only_rust_index_execution(lookup, kind):
             assert records(actor(SOURCE.slice(3))) == Counter()
 
 
+@pytest.mark.parametrize("lookup", [False, True], indirect=True, ids=["python", "native"])
+@pytest.mark.execution_defaults
+def test_lookup_uses_full_snapshot_for_windowed_table(lookup):
+    table, _ = lookup
+    table.create_global_index("col0", "btree")
+    table = table.copy({"scan.file-creation-time-millis": "4102444800000"})
+    prepared = pickle.loads(pickle.dumps(_prepare_lookup(table, "col0")))
+    with closing(_LookupBatch(prepared, SOURCE_SCHEMA, "col00", "col0", SCHEMA.names, None, 2)) as actor:
+        assert sum(records(actor(SOURCE)).values()) == 5
+
+
 @pytest.mark.parametrize("lookup", [True], indirect=True)
 @pytest.mark.execution_defaults
 def test_worker_reuses_captured_index_after_pickle(lookup):
     table, _ = lookup
     table.create_global_index("col0", "btree")
-    captured = pickle.dumps(_prepare_lookup(table, "col0"))
+    import pypaimon_rust
+    prepared = _prepare_lookup(table, "col0")
+    assert isinstance(prepared[1], pypaimon_rust.IndexedLookup)
+    captured = pickle.dumps(prepared)
     write_rows(table, [{"col0": 1, "value": "later"}])
-    with patch("pypaimon_rust.ReadBuilder.plan_indexed_lookup", side_effect=AssertionError("Worker replanned")):
+    with patch("pypaimon_rust.ReadBuilder.new_indexed_lookup", side_effect=AssertionError("Worker replanned")):
         with closing(_LookupBatch(pickle.loads(captured), SOURCE_SCHEMA, "col00", "col0",
                                   SCHEMA.names, None, 2)) as actor:
             assert records(actor(SOURCE)) == Counter({

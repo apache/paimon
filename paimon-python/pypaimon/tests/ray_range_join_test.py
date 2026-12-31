@@ -106,6 +106,22 @@ class RayRangeJoinTest(unittest.TestCase):
             w.close()
         return name
 
+    def test_named_groups_use_matching_half_open_intervals(self):
+        from pypaimon.ray.range_join import _range_scan
+
+        def scan(name, key):
+            schema = pa.schema([(key, pa.int64())])
+            self._table(name, schema, [pa.table({key: [v]}, schema=schema) for v in (1, 2)],
+                        options={"source.split.target-size": "1 b", "metadata.stats-mode": "full"})
+            return _range_scan(self.catalog.get_table(name), [key], None)[0]
+
+        left = scan("default.rj_cut_left", "k")
+        right = scan("default.rj_cut_right", "fk")
+        groups = left.group_by_range(right, "k", "fk", 2, 512)
+        self.assertEqual([(g.lower, g.upper) for g in groups], [(None, 2), (2, None)])
+        for group in groups:
+            self.assertEqual((len(group.left), len(group.right)), (1, 1))
+
     def test_range_join_matches_global_join(self):
         loc = pa.schema([("k", pa.int64()), ("row_id", pa.int64())])
         ins = pa.schema([("k", pa.int64())])

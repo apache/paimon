@@ -58,10 +58,9 @@ class NativeReadBuilder(ReadBuilder):
 
         return builder, materialize, parallelism
 
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.native.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        return _native_read_builder(self.table).new_indexed_lookup(key)
 
     @staticmethod
     def system_table_type(table):

@@ -211,10 +211,10 @@ def range_join(
     # ``@ray.remote()`` (empty parens) is rejected by Ray, so wrap conditionally.
     remote_fn = ray.remote(**ray_remote_args)(_join_range) if ray_remote_args else ray.remote(_join_range)
     refs = []
-    for r_lo, r_hi, (ls, rs) in groups:
-        if not ls or not rs:  # inner join: a one-sided range can't match
+    for group in groups:
+        if not group.left or not group.right:  # inner join: a one-sided range can't match
             continue
-        refs.append(remote_fn.remote(ls, rs, r_lo, r_hi))
+        refs.append(remote_fn.remote(group.left, group.right, group.lower, group.upper))
     if not refs:
         return _empty()
     # Keep each range's result as a distributed object ref -- never pulled into the driver.

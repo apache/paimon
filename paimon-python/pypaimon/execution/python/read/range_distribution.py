@@ -18,6 +18,8 @@
 """Group manifest splits into weighted, half-open key ranges."""
 
 from bisect import bisect_right
+from dataclasses import dataclass
+from typing import Any
 
 # Cap total re-read to this many full scans of the read bytes (see _bounded_ranges).
 _REREAD_BUDGET = 2
@@ -43,7 +45,7 @@ def _cut_points(ranged_sides, num_ranges):
         if k >= num_ranges:
             break
         if acc >= total * k / num_ranges:
-            if not cuts or value > cuts[-1]:  # strictly increasing
+            if value > (cuts[-1] if cuts else points[0][0]):
                 cuts.append(value)
                 k += 1
     return cuts
@@ -80,12 +82,24 @@ def _ranges_from_cuts(cuts):
     return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
 
 
+@dataclass(frozen=True)
+class RangeGroup:
+    lower: Any
+    upper: Any
+    left: list
+    right: list
+
+
 def group_by_range(left, right, count):
     ranges = _bounded_ranges(left, right, count)
     cuts = [hi for _, hi in ranges[:-1]]
-    groups = [(lo, hi, ([], [])) for lo, hi in ranges]
-    for side, splits in enumerate((left, right)):
+
+    def distribute(splits):
+        buckets = [[] for _ in ranges]
         for split, lo, hi in splits:
             for index in _span(lo, hi, cuts):
-                groups[index][2][side].append(split)
-    return groups
+                buckets[index].append(split)
+        return buckets
+
+    return [RangeGroup(lo, hi, lhs, rhs)
+            for (lo, hi), lhs, rhs in zip(ranges, distribute(left), distribute(right))]

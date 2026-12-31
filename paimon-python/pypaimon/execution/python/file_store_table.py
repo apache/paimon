@@ -63,10 +63,9 @@ class PythonReadBuilder(ReadBuilder):
 
         return builder, materialize, None
 
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.python.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
+        return new_indexed_lookup(self.table, key)
 
     @staticmethod
     def system_table_type(table):
