@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from itertools import accumulate
 from typing import List, Optional, Tuple
 
 from pypaimon.table.source.indexed_split import IndexedSplit
@@ -268,6 +270,16 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
         """
         Wrap splits with IndexedSplit for row range filtering.
         """
+        # Sort hits once so each split only intersects candidates in its row ID span.
+        # With nested ranges, ends can decrease. Prefix maxima let us binary search
+        # without skipping an earlier, longer range that still overlaps the split.
+        if len(splits) > 1 and len(row_ranges) > 1:
+            row_ranges = sorted(row_ranges, key=lambda r: r.from_)
+            starts = [r.from_ for r in row_ranges]
+            max_ends = list(accumulate((r.to for r in row_ranges), max))
+        else:
+            starts = max_ends = None
+
         indexed_splits = []
         for split in splits:
             # Calculate file ranges for this split
@@ -281,8 +293,13 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
             # Merge file ranges
             file_ranges = Range.merge_sorted_as_possible(file_ranges)
 
-            # Intersect with row_ranges from global index
-            expected = Range.and_(file_ranges, row_ranges)
+            # Keep the exact intersection for gaps between files in the split.
+            candidates = row_ranges
+            if starts is not None:
+                lo = bisect_left(max_ends, file_ranges[0].from_)
+                hi = bisect_right(starts, file_ranges[-1].to)
+                candidates = row_ranges[lo:hi]
+            expected = Range.and_(file_ranges, candidates)
 
             if not expected:
                 # No intersection, skip this split

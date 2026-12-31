@@ -17,11 +17,13 @@
 
 import random
 import unittest
+from unittest.mock import patch
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
+from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.table_paths import PythonTablePaths
@@ -155,6 +157,38 @@ class SplitOrderTest(unittest.TestCase):
             total_buckets=1,
             file=file,
         )
+
+    def test_intersection_only_sees_hits_in_each_split_span(self):
+        generator = DataEvolutionSplitGenerator(
+            self._Table(), target_split_size=1024, open_file_cost=0, score_getter=float,
+        )
+        splits = [DataSplit([_F(i, i * 100, i * 100 + 99)], GenericRow([], []), 0)
+                  for i in reversed(range(20))]
+        hits = [Range(i, i + 3) for i in reversed(range(0, 2000, 7))]
+        expected = [Range.and_([split.files[0].row_id_range()], hits) for split in splits]
+
+        with patch.object(Range, 'and_', wraps=Range.and_) as intersection:
+            result = generator._wrap_to_indexed_splits(splits, hits)
+
+        self.assertEqual(expected, [s.row_ranges() for s in result])
+        for s in result:
+            self.assertEqual([float(i) for r in s.row_ranges() for i in range(r.from_, r.to + 1)], s.scores())
+        # Only hits crossing a split boundary can be examined twice.
+        candidates = sum(len(call.args[1]) for call in intersection.call_args_list)
+        self.assertLessEqual(candidates, len(hits) + len(splits))
+
+    def test_nested_hits_and_inclusive_endpoints_across_file_gaps(self):
+        generator = DataEvolutionSplitGenerator(self._Table(), target_split_size=1024, open_file_cost=0)
+        splits = [
+            DataSplit([_F(0, 41, 49), _F(1, 7, 12)], GenericRow([], []), 0),
+            DataSplit([_F(2, 50, 59)], GenericRow([], []), 0),
+        ]
+        # The nested hit ends before the split starts. It must not hide [0, 7].
+        hits = [Range(49, 49), Range(1, 5), Range(10, 45), Range(0, 7)]
+        result = generator._wrap_to_indexed_splits(splits, hits)
+
+        self.assertEqual(1, len(result))
+        self.assertEqual([Range(7, 7), Range(10, 12), Range(41, 45), Range(49, 49)], result[0].row_ranges())
 
     def test_preserves_manifest_order_within_row_id_group(self):
         entries = [
