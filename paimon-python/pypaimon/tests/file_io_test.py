@@ -17,6 +17,7 @@
 
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,7 @@ from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
 from pypaimon.execution.python.common.options import CatalogOptions, OssOptions
 from pypaimon.execution.python.file_io import _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
 from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
@@ -342,6 +344,108 @@ class FileIOTest(unittest.TestCase):
             file_io.copy_files(source.as_uri(), target.as_uri())
             self.assertEqual((target / "data.txt").read_text(encoding="utf-8"), "content")
             self.assertEqual([entry.name for entry in target.iterdir()], ["data.txt"])
+
+    def test_copy_files_to_local_uri_with_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            names = ["tag-t", "tag-t#1", "tag-t#2", "tag-t%20"]
+            for name in names:
+                (source / name).write_bytes(name.encode())
+            file_io = CachingFileIO(LocalFileIO.create(), MagicMock())
+            file_io.copy_files(source.as_uri(), target.as_uri(), overwrite=True)
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()},
+                             {name: name.encode() for name in names})
+
+    def test_cached_copy_files_to_local_uri_preserves_directory_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            (source / "tag").write_bytes(b"new")
+            (target / "tag").mkdir(parents=True)
+            child = target / "tag" / "tag"
+            child.write_bytes(b"old")
+            file_io = CachingFileIO(LocalFileIO.create(), None)
+            with self.assertRaises(OSError):
+                file_io.copy_files(source.as_uri(), target.as_uri(), overwrite=True)
+            self.assertEqual(child.read_bytes(), b"old")
+
+    def test_copy_files_to_local_uri(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target # %20"
+            source.mkdir()
+            (source / "nested").mkdir()
+            names = ["episode#1.jpg", "note%20draft.txt", "plain file.txt"]
+            for name in names:
+                (source / name).write_bytes(name.encode())
+            LocalFileIO.create().copy_files(source.as_uri(), target.as_uri())
+            self.assertEqual(sorted(p.name for p in target.iterdir()), sorted(names))
+            for name in names:
+                self.assertEqual((target / name).read_bytes(), name.encode())
+
+    def test_copy_files_to_local_uri_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "episode#1").write_bytes(b"old")
+            (target / "episode").write_bytes(b"other")
+            file_io = LocalFileIO.create()
+            file_io.copy_files(str(source), target.as_uri())
+            self.assertEqual((target / "episode#1").read_bytes(), b"old")
+            (source / "episode#1").write_bytes(b"new")
+            with self.assertRaises(FileExistsError):
+                file_io.copy_files(str(source), target.as_uri())
+            self.assertEqual((target / "episode#1").read_bytes(), b"old")
+            file_io.copy_files(str(source), target.as_uri(), overwrite=True)
+            self.assertEqual((target / "episode#1").read_bytes(), b"new")
+            self.assertEqual((target / "episode").read_bytes(), b"other")
+
+    def test_copy_files_to_local_uri_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "plain.txt").touch()
+            file_io = LocalFileIO.create()
+            for root, expected in [
+                ("file://C:/", "file://C:/plain.txt"),
+                ("file://C:", "file://C:/plain.txt"),
+                ("file://localhost", "file://localhost/plain.txt"),
+                ("file://", "file:/plain.txt"),
+                ("file:", "file:/plain.txt"),
+            ]:
+                with self.subTest(root=root), patch.object(file_io, "copy_file") as copy_file:
+                    file_io.copy_files(directory, root)
+                    copy_file.assert_called_once()
+                    target = copy_file.call_args[0][1]
+                    self.assertEqual(file_io.to_filesystem_path(target), file_io.to_filesystem_path(expected))
+
+    def test_copy_files_to_local_uri_with_query_or_fragment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "data.txt"
+            source.write_bytes(b"content")
+            for suffix in ("?query", "#fragment"):
+                target = Path(directory) / suffix[1:]
+                LocalFileIO.create().copy_files(str(source), target.as_uri() + suffix)
+                self.assertEqual((target / source.name).read_bytes(), b"content")
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires non-UTF-8 filenames")
+    def test_copy_files_to_local_uri_with_raw_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            name = os.fsdecode(b"raw\xff\t\r\n?%20")
+            (source / name).write_bytes(b"content")
+            LocalFileIO.create().copy_files(str(source), target.as_uri())
+            self.assertEqual((target / name).read_bytes(), b"content")
+
+    def test_copy_files_to_local_uri_with_empty_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # With no files to copy, even an invalid target URI is never resolved.
+            LocalFileIO.create().copy_files(directory, "file://[")
 
     def test_local_directory_listing_propagates_permission_errors(self):
         with tempfile.TemporaryDirectory() as directory:

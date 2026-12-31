@@ -38,8 +38,10 @@ import org.apache.paimon.utils.Preconditions;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.util.OversizedAllocationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -226,6 +228,7 @@ public class ArrowFormatWriter implements AutoCloseable {
 
     public void flush() {
         vectorSchemaRoot.setRowCount(rowId);
+        vectorSchemaRoot.getFieldVectors().forEach(ArrowFormatWriter::allocateMissingOffsets);
     }
 
     public boolean write(InternalRow currentRow) {
@@ -317,6 +320,16 @@ public class ArrowFormatWriter implements AutoCloseable {
                 && bundle.hasIdentityMapping()
                 && hasSameLogicalLayout(rowType, bundle.getRowType())
                 && vectorSchemaRoot.getSchema().equals(bundle.getVectorSchemaRoot().getSchema());
+    }
+
+    // Arrow 15 exports a null offset buffer for a vector which never received a value, and native
+    // writers reject it.
+    private static void allocateMissingOffsets(FieldVector vector) {
+        if ((vector instanceof BaseVariableWidthVector || vector instanceof ListVector)
+                && vector.getFieldBuffers().get(1).capacity() == 0) {
+            vector.allocateNew();
+        }
+        vector.getChildrenFromFields().forEach(ArrowFormatWriter::allocateMissingOffsets);
     }
 
     private static boolean hasSameLogicalLayout(DataType left, DataType right) {

@@ -268,7 +268,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                     split.isStreaming());
         }
         if (requiresClusteringMerge(split.dataFiles())) {
-            return createClusteringReader(split, null);
+            return createClusteringReader(
+                    split.partition(),
+                    split.bucket(),
+                    split.dataFiles(),
+                    split.deletionFiles().orElse(null),
+                    null,
+                    forceKeepDelete);
         }
         return createMergeReader(
                 split.partition(),
@@ -284,12 +290,16 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
     }
 
     private RecordReader<KeyValue> createClusteringReader(
-            DataSplit split, @Nullable RecordReader<KeyValue> postponeReader) throws IOException {
-        List<DataFileMeta> files = split.dataFiles();
+            BinaryRow partition,
+            int bucket,
+            List<DataFileMeta> files,
+            @Nullable List<DeletionFile> deletionFiles,
+            @Nullable RecordReader<KeyValue> postponeReader,
+            boolean keepDelete)
+            throws IOException {
         List<DataFileMeta> levelZeroFiles =
                 files.stream().filter(file -> file.level() == 0).collect(Collectors.toList());
-        DeletionVector.Factory dvFactory =
-                DeletionVector.factory(fileIO, files, split.deletionFiles().orElse(null));
+        DeletionVector.Factory dvFactory = DeletionVector.factory(fileIO, files, deletionFiles);
         boolean filterClusteredValues =
                 postponeReader == null
                         && (levelZeroFiles.isEmpty()
@@ -299,8 +309,8 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                         && levelZeroFilesAreNewer(files)));
         KeyValueFileReaderFactory clusteredReaderFactory =
                 readerFactoryBuilder.build(
-                        split.partition(),
-                        split.bucket(),
+                        partition,
+                        bucket,
                         dvFactory,
                         false,
                         filterClusteredValues ? filtersForAll : filtersForKeys);
@@ -312,7 +322,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         }
 
         if (levelZeroFiles.isEmpty() && postponeReader == null) {
-            return finishMergeReader(ConcatRecordReader.create(clusteredFiles), forceKeepDelete);
+            return finishMergeReader(ConcatRecordReader.create(clusteredFiles), keepDelete);
         }
 
         RowType valueType = actualReadType();
@@ -322,7 +332,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         KeyValueFileReaderFactory levelZeroReaderFactory =
                 filterClusteredValues
                         ? readerFactoryBuilder.build(
-                                split.partition(), split.bucket(), dvFactory, false, filtersForKeys)
+                                partition, bucket, dvFactory, false, filtersForKeys)
                         : clusteredReaderFactory;
         ReaderSupplier<KeyValue> levelZeroReader =
                 () ->
@@ -357,7 +367,61 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                         mergeFunction.create(valueType),
                         pendingReader,
                         () -> ConcatRecordReader.create(clusteredFiles));
-        return finishMergeReader(reader, forceKeepDelete);
+        return finishMergeReader(reader, keepDelete);
+    }
+
+    /** Same as {@link #createMergeReader}, but always returns the rows in primary-key order. */
+    public RecordReader<KeyValue> createKeyOrderedMergeReader(
+            BinaryRow partition,
+            int bucket,
+            List<DataFileMeta> files,
+            @Nullable List<DeletionFile> deletionFiles,
+            boolean keepDelete)
+            throws IOException {
+        if (!options.pkClusteringOverride() || files.stream().allMatch(file -> file.level() == 0)) {
+            return createMergeReader(partition, bucket, files, deletionFiles, keepDelete);
+        }
+
+        // Clustered files are ordered by the clustering columns instead of the primary key.
+        SortBufferWriteBuffer buffer =
+                new SortBufferWriteBuffer(
+                        keyType,
+                        mergeSorter.valueType(),
+                        null,
+                        mergeSorter.memoryPool(),
+                        options.writeBufferSpillable(),
+                        options.writeBufferSpillDiskSize(),
+                        options.localSortMaxNumFileHandles(),
+                        options.spillCompressOptions(),
+                        ioManager);
+        try (RecordReader<KeyValue> reader =
+                createClusteringReader(partition, bucket, files, deletionFiles, null, keepDelete)) {
+            RecordReader.RecordIterator<KeyValue> batch;
+            while ((batch = reader.readBatch()) != null) {
+                try {
+                    KeyValue record;
+                    while ((record = batch.next()) != null) {
+                        if (!buffer.put(
+                                record.sequenceNumber(),
+                                record.valueKind(),
+                                record.key(),
+                                record.value())) {
+                            throw new IOException(
+                                    "Sort buffer for clustered files is full. Enable write-buffer-spillable or increase sort-spill-buffer-size.");
+                        }
+                    }
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
+            // Spill the rest, as the other side of a diff sorts with the same memory pool.
+            buffer.flushMemory();
+            return buffer.createReader(
+                    keyComparator, unwrapLookup(mfFactory).create(actualReadType()));
+        } catch (IOException | RuntimeException e) {
+            buffer.clear();
+            throw e;
+        }
     }
 
     private static boolean levelZeroFilesAreNewer(List<DataFileMeta> files) {
@@ -541,7 +605,13 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         final RecordReader<KeyValue> realBucketReader;
         try {
             if (requiresClusteringMerge(realFiles)) {
-                return createClusteringReader(realSplit, postponeReader);
+                return createClusteringReader(
+                        realSplit.partition(),
+                        realSplit.bucket(),
+                        realFiles,
+                        realSplit.deletionFiles().orElse(null),
+                        postponeReader,
+                        forceKeepDelete);
             }
             DeletionVector.Factory dvFactory =
                     DeletionVector.factory(

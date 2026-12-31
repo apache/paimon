@@ -25,6 +25,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.BinaryStringUtils;
 
 /** {@link DataTypeRoot#ARRAY} to {@link DataTypeFamily#CHARACTER_STRING} cast rule. */
 public class ArrayToStringCastRule extends AbstractCastRule<InternalArray, BinaryString> {
@@ -42,6 +43,7 @@ public class ArrayToStringCastRule extends AbstractCastRule<InternalArray, Binar
     @Override
     public CastExecutor<InternalArray, BinaryString> create(
             DataType inputType, DataType targetType) {
+        boolean padOrTrim = !targetType.equalsIgnoreNullable(VarCharType.STRING_TYPE);
         ArrayType arrayType = (ArrayType) inputType;
         InternalArray.ElementGetter elementGetter =
                 InternalArray.createElementGetter(arrayType.getElementType());
@@ -64,7 +66,8 @@ public class ArrayToStringCastRule extends AbstractCastRule<InternalArray, Binar
                 }
             }
             sb.append("]");
-            return BinaryString.fromString(sb.toString());
+            BinaryString result = BinaryString.fromString(sb.toString());
+            return padOrTrim ? BinaryStringUtils.toCharacterString(result, targetType) : result;
         };
     }
 }

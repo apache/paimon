@@ -736,16 +736,15 @@ class PyarrowFieldParser:
                 ),
             )
         elif isinstance(data_type, RowType):
-            pa_fields = []
-            for field in data_type.fields:
-                pa_field_type = PyarrowFieldParser.from_paimon_type(field.type, array_element_name)
-                pa_fields.append(pyarrow.field(field.name, pa_field_type, nullable=field.type.nullable))
-            return pyarrow.struct(pa_fields)
+            return pyarrow.struct([
+                PyarrowFieldParser.from_paimon_field(field, array_element_name)
+                for field in data_type.fields
+            ])
         raise ValueError("Unsupported data type: {}".format(data_type))
 
     @staticmethod
-    def from_paimon_field(data_field: DataField) -> pyarrow.Field:
-        pa_field_type = PyarrowFieldParser.from_paimon_type(data_field.type)
+    def from_paimon_field(data_field: DataField, array_element_name: str = "item") -> pyarrow.Field:
+        pa_field_type = PyarrowFieldParser.from_paimon_type(data_field.type, array_element_name)
         metadata = {}
         if data_field.description:
             metadata[b'description'] = data_field.description.encode('utf-8')
@@ -815,14 +814,7 @@ class PyarrowFieldParser:
             return AtomicType('VARIANT', nullable)
         elif types.is_struct(pa_type):
             pa_type: pyarrow.StructType
-            fields = []
-            for i, pa_field in enumerate(pa_type):
-                field_type = PyarrowFieldParser.to_paimon_type(pa_field.type, pa_field.nullable)
-                fields.append(DataField(
-                    id=i,
-                    name=pa_field.name,
-                    type=field_type
-                ))
+            fields = [PyarrowFieldParser.to_paimon_field(i, field) for i, field in enumerate(pa_type)]
             return RowType(nullable, fields)
         if type_name is not None:
             return AtomicType(type_name, nullable)

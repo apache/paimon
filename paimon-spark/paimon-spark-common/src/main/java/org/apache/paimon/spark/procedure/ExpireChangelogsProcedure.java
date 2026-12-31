@@ -137,7 +137,8 @@ public class ExpireChangelogsProcedure extends BaseProcedure {
                     CoreOptions.CHANGELOG_NUM_RETAINED_MIN.key(), String.valueOf(retainMin));
         }
         if (maxDeletes != null) {
-            dynamicOptions.put(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key(), String.valueOf(maxDeletes));
+            dynamicOptions.put(
+                    CoreOptions.CHANGELOG_EXPIRE_LIMIT.key(), String.valueOf(maxDeletes));
         }
     }
 

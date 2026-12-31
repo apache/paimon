@@ -138,6 +138,15 @@ public class SchemasTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithDuplicateIds() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
+        int id = builder.indexOf("schema_id");
+        Predicate predicate = builder.in(id, Arrays.asList(0L, 0L));
+
+        assertThat(readWithFilter(predicate, true, id)).containsExactly(GenericRow.of(0L));
+    }
+
+    @Test
     public void testExecuteFilterBeforeProjection() throws Exception {
         catalog.alterTable(identifier("T"), SchemaChange.addColumn("col2", DataTypes.INT()), false);
         PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());

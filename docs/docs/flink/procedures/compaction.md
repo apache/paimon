@@ -223,7 +223,7 @@ To compact chain table by merging snapshot and delta branches into the snapshot 
 -- Use named argument
 CALL [catalog.]sys.compact_chain_table(
     `table` => 'table',
-    partition => 'partition',
+    `partition` => 'partition',
     overwrite => overwrite);
 
 -- Use indexed argument
@@ -235,7 +235,7 @@ CALL [catalog.]sys.compact_chain_table('table', 'partition', overwrite);
 **Example**
 
 ```sql
-CALL sys.compact_chain_table(`table` => 'default.T', partition => 'dt=20250810,hour=22');
+CALL sys.compact_chain_table(`table` => 'default.T', `partition` => 'dt=20250810,hour=22');
 
 CALL sys.compact_chain_table('default.T', 'dt=20250810,hour=22', true);
 ```

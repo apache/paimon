@@ -29,6 +29,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
@@ -40,8 +41,12 @@ import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VectorType;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.ObjectReader;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ArrayNode;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.DoubleNode;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -65,6 +70,8 @@ import static org.apache.paimon.types.DataTypeFamily.CHARACTER_STRING;
 /** Type related helper functions. */
 public class TypeUtils {
     public static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final ObjectReader DECIMAL_READER =
+            OBJECT_MAPPER.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
     private static final Logger LOG = LoggerFactory.getLogger(TypeUtils.class);
 
     public static RowType concat(RowType left, RowType right) {
@@ -206,7 +213,7 @@ public class TypeUtils {
                 ArrayType arrayType = (ArrayType) type;
                 DataType elementType = arrayType.getElementType();
                 try {
-                    JsonNode arrayNode = OBJECT_MAPPER.readTree(s);
+                    JsonNode arrayNode = readJson(s, type);
                     if (!arrayNode.isArray()) {
                         throw new IllegalArgumentException(
                                 String.format(
@@ -275,7 +282,7 @@ public class TypeUtils {
                 DataType keyType = mapType.getKeyType();
                 DataType valueType = mapType.getValueType();
                 try {
-                    JsonNode mapNode = OBJECT_MAPPER.readTree(s);
+                    JsonNode mapNode = readJson(s, type);
                     if (!mapNode.isObject()) {
                         throw new IllegalArgumentException(
                                 String.format(
@@ -315,7 +322,7 @@ public class TypeUtils {
             case ROW:
                 RowType rowType = (RowType) type;
                 try {
-                    JsonNode rowNode = OBJECT_MAPPER.readTree(s);
+                    JsonNode rowNode = readJson(s, type);
                     if (!rowNode.isObject()) {
                         throw new IllegalArgumentException(
                                 String.format(
@@ -351,6 +358,53 @@ public class TypeUtils {
             default:
                 throw new UnsupportedOperationException("Unsupported type " + type);
         }
+    }
+
+    private static JsonNode readJson(String s, DataType type) throws JsonProcessingException {
+        if (!containsDecimal(type)) {
+            return OBJECT_MAPPER.readTree(s);
+        }
+        // Preserve the digits at the first parse, before nested values are converted to text.
+        JsonNode node = DECIMAL_READER.readTree(s);
+        return restoreNonDecimalNumbers(node, type);
+    }
+
+    private static boolean containsDecimal(DataType type) {
+        return type.is(DataTypeRoot.DECIMAL)
+                || (type.is(DataTypeFamily.CONSTRUCTED)
+                        && getNestedTypes(type).stream().anyMatch(TypeUtils::containsDecimal));
+    }
+
+    // Keep the previous double representation for other fields, including JSON cast to STRING.
+    private static JsonNode restoreNonDecimalNumbers(JsonNode node, DataType type) {
+        if (node.isBigDecimal() && !type.is(DataTypeRoot.DECIMAL)) {
+            return DoubleNode.valueOf(node.doubleValue());
+        }
+        if (node.isArray()) {
+            DataType elementType =
+                    type instanceof ArrayType ? ((ArrayType) type).getElementType() : type;
+            ArrayNode array = (ArrayNode) node;
+            for (int i = 0; i < array.size(); i++) {
+                array.set(i, restoreNonDecimalNumbers(array.get(i), elementType));
+            }
+        } else if (node.isObject()) {
+            node.fields()
+                    .forEachRemaining(
+                            entry -> {
+                                DataType child = type;
+                                if (type instanceof RowType) {
+                                    RowType row = (RowType) type;
+                                    if (!row.containsField(entry.getKey())) {
+                                        return;
+                                    }
+                                    child = row.getField(entry.getKey()).type();
+                                } else if (type instanceof MapType) {
+                                    child = ((MapType) type).getValueType();
+                                }
+                                entry.setValue(restoreNonDecimalNumbers(entry.getValue(), child));
+                            });
+        }
+        return node;
     }
 
     public static boolean isPrimitive(DataType type) {

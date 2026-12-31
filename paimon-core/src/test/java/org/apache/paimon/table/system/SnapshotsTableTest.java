@@ -217,6 +217,15 @@ public class SnapshotsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testInFilterWithDuplicateIds() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
+        int id = builder.indexOf("snapshot_id");
+        Predicate predicate = builder.in(id, Arrays.asList(1L, 1L));
+
+        assertThat(readWithFilter(predicate, true, id)).containsExactly(GenericRow.of(1L));
+    }
+
+    @Test
     public void testExecuteFilterBeforeProjection() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(snapshotsTable.rowType());
         int id = builder.indexOf("snapshot_id");
