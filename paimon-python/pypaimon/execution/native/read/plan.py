@@ -34,7 +34,7 @@ def _scan_builder(table, request, *, limit=None, projection=None):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def create_scan(table, request):
+def create_scan(table, request: ScanRequest = ScanRequest()):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -59,11 +59,6 @@ def create_scan(table, request):
     elif request.row_slice is not None:
         scan = scan.with_row_position_slice(*request.row_slice)
     return scan
-
-
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False):
-    scan = create_scan(table, request)
-    return scan.plan_all() if all_files else scan.plan()
 
 
 def group_by_bucket(scan):

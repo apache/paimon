@@ -610,7 +610,8 @@ Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.
 
-Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
+The public batch scan delegates `plan()` and `plan_all()` to the same execution
+method. `plan_all()` passes `all_files=True` for that call only.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same

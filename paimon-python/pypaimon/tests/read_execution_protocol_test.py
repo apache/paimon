@@ -363,9 +363,9 @@ def test_python_all_files_leaves_the_batch_scanner_unchanged(table, failure):
     with patch.object(type(scanner), 'scan', scan):
         if failure:
             with pytest.raises(OSError, match='planning failed'):
-                execution.plan_all()
+                execution.plan(all_files=True)
         else:
-            assert execution.plan_all() is expected
+            assert execution.plan(all_files=True) is expected
     assert execution._file_scanner() is scanner
     assert scanner.skip_level0 is True
 
@@ -378,12 +378,15 @@ def test_bound_scan_uses_live_configuration_without_creating_a_python_scanner(tm
     scan.with_shard(0, 2)
     expected = NativePlan(9, [])
     with patch('pypaimon.execution.native.read.plan.create_scan', return_value=Mock(
-            plan=Mock(return_value=expected), plan_all=Mock(return_value=expected))) as native, \
+            plan=Mock(return_value=expected))) as native, \
             patch.object(PythonTableScan, '_create_file_scanner', side_effect=AssertionError('Python scanner created')):
         result = getattr(execution, method)()
     assert (result[0] if method == 'scan_with_stats' else result) is expected
     assert native.call_args[0][1].shard == (0, 2)
-    assert native.return_value.plan_all.called is (method == 'plan_all')
+    if method == 'plan_all':
+        native.return_value.plan.assert_called_once_with(all_files=True)
+    else:
+        native.return_value.plan.assert_called_once_with()
     assert not hasattr(scan, 'file_scanner')
 
 

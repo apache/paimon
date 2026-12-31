@@ -117,7 +117,7 @@ class TableScan(source.TableScan):
         Existing filters and limits still apply. Query authorization must be
         unrestricted, as required by writer restore, overwrite and indexing.
         """
-        return self._execution.plan_all()
+        return self._execution.plan(all_files=True)
 
     def group_by_bucket(self):
         """Group unrestricted splits by their physical bucket for a bucket join."""

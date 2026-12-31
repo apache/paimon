@@ -193,7 +193,9 @@ class PythonTableScan:
             prune_scanner_by_auth(self._scan.table, scanner, auth)
         return scanner, auth
 
-    def plan(self):
+    def plan(self, *, all_files=False):
+        if all_files:
+            return self._metadata_scanner(include_level0=True).scan()
         scanner, auth = self._prepare()
         return wrap_plan_with_auth(auth, scanner.scan())
 
@@ -209,9 +211,6 @@ class PythonTableScan:
             scanner = copy(scanner)
             scanner.skip_level0 = False
         return scanner
-
-    def plan_all(self):
-        return self._metadata_scanner(include_level0=True).scan()
 
     def plan_files(self, *, include_level0=False):
         return self._metadata_scanner(include_level0=include_level0).plan_files()

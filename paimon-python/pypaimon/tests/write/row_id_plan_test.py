@@ -193,6 +193,11 @@ def test_scans_keep_their_projections_after_column_update(table):
     reader = builder.new_read()
     scan = builder.with_projection(['v']).new_scan()
     assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
+    projected, = source.plan().splits()
+    complete, = source.plan_all().splits()
+    assert len(projected.data_files()) == 1
+    assert len(complete.data_files()) == 2
+    assert any(file.write_cols == ['v'] for file in complete.data_files())
     assert reader.to_arrow(source.plan())['id'].to_pylist() == [1, 2]
 
 
@@ -205,7 +210,7 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id() == 2
         assert plan.stats() is not None
-        with patch('pypaimon_rust.TableScan.plan_all',
+        with patch('pypaimon_rust.TableScan.plan',
                    side_effect=AssertionError('built a split plan for file metadata')):
             ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]

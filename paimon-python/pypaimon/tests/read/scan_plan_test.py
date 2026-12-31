@@ -41,7 +41,7 @@ from pypaimon.execution.native.read.builder import (
     _native_read_builder,
     _predicate_to_native,
 )
-from pypaimon.execution.native.read.plan import native_plan
+from pypaimon.execution.native.read.plan import create_scan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.table import _native_table, _resolved_schema_json
 from pypaimon.read.table_scan import TableScan
@@ -104,7 +104,9 @@ class PlanTest(unittest.TestCase):
         scan = _scan()
         with patch('pypaimon.execution.native.read.plan.create_scan') as plan:
             self.assertIs(scan.plan(), plan.return_value.plan.return_value)
-            self.assertIs(scan.plan_all(), plan.return_value.plan_all.return_value)
+            plan.return_value.plan.assert_called_once_with()
+            self.assertIs(scan.plan_all(), plan.return_value.plan.return_value)
+            plan.return_value.plan.assert_called_with(all_files=True)
             plan.return_value.plan.return_value.stats.assert_not_called()
             plan.return_value.plan.return_value.splits.assert_not_called()
 
@@ -667,7 +669,7 @@ class PlanTest(unittest.TestCase):
         builder.new_scan.return_value.plan.return_value.snapshot_id.return_value = 3
 
         with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=builder):
-            result = native_plan(table, ScanRequest(row_ranges=((1, 2),)))
+            result = create_scan(table, ScanRequest(row_ranges=((1, 2),))).plan()
 
         decoded, = result.splits()
         self.assertIs(decoded, split)
@@ -690,7 +692,7 @@ class PlanTest(unittest.TestCase):
                 builder = Mock()
                 builder.new_scan.return_value = scan
                 with patch('pypaimon.execution.native.read.builder._native_read_builder', return_value=builder):
-                    plan = native_plan(table)
+                    plan = create_scan(table).plan()
                 self.assertIs(plan, rust_plan)
                 self.assertEqual(plan.snapshot_id(), snapshot_id)
                 self.assertEqual(plan.splits(), [])
@@ -709,7 +711,7 @@ class PlanTest(unittest.TestCase):
         rt.new_read_builder.return_value.new_scan.return_value = scan
         from_schema = table.catalog_loader.native_catalog().table_from_resolved_schema
         from_schema.return_value = rt
-        plan = native_plan(table)
+        plan = create_scan(table).plan()
         self.assertEqual(plan.snapshot_id(), 7)
         scan.plan.assert_called_once_with()
         rt.new_read_builder.return_value.with_snapshot.assert_not_called()

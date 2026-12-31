@@ -141,8 +141,8 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
             stack.enter_context(patch('pypaimon.' + target, side_effect=AssertionError(target)))
         factory = stack.enter_context(patch(
             'pypaimon.write.input_adapter.create_dynamic_bucket_assigner', return_value=execution))
-        native_plan = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.native_plan', side_effect=AssertionError('Read authorization')))
+        native_scan = stack.enter_context(patch(
+            'pypaimon.execution.native.read.plan.create_scan', side_effect=AssertionError('Read authorization')))
         udf = make_dynamic_bucket_assignment_udf(
             table, 1, 1, 'bucket', 'hash', 'base_snapshot',
             ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
@@ -151,7 +151,7 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
         result = daft.from_arrow(frame).select(udf(*[daft.col(name) for name in rows])).to_pydict()
     assert result['bucket'] == ([0, 1] if ignore_existing else [1, 0])
     assert result['base_snapshot'] == [0 if ignore_existing else snapshot.id] * 2
-    native_plan.assert_not_called()
+    native_scan.assert_not_called()
     factory.assert_called_once_with(
         table, 1, 1, 0, ignore_existing=ignore_existing, base_snapshot_id=snapshot.id)
     transported = execution.assign.call_args[0][0]
@@ -166,10 +166,10 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
     with patch.object(IndexManifestFile, 'read_snapshot') as indexes, \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  side_effect=AssertionError('Selected Python assigner entered Native')) as native_plan:
+            patch('pypaimon.execution.native.read.plan.create_scan',
+                  side_effect=AssertionError('Selected Python assigner entered Native')) as native_scan:
         indexes.return_value = []
         assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)
         with pytest.raises(RuntimeError, match='no complete HASH index.*0'):
             assigner.assign(('p',), 0, 123)
-    native_plan.assert_not_called()
+    native_scan.assert_not_called()

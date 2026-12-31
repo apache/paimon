@@ -100,11 +100,8 @@ def test_restricted_raw_scope_does_not_clear_cached_rules(table, operation):
     plan = scan._execution.plan_files if operation == 'raw-files' else scan.plan_all
     with patch.object(source, 'plan_files', side_effect=AssertionError('Unauthorized file access')), \
             patch('pypaimon.execution.native.read.plan.create_scan',
-                  side_effect=AssertionError('Unauthorized Native file access')) as native, \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  side_effect=AssertionError('Unauthorized Native planning')) as native_plan:
+                  side_effect=AssertionError('Unauthorized Native file access')) as native:
         with pytest.raises(TableNoPermissionException):
             plan()
     native.assert_not_called()
-    native_plan.assert_not_called()
     assert source.auth_partition_predicate is prior_partition_filter

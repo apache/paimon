@@ -98,7 +98,6 @@ def _track_operations():
         return messages
 
     _track(sdk.TableScan, 'plan', 'plan', prepared)
-    _track(sdk.TableScan, 'plan_all', 'plan', prepared)
     _track(sdk.StreamTableScan, 'plan', 'plan', prepared)
     _track(sdk.TableRead, 'read_arrow', 'read', read)
     for cls in (sdk.BatchTableWrite, sdk.StreamTableWrite):

@@ -24,7 +24,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.read.builder import _native_read_builder
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.native.read.plan import native_plan
+from pypaimon.execution.native.read.plan import create_scan
 from pypaimon.execution.native.table import _resolved_schema_json, _options_to_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
@@ -124,7 +124,7 @@ def test_distinct_scalar_field_options_reach_native_scan(tmp_path, streaming):
                 bridge.return_value.new_stream_scan.return_value)
             bridge.assert_called_once_with(table)
         else:
-            assert native_plan(table, ScanRequest(read_predicate=predicate)) is (
+            assert create_scan(table, ScanRequest(read_predicate=predicate)).plan() is (
                 bridge.return_value.new_scan.return_value.plan.return_value)
             bridge.assert_called_once_with(table, update_read=False)
     options = json.loads(_resolved_schema_json(table))['options']

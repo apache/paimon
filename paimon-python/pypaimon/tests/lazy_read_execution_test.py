@@ -31,8 +31,7 @@ from pypaimon.utils.range import Range
 
 def _empty_scan():
     from unittest.mock import Mock
-    plan = _empty_plan()
-    return Mock(plan=Mock(return_value=plan), plan_all=Mock(return_value=plan))
+    return Mock(plan=Mock(return_value=_empty_plan()))
 
 
 def _empty_plan():

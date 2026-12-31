@@ -124,7 +124,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert list(builder.new_read().to_iterator(plan)) == []
             assert builder.explain().native_planned
             assert plan.splits() == []
-            scan = SimpleNamespace(plan=lambda: Plan(7, []), plan_all=lambda: Plan(7, []))
+            scan = SimpleNamespace(plan=lambda *, all_files=False: Plan(7, []))
             with patch('pypaimon.execution.native.read.plan.create_scan', return_value=scan):
                 assert builder.new_scan().plan().snapshot_id() == 7
                 assert builder.new_scan().plan_all().snapshot_id() == 7
