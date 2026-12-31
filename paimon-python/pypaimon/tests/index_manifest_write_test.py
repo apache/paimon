@@ -20,11 +20,13 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
+from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -72,6 +74,101 @@ class IndexManifestWriteTest(unittest.TestCase):
             ),
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
+
+    def test_index_keys_keep_order_but_exclude_centroid_filters(self):
+        from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
+
+        meta = GlobalIndexMeta(0, 10, 3, [5, 4])
+        self.assertEqual((3, 5, 4), index_field_ids(meta))
+        self.assertEqual((3,), index_field_ids(replace(meta, extra_field_ids=[])))
+        self.assertEqual((3,), index_field_ids(replace(meta, index_meta=b'PAIMCENT\x01R')))
+        self.assertEqual([5, 4], meta.extra_field_ids)
+
+    def test_metadata_subclasses_share_the_base_fields_and_hash(self):
+        class ExtendedMeta(GlobalIndexMeta):
+            pass
+
+        class ExtendedIO(GlobalIndexIOMeta):
+            pass
+
+        class ExtendedFile(IndexFileMeta):
+            pass
+
+        class ExtendedRange(DeletionVectorMeta):
+            pass
+
+        meta = GlobalIndexMeta(1, 3, 2, [4], b'index', b'source')
+        io = GlobalIndexIOMeta('index', 42, b'meta', '/index', 3)
+        index = self._entry('index', 3).index_file
+        dv = DeletionVectorMeta('data', 1, 2, 3)
+        for base, subclass in ((meta, ExtendedMeta), (io, ExtendedIO), (index, ExtendedFile), (dv, ExtendedRange)):
+            extended = subclass(**vars(base))
+            extended.description = 'client annotation'
+            self.assertEqual(base, extended)
+            self.assertEqual(extended, base)
+            self.assertIn(extended, {base})
+        self.assertNotEqual(io, replace(io, metadata=b'changed'))
+        self.assertNotEqual(meta, replace(meta, extra_field_ids=[5]))
+        self.assertNotEqual(replace(meta, extra_field_ids=None), replace(meta, extra_field_ids=[]))
+
+    def test_delete_accepts_annotated_metadata_but_checks_persisted_fields(self):
+        class AnnotatedFile(IndexFileMeta):
+            def __eq__(self, other):
+                # A client may still compare just the four original fields.
+                return (self.index_type, self.file_name, self.file_size, self.row_count) == (
+                    other.index_type, other.file_name, other.file_size, other.row_count)
+
+        original = self._entry('index', 3)
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        annotated = AnnotatedFile(**vars(original.index_file))
+        annotated.note = 'client annotation'
+        delete = replace(original, kind=1, index_file=annotated)
+        self.assertIsNone(manifest.combine_deletes(previous, [delete]))
+        for changed in (replace(annotated, external_path='/other/index'),
+                        replace(annotated, global_index_meta=replace(annotated.global_index_meta, source_meta=b'new')),
+                        replace(annotated, dv_ranges={'data': DeletionVectorMeta('data', 0, 1, 1)})):
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(delete, index_file=changed)])
+
+    def test_delete_compares_nested_records_by_persisted_fields(self):
+        class ClientMeta(GlobalIndexMeta):
+            def __eq__(self, other):
+                return self.index_field_id == other.index_field_id
+
+        class ClientRange(DeletionVectorMeta):
+            def __eq__(self, other):
+                return self.data_file_name == other.data_file_name
+
+        original = self._entry('nested', 3, source_meta=b'current')
+        original.index_file.dv_ranges = {'data': DeletionVectorMeta('data', 0, 1, 1)}
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        meta = ClientMeta(**vars(original.index_file.global_index_meta))
+        dv = ClientRange('data', 0, 1, 1)
+        candidate = replace(original.index_file, global_index_meta=meta, dv_ranges={'data': dv})
+        delete = replace(original, kind=1, index_file=candidate)
+        self.assertIsNone(manifest.combine_deletes(previous, [delete]))
+        for changed in (replace(candidate, global_index_meta=replace(meta, source_meta=b'stale')),
+                        replace(candidate, dv_ranges={'data': replace(dv, offset=1)})):
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(delete, index_file=changed)])
+
+    def test_file_equality_includes_path_ranges_and_source(self):
+        original = self._entry('index', 3)
+        index = original.index_file
+        meta = index.global_index_meta
+        ranges = {'data': DeletionVectorMeta('data', 0, 1, 1)}
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        for changed in (replace(index, external_path='/other/index'), replace(index, dv_ranges=ranges),
+                        replace(index, global_index_meta=replace(meta, source_meta=b'changed'))):
+            self.assertNotEqual(index, changed)
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(original, index_file=changed)])
+        files = {replace(index, dv_ranges=ranges)}
+        self.assertIn(replace(index, dv_ranges=dict(ranges)), files)
+        self.assertNotIn(replace(index, dv_ranges={'data': replace(ranges['data'], cardinality=2)}), files)
 
     def test_write_read_roundtrip(self):
         imf = IndexManifestFile(self._table())

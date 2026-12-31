@@ -27,6 +27,8 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
+from pypaimon.execution.python.globalindex.key_serializer import _parse_precision
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
@@ -62,7 +64,7 @@ class DataEvolutionGlobalIndexScanner:
         partition_filter=None,
         composite_files=None,
     ):
-        index_files = _supported_scalar_index_files(index_files)
+        index_files = _supported_scalar_index_files(index_files, fields)
         self._options = options or CoreOptions.from_none()
         self._executor = ThreadPoolExecutor(
             max_workers=thread_num or 32
@@ -521,9 +523,22 @@ def is_supported_scalar_index(index_file):
     )
 
 
-def _supported_scalar_index_files(index_files):
-    return [index_file for index_file in index_files
-            if is_supported_scalar_index(index_file)]
+def _supported_scalar_index_files(index_files, fields=()):
+    files = [file for file in index_files if is_supported_scalar_index(file)]
+    # Snapshot-only Python writers truncated timestamps to microseconds.
+    # Exclude the whole affected field from both lookup and coverage, since
+    # several files can cover the same row range.
+    nanos = {f.id for f in fields if isinstance(f.type, AtomicType)
+             and f.type.type.startswith('TIMESTAMP') and _parse_precision(f.type.type, 6) > 6}
+    if not nanos:
+        return files
+    legacy = set()
+    for file in files:
+        meta = file.global_index_meta
+        if (meta.index_field_id in nanos and DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta)
+                and DataEvolutionIndexSourceMeta.deserialize(meta.source_meta).source_schema_id is None):
+            legacy.add(meta.index_field_id)
+    return [file for file in files if file.global_index_meta.index_field_id not in legacy]
 
 
 def _is_composite_btree(index_file):

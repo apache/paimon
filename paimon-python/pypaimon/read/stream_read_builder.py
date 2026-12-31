@@ -92,6 +92,6 @@ class StreamReadBuilder(_ReadOptions):
         """Create a stateful streaming scan using the configured backend."""
         self._validate_map_key_filter()
         return self.table._read_builder_type.stream_scan(
-            self.table, predicate=self._predicate, read_type=list(self.read_type()),
+            self.table, predicate=self._predicate, read_type=self.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)

@@ -25,7 +25,7 @@ import pytest
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-from pypaimon.globalindex.vindex_input import (
+from pypaimon.execution.common.vindex_input import (
     PaimonVindexInput,
 )
 from pypaimon.globalindex.vindex_options import (
