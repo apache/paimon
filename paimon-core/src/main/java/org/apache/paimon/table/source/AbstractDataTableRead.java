@@ -23,6 +23,7 @@ import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.EmptyRecordReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.RowType;
@@ -38,6 +39,7 @@ public abstract class AbstractDataTableRead implements InnerTableRead {
 
     private RowType readType;
     protected boolean executeFilter = false;
+    @Nullable protected Long limit;
     private Predicate predicate;
     private final TableSchema schema;
 
@@ -82,6 +84,12 @@ public abstract class AbstractDataTableRead implements InnerTableRead {
     }
 
     protected abstract InnerTableRead innerWithFilter(Predicate predicate);
+
+    @Override
+    public InnerTableRead withLimit(long limit) {
+        this.limit = limit;
+        return this;
+    }
 
     @Override
     public TableRead executeFilter() {
@@ -139,6 +147,9 @@ public abstract class AbstractDataTableRead implements InnerTableRead {
     protected final RecordReader<InternalRow> createDataReader(
             Split split, @Nullable TableQueryAuthResult authResult, boolean filterOnRead)
             throws IOException {
+        if (limit != null && limit == 0) {
+            return new EmptyRecordReader<>();
+        }
         if (authResult == null && !(filterOnRead && predicate != null)) {
             // Restore an explicit projection after a previous split needed authorization columns.
             // Without a projection, preserve the underlying reader's default read type.

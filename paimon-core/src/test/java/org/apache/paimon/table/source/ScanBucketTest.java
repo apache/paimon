@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link CoreOptions#SCAN_BUCKET}. */
 public class ScanBucketTest {
@@ -67,13 +68,26 @@ public class ScanBucketTest {
     @ValueSource(booleans = {false, true})
     public void testWithBucketAndShard(boolean streaming) throws Exception {
         FileStoreTable table = createTable("4", true);
+        assertInvalidShardCounts(table, streaming);
         writeRows(table, 1, 2, 3, 4, 5, 6, 7, 8);
+        assertInvalidShardCounts(table, streaming);
 
-        ReadBuilder builder = table.newReadBuilder().withBucket(0).withShard(0, 2);
-        assertThat(scanBuckets(builder, streaming)).containsExactly(0);
+        ReadBuilder builder = table.newReadBuilder();
+        assertThat(scanBuckets(builder.withShard(0, 2), streaming)).containsExactly(0, 2);
+        assertThat(scanBuckets(builder.withShard(1, 2), streaming)).containsExactly(1, 3);
 
-        builder.withShard(1, 2);
-        assertThat(scanBuckets(builder, streaming)).isEmpty();
+        builder.withBucket(0);
+        assertThat(scanBuckets(builder.withShard(0, 2), streaming)).containsExactly(0);
+        assertThat(scanBuckets(builder.withShard(1, 2), streaming)).isEmpty();
+    }
+
+    private static void assertInvalidShardCounts(FileStoreTable table, boolean streaming) {
+        for (int shardCount : new int[] {0, -1}) {
+            ReadBuilder builder = table.newReadBuilder().withShard(0, shardCount);
+            assertThatThrownBy(streaming ? builder::newStreamScan : builder::newScan)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Shard count must be positive");
+        }
     }
 
     @ParameterizedTest
