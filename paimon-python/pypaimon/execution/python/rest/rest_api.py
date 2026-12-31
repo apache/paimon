@@ -37,6 +37,7 @@ from pypaimon.execution.python.rest.api_response import (
 )
 from pypaimon.execution.python.rest.auth import AuthProviderFactory, RESTAuthFunction
 from pypaimon.execution.python.rest.client import HttpClient
+from pypaimon.execution.python.rest.management import permission_resource_to_dict
 from pypaimon.execution.python.rest.model import CreateModelRequest, GetModelResponse, ListModelsResponse
 from pypaimon.execution.python.rest.resource_paths import ResourcePaths
 from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException, RESTException
@@ -856,17 +857,8 @@ class RESTApi:
         )
 
     def list_permissions(self, request: ListPermissionsRequest) -> ListPermissionsResponse:
-        query_params = {}
-        RESTApi._put_query_parameter(query_params, "resourceType", request.get_resource_type().name)
-        RESTApi._put_query_parameter(query_params, "database", request.get_database())
-        RESTApi._put_query_parameter(query_params, "table", request.get_table())
-        RESTApi._put_query_parameter(query_params, "function", request.get_function())
-        RESTApi._put_query_parameter(query_params, "view", request.get_view())
-        RESTApi._put_query_parameter(query_params, "principal", request.get_principal())
-        RESTApi._put_query_parameter(query_params, "access", request.get_access())
-        if request.get_max_results() is not None:
-            query_params[RESTApi.MAX_RESULTS] = str(request.get_max_results())
-        RESTApi._put_query_parameter(query_params, RESTApi.PAGE_TOKEN, request.get_page_token())
+        resource = permission_resource_to_dict(request.resource(), type_key="resourceType")
+        query_params = self._management_query(request, access=request.get_access(), **resource)
         return self.client.get_with_params(
             self.resource_paths.permissions(),
             query_params,
@@ -889,14 +881,9 @@ class RESTApi:
         )
 
     def list_policies(self, request: ListPoliciesRequest) -> ListPoliciesResponse:
-        query_params = {}
-        if request.get_type() is not None:
-            RESTApi._put_query_parameter(query_params, "type", request.get_type().name)
-        RESTApi._put_query_parameter(query_params, "principal", request.get_principal())
-        RESTApi._put_query_parameter(query_params, "column", request.get_column())
-        if request.get_max_results() is not None:
-            query_params[RESTApi.MAX_RESULTS] = str(request.get_max_results())
-        RESTApi._put_query_parameter(query_params, RESTApi.PAGE_TOKEN, request.get_page_token())
+        kind = request.get_type()
+        query_params = self._management_query(
+            request, type=kind.name if kind is not None else None, column=request.get_column())
         return self.client.get_with_params(
             self.resource_paths.policies(request.get_resource()),
             query_params,
@@ -927,10 +914,14 @@ class RESTApi:
                 raise
 
     @staticmethod
-    def _put_query_parameter(query_params: Dict[str, str], name: str, value: Optional[str]):
-        # Java isNotEmpty: unlike __build_paged_query_params, a whitespace value is sent.
-        if value:
-            query_params[name] = value
+    def _management_query(request, **filters) -> Dict[str, str]:
+        filters["principal"] = request.get_principal()
+        filters[RESTApi.PAGE_TOKEN] = request.get_page_token()
+        max_results = request.get_max_results()
+        if max_results is not None:
+            filters[RESTApi.MAX_RESULTS] = str(max_results)
+        # Java isNotEmpty preserves whitespace, including in opaque page tokens.
+        return {name: value for name, value in filters.items() if value}
 
     @staticmethod
     def __validate_identifier(identifier: Identifier):

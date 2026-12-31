@@ -17,11 +17,17 @@
 
 """Global index metadata."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import List, Optional
 
 
 CENTROID_INDEX_MAGIC = b"PAIMCENT"
+
+
+def _same_fields(cls, left, right):
+    # Dataclass equality requires identical types. Subclasses share the base fields here.
+    return isinstance(right, cls) and all(
+        getattr(left, field.name) == getattr(right, field.name) for field in fields(cls))
 
 
 @dataclass
@@ -35,12 +41,6 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
-    def index_field_ids(self) -> tuple:
-        """Ordered index key. Centroid filter fields are auxiliary to the vector key."""
-        if not self.extra_field_ids or self.is_centroid_index():
-            return (self.index_field_id,)
-        return (self.index_field_id, *self.extra_field_ids)
-
     def has_centroid_scalar_fields(self) -> bool:
         return bool(self.extra_field_ids) and self.is_centroid_index()
 
@@ -51,16 +51,7 @@ class GlobalIndexMeta:
         return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexMeta):
-            return False
-        return (
-            self.row_range_start == other.row_range_start and
-            self.row_range_end == other.row_range_end and
-            self.index_field_id == other.index_field_id and
-            self.extra_field_ids == other.extra_field_ids and
-            self.index_meta == other.index_meta and
-            self.source_meta == other.source_meta
-        )
+        return _same_fields(GlobalIndexMeta, self, other)
 
     def __hash__(self) -> int:
         extra_ids_tuple = tuple(self.extra_field_ids) if self.extra_field_ids else None
@@ -90,15 +81,7 @@ class GlobalIndexIOMeta:
     row_count: int = -1
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexIOMeta):
-            return False
-        return (
-            self.file_name == other.file_name and
-            self.file_size == other.file_size and
-            self.metadata == other.metadata and
-            self.external_path == other.external_path and
-            self.row_count == other.row_count
-        )
+        return _same_fields(GlobalIndexIOMeta, self, other)
 
     def __hash__(self) -> int:
         return hash((self.file_name, self.file_size, self.external_path, self.row_count))

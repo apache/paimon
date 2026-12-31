@@ -65,6 +65,8 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
 reader = VindexVectorGlobalIndexReader(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)])
 assert reader._reader is None and reader._index_input is None
+assert 'pyarrow' not in sys.modules
+assert not {'_load_lock', '_loading', '_generation'} & vars(reader).keys()
 with reader as entered:
     assert entered is reader
 reader.close()
@@ -173,6 +175,21 @@ def test_reader_errors_never_select_python(phase):
         assert raised.value is failure
         python.assert_not_called()
         reader.close()
+
+
+def test_failed_initialization_can_retry_on_the_same_reader():
+    failed, ready = Mock(), Mock()
+    failed._ensure_loaded.side_effect = OSError('failed to open')
+    ready.vector_metric.return_value = 'l2'
+    reader = _reader()
+    with patch(_NATIVE_FACTORY, side_effect=[failed, ready]) as create:
+        with pytest.raises(OSError, match='failed to open'):
+            reader.vector_metric()
+        assert reader._reader is None and reader._index_input is None
+        assert reader.vector_metric() == 'l2'
+        assert create.call_count == 2
+        reader.close()
+    ready.close.assert_called_once_with()
 
 
 def test_concurrent_queries_open_one_backend():

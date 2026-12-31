@@ -28,6 +28,7 @@ from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.manifest.centroid_index_groups import (
     centroid_routers, check_centroid_deletes,
 )
@@ -384,7 +385,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        groups[tuple(entry.partition.values), file.index_type, meta.index_field_ids()].append(entry)
+        groups[tuple(entry.partition.values), file.index_type, index_field_ids(meta)].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)
     return groups

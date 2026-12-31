@@ -17,8 +17,6 @@
 
 """Public vector index reader with lazy index loading."""
 
-import threading
-
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.global_index_reader import _BatchVectorReader
@@ -29,64 +27,43 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
     """Query a vindex file using the configured native.enabled setting."""
 
     def __init__(self, file_io, index_path, io_metas, options=None):
+        from pypaimon.execution.common.vindex_reader import LazyVindexReader
+
         self._file_io = file_io
         self._index_path = index_path
         self._io_meta = range_vector_index_file(io_metas)
         self._options = dict(options or {})
         self._native = Options(self._options).get(CatalogOptions.NATIVE_ENABLED)
         self._options.pop(CatalogOptions.NATIVE_ENABLED.key(), None)
-        self._backend = None
-        self._loading = None
-        self._load_lock = threading.RLock()
-        self._generation = 0
+        self._handle = LazyVindexReader()
+
+    def _create_backend(self):
+        args = self._file_io, self._index_path, [self._io_meta], self._options
+        if self._native:
+            from pypaimon.execution.native.read.vindex_reader import create_native_vindex_reader
+            return create_native_vindex_reader(*args)
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader,
+        )
+        return PythonVindexVectorGlobalIndexReader(*args)
 
     def _ensure_loaded(self):
-        if self._backend is not None:
-            return
-        with self._load_lock:
-            if self._backend is not None:
-                return
-            generation = self._generation
-            args = self._file_io, self._index_path, [self._io_meta], self._options
-            if self._native:
-                from pypaimon.execution.native.read.vindex_reader import create_native_vindex_reader
-                reader = create_native_vindex_reader(*args)
-            else:
-                from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
-                    PythonVindexVectorGlobalIndexReader,
-                )
-                reader = PythonVindexVectorGlobalIndexReader(*args)
-            # FileIO initialization can reenter the public reader's close().
-            # Its candidate must then be released instead of being published.
-            if generation == self._generation:
-                self._loading = reader
-                try:
-                    reader._ensure_loaded()
-                finally:
-                    self._loading = None
-            if generation != self._generation:
-                cancelled = RuntimeError('Vector index reader closed during initialization')
-                try:
-                    reader.close()
-                except BaseException as error:
-                    raise cancelled from error
-                raise cancelled
-            self._backend = reader
+        self._handle.load(self._create_backend)
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        return self._backend._run_search(vectors, limit, include_row_ids, query_options)
+        return self._handle.backend._run_search(vectors, limit, include_row_ids, query_options)
 
     def vector_metric(self):
         self._ensure_loaded()
-        return self._backend.vector_metric()
+        return self._handle.backend.vector_metric()
 
     @property
     def _reader(self):
-        return None if self._backend is None else self._backend._reader
+        return getattr(self._handle.backend, '_reader', None)
 
     @property
     def _index_input(self):
-        return None if self._backend is None else self._backend._index_input
+        return getattr(self._handle.backend, '_index_input', None)
 
     def __enter__(self):
         return self
@@ -96,14 +73,4 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
         close_read_source(self, exc_val)
 
     def close(self):
-        # The loader waits for its own input callbacks. Let it close the candidate
-        # after those reads finish. Unrelated callers still wait for initialization.
-        loading = self._loading
-        if loading is not None and loading._in_read_callback() is True:
-            self._generation += 1
-            return
-        with self._load_lock:
-            self._generation += 1
-            reader, self._backend = self._backend, None
-        if reader is not None:
-            reader.close()
+        self._handle.close()

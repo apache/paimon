@@ -19,6 +19,7 @@
 
 from typing import List, Optional, Sequence
 
+from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.table.source.split import DataSplit
@@ -80,7 +81,7 @@ def indexed_row_ranges(
         if (
             meta is None
             or index_file.index_type != index_type
-            or meta.index_field_ids() != (index_field_id,)
+            or index_field_ids(meta) != (index_field_id,)
         ):
             continue
         ranges.append(Range(meta.row_range_start, meta.row_range_end))

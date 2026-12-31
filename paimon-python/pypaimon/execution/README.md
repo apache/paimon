@@ -95,6 +95,7 @@ pypaimon/
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
       vindex_input.py           Vector index input callbacks and stream ownership
+      vindex_reader.py          Lazy initialization and close for standalone vector readers
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -419,18 +420,48 @@ to it through the Native adapters.
 
 * Replace internal imports of `pypaimon.globalindex.vindex_input` with
   `pypaimon.execution.common.vindex_input`. The standalone reader import
-  in `pypaimon.globalindex.vindex_reader` is unchanged. Python vector type
+  in `pypaimon.globalindex.vindex_reader` is unchanged. Shared execution
+  now owns lazy initialization, cancellation and close. Python vector type
   checks moved to `pypaimon.execution.python.globalindex.vindex_options`.
+* Replace direct imports of `pypaimon.globalindex.index_request.IndexRequest`
+  with `GlobalIndexBuilder` or `GlobalIndexDropper` from `pypaimon.globalindex`.
+  Their shared request base is private.
 * Rebuild uncommitted Python vector or full-text shards produced by older
   workers before publishing them. Those messages lack the scan metadata
   needed to detect concurrent column updates.
 * `IndexFileMeta` equality includes deletion vector ranges, the external
   path and global index metadata. To group files by type and name alone,
   use `(file.index_type, file.file_name)`.
-* When matching an index definition, keep the field IDs in key order.
-  A multi-column `es-index` uses all its columns. A centroid vector index
-  uses the vector field alone. Update conflict checks still include
-  auxiliary scalar fields.
+* Python build, drop and manifest code uses `index_field_ids(meta)` from
+  `pypaimon.execution.python.globalindex.index_file_utils` to match definitions.
+  A multi-column `es-index` uses all its columns in key order. A centroid
+  vector index uses the vector field alone. Update conflict checks still
+  include auxiliary scalar fields.
+* `GlobalIndexMeta` and `GlobalIndexIOMeta` compare their declared fields
+  even for subclasses. Extra instance attributes do not affect equality
+  or hashing.
+
+## Migrating management code
+
+REST and Native list permissions against `request.resource()`. If a
+`ListPermissionsRequest` subclass overrides this method, it must return the
+same target during access validation in `__init__` and when listing. The five
+getters for resource type, database, table, function and view still work.
+
+The nested values below no longer have standalone `to_dict()` or `from_dict()`
+methods. Use the enclosing record for REST JSON. Each example assumes the
+corresponding field is present and `payload` contains the full record.
+
+| Value | Write the nested field | Read it from a response |
+| --- | --- | --- |
+| `PermissionColumns` | `assignment.to_dict()["columns"]` | `PermissionAssignment.from_dict(payload).get_columns()` |
+| `RowFilter` | `policy.to_dict()["rowFilter"]` | `DataPolicy.from_dict(payload).get_row_filter()` |
+| `ColumnMask` | `policy.to_dict()["columnMask"]` | `DataPolicy.from_dict(payload).get_column_mask()` |
+
+For a standalone value, use its constructor and getters. For example,
+`RowFilter(data["predicate"])` reads a filter and `get_predicate()` returns
+the predicate string. To submit a new grant, construct a `PermissionAssignment`
+so the client validates the access and expiration time.
 
 ## Corresponding execution APIs
 

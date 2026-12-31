@@ -84,6 +84,22 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual("analyst", assignment.get_principal())
         self.assertEqual("2027-01-01T00:00:00Z", assignment.get_expire_time())
 
+    def test_resource_subclass_keeps_its_json_type_key(self):
+        class Resource(PermissionResource):
+            FIELD_TYPE = "kind"
+
+        value = Resource(ResourceType.CATALOG)
+        self.assertEqual({"kind": "CATALOG"}, value.to_dict())
+        self.assertEqual(value, Resource.from_dict(value.to_dict()))
+
+    def test_listing_validates_access_for_the_resource_used_by_both_backends(self):
+        class ViewRequest(ListPermissionsRequest):
+            def resource(self):
+                return PermissionResource(ResourceType.VIEW, "sales", view="recent")
+
+        with self.assertRaisesRegex(ValueError, "not valid for VIEW"):
+            ViewRequest(ResourceType.TABLE, "sales", table="orders", access="update")
+
     def test_assignment_deserializes(self):
         self.assert_assignment(JSON.from_json(ASSIGNMENT_JSON, PermissionAssignment))
 
@@ -218,6 +234,15 @@ class PermissionManagementJsonTest(unittest.TestCase):
     def test_a_string_is_not_a_column_list(self):
         with self.assertRaisesRegex(TypeError, "not a string"):
             PermissionColumns(None, "email")
+
+    def test_assignment_json_owns_nested_column_ranges(self):
+        for key in ("columnNames", "excludedColumnNames"):
+            data = json.loads(COLUMN_ASSIGNMENT_JSON)
+            data["columns"] = {key: ["region", "id"]}
+            assignment = PermissionAssignment.from_dict(data)
+            self.assertFalse(hasattr(assignment.get_columns(), "to_dict"))
+            self.assertFalse(hasattr(PermissionColumns, "from_dict"))
+            self.assertEqual(data, assignment.to_dict())
 
     def test_permission_columns_defensively_copies_its_range(self):
         source = ["id", "region"]

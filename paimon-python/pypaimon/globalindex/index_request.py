@@ -29,7 +29,7 @@ from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 _SINGLE_COLUMN_TYPES = VINDEX_IDENTIFIERS + LUMINA_IDENTIFIERS + (BITMAP_IDENTIFIER, FULL_TEXT_IDENTIFIER)
 
 
-class IndexRequest:
+class _IndexRequest:
     def __init__(self, table, index_column, index_type, partition_filter, partitions):
         if partition_filter is not None and partitions is not None:
             raise ValueError("partition_filter and partitions are mutually exclusive.")

@@ -91,8 +91,17 @@ def test_native_management_records_round_trip():
     resource = PermissionResource(ResourceType.TABLE, 'db', 'orders', None, None)
     grant = PermissionAssignment(resource, 'select', 'analyst')
     policy = DataPolicy.row_filter(resource, RowFilter('id > 0'), 'analyst')
-    assert records.assignment(records.native_assignment(grant)).to_dict() == grant.to_dict()
-    assert records.policy(records.native_policy(policy)).to_dict() == policy.to_dict()
+    listed = records.assignment(records.native_assignment(grant))
+    assert listed.get_resource() == resource
+    assert listed.get_principal() == grant.get_principal()
+    assert listed.get_access() == grant.get_access()
+    assert listed.get_columns() == grant.get_columns()
+    assert listed.get_expire_time() == grant.get_expire_time()
+    restored = records.policy(records.native_policy(policy))
+    assert restored.get_resource() == resource
+    assert restored.get_principal() == policy.get_principal()
+    assert restored.get_row_filter().get_predicate() == 'id > 0'
+    assert restored.get_column_mask() is None
 
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])

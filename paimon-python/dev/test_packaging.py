@@ -188,6 +188,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/diagnostics/read_explain.py",
             "pypaimon/write/table_write.py",
             "pypaimon/execution/common/vindex_input.py",
+            "pypaimon/execution/common/vindex_reader.py",
             "pypaimon/multimodal/video_options.py",
             "pypaimon/write/input_adapter.py",
             "pypaimon/write/merge_transform.py",

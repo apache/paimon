@@ -25,7 +25,7 @@ from dataclasses import replace
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -75,11 +75,38 @@ class IndexManifestWriteTest(unittest.TestCase):
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
 
+    def test_index_keys_keep_order_but_exclude_centroid_filters(self):
+        from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
+
+        meta = GlobalIndexMeta(0, 10, 3, [5, 4])
+        self.assertEqual((3, 5, 4), index_field_ids(meta))
+        self.assertEqual((3,), index_field_ids(replace(meta, extra_field_ids=[])))
+        self.assertEqual((3,), index_field_ids(replace(meta, index_meta=b'PAIMCENT\x01R')))
+        self.assertEqual([5, 4], meta.extra_field_ids)
+
+    def test_metadata_subclasses_share_the_base_fields_and_hash(self):
+        class ExtendedMeta(GlobalIndexMeta):
+            pass
+
+        class ExtendedIO(GlobalIndexIOMeta):
+            pass
+
+        meta = GlobalIndexMeta(1, 3, 2, [4], b'index', b'source')
+        io = GlobalIndexIOMeta('index', 42, b'meta', '/index', 3)
+        for base, subclass in ((meta, ExtendedMeta), (io, ExtendedIO)):
+            extended = subclass(**vars(base))
+            extended.description = 'client annotation'
+            self.assertEqual(base, extended)
+            self.assertEqual(extended, base)
+            self.assertIn(extended, {base})
+        self.assertNotEqual(io, replace(io, metadata=b'changed'))
+        self.assertNotEqual(meta, replace(meta, extra_field_ids=[5]))
+        self.assertNotEqual(replace(meta, extra_field_ids=None), replace(meta, extra_field_ids=[]))
+
     def test_file_equality_includes_path_ranges_and_source(self):
         original = self._entry('index', 3)
         index = original.index_file
         meta = index.global_index_meta
-        self.assertEqual((3, 4), meta.index_field_ids())
         ranges = {'data': DeletionVectorMeta('data', 0, 1, 1)}
         manifest = IndexManifestFile(self._table())
         previous = manifest.write([original])
