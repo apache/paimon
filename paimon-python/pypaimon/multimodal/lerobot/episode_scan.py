@@ -196,7 +196,7 @@ class _EpisodePlan:
 
 
 def _episode_videos(frames, dataset_id, names, columns, schema):
-    reader = frames._read_builder_type.episode_reader()
+    reader = frames._read.episode_reader()
     return reader(frames, dataset_id, names, columns, schema)
 
 

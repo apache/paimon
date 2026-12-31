@@ -28,7 +28,6 @@ from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.table.source.plan import is_native_plan
@@ -175,7 +174,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('planning failed')):
+        with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):
                 scan.plan()
     plan = scan.plan()
@@ -189,7 +188,7 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     execution = table.new_read_builder().new_scan()._execution
     if isinstance(table, RustTable):
         from pypaimon.execution.native.read.file_scan import manifest_entries
-        decoded, = manifest_entries(table, execution._file_scan().plan_files().files())
+        decoded, = manifest_entries(table, execution.plan_files().files())
     else:
         decoded, = execution.plan_files()
     assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
@@ -202,8 +201,9 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
-    scan._execution._query_auth_fn = object()
-    with patch.object(NativeTableScan, '_file_scan', side_effect=PermissionError('access denied')), \
+    if not isinstance(table, RustTable):
+        scan._execution._query_auth_fn = object()
+    with patch('pypaimon.execution.native.read.builder.metadata_scan', side_effect=PermissionError('access denied')), \
             patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
         if isinstance(table, RustTable):

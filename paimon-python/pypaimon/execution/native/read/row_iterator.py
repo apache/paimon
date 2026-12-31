@@ -29,26 +29,16 @@ from pypaimon.table.row.row_kind import RowKind
 _ROW_KIND_BYTES = {kind.to_string(): kind.value for kind in RowKind}
 
 
-class NativeUriReader(FileUriReader):
-    def new_input_stream(self, uri):
-        return self.file_io._open_blob(BlobDescriptor(uri, 0, -1))
-
-
-class _NativeBlobRef(BlobRef):
-    def new_input_stream(self):
-        return self.uri_reader.file_io._open_blob(self.to_descriptor())
-
-
 def native_blob_ref(table, descriptor, ref=None):
     if ref is not None:
         reader = ref.uri_reader
         supported = type(reader) is HttpUriReader or (
-            type(reader) in (FileUriReader, NativeUriReader) and reader.file_io is table.file_io)
+            type(reader) is FileUriReader and reader.file_io is table.file_io)
         if not supported and type(reader) is FileUriReader:
             supported = getattr(reader.file_io, '_is_plain_local', False) is True
         if not supported:
             raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
-    return _NativeBlobRef(NativeUriReader(table.file_io), descriptor)
+    return BlobRef(FileUriReader(table.file_io), descriptor)
 
 
 def native_rows(batches, table, fields):
@@ -62,11 +52,11 @@ def native_rows(batches, table, fields):
     descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
                       if descriptors else set())
 
-    reader = NativeUriReader(table.file_io)
+    reader = FileUriReader(table.file_io)
 
     def decode_blob(raw, descriptor):
         if descriptor or (descriptors and BlobDescriptorSerde.is_descriptor(raw)):
-            return _NativeBlobRef(reader, BlobDescriptor.deserialize(raw))
+            return BlobRef(reader, BlobDescriptor.deserialize(raw))
         return BlobData(raw)
 
     row = OffsetRow(

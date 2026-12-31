@@ -22,8 +22,14 @@ from typing import List, Optional
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_utils import unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
-from pypaimon.execution.native.schema import read_type_json
-from pypaimon.schema.data_types import DataField
+from pypaimon.execution.native.read import plan as planner, table_read as reader, torch_read as torch
+from pypaimon.execution.native.schema import arrow_schema as schema_for_fields, read_type_json
+from pypaimon.schema.data_types import AtomicType, DataField
+
+
+__all__ = ['planner', 'reader', 'schema_for_fields', 'torch']
+supports_prefetch = True
+captures_scan_request = True
 
 
 def _predicate_to_native(predicate: Predicate) -> dict:
@@ -93,3 +99,102 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
     if include_row_kind:
         builder = builder.with_include_row_kind(True)
     return builder
+
+
+def take_indices(found, requested):
+    from pypaimon_rust import RowIdReadIndex
+    from pypaimon.utils.arrow_utils import as_array
+    return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
+
+
+def selected_row_count(table, split):
+    from pypaimon.execution.native.read.split_adapter import read_split
+    return read_split(table, split).merged_row_count()
+
+
+def prepare_blob_read(query, names, parallelism):
+    builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=False)
+
+    videos = builder.table.options.video_frame_fields().intersection(blobs)
+
+    def materialize(batch):
+        # Video columns retain frame descriptors even on a payload scan.
+        bodies = {name: batch.column(index).to_pylist()
+                  for name, index in blobs.items() if name not in videos}
+        if videos:
+            from pypaimon.multimodal.blob_read import read_payloads
+            from pypaimon.utils.arrow_utils import as_array
+            frames = {name: as_array(batch.column(blobs[name])) for name in videos}
+            bodies.update(read_payloads(builder.table.file_io, frames, parallelism))
+        return batch.select(scalar), bodies
+
+    return builder, materialize, parallelism
+
+
+def new_indexed_lookup(table, key):
+    return _native_read_builder(table).new_indexed_lookup(key)
+
+
+def system_table_type(table):
+    from pypaimon.execution.native.read.system_table import system_table_type
+    return system_table_type(table)
+
+
+def read_system_table(read, splits):
+    from pypaimon.execution.native.read.system_table import read_system_table
+    return read_system_table(read, splits)
+
+
+def window_index(row_ids, group_starts):
+    import pyarrow as pa
+    from pypaimon_rust.data import WindowIndex
+    return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
+
+
+def frame_reader(table, snapshot, columns):
+    return planner.FrameReader(table, snapshot, columns)
+
+
+def episode_reader():
+    from pypaimon.execution.native.read.episode_reader import EpisodeReader
+    return EpisodeReader
+
+
+def create_scan(scan):
+    return planner.create_scan(scan.table, scan._request)
+
+
+def metadata_scan(scan):
+    return planner._scan_builder(scan.table, scan._request).new_scan()
+
+
+def stream_scan(table, *, poll_interval_ms, **options):
+    from pypaimon.execution.common.stream_cursor import StreamCursor
+    from pypaimon.execution.native import runtime
+    try:
+        return StreamCursor(poll_interval_ms, planner.native_stream_scan(table, **options))
+    except Exception as error:
+        runtime.propagate_fork_safety_error(error)
+        raise
+
+
+def prepare_read(read):
+    from pypaimon_rust import TableType
+    # Object metadata has a fixed schema, including the required path and size.
+    objects = read.table.table_type is TableType.OBJECT_TABLE
+    # Missing columns and casts can produce NULL even for required fields.
+    # Nested fields also need the runtime projection to widen their children.
+    read_type = read.read_type
+    if objects or (read_type is read.table.fields and
+                   all(isinstance(f.type, AtomicType) and f.type.nullable for f in read_type)):
+        read_type = None
+    return _configure_native_read_builder(
+        _native_read_builder(read.table, update_read=read.update_read), read.predicate, read.limit,
+        [field.name for field in read.read_type] if objects else None,
+        read_type=read_type,
+        include_row_kind=read.include_row_kind).new_read()
+
+
+def batches():
+    from pypaimon_rust import data
+    return data

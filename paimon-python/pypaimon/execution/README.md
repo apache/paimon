@@ -519,9 +519,9 @@ types at that boundary.
 
 | Operation | Python execution | Native execution / Rust Core |
 | --- | --- | --- |
-| Batch scan | `PythonTableScan` | `NativeTableScan` / `TableScan` |
-| Split read | `PythonTableRead` | `NativeTableRead` / `TableRead` |
-| Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
+| Batch scan | `PythonTableScan` | `TableScan` |
+| Split read | `PythonTableRead` | `TableRead` |
+| Stream scan | `AsyncStreamingTableScan` | `StreamCursor` polling Rust `StreamTableScan` |
 | Write | `PythonTableWrite` | `BatchTableWrite` / `StreamTableWrite` |
 | Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
@@ -530,6 +530,15 @@ types at that boundary.
 | Bucket routing | Python input routers | `BucketRouter` / `DynamicBucketAssignerRouter` |
 | Dynamic bucket assignment | `PythonDynamicBucketAssigner` | `DynamicBucketAssigner` |
 | Index build, drop and search | Python index/search executors | Native index/search adapters / Core index builders and readers |
+
+The public scan and reader hold Rust SDK objects directly. Each scan binds
+its current filters, projection and distribution settings. Metadata scans
+use the filters before projection and limit. Reads can override BLOB worker
+counts and request row kinds independently on each Arrow stream. The public
+stream cursor polls the SDK scan and acknowledges consumed frames on resume.
+Worker serialization retains the table and request and rebuilds SDK handles
+locally. Row iterators expose standard `BlobRef` values. The Rust file system
+opens their descriptor ranges directly.
 
 Public write builders share one SDK builder per configuration. The public
 writer and committer hold the SDK objects directly. Native publication converts

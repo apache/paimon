@@ -40,6 +40,16 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    from pypaimon.execution.python.read import table_read as reader
+    from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
+
+    prepare_read = reader.PythonTableRead
+    torch = reader.PythonTableRead
+    supports_prefetch = False
+    captures_scan_request = False
+    window_index = PythonWindowIndex
+    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
+
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             return super()._with_row_ids(ids)
@@ -50,9 +60,6 @@ class PythonReadBuilder(ReadBuilder):
         selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
         return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
                                 if self._predicate is not None else selection)
-
-    window_index = PythonWindowIndex
-    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
 
     @staticmethod
     def selected_row_count(table, split):
@@ -100,17 +107,22 @@ class PythonReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        return PythonTableRead(read)
+    def batches():
+        return PythonReadBuilder.reader.PythonTableRead
+
+    def new_scan(self):
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
+        validate_scan_options(self.table)
+        return super().new_scan()
 
     @staticmethod
     def create_scan(scan):
         from pypaimon.execution.python.read.auth_support import table_query_auth
-        from pypaimon.execution.python.read.scan_config import validate_scan_options
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
-        validate_scan_options(scan.table)
-        return PythonTableScan(scan, table_query_auth(scan.table))
+        return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
+
+    @staticmethod
+    def metadata_scan(scan):
+        return scan._execution
 
     @staticmethod
     def stream_scan(table, **options):
@@ -406,13 +418,13 @@ class FileStoreTable(Table):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
-    _read_builder_type = PythonReadBuilder
+    _read = PythonReadBuilder
 
     def _row_id_index(self, splits):
         return PythonRowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
-        return self._read_builder_type(self)
+        return self._read(self)
 
     @property
     def _search(self):

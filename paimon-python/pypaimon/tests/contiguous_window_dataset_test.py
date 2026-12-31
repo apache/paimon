@@ -243,7 +243,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             frame_offsets={"value": [-1, 0], "payload": [-1, 0]},
             boundary="pad", pad_values={"value": -7})
 
-        builder = dataset._table._read_builder_type
+        builder = dataset._table._read
         with patch.object(builder, "window_index", wraps=builder.window_index) as build:
             samples = dataset.__getitems__([2, 1, 0, 2])
             self.assertEqual([[-7, 100], [0, 1], [-7, 0], [-7, 100]],
@@ -311,7 +311,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             columns=["value", "payload"], group_key="episode", order_key="step",
             frame_offsets={"value": [-1, 0, 1], "payload": [0]}, boundary="pad")
 
-        builder = dataset._table._read_builder_type
+        builder = dataset._table._read
         with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as read, \
                 patch.object(builder, "row_id_index", wraps=builder.row_id_index) as index:
             samples = dataset.__getitems__([3, 4, 3])

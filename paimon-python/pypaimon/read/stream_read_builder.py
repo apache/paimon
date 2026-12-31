@@ -94,7 +94,7 @@ class StreamReadBuilder(_ReadOptions):
         self._validate_map_key_filter()
         if self.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
             raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
-        return self.table._read_builder_type.stream_scan(
+        return self.table._read.stream_scan(
             self.table, predicate=self._predicate, read_type=self.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)

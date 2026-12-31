@@ -205,7 +205,7 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id() == 2
         assert plan.stats() is not None
-        with patch('pypaimon.execution.native.read.plan.NativeTableScan.plan_all',
+        with patch('pypaimon_rust.TableScan.plan_all',
                    side_effect=AssertionError('built a split plan for file metadata')):
             ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]

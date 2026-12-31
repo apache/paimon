@@ -361,7 +361,7 @@ class ScanQuery:
         if (not self._table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
                 and self._table.options.blob_view_fields().intersection(names)):
             raise ValueError("Cannot read unresolved blob-view columns")
-        return self._table._read_builder_type.prepare_blob_read(self, names, parallelism)
+        return self._table._read.prepare_blob_read(self, names, parallelism)
 
     def _blob_read_builder(self, blob_cols, *, as_descriptor):
         read_table = self._table.copy({

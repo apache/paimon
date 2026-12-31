@@ -24,7 +24,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan as NativeStreamScan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
 
 
@@ -63,7 +62,8 @@ def test_native_builder_returns_its_cursor_without_python_resources(table):
                side_effect=AssertionError('Python cursor created')):
         scan = table.new_stream_read_builder().new_streaming_scan()
         try:
-            assert isinstance(scan, NativeStreamScan)
+            from pypaimon_rust import StreamTableScan
+            assert isinstance(scan._scan, StreamTableScan)
             assert scan.plan() is None
         finally:
             scan.close()

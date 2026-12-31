@@ -18,7 +18,7 @@
 """Lifecycle shared by the Python and native stream cursors."""
 
 import asyncio
-from typing import AsyncGenerator, Iterator, Optional
+from typing import AsyncGenerator, Iterator
 
 from pypaimon.table.source.plan import ScanPlan
 
@@ -26,16 +26,17 @@ from pypaimon.table.source.plan import ScanPlan
 class StreamCursor:
     """Own polling, pending acknowledgements and the current planning generation."""
 
-    def __init__(self, poll_interval_ms):
+    def __init__(self, poll_interval_ms, scan=None):
+        self._scan = scan
         self.poll_interval = poll_interval_ms / 1000.0
 
-    def checkpoint(self) -> Optional[int]:
+    def checkpoint(self):
         """Return the next snapshot to consume, without acknowledging it."""
-        raise NotImplementedError
+        return self._scan.checkpoint()
 
-    def watermark(self) -> Optional[int]:
+    def watermark(self):
         """Return the watermark of the last successfully planned frame."""
-        raise NotImplementedError
+        return self._scan.watermark()
 
     @property
     def next_snapshot_id(self):
@@ -129,3 +130,18 @@ class StreamCursor:
             self._closed = True
             self._pending = None
             self._close()
+
+    def _plan(self, generation):
+        return self._scan.plan()
+
+    def _restore(self, next_snapshot_id):
+        self._scan.restore(next_snapshot_id)
+
+    def _notify_checkpoint_complete(self, next_snapshot):
+        self._scan.notify_checkpoint_complete(next_snapshot)
+
+    def cancel_prefetch(self):
+        """Only the Python cursor prefetches frames."""
+
+    def _close(self):
+        """A synchronous scan has no background resources."""

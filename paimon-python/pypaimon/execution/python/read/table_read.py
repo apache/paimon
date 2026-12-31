@@ -158,10 +158,10 @@ class PythonTableRead:
         buffered = batch_utils._sized_record_batches(batches, buffer_size)
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
-    @property
-    def can_project_row_id(self):
-        projection = self.request.output_projection
-        return not self.include_row_kind and not (projection and projection.nested_name_paths())
+    @staticmethod
+    def supports_row_id_projection(read):
+        projection = read.output_projection
+        return not read.include_row_kind and not (projection and projection.nested_name_paths())
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
@@ -207,8 +207,6 @@ class PythonTableRead:
         batch = dataset._read_batch(dataset._row_id_read, splits)
         take = dataset._row_id_index.take_indices(batch.column(-1), row_ids)
         return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
-
-    schema_for_read = staticmethod(read_arrow_schema)
 
     def __init__(self, request):
         self.request = request
@@ -1043,12 +1041,6 @@ class PythonTableRead:
         finally:
             close_read_source(batches, failure)
 
-    def to_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
-        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=False)
-
-    def managed_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
-        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=True)
-
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, managed):
         """Read lazily in split order."""
         blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
@@ -1111,3 +1103,23 @@ def _has_blob_payloads(read) -> bool:
         return True
     inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()
     return any(field.name in inline_fields for field in read._scan_read_type)
+
+
+def read_rows(read, splits):
+    return read._execution.read_rows(splits)
+
+
+def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+    return read._execution.read_row_ids(index, row_ids, blob_parallelism=blob_parallelism)
+
+
+def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, managed=False):
+    return read._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=managed)
+
+
+def to_arrow(read, splits, parallelism, blob_parallelism):
+    return read._execution._materialize(splits, parallelism, blob_parallelism)
+
+
+def schema_for_read(read):
+    return read_arrow_schema(read.read_type)

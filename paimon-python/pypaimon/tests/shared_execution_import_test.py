@@ -186,7 +186,7 @@ class BlockPythonCasts(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonCasts())
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, RowType
-from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 from pypaimon.execution.native.metadata import RustTablePaths
 from pypaimon.common.options import CoreOptions

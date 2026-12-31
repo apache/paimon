@@ -45,12 +45,12 @@ def test_streaming_executors_declare_the_same_control_protocol():
     # declarations in a fresh interpreter rather than that test-only wrapper.
     script = """
 import inspect
-from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 for name in ('plan', 'checkpoint', 'restore', 'watermark',
              'notify_checkpoint_complete', 'close'):
     assert inspect.signature(getattr(AsyncStreamingTableScan, name)) == inspect.signature(
-        getattr(StreamTableScan, name)), name
+        getattr(StreamCursor, name)), name
 """
     result = subprocess.run([sys.executable, '-c', script], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, universal_newlines=True)
@@ -344,7 +344,7 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
 
 
 def test_close_remains_terminal_when_a_restore_finishes_late():
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    from pypaimon.execution.common.stream_cursor import StreamCursor
 
     entered, release = threading.Event(), threading.Event()
 
@@ -359,8 +359,7 @@ def test_close_remains_terminal_when_a_restore_finishes_late():
         def notify_checkpoint_complete(self, checkpoint):
             pytest.fail("acknowledged after close")
 
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
-        scan = StreamTableScan(object())
+    scan = StreamCursor(1000, CoreScan())
     with ThreadPoolExecutor(max_workers=1) as executor:
         restoring = executor.submit(scan.restore, 3)
         try:
@@ -376,7 +375,7 @@ def test_close_remains_terminal_when_a_restore_finishes_late():
 
 
 def test_native_stream_returns_core_plan_without_copying_or_decoding():
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    from pypaimon.execution.common.stream_cursor import StreamCursor
 
     class CoreScan:
         def __copy__(self):
@@ -386,8 +385,7 @@ def test_native_stream_returns_core_plan_without_copying_or_decoding():
             return expected
 
     expected = object()
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
-        scan = StreamTableScan(object())
+    scan = StreamCursor(1000, CoreScan())
     try:
         assert scan.plan() is expected
     finally:
@@ -397,7 +395,7 @@ def test_native_stream_returns_core_plan_without_copying_or_decoding():
 @pytest.mark.parametrize('old_watermark', [None, 50])
 @pytest.mark.parametrize('next_poll', ['wait', 'irrelevant', 'empty'])
 def test_poll_error_preserves_watermark_before_later_none_or_empty_poll(old_watermark, next_poll):
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    from pypaimon.execution.common.stream_cursor import StreamCursor
 
     class CoreScan:
         def __init__(self):
@@ -422,8 +420,7 @@ def test_poll_error_preserves_watermark_before_later_none_or_empty_poll(old_wate
                 self.last_watermark = 100
             return None
 
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
-        scan = StreamTableScan(object())
+    scan = StreamCursor(1000, CoreScan())
     try:
         with pytest.raises(ValueError, match='bad split'):
             scan.plan()
@@ -473,7 +470,7 @@ def test_missing_checkpoint_periodically_distinguishes_publication_from_expirati
 
 @pytest.mark.parametrize('result', [None, object()])
 def test_close_during_planning_does_not_return_or_restore_a_frame(result):
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+    from pypaimon.execution.common.stream_cursor import StreamCursor
 
     entered, release = threading.Event(), threading.Event()
 
@@ -492,8 +489,7 @@ def test_close_during_planning_does_not_return_or_restore_a_frame(result):
             self.restored.append(checkpoint)
 
     core = CoreScan()
-    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=core):
-        scan = StreamTableScan(object())
+    scan = StreamCursor(1000, core)
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             planning = executor.submit(scan.plan)

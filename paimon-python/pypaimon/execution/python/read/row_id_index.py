@@ -23,7 +23,7 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.execution.python.common import cached_property
+from pypaimon.common import cached_property
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.table.source.indexed_split import IndexedSplit, split_selections
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
