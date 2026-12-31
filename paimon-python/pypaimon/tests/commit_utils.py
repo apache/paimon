@@ -24,6 +24,15 @@ def python_commit(owner):
     return commit
 
 
+def callback_snapshot(context):
+    """Compare a callback snapshot with the published Python metadata."""
+    from pypaimon.write.commit_callback import CommitCallbackContext
+    if isinstance(context, CommitCallbackContext):
+        return context.snapshot
+    from pypaimon.execution.native.metadata import _snapshot as decode
+    return decode(context.snapshot)
+
+
 def message_files(message):
     """Inspect file metadata without replacing the message sent to the committer."""
     from pypaimon.write.commit_message import CommitMessage

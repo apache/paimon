@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import message_files, python_commit
+from pypaimon.tests.commit_utils import callback_snapshot, message_files, python_commit
 import os
 import shutil
 import tempfile
@@ -28,13 +28,6 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
-
-
-def _snapshot(context):
-    if isinstance(context, CommitCallbackContext):
-        return context.snapshot
-    from pypaimon.execution.native.metadata import _snapshot as decode
-    return decode(context.snapshot)
 
 
 class RecordingCallback(CommitCallback):
@@ -112,7 +105,7 @@ class CommitCallbackTest(unittest.TestCase):
         self.assertEqual(1, len(callback.contexts))
         ctx = callback.contexts[0]
         self.assertEqual(1, ctx.snapshot_id)
-        self.assertEqual('APPEND', _snapshot(ctx).commit_kind)
+        self.assertEqual('APPEND', callback_snapshot(ctx).commit_kind)
         self.assertGreater(len(ctx.commit_entries), 0)
 
         table_write.close()
@@ -136,8 +129,8 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertEqual(3, _snapshot(ctx).delta_record_count)
-        self.assertEqual(3, _snapshot(ctx).total_record_count)
+        self.assertEqual(3, callback_snapshot(ctx).delta_record_count)
+        self.assertEqual(3, callback_snapshot(ctx).total_record_count)
 
         table_write.close()
         table_commit.close()
@@ -366,13 +359,13 @@ class CommitCallbackTest(unittest.TestCase):
         table_commit.commit(table_write.prepare_commit())
 
         ctx = callback.contexts[0]
-        self.assertIsNotNone(_snapshot(ctx).next_row_id)
+        self.assertIsNotNone(callback_snapshot(ctx).next_row_id)
         for entry in ctx.commit_entries:
             self.assertIsNotNone(entry.file.first_row_id)
 
         total_rows = sum(e.file.row_count for e in ctx.commit_entries)
         self.assertEqual(3, total_rows)
-        self.assertEqual(total_rows, _snapshot(ctx).next_row_id)
+        self.assertEqual(total_rows, callback_snapshot(ctx).next_row_id)
 
         table_write.close()
         table_commit.close()
@@ -406,8 +399,8 @@ class CommitCallbackTest(unittest.TestCase):
             for entry in ctx.commit_entries:
                 self.assertIsNotNone(entry.file.first_row_id)
                 self.assertGreaterEqual(entry.file.first_row_id, prev_next_row_id)
-            self.assertGreater(_snapshot(ctx).next_row_id, prev_next_row_id)
-            prev_next_row_id = _snapshot(ctx).next_row_id
+            self.assertGreater(callback_snapshot(ctx).next_row_id, prev_next_row_id)
+            prev_next_row_id = callback_snapshot(ctx).next_row_id
 
         table_write.close()
         table_commit.close()

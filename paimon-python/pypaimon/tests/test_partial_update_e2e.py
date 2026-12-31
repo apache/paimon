@@ -386,28 +386,16 @@ class PartialUpdateMergeEngineE2ETest(unittest.TestCase):
 
     @pytest.mark.usefixtures("python_catalog")
     def test_partial_update_unsupported_options_guard_covers_raw_convertible(self):
-        """The read-side guard at ``TableRead.__init__`` must fire even
-        when the scan would dispatch every split through
-        ``RawFileSplitRead`` (single-snapshot, non-overlapping rows).
-
-        Before the guard moved to ``TableRead.__init__`` this case
-        silently bypassed validation because raw-convertible splits skip
-        ``MergeFileSplitRead`` entirely -- the read path's
-        ``_build_merge_function`` never ran, so an option like
-        ``ignore-delete`` was ignored on read.
-
-        The shared dispatch now also fires on the write path's first
-        flush (see ``_assert_partial_update_unsupported``), so we skip
-        ``_write`` here: the read-side guard runs at ``new_read()``
-        construction time regardless of whether data exists.
-        """
-        table = self._create_pk_table(
-            'pu_ignore_delete_raw_convertible',
-            extra_options={'ignore-delete': 'true'},
-        )
-        rb = table.new_read_builder()
+        # Enable the unsupported option only on the reader so the writer can
+        # produce a real split eligible for the raw-file fast path.
+        table = self._create_pk_table('pu_ignore_delete_raw_convertible')
+        self._write(table, [{'id': 1, 'a': 'A', 'b': None, 'c': None}])
+        rb = table.copy({'ignore-delete': 'true'}).new_read_builder()
+        plan = rb.new_scan().plan()
+        split, = plan.splits()
+        self.assertTrue(split.raw_convertible)
         with self.assertRaises(NotImplementedError) as cm:
-            rb.new_read()
+            rb.new_read().to_arrow(plan)
         msg = str(cm.exception)
         self.assertIn('partial-update', msg)
         self.assertIn('ignore-delete', msg)
