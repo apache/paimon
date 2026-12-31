@@ -86,8 +86,7 @@ the same method. Changing a builder affects only operations created afterward.
 ### Native Write and Commit
 
 Native Parquet writes support ordinary append tables, primary-key tables
-and Data Evolution tables. For a custom Python FileIO, open the catalog
-with `native.enabled=false`. See [Installation](./installation#install-the-package).
+and Data Evolution tables.
 
 For append tables, call `with_write_type()` before writing to select columns.
 Arrow input can use the full schema or the selected columns in the specified
