@@ -48,6 +48,8 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   def table: Table
 
+  protected def readTable: Table = table
+
   // Column pruning
   def requiredSchema: StructType
 
@@ -159,7 +161,7 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
 
   /** Builds a ReadBuilder; runtime filtering rebuilds one instead of mutating the previous. */
   protected def buildReadBuilder(partitionFilters: Seq[PartitionPredicate]): ReadBuilder = {
-    val _readBuilder = table.newReadBuilder().withReadType(readRowTypeWithPartitions)
+    val _readBuilder = readTable.newReadBuilder().withReadType(readRowTypeWithPartitions)
     if (partitionFilters.nonEmpty) {
       _readBuilder.withPartitionFilter(PartitionPredicate.and(partitionFilters.asJava))
     }
