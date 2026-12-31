@@ -561,6 +561,34 @@ class CachingFileIOTest(unittest.TestCase):
         delegate.get_file_size.side_effect = get_file_size
         return delegate
 
+    def test_cached_scalar_indexes_use_manifest_file_size(self):
+        from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
+        from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
+        from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTreeIndexReader
+        from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
+        from pypaimon.execution.python.globalindex.key_serializer import create_serializer
+        from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+        from pypaimon.schema.data_types import AtomicType
+
+        serializer = create_serializer(AtomicType('INT'))
+        for writer_cls, reader_cls in [(BTreeIndexWriter, BTreeIndexReader), (BitmapIndexWriter, BitmapIndexReader)]:
+            with self.subTest(reader=reader_cls.__name__):
+                delegate = LocalFileIO()
+                writer = writer_cls(delegate, self.cache_dir, serializer)
+                for row_id, key in enumerate([10, 20, 20, 30]):
+                    writer.write(key, row_id)
+                entry = writer.finish()[0]
+                size = os.path.getsize(os.path.join(self.cache_dir, entry.file_name))
+                meta = GlobalIndexIOMeta(entry.file_name, size, entry.meta)
+                cached = CachingFileIO(delegate, LocalMemoryCacheManager(1024 * 1024))
+                with patch.object(delegate, 'get_file_size', wraps=delegate.get_file_size) as get_size:
+                    reader = reader_cls(serializer, cached, self.cache_dir, meta)
+                    try:
+                        self.assertEqual([1, 2], reader.visit_equal(20).results().to_list())
+                    finally:
+                        reader.close()
+                    get_size.assert_not_called()
+
     def test_meta_file_is_cached(self):
         data = b"snapshot data"
         delegate = self._make_delegate({"snapshot-1": data})

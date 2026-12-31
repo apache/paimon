@@ -27,6 +27,7 @@ from pypaimon.execution.python.globalindex.block_compression import (
     BLOCK_TRAILER_LENGTH,
     decompress_block_with_trailer,
 )
+from pypaimon.filesystem.caching_file_io import _open_input_stream_with_known_size
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
@@ -79,7 +80,7 @@ class BitmapIndexReader:
         file_path = (io_meta.external_path
                      if io_meta.external_path
                      else index_path + "/" + io_meta.file_name)
-        self._input_stream = file_io.new_input_stream(file_path)
+        self._input_stream = _open_input_stream_with_known_size(file_io, file_path, io_meta.file_size)
         self._supports_pread = supports_pread(self._input_stream)
         self._io_lock = threading.Lock()
 
