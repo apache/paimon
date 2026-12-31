@@ -88,7 +88,7 @@ def _native_read_types_compatible(
         return False
     file_type_name = file_type.type.upper()
     current_type_name = current_type.type.upper()
-    if file_type_name == "TIME" or file_type_name.startswith("TIME("):
+    if file_type_name in ("TIME", "VARIANT") or file_type_name.startswith("TIME("):
         return False
     return (
         file_type_name == current_type_name
@@ -125,6 +125,8 @@ def _blob_native_covering_files(
     for f in files:
         name = f.file_name
         write_cols = set(f.write_cols if f.write_cols is not None else f.physical_columns or [])
+        if any(path.partition(".")[0] in projected and "." in path for path in write_cols):
+            return None  # a nested update needs the table reader to assemble the row
         carried = write_cols & projected
         if name.endswith((".blob", ".video")) or ".vector." in name:
             if carried:
@@ -192,7 +194,10 @@ def _has_incompatible_file_schema(
                 if schema_id == current_schema.id
                 else table.metadata_reader().schema(schema_id)
             )
-            cache[schema_id] = not _native_read_fields_compatible(
+            cache[schema_id] = any(
+                file_schema.options.get(f"fields.{f.name}.map.storage-layout", "").lower() == "shared-shredding"
+                for f in current_fields if isinstance(f.type, MapType)
+            ) or not _native_read_fields_compatible(
                 file_schema.fields,
                 current_fields,
             )
@@ -202,23 +207,39 @@ def _has_incompatible_file_schema(
 
 
 def raw_file_reader(table, columns):
+    from pypaimon.common.options.core_options import CoreOptions
+    from pypaimon.execution.python.common.table_options import MERGE_ENGINE, MergeEngine
+    from pypaimon.execution.python.read.merge_engine_support import raw_read_allowed
     from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
     from pypaimon.table.source.split import DataSplit
 
     blobs = {f.name for f in table.fields
              if is_blob_type(f.type) or is_array_blob_type(f.type) or is_map_blob_type(f.type)}
+    projected = set(columns) if columns is not None else {f.name for f in table.fields}
+    pk = table.is_primary_key_table
+    dv = table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
+    if pk:
+        engine = table.options.get(MERGE_ENGINE)
+        if engine == MergeEngine.SPARSE_UPDATE or (
+                not dv and engine in (MergeEngine.PARTIAL_UPDATE, MergeEngine.AGGREGATE)):
+            return lambda split: None
     cache = {}
 
     def files(split):
         if (not isinstance(split, DataSplit) or split.is_streaming
                 or any(d is not None for d in split.data_deletion_files or ())):
             return None
+        if pk and (not raw_read_allowed(split) or (
+                dv and any(f.level == 0 or f.delete_row_count for f in split.files))):
+            return None
         if blobs:
-            if columns is None or table.is_primary_key_table:
+            if columns is None or pk:
                 return None
             selected = _blob_native_covering_files(split.files, columns, blobs, table.partition_keys)
         else:
             selected = split.files if split.raw_convertible else None
+        if any(f.write_cols is not None and not projected.issubset(f.write_cols) for f in selected or ()):
+            return None
         if selected and not _has_incompatible_file_schema(table, [f.schema_id for f in selected], columns, cache):
             return selected
         return None

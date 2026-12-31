@@ -28,6 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.utils.arrow_utils import as_array
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
@@ -812,7 +813,7 @@ class _RowIdFetcher:
             )
 
         try:
-            ids = pa.array(row_ids, type=pa.int64())
+            ids = as_array(pa.array(row_ids, type=pa.int64()))
             arrow = self._read._read_row_ids(self._row_id_index.select(ids), ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload

@@ -106,8 +106,6 @@ def plan_windows(index, bounds, **kwargs):
 
 
 def raw_file_reader(table, columns):
-    if table._table_type_name in (table.FORMAT_TABLE, table.OBJECT_TABLE):
-        return lambda split: None
     builder = _native_read_builder(table)
     if columns is not None:
         builder.with_projection(columns)

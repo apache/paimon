@@ -153,7 +153,7 @@ class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
     @classmethod
     def _from_splits(cls, splits):
         # Only an empty result is independent of the captured vector scan.
-        if list(splits):
+        if splits:
             raise ValueError("Primary-key vector search requires a captured plan. "
                              "Use read_plan() or read_batch_plan().")
         return cls(0, [])

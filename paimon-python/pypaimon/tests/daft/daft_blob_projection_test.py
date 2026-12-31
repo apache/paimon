@@ -148,6 +148,14 @@ class BlobCoveringFilesTest(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual([f.file_name for f in got], ["data-a.parquet", "data-b.parquet"])
 
+    def test_nested_update_prevents_returning_an_old_parent_row(self):
+        files = self._files(
+            ("base.parquet", ["id", "profile"], 0, 4),
+            ("update.parquet", ["profile.age"], 0, 4),
+        )
+        self.assertIsNone(self.call(files, ["profile"]))
+        self.assertEqual(self.call(files, ["id"]), files[:1])
+
     def test_partition_column_projection_ignored_for_coverage(self):
         files = self._files(
             ("data-a.parquet", ["id", "name"], 0, 4),
