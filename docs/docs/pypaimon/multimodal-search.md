@@ -78,18 +78,44 @@ On a Data Evolution table, an update to an indexed column in the rows being
 indexed can cause a source conflict at commit. Rebuild the index from the
 latest snapshot. An unrelated append can still commit alongside the build.
 
+Python checks each updated partition against the indexes in the snapshot
+used for each commit attempt. It matches physical field IDs, even when the
+committer loaded the table before a worker's column was added or renamed.
+If a concurrent build indexes an updated column, the default `THROW_ERROR`
+action rejects the update.
+`DROP_PARTITION_INDEX` removes the affected indexes in the same commit as
+the update. Other partitions keep their indexes.
+
+After changing an indexed column's type, reload the table and repeat
+`table.create_global_index(column, index_type)`. A change in decimal scale,
+for example, changes the stored keys. Python rejects a stale Bitmap or BTree
+build if the key changed before planning or publication. A column rename
+that preserves the ID and type is safe.
+
+Python excludes incompatible ranges from lookup and coverage. It also
+skips older Python indexes that record only a scan snapshot or an unknown
+build schema ID. After schema evolution this applies to files without
+source metadata as well. A Python rebuild replaces these files atomically.
+Use `global-index.search-mode=full` for complete results during the rebuild.
+Identical duplicate entries in older manifests count as one file for
+lookup, replacement and removal.
+
 When upgrading a deployment that shares Bitmap indexes between Python and
 Native, upgrade Python readers before Python writers. New Python writers
 order dictionary keys by column type, as Native does. Updated Python readers
 can also read older byte-ordered dictionaries. Native can skip an older
-Bitmap index if its build schema is unknown. To enable indexed lookups for
-those files, drop and recreate the Bitmap index after upgrading.
+Bitmap index if its build schema is unknown. Rebuild those indexes with the
+updated Python writer to enable indexed lookups.
 
 Older Python writers truncated timestamps with more than six fractional
-digits to microseconds. Drop and rebuild Python-created Bitmap and BTree
+digits to microseconds. Rebuild Python-created Bitmap and BTree
 indexes on those columns before using them with Native. In particular, an
 older BTree can miss rows when two keys differ by less than a microsecond.
 During migration, set `global-index.enabled` to `false` for affected reads.
+
+A vector column uses one distance metric across partitions. When a partition
+filter selects only unindexed rows, Python uses the metric recorded for
+that column in the scan snapshot. It does not search the excluded partitions.
 
 ### Centroid shards and Bitmap filters
 

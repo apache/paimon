@@ -35,6 +35,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.index_types import LUMINA_IDENTIFIERS, VINDEX_IDENTIFIERS
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
 from pypaimon.globalindex.vector_search import VectorSearch
@@ -157,7 +158,6 @@ class AbstractVectorSearchReadImpl:
             self._scalar_pre_filter = self._refine_scalar_result(index_splits, result, snapshot)
             return index_splits, raw_splits
 
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
         index_type = _vector_index_type(index_splits)
         # Preserve the persisted metric even when these ANN segments are
         # replaced by exact raw reads.
@@ -311,10 +311,11 @@ class AbstractVectorSearchReadImpl:
     def _prepare_raw_search(self, index_splits, raw_splits, snapshot):
         raw_ranges = _raw_row_ranges(raw_splits)
         pre_filter = self._raw_pre_filter(raw_splits, snapshot)
-        if (index_splits and self._index_metric is None and raw_ranges
-                and (pre_filter is None or pre_filter)):
-            # Raw rows still need the persisted metric after all ANN ranges were skipped.
-            self._load_raw_search_metrics(index_splits)
+        if self._index_metric is None and raw_ranges and (pre_filter is None or pre_filter):
+            # ANN ranges may have been skipped during search or pruned during planning.
+            sources = index_splits or [s._metric_source for s in raw_splits if s._metric_source is not None]
+            if sources:
+                self._load_raw_search_metrics(sources)
         return raw_ranges, pre_filter
 
     def _open_offset_reader(self, vector_index_files, row_range_start, row_range_end,
@@ -928,18 +929,15 @@ def _merge_index_scores(merged_scores, result):
 
 def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None, *, metric_only=False):
     """Create a global index reader for vector search."""
-    from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
-        LUMINA_IDENTIFIERS,
-        LuminaVectorGlobalIndexReader,
-    )
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-    from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
-        PythonVindexVectorGlobalIndexReader)
     if index_type in LUMINA_IDENTIFIERS:
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader)
         return LuminaVectorGlobalIndexReader(
             file_io, index_path, index_io_meta_list, options
         )
     if index_type in VINDEX_IDENTIFIERS:
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader)
         return PythonVindexVectorGlobalIndexReader(
             file_io, index_path, index_io_meta_list, options, metric_only=metric_only
         )
@@ -1093,9 +1091,6 @@ def _configured_vector_metric(options, vector_column, index_type=None):
 
 
 def _raw_search_metric(table, vector_column, options, index_type=None):
-    from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import LUMINA_IDENTIFIERS
-    from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-
     table_map = _table_options_map(table)
     for source in (options, table_map):
         configured = _configured_vector_metric(source, vector_column, index_type)

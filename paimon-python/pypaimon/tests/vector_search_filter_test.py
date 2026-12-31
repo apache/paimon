@@ -94,6 +94,8 @@ pytestmark = pytest.mark.python_only
 
 
 class _StubSchema:
+    id = 0
+
     def __init__(self):
         self.options = {}
 
@@ -541,9 +543,9 @@ class VectorReaderFactoryTest(unittest.TestCase):
 
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
-            LUMINA_IDENTIFIERS,
             LuminaVectorGlobalIndexReader,
         )
+        from pypaimon.globalindex.index_types import LUMINA_IDENTIFIERS
         from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
 
         io_meta = GlobalIndexIOMeta(file_name="vec.index", file_size=1)

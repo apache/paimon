@@ -45,7 +45,7 @@ for name in (
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
     'pypaimon.data.map_shared_shredding', 'pypaimon.ray.compute_columns',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',
-    'pypaimon.globalindex.vindex_options', 'pypaimon.globalindex.full_text_options',
+    'pypaimon.globalindex.index_types', 'pypaimon.execution.common.full_text_options',
     'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',

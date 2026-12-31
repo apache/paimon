@@ -15,15 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Logical full-text index options shared by both backends."""
-
-FULL_TEXT_IDENTIFIER = "full-text"
+"""Format full-text option values for both execution backends."""
 
 
-_FULL_TEXT_OPTION_PREFIX = "full-text."
-
-
-def _option_value(value) -> str:
+def full_text_option_value(value) -> str:
     if isinstance(value, bool):
         return str(value).lower()
     if isinstance(value, list):

@@ -107,19 +107,3 @@ class GlobalIndexReader(ABC):
     @abstractmethod
     def close(self) -> None:
         pass
-
-
-class _BatchVectorReader(GlobalIndexReader):
-    """Normalize single and batched queries before opening an index file."""
-
-    def visit_vector_search(self, vector_search):
-        return _completed_future(self._search([vector_search.vector], vector_search)[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        return _completed_future(self._search(batch_vector_search.vectors, batch_vector_search))
-
-    def _search(self, vectors, query):
-        if query.include_row_ids is not None and query.include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
-        return self._run_search(vectors, query.limit, query.include_row_ids, query.options)

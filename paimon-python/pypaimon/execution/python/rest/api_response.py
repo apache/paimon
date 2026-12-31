@@ -622,69 +622,49 @@ class AuthTableQueryResponse(RESTResponse):
     column_masking: Optional[Dict[str, str]] = json_field("columnMasking", default=None)
 
 
-class ListPermissionsResponse(PagedResponse[PermissionAssignment]):
-
-    FIELD_PERMISSIONS = "permissions"
-
-    def __init__(self, permissions: Optional[List[PermissionAssignment]],
-                 next_page_token: Optional[str] = None):
-        self._permissions = permissions
+class _ManagementPage(PagedResponse[T]):
+    def __init__(self, items: Optional[List[T]], next_page_token: Optional[str]):
+        self._items = items
         self._next_page_token = next_page_token
+
+    def data(self) -> Optional[List[T]]:
+        return self._items
+
+    def get_next_page_token(self) -> Optional[str]:
+        return self._next_page_token
+
+    def to_dict(self) -> dict:
+        result = {self._field: None if self._items is None else [
+            None if item is None else item.to_dict() for item in self._items]}
+        if self._next_page_token is not None:
+            result[self.FIELD_NEXT_PAGE_TOKEN] = self._next_page_token
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict):
+        items = data.get(cls._field)
+        return cls(None if items is None else [
+            None if item is None else cls._model.from_dict(item) for item in items],
+            data.get(cls.FIELD_NEXT_PAGE_TOKEN))
+
+
+class ListPermissionsResponse(_ManagementPage[PermissionAssignment]):
+    _field = FIELD_PERMISSIONS = "permissions"
+    _model = PermissionAssignment
+
+    def __init__(self, permissions: Optional[List[PermissionAssignment]], next_page_token: Optional[str] = None):
+        super().__init__(permissions, next_page_token)
 
     def get_permissions(self) -> Optional[List[PermissionAssignment]]:
-        return self._permissions
-
-    def data(self) -> Optional[List[PermissionAssignment]]:
-        return self._permissions
-
-    def get_next_page_token(self) -> Optional[str]:
-        return self._next_page_token
-
-    def to_dict(self) -> dict:
-        result = {self.FIELD_PERMISSIONS: None if self._permissions is None else [
-            None if permission is None else permission.to_dict()
-            for permission in self._permissions]}
-        if self._next_page_token is not None:
-            result[PagedResponse.FIELD_NEXT_PAGE_TOKEN] = self._next_page_token
-        return result
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ListPermissionsResponse":
-        permissions = data.get(cls.FIELD_PERMISSIONS)
-        return cls(
-            None if permissions is None else [
-                None if permission is None else PermissionAssignment.from_dict(permission)
-                for permission in permissions],
-            data.get(PagedResponse.FIELD_NEXT_PAGE_TOKEN))
+        return self.data()
 
 
-class ListPoliciesResponse(PagedResponse[DataPolicy]):
-    FIELD_POLICIES = "policies"
+class ListPoliciesResponse(_ManagementPage[DataPolicy]):
+    _field = FIELD_POLICIES = "policies"
+    _model = DataPolicy
 
     def __init__(self, policies: Optional[List[DataPolicy]], next_page_token: Optional[str] = None):
-        self._policies = policies
-        self._next_page_token = next_page_token
+        super().__init__(policies, next_page_token)
 
     def get_policies(self) -> Optional[List[DataPolicy]]:
-        return self._policies
-
-    def data(self) -> Optional[List[DataPolicy]]:
-        return self._policies
-
-    def get_next_page_token(self) -> Optional[str]:
-        return self._next_page_token
-
-    def to_dict(self) -> dict:
-        result = {self.FIELD_POLICIES: None if self._policies is None else [
-            None if policy is None else policy.to_dict() for policy in self._policies]}
-        if self._next_page_token is not None:
-            result[PagedResponse.FIELD_NEXT_PAGE_TOKEN] = self._next_page_token
-        return result
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "ListPoliciesResponse":
-        policies = data.get(cls.FIELD_POLICIES)
-        return cls(
-            None if policies is None else [
-                None if policy is None else DataPolicy.from_dict(policy) for policy in policies],
-            data.get(PagedResponse.FIELD_NEXT_PAGE_TOKEN))
+        return self.data()

@@ -50,7 +50,7 @@ modules = [
     'pypaimon.read.table_read', 'pypaimon.common.read_support',
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
     'pypaimon.write.write_builder',
-    'pypaimon.write.table_update', 'pypaimon.write.input_adapter', 'pypaimon.globalindex.vindex_options',
+    'pypaimon.write.table_update', 'pypaimon.write.input_adapter', 'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
