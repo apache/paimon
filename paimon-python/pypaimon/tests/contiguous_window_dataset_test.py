@@ -311,9 +311,9 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             columns=["value", "payload"], group_key="episode", order_key="step",
             frame_offsets={"value": [-1, 0, 1], "payload": [0]}, boundary="pad")
 
-        builder = dataset._table._read
+        table = dataset._table
         with patch.object(dataset, "_read_rows", wraps=dataset._read_rows) as read, \
-                patch.object(builder, "row_id_index", wraps=builder.row_id_index) as index:
+                patch.object(table, "_row_id_index", wraps=table._row_id_index) as index:
             samples = dataset.__getitems__([3, 4, 3])
 
         projections = {tuple(call.args[1]): len(call.args[0]) for call in read.call_args_list}
