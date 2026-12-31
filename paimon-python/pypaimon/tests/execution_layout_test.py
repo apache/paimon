@@ -24,9 +24,9 @@ import sys
 import pytest
 
 
-def test_public_write_package_contains_only_callbacks_and_bucket_plan():
+def test_public_write_package_contains_only_callbacks():
     root = Path(__file__).resolve().parents[1] / 'write'
-    assert {path.name for path in root.glob('*.py')} == {'__init__.py', 'commit_callback.py', 'postpone_bucket.py'}
+    assert {path.name for path in root.glob('*.py')} == {'__init__.py', 'commit_callback.py'}
 
 
 def test_execution_package_layout():
@@ -54,7 +54,7 @@ sys.meta_path.insert(0, RejectExecution())
 modules = [
     'pypaimon.read.table_read', 'pypaimon.common.read_support',
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
-    'pypaimon.write.commit_callback', 'pypaimon.write.postpone_bucket',
+    'pypaimon.write.commit_callback',
     'pypaimon.table.data_evolution_merge_into',
     'pypaimon.globalindex.index_types',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',

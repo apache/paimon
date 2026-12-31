@@ -472,7 +472,6 @@ class RayShuffleTest(unittest.TestCase):
         from contextlib import closing
         from unittest.mock import patch
         from pypaimon.tests.commit_utils import plan_counts
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
 
         schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
         identifier = self._make_table(
@@ -482,7 +481,7 @@ class RayShuffleTest(unittest.TestCase):
         data = ray.data.from_arrow(pa.table({'id': [1, 2], 'pt': ['a', 'b']}, schema=schema))
 
         def write(counts):
-            builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(PostponeBucketPlan(counts))
+            builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(counts)
             with closing(builder.new_write()) as writer:
                 return writer.write_ray(data, hash_fixed_precluster='off')
 

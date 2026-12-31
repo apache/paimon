@@ -351,8 +351,9 @@ def test_postpone_write_arrow_keyword_and_partition_plan(tmp_path, use_native, e
     table = catalog.get_table('default.t')
     builder = table.new_postpone_fixed_bucket_write_builder()
     if explicit:
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
-        builder = builder.with_bucket_plan(PostponeBucketPlan({('a',): 3, ('b',): 5}))
+        counts = {('a',): 3, ('b',): 5}
+        builder = builder.with_bucket_plan(counts)
+        counts.clear()  # The builder must retain the layout it was given.
     rows = [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
     writer, commit = builder.new_write(), builder.new_commit()
     try:

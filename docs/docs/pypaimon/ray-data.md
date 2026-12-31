@@ -374,11 +374,13 @@ table_write.write_ray(
 table_write.close()
 ```
 
-An explicit `new_postpone_fixed_bucket_write_builder()` also enables the
-real-bucket path without setting `hash_fixed_precluster`. If the builder
-receives a complete plan through `with_bucket_plan()`, Ray routes rows with
-those counts and skips the statistics pass. An input partition missing from
-the plan fails the write before commit.
+Calling `new_postpone_fixed_bucket_write_builder()` also enables the
+real-bucket path without setting `hash_fixed_precluster`. Pass a dictionary
+to the builder's `with_bucket_plan()` method to skip the Ray statistics pass.
+For example, `builder.with_bucket_plan({("a",): 3, ("b",): 5})` assigns three
+buckets to partition `a` and five to `b`. Use tuples in partition key order,
+or `()` for an unpartitioned table. If an input partition is missing from
+the dictionary, the write fails before commit.
 
 ### Overwrite
 
