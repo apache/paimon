@@ -351,9 +351,10 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def list_permissions(self, request):
         from pypaimon_rust import ListPermissionsRequest
+        resource, access = request._resolve_target()
         query = ListPermissionsRequest(
-            records.native_resource(request.resource()), request.get_principal(),
-            request.get_access(), request.get_max_results(), request.get_page_token())
+            records.native_resource(resource), request.get_principal(),
+            access, request.get_max_results(), request.get_page_token())
         rows, token = self._native.list_permissions(query)
         return PagedList([records.assignment(row) for row in rows], token)
 

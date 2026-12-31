@@ -65,9 +65,12 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
 reader = VindexVectorGlobalIndexReader(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)])
 assert reader._reader is None and reader._index_input is None
+assert 'pyarrow' not in sys.modules
+assert not {'_load_lock', '_loading', '_generation'} & vars(reader).keys()
 with reader as entered:
     assert entered is reader
 reader.close()
+assert 'pyarrow' not in sys.modules
 assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution.python')) for name in sys.modules)
 """
     result = subprocess.run(
@@ -76,6 +79,44 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_close_from_parallel_input_callback_cancels_initialization():
+    # Bound the whole process because a deadlocked executor also blocks interpreter shutdown.
+    script = r"""
+import sys
+from unittest.mock import Mock
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+def read_at(length, offset):
+    if offset == 0:
+        reader.close()
+    return b'x'
+
+def open_reader(source):
+    source.pread_many([(0, 1), (1, 1)])
+    return backend
+
+io = Mock()
+stream = io.new_input_stream.return_value
+stream.read_at.side_effect = read_at
+backend = Mock()
+module = sys.modules['paimon_vindex'] = Mock()
+module.VectorIndexReader.side_effect = open_reader
+reader = VindexVectorGlobalIndexReader(io, '/indexes', [GlobalIndexIOMeta('index', 2)],
+                                       {'native.enabled': False, 'vindex.read.parallelism': 2})
+try:
+    reader.vector_metric()
+except RuntimeError as error:
+    assert 'closed during initialization' in str(error)
+else:
+    raise AssertionError('Published a closed reader')
+reader.close()
+backend.close.assert_called_once_with()
+stream.close.assert_called_once_with()
+"""
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=10)
 
 
 def test_missing_native_reader_does_not_open_python(monkeypatch):
@@ -135,6 +176,21 @@ def test_reader_errors_never_select_python(phase):
         assert raised.value is failure
         python.assert_not_called()
         reader.close()
+
+
+def test_failed_initialization_can_retry_on_the_same_reader():
+    failed, ready = Mock(), Mock()
+    failed._ensure_loaded.side_effect = OSError('failed to open')
+    ready.vector_metric.return_value = 'l2'
+    reader = _reader()
+    with patch(_NATIVE_FACTORY, side_effect=[failed, ready]) as create:
+        with pytest.raises(OSError, match='failed to open'):
+            reader.vector_metric()
+        assert reader._reader is None and reader._index_input is None
+        assert reader.vector_metric() == 'l2'
+        assert create.call_count == 2
+        reader.close()
+    ready.close.assert_called_once_with()
 
 
 def test_concurrent_queries_open_one_backend():

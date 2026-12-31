@@ -28,6 +28,8 @@ from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.common.metadata import same_fields
+from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.manifest.centroid_index_groups import (
     centroid_routers, check_centroid_deletes,
 )
@@ -347,13 +349,29 @@ def _validate_global_index_deletes(previous_entries, deleted_entries) -> None:
         if previous is None:
             raise RuntimeError(
                 'Trying to delete global index file %s which does not exist.' % meta.file_name)
-        previous_meta = previous.index_file
         if (previous.partition != deleted.partition or previous.bucket != deleted.bucket
-                or previous_meta != meta or previous_meta.dv_ranges != meta.dv_ranges
-                or previous_meta.external_path != meta.external_path
-                or previous_meta.global_index_meta != meta.global_index_meta):
+                or not _same_file_metadata(previous.index_file, meta)):
             raise RuntimeError(
                 'Index file %s metadata does not match the current entry.' % meta.file_name)
+
+
+def _same_file_metadata(current: IndexFileMeta, deleted: IndexFileMeta) -> bool:
+    # Type and name already matched. Neither the file nor its nested records
+    # may delegate a persisted-field check to a client subclass's __eq__.
+    if (current.file_size != deleted.file_size or current.row_count != deleted.row_count
+            or current.external_path != deleted.external_path):
+        return False
+    meta = current.global_index_meta
+    if meta is None:
+        if deleted.global_index_meta is not None:
+            return False
+    elif not same_fields(GlobalIndexMeta, meta, deleted.global_index_meta):
+        return False
+    ranges, other = current.dv_ranges, deleted.dv_ranges
+    if ranges is None or other is None:
+        return ranges is other
+    return ranges.keys() == other.keys() and all(
+        same_fields(DeletionVectorMeta, dv, other[name]) for name, dv in ranges.items())
 
 
 def _validate_retained_global_index_files(
@@ -387,8 +405,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
-        groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
+        groups[tuple(entry.partition.values), file.index_type, index_field_ids(meta)].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)
     return groups

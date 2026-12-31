@@ -170,7 +170,8 @@ def assignment(value: 'rust.PermissionAssignment') -> PermissionAssignment:
     columns = value.columns
     if columns is not None:
         columns = PermissionColumns(columns.column_names, columns.excluded_column_names)
-    return PermissionAssignment(_resource(value.resource), value.access, value.principal, columns, value.expire_time)
+    return PermissionAssignment._from_response_fields(
+        _resource(value.resource), value.access, value.principal, columns, value.expire_time)
 
 
 def native_policy(value: DataPolicy) -> 'rust.DataPolicy':

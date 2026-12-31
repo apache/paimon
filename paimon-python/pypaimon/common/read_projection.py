@@ -33,6 +33,12 @@ from pypaimon.schema.data_types import DataField, MapType, RowType, VectorType
 ROW_KIND_COLUMN = "_row_kind"
 
 
+def _add_row_kind_to_schema(schema: pa.Schema, column_name=ROW_KIND_COLUMN) -> pa.Schema:
+    """Prepend the row-kind transport column, normally named _row_kind."""
+    row_kind_field = pa.field(column_name, pa.string())
+    return pa.schema([row_kind_field] + list(schema))
+
+
 def table_read_fields(table):
     """Columns available to projections and filters, including tracked row IDs."""
     from pypaimon.table.special_fields import SpecialFields

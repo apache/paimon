@@ -14,8 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Any, Dict
-
 from pypaimon.common.java_string import is_blank, utf8_length
 
 
@@ -33,12 +31,3 @@ class RowFilter:
 
     def get_predicate(self) -> str:
         return self._predicate
-
-    def to_dict(self) -> Dict[str, Any]:
-        from pypaimon.execution.python.rest.management import row_filter_to_dict
-        return row_filter_to_dict(self)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "RowFilter":
-        from pypaimon.execution.python.rest.management import row_filter_from_dict
-        return row_filter_from_dict(cls, data)

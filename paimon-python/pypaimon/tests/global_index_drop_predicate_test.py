@@ -35,7 +35,7 @@ from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 SCHEMA = pa.schema([('id', pa.int32()), ('first', pa.string()), ('second', pa.string())])
 
 
-def _table(catalog, multipartition=False, data_evolution=True):
+def _table(catalog, multipartition=False, data_evolution=True, last_partition="y"):
     catalog.create_table('default.index_predicates', Schema.from_pyarrow_schema(
         SCHEMA, partition_keys=['second', 'first'] if multipartition else ['second'], options={
             'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': str(data_evolution).lower(),
@@ -45,7 +45,7 @@ def _table(catalog, multipartition=False, data_evolution=True):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict({
-            'id': [1, 2, 3], 'first': ['A', 'B', 'A'], 'second': ['x', 'x', 'y'],
+            'id': [1, 2, 3], 'first': ['A', 'B', 'A'], 'second': ['x', 'x', last_partition],
         }, schema=SCHEMA))
         commit.commit(writer.prepare_commit())
     finally:
@@ -194,6 +194,77 @@ def test_empty_index_selection_never_expands_to_the_whole_table(tmp_path):
             table.create_global_index('first', **kwargs)
     assert table.drop_global_index('id', dry_run=True) == count
     assert table.latest_snapshot().id == before
+
+
+@pytest.mark.parametrize('kind', ['fm', 'multivalue', 'rtree'])
+def test_single_column_indexes_reject_composite_keys_before_partition_selection(tmp_path, kind):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    table = _table(catalog)
+    before = table.latest_snapshot().id
+    for operation in (table.create_global_index, table.drop_global_index):
+        for partitions in ([], None):
+            with pytest.raises(ValueError, match='exactly one index column'):
+                operation(['id', 'first'], kind, partitions=partitions)
+    assert table.latest_snapshot().id == before
+
+
+def test_malformed_index_columns_never_target_a_different_index(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    table = _table(catalog)
+    count = table.create_global_index('id')
+    before = table.latest_snapshot().id
+    for columns in ('id,', ',id', 'id, ,first', ['id', ''], ['id', None], ['id', 'id'], ('id', 1)):
+        for operation in (table.create_global_index, table.drop_global_index):
+            with pytest.raises(ValueError, match='column'):
+                operation(columns)
+    assert table.latest_snapshot().id == before
+    assert table.drop_global_index('id', dry_run=True) == count > 0
+
+
+@pytest.mark.execution_defaults
+def test_python_drop_preserves_ordered_keys_for_external_index_types(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    table = _table(catalog)
+    # Model a multi-column manifest produced by Spark or Flink. Drops only use metadata.
+    messages = GlobalIndexBuilder(table, 'id', partitions={'second': 'x'}).build()
+    for message in messages:
+        for entry in message.index_adds:
+            entry.index_file.index_type = 'es-index'
+            entry.index_file.global_index_meta.extra_field_ids = [table.field_dict['first'].id]
+    with closing(table.new_batch_write_builder().new_commit()) as commit:
+        commit.commit(messages)
+    assert table.drop_global_index('id', 'es-index', dry_run=True) == 0
+    assert table.drop_global_index(['first', 'id'], 'es-index', dry_run=True) == 0
+    assert table.drop_global_index('id, first', 'es-index', dry_run=True) == 1
+    assert table.drop_global_index(['id', 'first'], 'es-index') == 1
+
+
+def test_exact_name_takes_precedence_over_comma_shorthand(tmp_path):
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = pa.schema([(name, pa.int32()) for name in ('id', 'value', 'id,value')])
+    table = indexes._create(catalog, schema=schema)
+    indexes._append(table, [{'id': 1, 'value': 2, 'id,value': 3}], schema)
+    assert table.create_global_index('id,value') == 1
+    meta = table.metadata_reader().index_entries()[0].index_file.global_index_meta
+    assert meta.index_field_id == table.field_dict['id,value'].id
+    assert table.drop_global_index(['id', 'value'], dry_run=True) == 0
+    assert table.drop_global_index(['id,value']) == 1
+
+
+def test_null_partition_specs_select_null_without_changing_sql_equality(rest_client):
+    table = _table(rest_client, last_partition=None)
+    null = pa.scalar(None, type=pa.string())
+    assert table.create_global_index('id', partitions={'second': null}) == 1
+    assert table.drop_global_index('id', partitions={'second': None}, dry_run=True) == 1
+    predicate = table.new_read_builder().new_predicate_builder().equal('second', None)
+    assert table.drop_global_index('id', partition_filter=predicate, dry_run=True) == 0
+    assert table.drop_global_index('id', partitions={'second': pa.scalar(None)}) == 1
 
 
 def test_local_native_index_actions_execute_in_rust(tmp_path):

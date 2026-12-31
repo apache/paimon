@@ -20,7 +20,7 @@
 from typing import Dict, List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex.index_request import IndexRequest
+from pypaimon.globalindex.index_request import _IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
 from pypaimon.table.sink import BatchCommitMessage
 
@@ -49,7 +49,7 @@ def drop_global_index(
     return dropper._run(table._write.build_global_index_drop, execute=True, dry_run=dry_run)
 
 
-class GlobalIndexDropper(IndexRequest):
+class GlobalIndexDropper(_IndexRequest):
     """Prepare index deletions without committing them."""
 
     def __init__(

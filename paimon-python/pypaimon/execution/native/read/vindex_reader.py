@@ -19,7 +19,7 @@
 
 from pypaimon.globalindex.global_index_reader import _BatchVectorReader
 from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
-from pypaimon.globalindex.vindex_input import VindexReaderResources, _filter_bytes
+from pypaimon.execution.common.vindex_input import VindexReaderResources, _filter_bytes
 from pypaimon.execution.native.table import _options_to_native
 
 
