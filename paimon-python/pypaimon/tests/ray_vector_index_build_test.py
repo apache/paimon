@@ -32,6 +32,7 @@ pytest.importorskip("paimon_vindex")
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.tests import ray_vector_search_test as fixtures
+from pypaimon.tests.index.sorted_index_build_test import _assert_index_source
 from pypaimon.tests.ray_vector_search_test import add_rows, VECTORS
 
 ray_cluster = fixtures.ray_cluster
@@ -79,8 +80,9 @@ def test_build_messages_do_not_publish_or_include_later_appends(table, ray_clust
         commit.commit(messages)
     finally:
         commit.close()
-    assert [(f.global_index_meta.row_range_start, f.global_index_meta.row_range_end)
-            for f in index_files(table)] == [(0, 2)]
+    files = index_files(table)
+    _assert_index_source(files, snapshot, table.raw_table.table_schema.id)
+    assert [(f.global_index_meta.row_range_start, f.global_index_meta.row_range_end) for f in files] == [(0, 2)]
     assert table.create_index("embedding", "ivf-flat", options=OPTIONS, execution="ray") == 1
 
 

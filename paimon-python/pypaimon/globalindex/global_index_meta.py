@@ -35,6 +35,12 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
+    def index_field_ids(self) -> tuple:
+        """Ordered index key. Centroid filter fields are auxiliary to the vector key."""
+        if not self.extra_field_ids or self.is_centroid_index():
+            return (self.index_field_id,)
+        return (self.index_field_id, *self.extra_field_ids)
+
     def has_centroid_scalar_fields(self) -> bool:
         return bool(self.extra_field_ids) and self.is_centroid_index()
 

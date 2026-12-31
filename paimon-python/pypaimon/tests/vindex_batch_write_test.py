@@ -191,7 +191,7 @@ class VindexBatchWriteTest(unittest.TestCase):
             (Mock(), Range(0, 9)),
         ]), patch(module + '.ADD_BATCH_SIZE', 1):
             with self.assertRaisesRegex(ValueError, '_ROW_ID is null'):
-                builder._build_generic_index([], [], Mock(), read, IndexPathProvider(builder._table))
+                builder._build_generic_index([], [], Mock(), read, IndexPathProvider(builder._table), b"source")
         writer.write_batch.assert_not_called()
         writer.finish.assert_not_called()
         writer.close.assert_called_once()

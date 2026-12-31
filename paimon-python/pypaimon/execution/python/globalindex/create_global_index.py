@@ -49,7 +49,8 @@ from pypaimon.execution.python.write.native_full_text_index_writer import Native
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
+from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     ADD_BATCH_SIZE,
     VindexVectorIndexWriter,
@@ -209,17 +210,18 @@ class PythonGlobalIndexBuilder:
         )
         index_paths = IndexPathProvider(self._table)
 
+        # Every shard must describe the same scan, even when workers finish after a new commit.
+        source_meta = DataEvolutionIndexSourceMeta(snapshot.id, self._table.table_schema.id).serialize()
         if self._index_type in _SORTED_INDEX_IDENTIFIERS:
             return self._build_sorted_index(
-                splits, unindexed_ranges, index_field, table_read, index_paths,
-                DataEvolutionIndexSourceMeta(snapshot.id).serialize() if snapshot else None)
+                splits, unindexed_ranges, index_field, table_read, index_paths, source_meta)
         if execution == "ray":
             from pypaimon.execution.python.globalindex.ray_index_build import build_vector_index
             return build_vector_index(
                 self, splits, unindexed_ranges, index_field, table_read,
-                index_paths, concurrency, ray_remote_args)
+                index_paths, source_meta, concurrency, ray_remote_args)
         return self._build_generic_index(
-            splits, unindexed_ranges, index_field, table_read, index_paths)
+            splits, unindexed_ranges, index_field, table_read, index_paths, source_meta)
 
     def _snapshot_for_plan(self, plan):
         snapshot_id = getattr(plan, "snapshot_id", None)
@@ -229,8 +231,7 @@ class PythonGlobalIndexBuilder:
         return snapshot_manager.get_latest_snapshot()
 
     def _build_sorted_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_paths,
-        source_meta=None,
+        self, splits, unindexed_ranges, index_field, table_read, index_paths, source_meta
     ) -> List[CommitMessage]:
         key_serializer = create_serializer(index_field.type)
         configured_records_per_range = (
@@ -311,7 +312,7 @@ class PythonGlobalIndexBuilder:
         raise ValueError("Unsupported sorted global index type: %s" % self._index_type)
 
     def _build_generic_index(
-        self, splits, unindexed_ranges, index_field, table_read, index_paths
+        self, splits, unindexed_ranges, index_field, table_read, index_paths, source_meta
     ) -> List[CommitMessage]:
         rows_per_shard = self._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD)
         if rows_per_shard <= 0:
@@ -335,8 +336,7 @@ class PythonGlobalIndexBuilder:
             try:
                 for index_split, index_range in shards:
                     message = self._build_generic_shard(
-                        index_split, index_range, index_field, table_read,
-                        index_paths.new_root_path())
+                        index_split, index_range, index_field, table_read, source_meta, index_paths.new_root_path())
                     if message is not None:
                         messages.append(message)
                 return messages
@@ -354,7 +354,7 @@ class PythonGlobalIndexBuilder:
 
         def build_shard(index_split, index_range, index_path):
             message = self._build_generic_shard(
-                index_split, index_range, index_field, table_read, index_path)
+                index_split, index_range, index_field, table_read, source_meta, index_path)
             if message is not None:
                 with completed_lock:
                     completed.append(message)
@@ -401,7 +401,7 @@ class PythonGlobalIndexBuilder:
             raise
 
     def _build_generic_shard(
-        self, index_split, index_range, index_field, table_read, index_path: str, file_name=None
+        self, index_split, index_range, index_field, table_read, source_meta, index_path: str, file_name=None
     ) -> Optional[CommitMessage]:
         writer = None
         try:
@@ -443,6 +443,7 @@ class PythonGlobalIndexBuilder:
                 self._index_type,
                 writer.finish(),
                 index_path,
+                source_meta=source_meta,
             )
             if not index_adds:
                 return None
@@ -574,7 +575,7 @@ def _to_index_manifest_entries(
     index_type: str,
     result_entries,
     index_path: str,
-    source_meta=None,
+    source_meta: bytes,
 ) -> List[IndexManifestEntry]:
     is_external = bool(global_index_external_paths(table.options))
     entries = []

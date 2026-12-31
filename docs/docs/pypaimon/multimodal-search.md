@@ -54,13 +54,27 @@ return a file count. Use `drop_global_index(..., dry_run=True)` to preview
 the number of files affected. Both operations require the latest snapshot
 and reject pinned views, time travel and incremental scans, even for a dry run.
 
+An exact column name takes precedence over comma-separated shorthand.
+If your schema contains a column named `a,b`, use `"a,b"` for that column
+and `["a", "b"]` for the composite BTree index on `a` and `b` in native
+execution. A list contains literal names in index order. Empty, duplicate
+and non-string entries raise `ValueError`.
+
 | Selection | Effect on create and drop |
 | --- | --- |
 | Omit both selection arguments | All partitions |
 | `partitions={"region": "us"}` or a list of such dictionaries | Matching partitions |
+| `partitions={"region": None}` or `partitions={"region": pa.scalar(None)}` | Partitions with a null region |
 | `partitions=[]` | No files, no commit and a count of zero |
 | `partition_filter=predicate` | Partitions matching a predicate on partition columns |
 | An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
+
+For an explicit predicate, use `builder.is_null("region")`. Equality to null
+never matches.
+
+On a Data Evolution table, an update to an indexed column in the rows being
+indexed can cause a source conflict at commit. Rebuild the index from the
+latest snapshot. An unrelated append can still commit alongside the build.
 
 ### Centroid shards and Bitmap filters
 
@@ -80,6 +94,9 @@ docs.create_index(
 neighbors = docs.search([0.1, 0.2, 0.3], column="embedding",
                         pre_filter="category = 'lake'").limit(10).to_arrow()
 ```
+
+To drop this index, call `docs.raw_table.drop_global_index("embedding", "ivf-flat")`.
+The scalar filters in `extra_fields` are dropped with the vector index.
 
 Centroid indexes require native execution on a local filesystem or a supported
 REST table. Without a matching scalar index, the filter applies only to the

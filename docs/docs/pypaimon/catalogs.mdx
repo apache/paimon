@@ -143,6 +143,11 @@ token paths, and inline AK/STS credentials take precedence over this environment
 variable. The discovered file uses the existing local-file loader, including
 credential refresh according to its `Expiration` field.
 
+When listing permissions or policies, set `max_results` to an integer from
+1 to 1000 or omit it. Booleans and floats raise `ValueError`. Permission
+listings preserve the access string and expiration timestamp returned by the
+server. New grants still require millisecond precision.
+
 </TabItem>
 
 </Tabs>

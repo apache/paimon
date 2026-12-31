@@ -19,7 +19,7 @@
 Index file metadata.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Optional
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
@@ -36,21 +36,13 @@ class IndexFileMeta:
     file_size: int
     row_count: int
     # For deletion vector index - maps data file name to DeletionVectorMeta
-    dv_ranges: Optional[Dict[str, DeletionVectorMeta]] = field(default=None)
+    dv_ranges: Optional[Dict[str, DeletionVectorMeta]] = None
     # External path for the index file (optional)
     external_path: Optional[str] = None
     # For global index
     global_index_meta: Optional[GlobalIndexMeta] = None
 
-    def __eq__(self, other):
-        if not isinstance(other, IndexFileMeta):
-            return False
-        return (
-            self.file_name == other.file_name and
-            self.file_size == other.file_size and
-            self.row_count == other.row_count and
-            self.index_type == other.index_type
-        )
-
     def __hash__(self):
-        return hash((self.file_name, self.file_size, self.row_count, self.index_type))
+        ranges = None if self.dv_ranges is None else frozenset(self.dv_ranges.items())
+        return hash((self.index_type, self.file_name, self.file_size, self.row_count,
+                     ranges, self.external_path, self.global_index_meta))

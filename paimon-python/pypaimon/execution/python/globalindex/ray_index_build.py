@@ -19,7 +19,7 @@
 
 
 def build_vector_index(builder, splits, unindexed_ranges, index_field, table_read,
-                       index_paths, concurrency, remote_args):
+                       index_paths, source_meta, concurrency, remote_args):
     import ray
     from pypaimon.execution.python.common import table_options as py_options
     from pypaimon.execution.python.globalindex.build_plan import split_by_global_index_shard
@@ -31,7 +31,7 @@ def build_vector_index(builder, splits, unindexed_ranges, index_field, table_rea
     # files from cleanup. Workers never publish index manifests or snapshots.
     outputs = [(index_paths.new_root_path(), new_global_index_file_name("vindex-" + builder._index_type))
                for _ in shards]
-    context = ray.put((builder, index_field, table_read))
+    context = ray.put((builder, index_field, table_read, source_meta))
     remote = ray.remote(_build_shard).options(**remote_args)
     pending = {}
     results = {}
@@ -60,8 +60,8 @@ def build_vector_index(builder, splits, unindexed_ranges, index_field, table_rea
 
 
 def _build_shard(context, shard, output):
-    builder, index_field, table_read = context
+    builder, index_field, table_read, source_meta = context
     index_path, file_name = output
     index_split, index_range = shard
     return builder._build_generic_shard(
-        index_split, index_range, index_field, table_read, index_path, file_name=file_name)
+        index_split, index_range, index_field, table_read, source_meta, index_path, file_name=file_name)

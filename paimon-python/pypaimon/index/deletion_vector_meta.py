@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 
-@dataclass
+@dataclass(unsafe_hash=True)
 class DeletionVectorMeta:
     """Metadata of deletion vector."""
 
@@ -27,14 +27,3 @@ class DeletionVectorMeta:
     offset: int
     length: int
     cardinality: Optional[int] = None
-
-    def __eq__(self, other):
-        if not isinstance(other, DeletionVectorMeta):
-            return False
-        return (self.data_file_name == other.data_file_name and
-                self.offset == other.offset and
-                self.length == other.length and
-                self.cardinality == other.cardinality)
-
-    def __hash__(self):
-        return hash((self.data_file_name, self.offset, self.length, self.cardinality))

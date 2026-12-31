@@ -347,11 +347,8 @@ def _validate_global_index_deletes(previous_entries, deleted_entries) -> None:
         if previous is None:
             raise RuntimeError(
                 'Trying to delete global index file %s which does not exist.' % meta.file_name)
-        previous_meta = previous.index_file
         if (previous.partition != deleted.partition or previous.bucket != deleted.bucket
-                or previous_meta != meta or previous_meta.dv_ranges != meta.dv_ranges
-                or previous_meta.external_path != meta.external_path
-                or previous_meta.global_index_meta != meta.global_index_meta):
+                or previous.index_file != meta):
             raise RuntimeError(
                 'Index file %s metadata does not match the current entry.' % meta.file_name)
 
@@ -387,8 +384,7 @@ def _global_index_ranges(entries):
         # A centroid group has the same range and fields as its router.
         if meta.is_centroid_index() and not meta.is_centroid_router():
             continue
-        extra = () if meta.has_centroid_scalar_fields() else tuple(meta.extra_field_ids or ())
-        groups[tuple(entry.partition.values), file.index_type, meta.index_field_id, extra].append(entry)
+        groups[tuple(entry.partition.values), file.index_type, meta.index_field_ids()].append(entry)
     for ranges in groups.values():
         ranges.sort(key=lambda entry: entry.index_file.global_index_meta.row_range_start)
     return groups

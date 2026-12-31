@@ -20,9 +20,21 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.execution.python.read.native_full_text_global_index_reader import NativeFullTextGlobalIndexReader
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.tests.vector_search_filter_test import _StubTable, _entry, _field
+
+
+def test_unsupported_scalar_predicates_complete_without_opening_the_index():
+    io = Mock()
+    reader = NativeFullTextGlobalIndexReader(io, 'indexes', [GlobalIndexIOMeta('text', 1)])
+    field = _field(0, 'text', 'STRING')
+    for future in (reader.visit_equal(field, 'a'), reader.visit_is_null(field),
+                   reader.visit_in(field, ['a']), reader.visit_between(field, min_v='a', max_v='b')):
+        assert future.done() and future.result() is None
+    io.new_input_stream.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["sync_error", "sync_interrupt", "completed", "pending", "failed"])

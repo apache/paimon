@@ -22,7 +22,6 @@ import threading
 from typing import List
 
 from pypaimon.globalindex.global_index_reader import (
-    FieldRef,
     GlobalIndexReader,
     _completed_future,
 )
@@ -112,53 +111,6 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
             except Exception:
                 stream.close()
                 raise
-
-    # =================== unsupported =====================
-
-    def visit_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_not_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_less_than(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_less_or_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_greater_than(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_greater_or_equal(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_is_null(self, field_ref: FieldRef):
-        return _completed_future(None)
-
-    def visit_is_not_null(self, field_ref: FieldRef):
-        return _completed_future(None)
-
-    def visit_in(self, field_ref: FieldRef, literals: List[object]):
-        return _completed_future(None)
-
-    def visit_not_in(self, field_ref: FieldRef, literals: List[object]):
-        return _completed_future(None)
-
-    def visit_starts_with(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_ends_with(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_contains(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_like(self, field_ref: FieldRef, literal: object):
-        return _completed_future(None)
-
-    def visit_between(self, field_ref: FieldRef, min_v: object, max_v: object):
-        return _completed_future(None)
 
     def close(self) -> None:
         if self._native_reader is not None:

@@ -36,6 +36,7 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
         self._native = Options(self._options).get(CatalogOptions.NATIVE_ENABLED)
         self._options.pop(CatalogOptions.NATIVE_ENABLED.key(), None)
         self._backend = None
+        self._loading = None
         self._load_lock = threading.RLock()
         self._generation = 0
 
@@ -58,7 +59,11 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
             # FileIO initialization can reenter the public reader's close().
             # Its candidate must then be released instead of being published.
             if generation == self._generation:
-                reader._ensure_loaded()
+                self._loading = reader
+                try:
+                    reader._ensure_loaded()
+                finally:
+                    self._loading = None
             if generation != self._generation:
                 cancelled = RuntimeError('Vector index reader closed during initialization')
                 try:
@@ -87,10 +92,16 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()
-        return False
+        from pypaimon.common.read_support import close_read_source
+        close_read_source(self, exc_val)
 
     def close(self):
+        # The loader waits for its own input callbacks. Let it close the candidate
+        # after those reads finish. Unrelated callers still wait for initialization.
+        loading = self._loading
+        if loading is not None and loading._in_read_callback() is True:
+            self._generation += 1
+            return
         with self._load_lock:
             self._generation += 1
             reader, self._backend = self._backend, None

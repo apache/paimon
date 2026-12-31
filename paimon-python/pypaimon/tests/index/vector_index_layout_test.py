@@ -125,6 +125,10 @@ def test_centroid_shards_and_bitmap_filter(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap', 'tenant': 'bitmap'}) == 5
     files = indexes._files(table)
+    for view in (table, python_table(table)):
+        with pytest.raises(ValueError, match='column'):
+            view.drop_global_index(['embedding', 'status', 'tenant'], 'ivf-flat')
+        assert view.drop_global_index('embedding', 'ivf-flat', dry_run=True) == len(files)
     roles = Counter(file.global_index_meta.index_meta[:10] for file in files)
     assert roles == {b'PAIMCENT\x01R': 1, b'PAIMCENT\x01S': 2, b'PAIMCENT\x01B': 2}
     assert sum(file.global_index_meta.is_centroid_router() for file in files) == 1

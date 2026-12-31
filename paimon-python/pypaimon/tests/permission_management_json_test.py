@@ -17,12 +17,14 @@
 
 import json
 import unittest
+from enum import Enum
 
 from pypaimon.execution.python.rest.api_request import (
     GrantPermissionRequest, RevokePermissionRequest
 )
 from pypaimon.execution.python.rest.api_response import ListPermissionsResponse
 from pypaimon.common.json_util import JSON
+from pypaimon.management.list_policies_request import ListPoliciesRequest
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_access import PermissionAccess
@@ -225,6 +227,19 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual(("id", "region"), columns.get_column_names())
         with self.assertRaises(AttributeError):
             columns.get_column_names().append("email")
+
+    def test_management_lists_require_integer_page_sizes(self):
+        class PageSize(int, Enum):
+            SMALL = 25
+
+        for request, resource in ((ListPermissionsRequest, ResourceType.CATALOG),
+                                  (ListPoliciesRequest, table_resource())):
+            for invalid in (True, False, 1.5, "25"):
+                with self.assertRaisesRegex(ValueError, "maxResults must be an integer"):
+                    request(resource, max_results=invalid)
+            page = request(resource, max_results=PageSize.SMALL).with_page_token("next")
+            self.assertIs(type(page.get_max_results()), int)
+            self.assertEqual(25, page.get_max_results())
 
     def test_permission_list_requires_exact_resource_and_bounds_page_size(self):
         with self.assertRaisesRegex(ValueError, "exact target"):

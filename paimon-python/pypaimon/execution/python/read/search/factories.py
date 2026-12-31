@@ -26,7 +26,7 @@ from pypaimon.execution.python.globalindex.vector_index_options import VectorInd
 from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
     PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily,
 )
-from pypaimon.globalindex.vindex_options import is_multi_vector_type
+from pypaimon.execution.python.globalindex.vindex_options import is_multi_vector_type
 
 
 def _is_primary_key_vector_search(request):

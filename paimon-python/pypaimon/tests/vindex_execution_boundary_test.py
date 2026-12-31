@@ -78,6 +78,44 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_close_from_parallel_input_callback_cancels_initialization():
+    # Bound the whole process because a deadlocked executor also blocks interpreter shutdown.
+    script = r"""
+import sys
+from unittest.mock import Mock
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+def read_at(length, offset):
+    if offset == 0:
+        reader.close()
+    return b'x'
+
+def open_reader(source):
+    source.pread_many([(0, 1), (1, 1)])
+    return backend
+
+io = Mock()
+stream = io.new_input_stream.return_value
+stream.read_at.side_effect = read_at
+backend = Mock()
+module = sys.modules['paimon_vindex'] = Mock()
+module.VectorIndexReader.side_effect = open_reader
+reader = VindexVectorGlobalIndexReader(io, '/indexes', [GlobalIndexIOMeta('index', 2)],
+                                       {'native.enabled': False, 'vindex.read.parallelism': 2})
+try:
+    reader.vector_metric()
+except RuntimeError as error:
+    assert 'closed during initialization' in str(error)
+else:
+    raise AssertionError('Published a closed reader')
+reader.close()
+backend.close.assert_called_once_with()
+stream.close.assert_called_once_with()
+"""
+    subprocess.run([sys.executable, '-c', script], check=True, timeout=10)
+
+
 def test_missing_native_reader_does_not_open_python(monkeypatch):
     # Restoring all of sys.modules would orphan the lazily imported reader on Python 3.10.
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)

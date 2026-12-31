@@ -68,7 +68,6 @@ pypaimon/
     merge_transform.py          Update schema and MERGE callback entry points
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
-    vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
   manifest/                     Reader contracts, manifest entries and schemas
@@ -95,6 +94,7 @@ pypaimon/
     common/
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
+      vindex_input.py           Vector index input callbacks and stream ownership
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -269,7 +269,9 @@ queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
 including for a shard starting at zero. Emptiness checks, offsets and top-k
 selection stay in Rust and preserve the read snapshot. Once a caller obtains the
 mutable bitmap, future operations use its current contents. Python execution
-owns the paimon-vindex writer options and the full-text SDK metadata codec.
+owns vector type checks, the paimon-vindex writer options and the full-text
+SDK metadata codec. Built-in scored results support pickle after selection,
+offsets and bitmap access. Custom score getters must themselves support pickle.
 The public query types share one conversion from global to shard-local row IDs.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
@@ -307,7 +309,9 @@ partition literal normalization. Explicit builders and Ray planning produce
 staged messages. Python binds partition predicate positions to its partition
 row layout. Rust binds by name. Publication checks row ID coverage on tracked
 append tables and indexed column changes on Data Evolution tables.
-Primary-key tables use their own file indexes.
+The Python builder captures the scan snapshot and schema once and passes
+them to local and Ray workers for every index shard. Primary-key tables use
+their own file indexes.
 The public sorted index metadata type delegates binary encoding to
 `execution/python/globalindex`. Centroid marker checks are pure metadata
 operations. The Python manifest layer validates complete centroid groups.
@@ -410,6 +414,23 @@ selects latest. Shard callbacks use an internal binding bridge; they are not par
 Plan/Read API. SDK vector, batch-vector, full-text and hybrid builders share
 one `execute()` entry point. PyPaimon's existing public search methods delegate
 to it through the Native adapters.
+
+## Migrating index implementations
+
+* Replace internal imports of `pypaimon.globalindex.vindex_input` with
+  `pypaimon.execution.common.vindex_input`. The standalone reader import
+  in `pypaimon.globalindex.vindex_reader` is unchanged. Python vector type
+  checks moved to `pypaimon.execution.python.globalindex.vindex_options`.
+* Rebuild uncommitted Python vector or full-text shards produced by older
+  workers before publishing them. Those messages lack the scan metadata
+  needed to detect concurrent column updates.
+* `IndexFileMeta` equality includes deletion vector ranges, the external
+  path and global index metadata. To group files by type and name alone,
+  use `(file.index_type, file.file_name)`.
+* When matching an index definition, keep the field IDs in key order.
+  A multi-column `es-index` uses all its columns. A centroid vector index
+  uses the vector field alone. Update conflict checks still include
+  auxiliary scalar fields.
 
 ## Corresponding execution APIs
 
@@ -544,7 +565,9 @@ Close retained readers on completion, cancellation and failures. Cleanup errors
 must not replace a primary read/conversion failure. Ray adapters close their
 worker readers, and Torch prefetch producers observe cancellation while waiting
 on a full queue. Vindex initialization/close support callback reentry without
-publishing a candidate cancelled during initialization.
+publishing a candidate cancelled during initialization. When a parallel input
+callback closes its own reader, the loader drains the reads and releases the
+candidate. An independent caller waits for initialization to finish.
 
 Tests cover process-isolated backend imports, public hooks and serialization,
 empty results versus unsupported operations, source cleanup, fallback boundaries

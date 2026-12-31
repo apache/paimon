@@ -92,15 +92,7 @@ def assignment_fields(cls, data):
 
 
 def permission_assignment_from_dict(cls, data):
-    # Like Java's Jackson constructor, listing a grant preserves server values.
-    # Incoming grant requests pass the same fields through the validating constructor.
-    expire_time = data.get(cls.FIELD_EXPIRE_TIME)
-    if expire_time is not None and not isinstance(expire_time, str):
-        raise TypeError("expireTime must be a string, got {!r}.".format(expire_time))
-    assignment = cls.__new__(cls)
-    (assignment._resource, assignment._access, assignment._principal,
-     assignment._columns, assignment._expire_time) = assignment_fields(cls, data)
-    return assignment
+    return cls._from_response_fields(*assignment_fields(cls, data))
 
 
 def policy_fields_to_dict(value):

@@ -80,8 +80,7 @@ def indexed_row_ranges(
         if (
             meta is None
             or index_file.index_type != index_type
-            or meta.index_field_id != index_field_id
-            or (meta.extra_field_ids and not meta.has_centroid_scalar_fields())
+            or meta.index_field_ids() != (index_field_id,)
         ):
             continue
         ranges.append(Range(meta.row_range_start, meta.row_range_end))

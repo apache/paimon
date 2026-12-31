@@ -129,6 +129,18 @@ def test_dropping_a_database_or_function_removes_its_grants(rest):
             for grant in server.permission_store.values()] == [(ResourceType.DATABASE, 'default')]
 
 
+def test_listing_preserves_server_expiry_precision(rest):
+    catalog, server = rest
+    expiry = '2099-01-01T00:00:00.123456Z'
+    server.permission_store['listed'] = PermissionAssignment.from_dict({
+        'resource': _table('users').to_dict(), 'access': 'SELECT', 'principal': 'reader', 'expireTime': expiry})
+    request = ListPermissionsRequest(ResourceType.TABLE, 'default', 'users')
+    grant, = catalog.permission_management().list_permissions(request).elements
+    assert grant.get_expire_time() == expiry
+    with pytest.raises(ValueError, match='millisecond'):
+        PermissionAssignment(grant.get_resource(), grant.get_access(), grant.get_principal(), expire_time=expiry)
+
+
 @pytest.mark.parametrize('expire_time, expired', [
     (None, False),
     ('2099-01-01T00:00:00.123000000Z', False),

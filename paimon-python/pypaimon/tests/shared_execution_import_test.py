@@ -64,10 +64,13 @@ from pypaimon.execution.native.catalog import records
 
 resource = SimpleNamespace(resource_type=SimpleNamespace(name='TABLE'), database='db', table='orders',
                            function=None, view=None)
-grant = SimpleNamespace(resource=resource, access='select', principal='analyst', columns=None, expire_time=None)
+grant = SimpleNamespace(resource=resource, access='select', principal='analyst', columns=None,
+                        expire_time='2027-01-01T00:00:00.123456Z')
 policy = SimpleNamespace(resource=resource, principal='analyst', column_mask=None,
                          row_filter=SimpleNamespace(predicate='id > 0'))
-assert records.assignment(grant).get_access() == 'SELECT'
+listed = records.assignment(grant)
+assert listed.get_access() == grant.access
+assert listed.get_expire_time() == grant.expire_time
 assert records.policy(policy).get_row_filter().get_predicate() == 'id > 0'
 assert not any(name.startswith('pypaimon.execution.python.rest') for name in sys.modules)
 """

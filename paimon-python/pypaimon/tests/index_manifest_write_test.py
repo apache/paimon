@@ -20,11 +20,13 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -72,6 +74,23 @@ class IndexManifestWriteTest(unittest.TestCase):
             ),
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
+
+    def test_file_equality_includes_path_ranges_and_source(self):
+        original = self._entry('index', 3)
+        index = original.index_file
+        meta = index.global_index_meta
+        self.assertEqual((3, 4), meta.index_field_ids())
+        ranges = {'data': DeletionVectorMeta('data', 0, 1, 1)}
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        for changed in (replace(index, external_path='/other/index'), replace(index, dv_ranges=ranges),
+                        replace(index, global_index_meta=replace(meta, source_meta=b'changed'))):
+            self.assertNotEqual(index, changed)
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(previous, [replace(original, index_file=changed)])
+        files = {replace(index, dv_ranges=ranges)}
+        self.assertIn(replace(index, dv_ranges=dict(ranges)), files)
+        self.assertNotIn(replace(index, dv_ranges={'data': replace(ranges['data'], cardinality=2)}), files)
 
     def test_write_read_roundtrip(self):
         imf = IndexManifestFile(self._table())
