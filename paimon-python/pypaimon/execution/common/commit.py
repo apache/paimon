@@ -118,7 +118,7 @@ def publish(owner, messages, identifier, snapshot_properties):
         return
     # A failed response can follow a successful publication. Never abort here.
     execution, messages = owner._prepare(messages)
-    return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
+    return owner.table._write.publish(owner, execution, messages, identifier, snapshot_properties)
 
 
 def close_commit(owner):

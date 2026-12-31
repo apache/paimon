@@ -26,7 +26,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
+from pypaimon.execution.common.bucket_plan import statistics_batch, statistics_schema
+from pypaimon.ray.write import _combine_statistics, _partition_statistics
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
@@ -162,10 +163,10 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
     data = pa.table({'id': [1, 2, 3, 4], partition: ['west', 'east', 'west', 'west'],
                      'value': ['data'] * 4})
     workers = [pickle.loads(pickle.dumps(planner)) for _ in range(2)]
-    batches = [worker.partition_statistics(data.slice(i * 2, 2)) for i, worker in enumerate(workers)]
+    batches = [_partition_statistics(worker, data.slice(i * 2, 2)) for i, worker in enumerate(workers)]
     assert all(len(set(batch.column_names)) == batch.num_columns for batch in batches)
-    with patch('pypaimon.execution.native.write.postpone_bucket._plan_dict',
-               side_effect=AssertionError('Materialized a partition dictionary before routing')):
+    with patch.object(PostponeBucketPlan, 'as_dict',
+                      side_effect=AssertionError('Materialized a partition dictionary before routing')):
         consumed = []
 
         def worker_batches():
@@ -173,10 +174,10 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
                 consumed.append(i)
                 yield batch
 
-        stats = planner.combine_statistics(worker_batches())
+        stats = _combine_statistics(table, worker_batches())
         assert isinstance(stats, pa.RecordBatchReader)
         assert not consumed
-        plan = pickle.loads(pickle.dumps(planner.plan(stats)))
+        plan = PostponeBucketPlan(pickle.loads(pickle.dumps(planner.plan(stats))))
         assert consumed == [0, 1]
         assert plan.to_arrow(table).num_rows == 2
         assert len(create_input_router(table, plan).route(data)) == 4
@@ -193,18 +194,17 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
         names=['row_count', 'row_count', 'data_size'])
     expected = PostponeBucketPlan({('west',): 2})
     core.plan.return_value = expected.to_arrow(table)
-    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
+    with patch('pypaimon.execution.native.table._native_table',
                return_value=native_table), \
             patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
             patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
         planner = create_postpone_bucket_planner(table, known_num_buckets={})
-        assert isinstance(planner, NativePostponeBucketPlanner)
+        assert planner is core
         assert not isinstance(planner, PythonPostponeBucketPlanner)
         batch = pa.table({'id': [1, 2, 3], 'row_count': ['west'] * 3, 'value': ['data'] * 3})
-        stats = planner.input_partition_stats(batch)
-        assert stats == {('west',): (3, 80)}
-        assert planner.plan(stats).as_dict() == expected.as_dict()
+        stats = planner.input_statistics(batch)
+        assert PostponeBucketPlan(planner.plan(stats)).as_dict() == expected.as_dict()
     native_table.new_postpone_fixed_bucket_write_builder.assert_not_called()
     transported = core.input_statistics.call_args[0][0]
     assert transported is batch
@@ -217,11 +217,11 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
 @pytest.mark.execution_defaults
 def test_planner_combines_partition_statistics_from_all_input_batches(tmp_path):
     table = _table(tmp_path, bucket='-2')
-    planner = NativePostponeBucketPlanner(table, {})
+    planner = create_postpone_bucket_planner(table, {})
     batch = pa.record_batch([['west', 'west', 'east'], [1, 2, 3]], names=['p', 'id'])
     data = _uncombined_table(batch)
-    assert planner.input_partition_stats(data) == {('west',): (2, 0), ('east',): (1, 0)}
-    stats = planner.partition_statistics(data)
+    stats = _partition_statistics(planner, data)
+    assert sorted(zip(*(c.to_pylist() for c in stats.columns))) == [('east', 1, 0), ('west', 2, 0)]
     assert stats.num_rows == 2
     assert stats.column_names == ['0', '1', '2']
 
@@ -232,14 +232,14 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path):
 
     table = _table(tmp_path, bucket='-2')
     planner = create_postpone_bucket_planner(table, {})
-    expected = planner.plan({('west',): (13, 0)})
-    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
+    expected = planner.plan(statistics_batch(statistics_schema(table), {('west',): (13, 0)}))
+    with patch('pypaimon.execution.native.table._native_table',
                side_effect=AssertionError('Reloaded table on worker')):
         restored = pickle.loads(pickle.dumps(planner))
-        assert restored.current_plan().as_dict() == expected.as_dict()
+        assert restored.current_plan().equals(expected)
     failure = RuntimeError('worker statistics failed')
     with patch.object(PostponeBucketPlanner, 'input_statistics', side_effect=failure), \
             patch.object(PythonPostponeBucketPlanner, 'input_partition_stats', side_effect=AssertionError):
         with pytest.raises(RuntimeError) as raised:
-            restored.input_partition_stats(pa.table({'id': [1], 'p': ['west'], 'value': ['x']}))
+            restored.input_statistics(pa.table({'id': [1], 'p': ['west'], 'value': ['x']}))
     assert raised.value is failure

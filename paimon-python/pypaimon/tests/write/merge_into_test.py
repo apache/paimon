@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col, lit
 
@@ -534,7 +535,6 @@ def test_table_source_keeps_its_selected_branch(tmp_path):
 @pytest.mark.parametrize('location', ['local', 'file-uri', 'directory', 'external'])
 def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_path, stream, source_mode, location):
     from pathlib import Path
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
 
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     warehouse = tmp_path / 'source'
@@ -560,7 +560,7 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
     source = catalog.get_table('db.source')
     builder = source.new_batch_write_builder()
     writer = builder.new_write()
-    assert not isinstance(writer, NativeTableWrite)
+    assert not is_native_writer(writer)
     values = [dict(id=1, value=11, name='new', **{'pa#rt': 'a/b'}),
               dict(id=2, value=22, name='insert', **{'pa#rt': 'a%b'})]
     if source_mode == 'evolution':

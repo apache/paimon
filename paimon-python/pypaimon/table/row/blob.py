@@ -22,7 +22,7 @@ from typing import BinaryIO, Callable, Optional, Union
 from urllib.parse import urlparse
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.uri_reader import UriReader, FileUriReader
+from pypaimon.common.uri_reader import UriReader, FileUriReader, HttpUriReader
 
 
 class BlobDescriptor:
@@ -825,6 +825,11 @@ class BlobData(Blob):
     def data(self) -> bytes:
         return self._data
 
+    @property
+    def blob_source(self):
+        """The literal payload, unless a subclass owns the stream."""
+        return self._data if type(self) is BlobData else None
+
     def to_data(self) -> bytes:
         return self._data
 
@@ -848,6 +853,14 @@ class BlobRef(Blob):
     def __init__(self, uri_reader: UriReader, descriptor: BlobDescriptor):
         self._uri_reader = uri_reader
         self._descriptor = descriptor
+
+    @property
+    def blob_source(self):
+        """Expose portable HTTP ranges. Other references keep their own reader."""
+        if (type(self) is BlobRef and type(self._uri_reader) is HttpUriReader
+                and type(self._descriptor) is BlobDescriptor):
+            return self._descriptor
+        return None
 
     def to_data(self) -> bytes:
         try:

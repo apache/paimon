@@ -17,7 +17,7 @@
 
 """An unused vector format must not disable Parquet/Blob Native mutations."""
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_commit, message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -153,11 +153,10 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, s
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
                      if isinstance(table, RustTable) else
-                     'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+                     'pypaimon.execution.native.write.builder.publish')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
     finally:
         commit.close()
     actual = [{key: value for key, value in row.items() if key != '_ROW_ID'} for row in _read(table)]

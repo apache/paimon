@@ -403,7 +403,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     wire, = update.with_plan.call_args.args
     assert wire is captured
     assert wire.snapshot_id() == captured.snapshot_id()
-    update.new_update_by_row_id.assert_called_once_with(blob_row_encoder=None)
+    update.new_update_by_row_id.assert_called_once_with()
     assert operation is update.new_update_by_row_id.return_value
 
 
