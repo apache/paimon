@@ -30,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.streaming_table_scan import StreamTableScan
+from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
@@ -117,7 +117,7 @@ def _frame(builder, snapshot=None):
                 side_effect=AssertionError('Native stream fell back')))
         scan = builder.new_streaming_scan()
     try:
-        assert isinstance(scan, StreamTableScan)
+        assert isinstance(scan, StreamCursor)
         if snapshot is not None:
             scan.restore(snapshot.id)
         return scan.plan()
@@ -153,7 +153,7 @@ def test_every_poll_refreshes_authorization_and_failed_frames_remain_retryable(s
     server.table_query_auth_store[table.identifier.get_full_name()] = authorize
     builder = _builder(table, ['name'], PredicateBuilder(table.fields).equal('id', 2))
     scan = builder.with_consumer_id('auth-progress').new_streaming_scan()
-    assert isinstance(scan, StreamTableScan)
+    assert isinstance(scan, StreamCursor)
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'permission denied', 403), 403)
     with patch.object(server, '_table_query_auth_handle', return_value=denied):
         with pytest.raises(Exception, match='403|permission|denied'):
@@ -287,7 +287,7 @@ def test_custom_authorization_environment_keeps_its_python_policy(source, custom
     install_policy(selected)
     builder = selected.new_stream_read_builder().with_projection(['id'])
     scan = builder.new_streaming_scan()
-    assert isinstance(scan, StreamTableScan)
+    assert isinstance(scan, StreamCursor)
     try:
         assert _rows(builder, scan.plan()) == [{'id': 2}]
     finally:

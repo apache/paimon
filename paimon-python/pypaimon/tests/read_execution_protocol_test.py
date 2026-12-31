@@ -297,7 +297,7 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
                 assert batches.schema.names == ['id']
                 values = [value for batch in batches for value in batch.column('id').to_pylist()]
     assert values == [1, 2]
-    assert read.limit == 2 and not read.include_row_kind and read._row_kind_column == '_row_kind'
+    assert read.limit == 2 and not read.include_row_kind
     if backend == 'native':
         native.assert_called_once()
         assert native.call_args[0][0].limit == 2

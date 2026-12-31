@@ -101,19 +101,9 @@ class PythonReadBuilder(ReadBuilder):
         return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        execution = AsyncStreamingTableScan(
-            table=scan.table,
-            predicate=scan.predicate,
-            poll_interval_ms=poll_interval_ms,
-            bucket_filter=scan._bucket_filter,
-            prefetch_enabled=prefetch_enabled,
-            diff_threshold=diff_threshold,
-            consumer_id=scan._consumer_id
-        )
-        execution._read_type = scan._read_type
-        return execution
+        return AsyncStreamingTableScan(table, **options)
 
 
 class FileStoreTable(Table):

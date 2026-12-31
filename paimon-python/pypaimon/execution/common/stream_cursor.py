@@ -18,16 +18,24 @@
 """Lifecycle shared by the Python and native stream cursors."""
 
 import asyncio
-from typing import AsyncGenerator, Iterator
+from typing import AsyncGenerator, Iterator, Optional
 
 from pypaimon.table.source.plan import ScanPlan
 
 
-class StreamPolling:
-    """Acknowledge a yielded frame only when its iterator resumes."""
+class StreamCursor:
+    """Own polling, pending acknowledgements and the current planning generation."""
 
     def __init__(self, poll_interval_ms):
         self.poll_interval = poll_interval_ms / 1000.0
+
+    def checkpoint(self) -> Optional[int]:
+        """Return the next snapshot to consume, without acknowledging it."""
+        raise NotImplementedError
+
+    def watermark(self) -> Optional[int]:
+        """Return the watermark of the last successfully planned frame."""
+        raise NotImplementedError
 
     @property
     def next_snapshot_id(self):
@@ -85,10 +93,6 @@ class StreamPolling:
                 loop.run_until_complete(iterator.aclose())
             finally:
                 loop.close()
-
-
-class StreamCursor(StreamPolling):
-    """Keep a single generation for direct and public planning calls."""
 
     # A concurrent restore can advance the generation, but must never reopen a closed cursor.
     _closed = False

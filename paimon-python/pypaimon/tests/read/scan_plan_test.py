@@ -76,7 +76,7 @@ def _rust_plan_table():
 def _scan(planner=NativeTableScan, predicate=None, limit=None, **kwargs):
     table = Mock()
     table._read_builder_type.create_scan = planner
-    scan = TableScan(table, predicate, limit, **kwargs)
+    scan = TableScan(table, ScanRequest(read_predicate=predicate, read_limit=limit, **kwargs))
     scan.table.options.contains_key.return_value = False   # no time-travel
     scan.table.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
@@ -271,7 +271,7 @@ class PlanTest(unittest.TestCase):
     def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))
         pred = Predicate('alwaysFalse', None, None)
-        scan = _scan(partition_predicate=pred)
+        scan = _scan(partition_filter=pred)
 
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=_mock_plan([keep], 1)) as np:
             plan = scan.plan()

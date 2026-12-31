@@ -260,8 +260,6 @@ def test_zero_column_projection_keeps_frame_row_count(tmp_path, mode):
 
 @pytest.mark.parametrize('initial', [False, True])
 def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, initial):
-    from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan
-
     table = _table(tmp_path)
     _write(table, [{'id': 1, 'value': 10}])
     failure = LookupError('retry selected snapshot')
@@ -274,9 +272,7 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
         return True
 
     scan = (table.new_stream_read_builder().with_bucket_filter(callback)
-            .with_consumer_id('failed-frame').new_streaming_scan() if isinstance(table, RustTable) else
-            AsyncStreamingTableScan(table, bucket_filter=callback, prefetch_enabled=False,
-                                    consumer_id='failed-frame'))
+            .with_consumer_id('failed-frame').new_streaming_scan())
     consumers = table.consumer_manager()
     if not initial:
         scan.next_snapshot_id = 1

@@ -182,11 +182,12 @@ operation, the adapter raises `NotImplementedError` with the option for selectin
 Python. Setup and execution failures propagate to the caller. A captured
 row-ID plan and its table must use the same backend, as must the source and
 target of a table MERGE. Shared plans and commit messages keep their public representations.
-The public `TableScan`, `AsyncStreamingTableScan` and `StreamTableScan`
-select the table's backend, including on direct construction. Only Python
-execution constructs a file scanner. Native planning sends the request to
-Rust. Writer metadata restoration uses the selected executor's private
-scanner and retains its write authorization boundary.
+`TableScan` and `StreamReadBuilder` select the table's backend. The streaming
+builder returns the backend cursor directly. That cursor owns pending
+acknowledgements, restore and cancellation. Only Python execution constructs
+a file scanner. Native planning sends the request to Rust. Writer metadata
+restoration uses the selected executor's private scanner and retains its
+write authorization boundary.
 
 Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
@@ -426,8 +427,8 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. The public streaming scans and both cursors share polling,
-cancellation and checkpoint acknowledgement. Each cursor owns its generation
+batch arguments. Both backends use `StreamCursor` for polling, cancellation
+and checkpoint acknowledgement. Each cursor owns its generation
 and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
 late restore cannot reopen a closed cursor.
 

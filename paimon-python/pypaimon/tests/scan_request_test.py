@@ -28,7 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
-from pypaimon.read.table_scan import TableScan
+from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
@@ -43,27 +43,29 @@ class _Split:
         return self._merged
 
 
-def _scan(**kwargs):
+def _builder():
     table = SimpleNamespace(
         is_primary_key_table=False, partition_keys=['pt'],
         options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}),
         _read_builder_type=SimpleNamespace(create_scan=NativeTableScan))
-    return TableScan(table, None, 10, **kwargs)
+    return ReadBuilder(table).with_limit(10)
 
 
 def test_scan_captures_projection_and_partition_spec_on_creation():
     fields = [DataField(0, 'pt', AtomicType('INT'))]
     spec = {'pt': 'one'}
-    scan = _scan(read_type=fields, partition_predicate=spec)
-    fields.clear()
+    builder = _builder().with_read_type(fields).with_partition_filter(spec)
     spec['pt'] = 'two'
+    scan = builder.new_scan()
+    builder.with_partition_filter({'pt': 'three'})
+    fields.clear()
     assert [field.name for field in scan._request.read_type] == ['pt']
     assert scan._request.partition_filter == {'pt': 'one'}
 
 
 def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     ranges = [Range(1, 5)]
-    scan = _scan().with_row_ranges(ranges)
+    scan = _builder().new_scan().with_row_ranges(ranges)
     ranges[0].to = 7
     ranges.clear()
     copied = copy(scan).with_row_ranges(ranges).with_shard(1, 2)
@@ -76,7 +78,7 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
 
 
 def test_invalid_changes_do_not_replace_a_configured_request():
-    scan = _scan().with_slice(0, 1).with_global_index_result(object())
+    scan = _builder().new_scan().with_slice(0, 1).with_global_index_result(object())
     request = scan._request
     with pytest.raises(ValueError, match='with_shard and with_slice'):
         scan.with_shard(0, 2)
@@ -88,7 +90,7 @@ def test_invalid_changes_do_not_replace_a_configured_request():
 
 
 def test_planner_receives_limit_and_selection_once_per_plan():
-    scan = _scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
+    scan = _builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
     with patch('pypaimon.execution.native.read.plan.native_plan') as native:
         assert scan.plan() is native.return_value
         scan.with_row_ranges([]).with_shard(0, 2)
@@ -130,7 +132,7 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
     scanner = SimpleNamespace(
-        table=_scan().table, _request=ScanRequest(), limit=None,
+        table=_builder().table, _request=ScanRequest(), limit=None,
         _row_ranges=None, auth_has_non_partition_filter=False,
         _user_predicate=Predicate('equal', 0, 'payload', [1]))
     with pytest.raises(ValueError, match='only partition keys'):
@@ -144,4 +146,4 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
 def test_scan_request_does_not_parse_table_options():
     table = SimpleNamespace(is_primary_key_table=False,
                             _read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
-    assert TableScan(table, None, None)._request == ScanRequest()
+    assert ReadBuilder(table).new_scan()._request == ScanRequest()

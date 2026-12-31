@@ -16,12 +16,11 @@
 # under the License.
 
 from dataclasses import replace
-from typing import Optional, Tuple, TYPE_CHECKING, Union
+from typing import Optional, Tuple, TYPE_CHECKING
 
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate import Predicate
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.utils.arrow_utils import as_array
@@ -37,29 +36,13 @@ if TYPE_CHECKING:
 class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
-    def __init__(
-        self,
-        table,
-        predicate: Optional[Predicate],
-        limit: Optional[int],
-        partition_predicate: Optional[Union[Predicate, dict]] = None,
-        update_read: bool = False,
-        read_type=None,
-    ):
-        self.table: "Table" = table
-        if isinstance(partition_predicate, dict):
-            partition_predicate = dict(partition_predicate)
-        self._request = ScanRequest(
-            read_predicate=predicate, read_limit=limit, update_read=update_read,
-            partition_filter=partition_predicate,
-            read_type=tuple(read_type) if read_type is not None else None)
+    def __init__(self, table: "Table", request: ScanRequest):
+        self.table = table
+        self._request = request
         self._execution = table._read_builder_type.create_scan(self)
 
     def __copy__(self):
-        scan = type(self).__new__(type(self))
-        scan.__dict__ = vars(self).copy()
-        scan._execution = scan.table._read_builder_type.create_scan(scan)
-        return scan
+        return type(self)(self.table, self._request)
 
     def _configure(self, **options):
         self._request = replace(self._request, **options)
