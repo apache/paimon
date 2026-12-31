@@ -174,9 +174,9 @@ def prepare_commit(owner, messages):
 
 
 def configure_update(owner, columns):
-    from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, owner.table, owner.commit_user, list(columns), owner=owner,
-                          stream=owner._stream).update_columns
+    from pypaimon.execution.native.write.native_update import update_template
+    return prepare_native(update_template, owner.table, owner.commit_user, list(columns),
+                          stream=owner._stream, owner=owner).update_columns
 
 
 def validate_restore_snapshot(owner, snapshot_id):

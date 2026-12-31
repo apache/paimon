@@ -140,7 +140,9 @@ def test_native_update_reuses_builder_and_isolates_each_projection(tmp_path, str
     expected = StreamTableUpdate if stream else BatchTableUpdate
     sdk_builder = builder._context.builder
     with patch.object(type(sdk_builder), 'new_update', wraps=sdk_builder.new_update) as construct:
-        update = builder.new_update().with_update_type(['value'])
+        with patch('pypaimon.execution.native.write.native_update._with_snapshot',
+                   side_effect=AssertionError('projection bound a snapshot')):
+            update = builder.new_update().with_update_type(['value'])
         assert isinstance(table._write.row_update(update), expected)
         assert table._write.row_update(builder.new_update()).update_columns is None
         construct.assert_called_once_with()

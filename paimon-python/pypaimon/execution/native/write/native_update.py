@@ -29,8 +29,8 @@ from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 
 
-def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
-    """Derive each operation from the original SDK builder, or restore it after transport."""
+def update_template(table, commit_user, columns, *, stream, owner):
+    """Validate the projection without binding an operation to a snapshot."""
     from pypaimon.execution.native.write.builder import _WriteContext
     native = _native_table(table)
     context = getattr(owner, '_write_context', None)
@@ -39,8 +39,12 @@ def create_native_update(table, commit_user, columns=None, *, stream=False, plan
         context = _WriteContext(native, stream, commit_user)
         if owner is not None:
             owner._write_context = context
+    return context.update(columns)
+
+
+def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
     # Snapshots, row-ID plans and BLOB readers belong to one operation.
-    update = copy(context.update(columns))
+    update = copy(update_template(table, commit_user, columns, stream=stream, owner=owner))
     if plan is None:
         return _with_snapshot(table, update)
     from pypaimon_rust import Plan, RowIdPlan
