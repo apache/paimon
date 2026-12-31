@@ -47,6 +47,7 @@ def _write_result(write_returns):
 
 @pytest.mark.execution_defaults
 def test_native_multiset_write_through_ray_sink(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema([

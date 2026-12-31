@@ -284,6 +284,11 @@ class MapType(DataType):
         return "MAP<{}, {}>{}".format(self.key, self.value, null_suffix)
 
 
+def contains_decimal256(data_type: DataType) -> bool:
+    from pypaimon.execution.python.schema.nested_types import contains_type
+    return contains_type(data_type, is_decimal256)
+
+
 def is_decimal256(data_type: DataType) -> bool:
     if not isinstance(data_type, AtomicType):
         return False

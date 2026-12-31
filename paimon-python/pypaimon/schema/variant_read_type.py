@@ -77,3 +77,8 @@ def with_variant_extractions(
         raise ValueError(
             "Variant extraction column %r is not in the read type" % (min(missing),))
     return fields
+
+
+def has_variant_extractions(read_type: List[DataField]) -> bool:
+    from pypaimon.execution.python.schema.nested_types import has_variant_extractions as has_extractions
+    return has_extractions(read_type)

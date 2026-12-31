@@ -252,7 +252,8 @@ class PythonTableRead:
         return self.request.include_row_kind
 
     def _validate_projection(self):
-        if file_projection.has_variant_extractions(self.read_type):
+        from pypaimon.execution.python.schema.nested_types import has_variant_extractions
+        if has_variant_extractions(self.read_type):
             raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
 
     def _split_reader(self, splits, include_row_kind):

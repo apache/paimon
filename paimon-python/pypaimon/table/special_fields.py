@@ -49,6 +49,10 @@ class SpecialFields:
         return field_id >= SYSTEM_FIELD_ID_START
 
     @staticmethod
+    def find_system_fields(read_fields: List[DataField]) -> dict:
+        return {field.name: i for i, field in enumerate(read_fields) if SpecialFields.is_system_field(field.name)}
+
+    @staticmethod
     def _append_fields(table_fields, *extra):
         reserved = {field.name for field in extra}
         fields = list(table_fields)
