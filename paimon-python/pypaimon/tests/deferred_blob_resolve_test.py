@@ -671,5 +671,49 @@ def test_single_worker_deferred_blobs_coalesce_ranges(tmp_path, options, expecte
     assert len(opened) == 1
     assert closed == opened
 
+
+@pytest.mark.python_only
+def test_deferred_blobs_fill_arrow_in_input_order(tmp_path):
+    from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import _direct_blob_column
+    from pypaimon.table.row.blob import Blob
+
+    file_io = FileIO.get(str(tmp_path), Options({}))
+    source = bytes(range(251)) * 4800
+    for name in ('a', 'b'):
+        (tmp_path / name).write_bytes(source)
+
+    def ref(name, offset, length):
+        return Blob.from_bytes(BlobDescriptor(str(tmp_path / name), offset, length).serialize(), file_io)
+
+    spans = [('b', 700000, 8192), ('a', 0, 0), ('a', 64, 32768), ('b', 700000, 8192), ('a', 4096, 65536)] * 52
+    blobs = [ref(*span) for span in spans]
+    data = [blob.to_descriptor().serialize() for blob in blobs]
+    batch = pa.record_batch([pa.array(data, type=pa.large_binary())], names=["payload"])
+
+    class BatchReader(RecordBatchReader):
+        def read_arrow_batch(self):
+            return batch
+
+        def close(self):
+            pass
+
+    reader = DeferredBlobResolveReader(BatchReader(), file_io, ["payload"], blob_parallelism=4)
+    with patch.object(pa, 'array', side_effect=AssertionError('Rebuilding BLOBs from Python values')):
+        result = reader.read_arrow_batch().column("payload")
+    reader.close()
+    result.validate(full=True)
+    assert result.to_pylist() == [source[start:start + length] for _, start, length in spans]
+    assert _direct_blob_column(file_io, blobs + [None], 4) is None
+    assert _direct_blob_column(file_io, blobs + [ref('a', 0, -1)], 4) is None
+    assert _direct_blob_column(file_io, blobs[:64], 4) is None
+    assert _direct_blob_column(file_io, [ref('a', 0, 8 << 20)] * 64, 4) is None
+    for method in ('read_ranges_coalesced', 'read_blobs_concurrent'):
+        with patch.object(file_io, method) as wrapped:
+            assert _direct_blob_column(file_io, blobs, 4) is None
+            wrapped.assert_not_called()
+    with pytest.raises(IOError, match='Unexpected EOF'):
+        _direct_blob_column(file_io, blobs + [ref('b', len(source), 8)], 4)
+
+
 if __name__ == "__main__":
     unittest.main()
