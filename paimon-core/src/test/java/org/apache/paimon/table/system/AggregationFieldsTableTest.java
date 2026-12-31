@@ -305,6 +305,32 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testNamespacedOptionOnDottedColumn() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("amount.usd", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", "max")
+                        .option("fields.amount.usd.aggregate-function", "custom")
+                        .option("fields.amount.usd.custom.inputs.distinct", "true")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.amount.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).contains("custom", "true");
+        assertThat(rows.get(2).getString(3).toString())
+                .contains(
+                        "fields.amount.usd.aggregate-function",
+                        "fields.amount.usd.custom.inputs.distinct");
+    }
+
+    @Test
     public void testNamespacedAggregateOption() throws Exception {
         Schema schema =
                 Schema.newBuilder()
@@ -335,11 +361,13 @@ public class AggregationFieldsTableTest extends TableTestBase {
                         .column("id", DataTypes.INT())
                         .column("price", DataTypes.STRING())
                         .column("price.custom", DataTypes.INT())
+                        .column("price.usd", DataTypes.INT())
                         .primaryKey("id")
                         .option("merge-engine", "aggregation")
                         .option("fields.default-aggregate-function", "custom")
                         .option("fields.price.custom.inputs.distinct", "true")
                         .option("fields.price.custom.distinct", "false")
+                        .option("fields.price.usd.custom.inputs.distinct", "true")
                         .build();
         catalog.createTable(identifier("orders"), schema, false);
         List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
@@ -348,6 +376,9 @@ public class AggregationFieldsTableTest extends TableTestBase {
                 .isEqualTo("[fields.price.custom.inputs.distinct]");
         assertThat(rows.get(2).getString(2).toString()).isEqualTo("[false]");
         assertThat(rows.get(2).getString(3).toString()).isEqualTo("[fields.price.custom.distinct]");
+        assertThat(rows.get(3).getString(2).toString()).isEqualTo("[true]");
+        assertThat(rows.get(3).getString(3).toString())
+                .isEqualTo("[fields.price.usd.custom.inputs.distinct]");
     }
 
     @Test

@@ -346,19 +346,29 @@ public class AggregationFieldsTable implements ReadonlyTable {
     private static String fieldName(
             String key, String firstSegment, Set<String> fields, Map<String, String> options) {
         // Both the column name and the option (e.g. sum.fail-on-overflow) can contain dots.
+        String path = key.substring(CoreOptions.FIELDS_PREFIX.length() + 1);
         for (String suffix : AGGREGATION_OPTION_SUFFIXES) {
-            if (key.endsWith(suffix)) {
-                String column =
-                        key.substring(
-                                CoreOptions.FIELDS_PREFIX.length() + 1,
-                                key.length() - suffix.length());
+            if (path.endsWith(suffix)) {
+                String column = path.substring(0, path.length() - suffix.length());
                 // A dropped column can leave its own function and parameters behind.
                 if (fields.contains(column) || options.containsKey(aggregateFunctionKey(column))) {
                     return column;
                 }
 
-                // Without a column or its declaration, this may be a custom aggregate option
-                // such as fields.price.my-collect.distinct. Keep its original grouping.
+                // Custom options can be nested, e.g. amount.usd.custom.inputs.distinct.
+                // Prefer the longest field whose function matches the namespace.
+                for (int dot = column.lastIndexOf('.');
+                        dot > firstSegment.length();
+                        dot = column.lastIndexOf('.', dot - 1)) {
+                    String field = column.substring(0, dot);
+                    String function = options.get(aggregateFunctionKey(field));
+                    if (function == null && fields.contains(field)) {
+                        function = options.get(CoreOptions.FIELDS_DEFAULT_AGG_FUNC.key());
+                    }
+                    if (function != null && path.startsWith(function + ".", dot + 1)) {
+                        return field;
+                    }
+                }
                 return firstSegment;
             }
         }
