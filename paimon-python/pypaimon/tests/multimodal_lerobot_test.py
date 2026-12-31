@@ -4884,7 +4884,7 @@ class LeRobotImportTest(unittest.TestCase):
         # reader reuses the file index captured when the dataset was opened.
         if is_rust_table(table.raw_table):
             self.assertEqual(1, len(scan_calls))
-            self.assertIsNotNone(scan_calls[0].predicate)
+            self.assertIsNotNone(scan_calls[0]._request.read_predicate)
         else:
             self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)

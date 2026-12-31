@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, List, Optional, Union, TYPE_CHECKING, TypeVar
+from typing import Dict, List, Optional, Tuple, Union, TYPE_CHECKING, TypeVar
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -25,8 +25,8 @@ from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.common.read_projection import OutputProjection, output_fields, project_columns, table_read_fields
-from pypaimon.common.projection_parser import parse_projection, resolve_projection_columns
+from pypaimon.common.read_projection import OutputProjection, output_fields
+from pypaimon.common.projection_parser import parse_projection
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
@@ -48,7 +48,7 @@ class _ReadOptions:
     def __init__(self, table: "Table"):
         self.table = table
         self._predicate: Optional[Predicate] = None
-        self._read_type: Optional[List[DataField]] = None
+        self._read_type: Optional[Tuple[DataField, ...]] = None
         self._output_projection: Optional[OutputProjection] = None
 
     def with_filter(self: _Builder, predicate: Union[str, Predicate]) -> _Builder:
@@ -73,13 +73,15 @@ class _ReadOptions:
         ``variant_get`` / ``try_variant_get`` expressions. Variant
         expressions require native reading.
         """
-        self._read_type, self._output_projection = parse_projection(self.table, projection)
-        return self
+        return self._set_projection(*parse_projection(self.table, projection))
 
     def with_read_type(self: _Builder, read_type: List[DataField]) -> _Builder:
         """Set one complete reader request, resetting the result projection."""
-        self._read_type = read_type
-        self._output_projection = None
+        return self._set_projection(read_type)
+
+    def _set_projection(self: _Builder, read_type, output_projection=None) -> _Builder:
+        self._read_type = tuple(read_type) if read_type is not None else None
+        self._output_projection = output_projection
         return self
 
     def read_type(self) -> List[DataField]:
@@ -89,7 +91,7 @@ class _ReadOptions:
         extractions use field-description metadata, as in Java. Result aliases
         and flat list-projection outputs are applied separately by TableRead.
         """
-        return self._read_type if self._read_type is not None else self.table.fields
+        return list(self.table.fields if self._read_type is None else self._read_type)
 
     def new_predicate_builder(self) -> PredicateBuilder:
         return ReadPredicateBuilder.for_projection(self.table, self._read_type, self._output_projection)
@@ -104,7 +106,7 @@ class _ReadOptions:
         return TableRead(
             table=self.table,
             predicate=self._predicate,
-            read_type=self.read_type(),
+            read_type=self.table.fields if self._read_type is None else self.read_type(),
             output_projection=self._output_projection,
             include_row_kind=self._include_row_kind,
             limit=self._limit,
@@ -127,13 +129,6 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         self._partition_filter = partition_selector(self.table, partition_filter)
         return self
 
-    def _resolve_projection_columns(self, projection):
-        return resolve_projection_columns(table_read_fields(self.table), projection)
-
-    def _with_projection_columns(self, columns):
-        self._read_type, self._output_projection = project_columns(table_read_fields(self.table), columns)
-        return self
-
     def with_limit(self, limit: int) -> 'ReadBuilder':
         self._limit = limit
         return self
@@ -147,8 +142,7 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         self._validate_map_key_filter()
         return TableScan(self.table, ScanRequest(
             read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
-            partition_filter=self._partition_filter,
-            read_type=tuple(self._read_type) if self._read_type is not None else None))
+            partition_filter=self._partition_filter, read_type=self._read_type))
 
     def _output_name_paths(self):
         return self._output_projection.nested_name_paths() if self._output_projection else None
