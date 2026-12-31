@@ -21,11 +21,13 @@ SQL commands for Paimon CLI.
 This module provides SQL query capability via pypaimon-rust + DataFusion.
 """
 
+import base64
 import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import date, time as datetime_time
+from decimal import Decimal
 
 import pyarrow as pa
 
@@ -193,6 +195,9 @@ def _json_default(value):
             timestamp = pa.scalar(microseconds, type=pa.timestamp('us', tz=value.type.tz)).as_py()
             fraction = f'.{timestamp.microsecond:06d}'
             return timestamp.isoformat().replace(fraction, f'{fraction}{nanoseconds:03d}', 1)
+        if isinstance(value, pa.Time64Scalar) and value.type.unit == 'ns':
+            # Python time only stores microseconds. Keep Arrow's full fraction.
+            return f'{value.as_py():%H:%M:%S}.{value.value % 1_000_000_000:09d}'
         if isinstance(value, pa.StructScalar):
             return dict(value.items())
         if isinstance(value, pa.MapScalar):
@@ -202,8 +207,12 @@ def _json_default(value):
         if isinstance(value, pa.DictionaryScalar):
             return value.value
         return value.as_py()
-    if isinstance(value, datetime):
+    if isinstance(value, (date, datetime_time)):
         return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, bytes):
+        return {'encoding': 'base64', 'data': base64.b64encode(value).decode('ascii')}
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
