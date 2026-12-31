@@ -23,7 +23,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import pyarrow as pa
 
 from pypaimon.utils.arrow_utils import cast_arrow
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 from pypaimon.execution.common.merge_arrow import _merge_callable_input
 
 

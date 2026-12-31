@@ -35,7 +35,7 @@ from pypaimon.ray.datasink import PaimonDatasink
 from pypaimon.ray.write import _consume_write_results
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.execution.common.commit_message import CommitMessage
-from pypaimon.write.table_write import TableWrite
+from pypaimon.execution.common.write import DistributedWrite
 
 
 def _write_result(write_returns):
@@ -446,7 +446,7 @@ class RaySinkTest(unittest.TestCase):
             writer.abort.assert_called_once()
 
     def test_postpone_worker_uses_driver_bucket_plan_without_manifest_scan(self):
-        from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
+        from pypaimon.tests.commit_utils import bucket_plan
 
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -465,7 +465,7 @@ class RaySinkTest(unittest.TestCase):
         table = self.catalog.get_table(identifier)
         datasink = PaimonDatasink(
             table,
-            postpone_bucket_plan=PostponeBucketPlan({(): 2}),
+            postpone_bucket_plan=bucket_plan(table, {(): 2}),
         )
         data = pa.Table.from_pydict({
             'id': list(range(20)),
@@ -640,7 +640,7 @@ class RaySinkTest(unittest.TestCase):
 
     def test_table_write_ray_forwards_static_partition(self):
         dataset = Mock()
-        table_write = TableWrite.__new__(TableWrite)
+        table_write = DistributedWrite()
         table_write.table = self.table
         table_write.static_partition = {'dt': '2024-01-01'}
 
@@ -665,7 +665,7 @@ class RaySinkTest(unittest.TestCase):
 
     def test_table_write_ray_static_partition_argument_overrides_builder(self):
         dataset = Mock()
-        table_write = TableWrite.__new__(TableWrite)
+        table_write = DistributedWrite()
         table_write.table = self.table
         table_write.static_partition = {'dt': '2024-01-01'}
 

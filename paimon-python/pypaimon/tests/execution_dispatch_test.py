@@ -70,8 +70,9 @@ def test_write_error_cannot_trigger_python_replay():
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
             patch.object(table_write, 'new_writer') as python_write:
-        from pypaimon.execution.native.write.builder import new_writer
-        writer = new_writer(table, 'writer')
+        from pypaimon.execution.native.write.builder import NativeBatchWriteBuilder
+        with patch('pypaimon.execution.native.table._native_table', return_value=Mock()):
+            writer = NativeBatchWriteBuilder(table).with_commit_user('writer').new_write()
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
@@ -96,12 +97,12 @@ def test_merge_failure_never_replays_python(phase):
 
     failure = RuntimeError('source input may already have been consumed')
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
     import pyarrow as pa
 
     table = SimpleNamespace(_write=builder, field_names=['id'], partition_keys=[])
-    native = SimpleNamespace(merge_into=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
+    native = SimpleNamespace(merge_prepared=Mock(side_effect=failure))
+    with patch('pypaimon.execution.native.write.native_update.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \
             patch('pypaimon.execution.python.write.merge_into.PythonTableMergeInto.prepare_commit') as python_merge:
         with pytest.raises(RuntimeError) as caught:
@@ -145,7 +146,7 @@ class BlockNativeExtension(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockNativeExtension())
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 from pypaimon.execution.native.read import native_search_plan

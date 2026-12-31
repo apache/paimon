@@ -28,15 +28,41 @@ def capture_row_id_plan(table, plan=None):
     return table._write.create_row_id_plan(table, plan)
 
 
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, owner=None):
-    """Validate builder, direct and worker requests before capturing files."""
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Restore a distributed batch request with the coordinator's projection."""
+    from pypaimon.write.table_update import BatchTableUpdate
+    request = BatchTableUpdate(table, commit_user)
+    request.projection = projection
+    request.update_cols = columns
+    return shard_update(request, shard, shard_count, plan)
+
+
+def shard_update(request, shard, shard_count, plan=None):
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
-    if columns == []:
+    if request.update_cols == []:
         raise ValueError('Shard update columns must not be empty')
-    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan, owner=owner)
+    return request.table._write.shard_update(request, shard, shard_count, plan)
+
+
+class RowIdExistenceConflict(RuntimeError):
+    """A staged row-ID file no longer matches the current base-file layout."""
+
+    def __init__(self, file_name, first_row_id, row_count, bucket,
+                 current_first_row_id=None, current_row_count=None, entry=None):
+        self.file_name = file_name
+        self.first_row_id = first_row_id
+        self.row_count = row_count
+        self.bucket = bucket
+        self.current_first_row_id = current_first_row_id
+        self.current_row_count = current_row_count
+        self.entry = entry
+        super().__init__(conflict_message(file_name, first_row_id, row_count, bucket,
+                                          current_first_row_id, current_row_count))
+
+    def __reduce__(self):
+        return type(self), (self.file_name, self.first_row_id, self.row_count, self.bucket,
+                            self.current_first_row_id, self.current_row_count, self.entry)
 
 
 def conflict_message(file_name, first_row_id, row_count, bucket, current_first_row_id, current_row_count):

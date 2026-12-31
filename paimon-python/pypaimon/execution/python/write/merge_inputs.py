@@ -37,7 +37,7 @@ def _validate_clauses(when_matched, when_not_matched, is_self_merge):
 
 
 def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
-    from pypaimon.write.merge_types import SourceColumnRef
+    from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
     _validate_clauses(when_matched, when_not_matched, is_self_merge)
     names = target_table.field_names
@@ -63,7 +63,7 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
 
 
 def required_source_columns(matched_specs, not_matched_specs):
-    from pypaimon.write.merge_types import SourceColumnRef
+    from pypaimon.table.data_evolution_merge_into import SourceColumnRef
     return {value.column for clause in matched_specs + not_matched_specs
             for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
 
@@ -107,7 +107,7 @@ def _set_items(spec, target_field_names, on_map):
 
 
 def _normalize_set_spec(spec, target_field_names, on_map=None, allow_target_refs=True):
-    from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+    from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
     target_names = set(target_field_names)
     result = {}

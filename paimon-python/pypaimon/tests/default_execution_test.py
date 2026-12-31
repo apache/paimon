@@ -70,7 +70,7 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         assert isinstance(commit._execution, NativeTableCommit) == native
     finally:
         writer.close()

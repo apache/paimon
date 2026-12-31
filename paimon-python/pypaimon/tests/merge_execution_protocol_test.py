@@ -30,7 +30,7 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.merge_sdk_test_support import MergeAssignment, WhenMatched, WhenNotMatched, merge_sdk_module
 from pypaimon.execution.native.write import merge_transform as transforms
 from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
 
 @pytest.fixture
@@ -224,8 +224,9 @@ def test_transports_coalesced_and_missing_column_assignments(native_protocol):
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
     from pypaimon import CatalogFactory, Schema
-    from pypaimon.write.merge_types import WhenMatched as PublicWhenMatched, WhenNotMatched as PublicWhenNotMatched
-    from pypaimon.write.merge_types import lit, source_col, target_col
+    from pypaimon.table.data_evolution_merge_into import (
+        WhenMatched as PublicWhenMatched, WhenNotMatched as PublicWhenNotMatched)
+    from pypaimon.table.data_evolution_merge_into import lit, source_col, target_col
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -239,7 +240,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                native_table.new_batch_write_builder.return_value)
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
-    writer.merge_into.return_value = []
+    writer.merge_prepared.return_value = []
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
     public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -254,21 +255,21 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                 {'id': source_col('source_id'), 'value': lit(5)}, 's.value > 0')],
             **({'commit_identifier': 31} if stream else {})) == []
     callback.assert_not_called()
-    args, kwargs = writer.merge_into.call_args
+    args, kwargs = writer.merge_prepared.call_args
     assert args[0] is source
-    assert kwargs['on'] == [('id', 'source_id')]
+    assert args[1].on == [('id', 'source_id')]
     if stream:
         assert kwargs['commit_identifier'] == 31
     else:
         assert 'commit_identifier' not in kwargs
-    matched = kwargs['when_matched']
+    matched = args[1].matched
     assert all(isinstance(clause, WhenMatched) for clause in matched)
     assert [clause.action for clause in matched] == ['delete', 'update', 'update']
     assert [clause.condition for clause in matched] == ['s.value < 0', 's.source_id > 0', None]
     assert matched[2].assignments == {
         'value': MergeAssignment.source_column('value'), 'other': MergeAssignment.target_column('value'),
     }
-    inserted = kwargs['when_not_matched']
+    inserted = args[1].inserts
     assert all(isinstance(clause, WhenNotMatched) for clause in inserted)
     assert inserted[0].condition == 's.value > 0'
     assert inserted[0].assignments == {
@@ -414,7 +415,7 @@ def test_ray_preparation_does_not_require_python_datafusion(
         tmp_path, monkeypatch, operation):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 
     catalog_options = {'warehouse': str(tmp_path), 'native.enabled': True}
     catalog = CatalogFactory.create(catalog_options)
@@ -529,7 +530,7 @@ if native:
 else:
     from pypaimon.execution.python.write.merge_transform import for_updates
 from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.write.merge_types import LiteralValue
+from pypaimon.table.data_evolution_merge_into import LiteralValue
 schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), pa.field('value', pa.int32())])
 transform = for_updates([_NormalizedClause({'value': LiteralValue(5)})], [], schema)
 result = transform(pa.table({'t._ROW_ID': pa.array([7], pa.int64()), 't.value': pa.array([10], pa.int32())}))
@@ -544,7 +545,7 @@ assert result.num_rows == (0 if native else 1)
 def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)
@@ -569,7 +570,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
 def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)
@@ -601,7 +602,7 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
 def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)

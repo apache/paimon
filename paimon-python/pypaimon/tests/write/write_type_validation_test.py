@@ -107,6 +107,6 @@ def test_duplicate_primary_key_request_does_not_switch_the_native_writer_to_pyth
             with pytest.raises(ValueError, match='sparse-update'):
                 writer.with_write_type(['id'])
             writer.with_write_type(['value', 'id'])
-            assert writer._schema.names == ['value', 'id']
+            assert writer._input_schema.names == ['value', 'id']
     finally:
         writer.close()

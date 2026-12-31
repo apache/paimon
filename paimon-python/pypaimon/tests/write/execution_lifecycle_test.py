@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon.execution.common import commit_options
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.execution.native.write.native_commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table import Table
 from pypaimon.execution.common.commit_message import CommitMessage
@@ -235,7 +235,8 @@ def test_native_pandas_follows_reconfigured_writer_schema(tmp_path):
     try:
         for name in ('id', 'value'):
             writer.with_write_type([name])
-            writer.write_pandas(frame, write_batch=batches.append)
+            with patch.object(writer, "write_arrow_batch", side_effect=batches.append):
+                writer.write_pandas(frame)
     finally:
         writer.close()
     assert [batch.to_pydict() for batch in batches] == [{'id': [1]}, {'value': [10]}]
@@ -251,9 +252,9 @@ def test_native_arrow_projection_defers_python_schema(tmp_path):
         try:
             writer.with_write_type(['value'])
             writer.write_arrow(pa.table({'value': [10]}))
+            assert writer._input_schema.names == ['value']
         finally:
             writer.close()
-    assert writer._schema.names == ['value']
 
 
 def _core_builder():
@@ -383,17 +384,17 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
 @pytest.mark.execution_defaults
 def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     import pyarrow as pa
-    from pypaimon.write.merge_types import WhenMatched, source_col
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 
     table = _data_evolution_table(tmp_path)
     _, builder = _core_builder()
     expected = [object()]
-    builder.new_update.return_value.merge_into.return_value = expected
-    encoded_clause = object()
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
+    builder.new_update.return_value.merge_prepared.return_value = expected
+    prepared = Mock(on=[('id', 'id')], self_merge=False)
+    with patch('pypaimon.execution.native.write.native_update.create_native_update',
                return_value=builder.new_update.return_value), \
             patch('pypaimon_rust.datafusion.MergePlan.prepare',
-                  return_value=([('id', 'id')], [encoded_clause], [], False)), \
+                  return_value=prepared), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
@@ -402,8 +403,8 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
             pa.table({'id': [1], 'value': [11]}), on=['id'],
             when_matched=[WhenMatched.update({'value': source_col('value')})])
         assert result is expected
-    builder.new_update.return_value.merge_into.assert_called_once()
-    assert builder.new_update.return_value.merge_into.call_args[1]['when_matched'] == [encoded_clause]
+    builder.new_update.return_value.merge_prepared.assert_called_once()
+    assert builder.new_update.return_value.merge_prepared.call_args.args[1] is prepared
 
 
 def test_failed_python_construction_closes_snapshot_and_preserves_original_error():
@@ -505,7 +506,7 @@ def test_callback_error_keeps_publication_outside_fallback_and_closes_once(nativ
 def test_writer_attribute_queries_never_select_python(tmp_path, stream, written):
     import pyarrow as pa
     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
-    from pypaimon.write.table_write import TableWrite
+    from pypaimon.table.sink import BatchTableWrite
 
     table = _data_evolution_table(tmp_path)
     core = Mock()
@@ -521,8 +522,8 @@ def test_writer_attribute_queries_never_select_python(tmp_path, stream, written)
             with pytest.raises(AttributeError):
                 getattr(writer, name)
         # Every declared TableWrite method is explicit on the Native adapter.
-        for name in dir(TableWrite):
-            if not name.startswith('_') and callable(getattr(TableWrite, name)):
+        for name in dir(BatchTableWrite):
+            if name != 'prepare_for_task' and not name.startswith('_') and callable(getattr(BatchTableWrite, name)):
                 assert callable(getattr(writer, name))
         assert writer._native_writer is not None
         core.close.assert_not_called()

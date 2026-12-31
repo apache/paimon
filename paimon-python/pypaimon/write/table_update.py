@@ -63,10 +63,8 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
-        from pypaimon.execution.common.row_id import create_shard_update_execution
-        return create_shard_update_execution(
-            self.table, self.projection, self.update_cols, self.commit_user,
-            shard_num, total_shard_count, stream=self._stream, owner=self)
+        from pypaimon.execution.common.row_id import shard_update
+        return shard_update(self, shard_num, total_shard_count)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -75,8 +73,7 @@ class BatchTableUpdate(TableUpdate):
 
     def new_update_by_row_id(self) -> "Union[PythonTableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater using this batch update's commit user."""
-        return self.table._write.create_row_id_update(
-            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, owner=self)
+        return self.table._write.row_id_update(self, BATCH_COMMIT_IDENTIFIER)
 
     def update_by_arrow_with_row_id(self, table: pa.Table) -> List[BatchCommitMessage]:
         """Apply column updates keyed by ``_ROW_ID`` to existing rows."""
@@ -93,9 +90,7 @@ class BatchTableUpdate(TableUpdate):
 
     def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[BatchCommitMessage]:
         """Upsert an Arrow table or rows into an append-only table by key."""
-        return self.table._write.upsert(
-            self, rows, upsert_keys, self.update_cols,
-            commit_identifier=BATCH_COMMIT_IDENTIFIER)
+        return self.table._write.upsert(self, rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
 
     def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[BatchCommitMessage]:
         """Backward-compatible Arrow entry point for upsert_by_key."""
@@ -132,9 +127,7 @@ class BatchTableUpdate(TableUpdate):
     ) -> List[BatchCommitMessage]:
         """Prepare batch MERGE INTO commit messages."""
         from pypaimon.execution.common.merge_inputs import prepare_merge
-        return prepare_merge(
-            self.table, source, on, when_matched, when_not_matched, self.commit_user,
-            BATCH_COMMIT_IDENTIFIER, stream=False, owner=self)
+        return prepare_merge(self, source, on, when_matched, when_not_matched, BATCH_COMMIT_IDENTIFIER)
 
 
 class StreamTableUpdate(TableUpdate):
@@ -147,9 +140,7 @@ class StreamTableUpdate(TableUpdate):
             self, commit_identifier: int) -> "Union[PythonTableUpdateByRowId, RustTableUpdateByRowId]":
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self.table._write.create_row_id_update(
-            self.table, self.commit_user, commit_identifier,
-            stream=True, owner=self)
+        return self.table._write.row_id_update(self, commit_identifier)
 
     def update_by_arrow_with_row_id(
             self, table: pa.Table, commit_identifier: int
@@ -164,8 +155,7 @@ class StreamTableUpdate(TableUpdate):
     ) -> List[BatchCommitMessage]:
         """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self.table._write.upsert(
-            self, rows, upsert_keys, self.update_cols, commit_identifier=commit_identifier)
+        return self.table._write.upsert(self, rows, upsert_keys, commit_identifier)
 
     def upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
@@ -218,6 +208,4 @@ class StreamTableUpdate(TableUpdate):
         """Prepare stream MERGE INTO commit messages."""
         commit_identifier = validate_commit_identifier(commit_identifier)
         from pypaimon.execution.common.merge_inputs import prepare_merge
-        return prepare_merge(
-            self.table, source, on, when_matched, when_not_matched, self.commit_user,
-            commit_identifier, stream=True, owner=self)
+        return prepare_merge(self, source, on, when_matched, when_not_matched, commit_identifier)

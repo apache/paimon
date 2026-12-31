@@ -63,9 +63,8 @@ pypaimon/
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
     scan_request.py             Batch scan request shared by both backends
-  write/                        Public write, update and commit APIs
-    merge_types.py              MERGE clauses and column references
-    row_id_conflict.py          Structured row-ID conflict exception
+  write/                        Public updates, commits and commit callbacks
+  table/data_evolution_merge_into.py  MERGE clauses, column references and entry point
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata
@@ -92,7 +91,7 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     common/
-      bucket_plan.py            Partition bucket counts shared by both write backends
+      write.py                  Shared builder options and distributed write methods
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
       commit.py                 Publication, callbacks and file increment filtering
@@ -197,7 +196,6 @@ Batch and stream updates return the selected row-ID and shard updaters directly.
 Ray MERGE routes deletes using the captured plan on the selected backend.
 The postpone builder belongs to that backend. Ray supplies the worker plan
 when constructing it, and Rust applies the plan to one writer.
-Direct `TableWrite`, batch and stream construction retains subclass hooks.
 Native builders return a single adapter around the Rust writer.
 Python builders return concrete batch, stream or postpone writers directly.
 Python MERGE and keyed upserts construct their nested Python writers in the executor.
@@ -215,8 +213,7 @@ resource containers; backend caches are allocated by the backend that uses them.
 Hybrid queries use the table's backend for route planning, child execution and
 rank fusion. Custom Python hooks require a Python table.
 Each scan, reader, writer and committer selects its implementation once from
-the table's execution mode. The public builders share this behavior with
-direct construction.
+the table's execution mode when the builder creates it.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
@@ -293,6 +290,8 @@ Python execution evaluates standalone Arrow assignments and SQL conditions.
 Native MERGE passes a table source's read builder directly to Rust, which resolves
 its schema and metadata columns on the selected snapshot. Rust normalizes
 the join keys, resolves clauses and validates source columns through `MergePlan`.
+The SDK passes the typed `PreparedMerge` to the updater without reconstructing
+clauses in Python.
 The Python backend handles those steps in `execution/python/write/merge_inputs.py`.
 Both backends use `execution/common/merge_inputs.py` to identify self-merges and
 `execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
@@ -305,7 +304,10 @@ their bucket-level routing. Row IDs must be integers before any payload casts.
 Python dynamic bucket assignment, HASH index restoration and publication live
 in `execution/python/write`. The native input assigner uses Rust. Ray and Daft
 use the table's write backend to create routers and assigners. Ray also uses
-that backend to resolve postpone bucket counts before workers write. Both backends
+that backend to resolve postpone bucket counts before workers write. The native
+builder creates the Rust planner. Ray streams worker statistics as Arrow batches
+to that planner and forwards the returned batch to the router and writers.
+Python execution owns its own planner and bucket count mapping. Both backends
 expose index manifest entries through `table.metadata_reader().index_entries()`.
 Callers that have already selected a snapshot pass it to the reader, including
 `None` for an empty view. Only omitting the argument looks up the branch head.
@@ -431,7 +433,7 @@ types at that boundary.
 | Batch scan | `PythonTableScan` | `NativeTableScan` / `TableScan` |
 | Split read | `PythonTableRead` | `NativeTableRead` / `TableRead` |
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
-| Write | `PythonTableWrite` | `NativeTableWrite` / `TableWrite` |
+| Write | `PythonTableWrite` | `NativeTableWrite` |
 | Commit | `PythonTableCommit` | `NativeTableCommit` / `TableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
 | Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
@@ -494,7 +496,8 @@ yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
 Row and Pandas inputs use the selected writer's routing columns and required
-fields. Native obtains this layout once from the Rust table. Projected rows
+fields. The Rust writer caches this layout and extracts values from internal rows,
+including the row kind, through the same binding used by upserts. Projected rows
 read only selected and routing values. Python passes the same values through
 bucket assignment and dedicated column writers. Shared adapters in
 `execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.

@@ -27,7 +27,7 @@ from pypaimon.tests.commit_utils import python_message
 from pypaimon.tests.write.conflict_detection_test import _make_entry
 from pypaimon.execution.python.write.commit.conflict_detection import ConflictDetection
 from pypaimon.execution.common.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 from pypaimon.execution.common.row_id import check_row_id_conflicts
 
 
@@ -71,7 +71,7 @@ def test_structured_conflict_survives_worker_serialization(from_entry):
 
 @pytest.mark.parametrize('batch', [False, True])
 def test_commit_translates_only_typed_row_id_conflicts(batch):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
+    from pypaimon.execution.native.write.native_commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
@@ -96,7 +96,7 @@ def test_commit_translates_only_typed_row_id_conflicts(batch):
 @pytest.mark.parametrize('opaque_message', ['unknown commit result', 'Row ID existence conflict: not a typed error'])
 @pytest.mark.parametrize('native_available', [False, True])
 def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
-    from pypaimon.execution.native.write.commit import NativeTableCommit
+    from pypaimon.execution.native.write.native_commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()

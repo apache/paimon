@@ -88,19 +88,19 @@ def test_row_update_tracking_counts_only_nonempty_native_results(
     assert instrumentation._counts == {operation: 1}
 
 
-def test_merge_tracking_forwards_owner(monkeypatch, instrumentation):
-    from pypaimon.execution.native.write import native_merge_into
+def test_merge_tracking_forwards_request(monkeypatch, instrumentation):
+    from pypaimon.execution.native.write import native_update
 
     request = object()
     messages = [object()]
 
-    def merge(table, *, owner):
+    def merge(owner):
         assert owner is request
         return messages
 
-    monkeypatch.setattr(native_merge_into, 'create_native_merge_into', merge)
+    monkeypatch.setattr(native_update, 'create_native_merge_into', merge)
     instrumentation._track_operations()
-    assert native_merge_into.create_native_merge_into(object(), owner=request) is messages
+    assert native_update.create_native_merge_into(request) is messages
     assert instrumentation._counts == {'update.merge': 1}
 
 
@@ -132,9 +132,9 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
     backend = Mock()
     calls = []
 
-    def prepare(self, messages):
-        calls.append(messages)
-        return backend, []
+    def prepare(owner):
+        calls.append(owner)
+        return backend
 
     from pypaimon.execution.native.write import builder
     monkeypatch.setattr(builder, 'prepare_commit', prepare)
@@ -143,7 +143,7 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
     commit.table = SimpleNamespace(_write=builder)
     commit._batch_committed = False
     commit.overwrite_partition = None
-    commit._execution = Mock()
+    commit._execution = None
     error = RuntimeError('snapshot may already have published')
     if fail:
         getattr(backend, operation).side_effect = error
@@ -152,8 +152,7 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
         assert raised.value is error
     else:
         getattr(commit, operation)(*args)
-    assert calls == [[]]
+    assert calls == [commit]
     assert instrumentation._counts['commit'] == 1
     getattr(backend, operation).assert_called_once_with(*args, BATCH_COMMIT_IDENTIFIER)
-    commit._execution.truncate_table.assert_not_called()
-    commit._execution.truncate_partitions.assert_not_called()
+    assert commit._execution is backend

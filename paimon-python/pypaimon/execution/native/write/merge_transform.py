@@ -41,7 +41,7 @@ def _callable_assignment(function, on_pairs, callable_input_columns, hidden_colu
 def _adapt_spec(spec, on_pairs=(), callable_input_columns=None, hidden_columns=(), available=None):
     """Leave wildcard expansion, ordinary references and literals to the SDK."""
     from pypaimon_rust.datafusion import MergeAssignment
-    from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, LiteralValue
+    from pypaimon.table.data_evolution_merge_into import SourceColumnRef, TargetColumnRef, LiteralValue
 
     if not isinstance(spec, Mapping):
         return spec

@@ -32,12 +32,12 @@ class _NormalizedClause:
     delete: bool = False
 
 
-def prepare_merge(table, source, on, matched, inserts, user, identifier, *, stream, owner=None):
+def prepare_merge(request, source, on, matched, inserts, identifier):
+    table = request.table
     from pypaimon.table.table_factory import is_rust_table
     if _is_table_like(source) and is_rust_table(table) != is_rust_table(source):
         raise ValueError('MERGE source and target tables must use the same execution backend')
-    return table._write.merge_into(
-        table, source, on, matched, inserts, user, identifier, stream=stream, owner=owner)
+    return table._write.merge_into(request, source, on, matched, inserts, identifier)
 
 
 def _is_self_merge(target_table, source, target_on, source_on) -> bool:

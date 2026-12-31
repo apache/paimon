@@ -27,22 +27,19 @@ from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_string
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
-from pypaimon.execution.common.row_input import (
-    require_columns,
-    row_to_named_values,
-)
-from pypaimon.execution.python.write.row_utils import validate_write_columns
+from pypaimon.execution.common.row_input import require_columns
+from pypaimon.execution.python.write.row_utils import row_to_named_values, validate_write_columns
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table import sink
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+from pypaimon.execution.common.write import DistributedWrite
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 
 from pypaimon.execution.python.write.pandas_input import pandas_write_batch
 from pypaimon.execution.python.write.row_kind import pandas_required_fields, write_value_schema
 
 
-class PythonTableWrite:
+class PythonTableWrite(DistributedWrite):
     """Bound Python writer implementing the common write execution protocol."""
 
     def __init__(self, table, commit_user, static_partition: Optional[dict] = None,
@@ -83,14 +80,13 @@ class PythonTableWrite:
         from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
         return create_row_key_extractor(self.table, ignore_existing=static_partition is not None)
 
-    def write_arrow(self, data, bucket: Optional[int] = None, *, write_batch=None):
+    def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
         data = self._prepare_arrow_schema(data)
-        write_batch = write_batch or self.write_arrow_batch
         if isinstance(data, pa.RecordBatch):
-            return write_batch(data, bucket)
+            return self.write_arrow_batch(data, bucket)
         for batch in data.to_batches():
-            write_batch(batch, bucket)
+            self.write_arrow_batch(batch, bucket)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         if bucket is not None:
@@ -212,7 +208,7 @@ class PythonTableWrite:
             partition, bucket, row, values_by_name
         )
 
-    def write_pandas(self, dataframe, *, write_batch=None):
+    def write_pandas(self, dataframe):
         write_cols = self.file_store_write.write_cols
         if write_cols is not None:
             # Column-subset write: build the
@@ -225,7 +221,7 @@ class PythonTableWrite:
         routing = self._write_routing_columns(single_bucket=False) if table is not None and write_cols else ()
         record_batch = pandas_write_batch(
             dataframe, pa_schema, self.table_pyarrow_schema, routing, pandas_required_fields(table))
-        return (write_batch or self.write_arrow_batch)(record_batch)
+        return self.write_arrow_batch(record_batch)
 
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)
@@ -445,7 +441,7 @@ class PythonTableWrite:
                          f"Write cols is: {self.file_store_write.write_cols}")
 
 
-class PythonBatchTableWrite(PythonTableWrite, BatchTableWrite):
+class PythonBatchTableWrite(PythonTableWrite, sink.BatchTableWrite):
     _batch_committed = False
 
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
@@ -455,6 +451,6 @@ class PythonBatchTableWrite(PythonTableWrite, BatchTableWrite):
         return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
-class PythonStreamTableWrite(PythonTableWrite, StreamTableWrite):
+class PythonStreamTableWrite(PythonTableWrite):
     def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
         return self._prepare_commit(commit_identifier)

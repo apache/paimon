@@ -23,6 +23,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
 
+from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -163,7 +164,7 @@ def test_batch_row_id_update_uses_rust_and_python_commit(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_update(pinned, builder.commit_user, ['name']) is not None
+    assert create_native_update(BatchTableUpdate(pinned, builder.commit_user), ['name']) is not None
 
     update_builder = table.new_batch_write_builder()
     update = update_builder.new_update().with_update_type(['name', 'age'])
@@ -215,7 +216,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_update(pinned, builder.commit_user) is not None
+    assert create_native_update(BatchTableUpdate(pinned, builder.commit_user)) is not None
 
     with patch.object(PythonTableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete was selected')):

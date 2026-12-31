@@ -26,7 +26,7 @@ from pypaimon.execution.python.write.merge_transform import for_inserts
 from pypaimon.execution.python.write.merge_transform import build_delete_schema
 from pypaimon.execution.common.merge_arrow import build_update_schema
 from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.python_only
 
@@ -83,7 +83,7 @@ def test_insert_actions_choose_first_match_across_arrow_chunks():
 @pytest.mark.parametrize('stream', [False, True])
 def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream):
     from pypaimon import CatalogFactory, Schema
-    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 
     schema = pa.schema([('id', pa.int64()), ('value', pa.int32())])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -106,7 +106,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     commit = builder.new_commit()
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
+    with patch('pypaimon.execution.native.write.native_update.create_native_merge_into') as select, \
             patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_update',

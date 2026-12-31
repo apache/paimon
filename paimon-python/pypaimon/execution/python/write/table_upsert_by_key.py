@@ -183,7 +183,7 @@ class PythonTableUpsert:
                 yield tuple(c[i] for c in partitions), tuple(c[i] for c in columns), (batch, i)
 
     def _row_entries(self, rows, keys):
-        from pypaimon.execution.common.row_input import row_to_named_values
+        from pypaimon.execution.python.write.row_utils import row_to_named_values
         from pypaimon.table.row.generic_row import GenericRow
 
         for row in rows:

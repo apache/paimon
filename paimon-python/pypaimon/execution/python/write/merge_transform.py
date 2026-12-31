@@ -36,7 +36,7 @@ from pypaimon.execution.python.write.merge_inputs import (  # noqa: F401
 )
 from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
 from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
+from pypaimon.table.data_evolution_merge_into import SourceColumnRef, TargetColumnRef
 
 
 def _condition_columns(clauses, source_names, target_names=None):

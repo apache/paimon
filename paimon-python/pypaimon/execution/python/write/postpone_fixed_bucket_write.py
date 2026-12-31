@@ -21,15 +21,14 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.execution.python.write.file_store_write import PostponeFixedBucketFileStoreWrite
-from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
 from pypaimon.execution.python.write.table_write import PythonBatchTableWrite
-from pypaimon.write.write_builder import BatchWriteBuilder
+from pypaimon.execution.python.write.builder import PythonBatchWriteBuilder
 from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
 
 
-class PythonPostponeFixedBucketWriteBuilder(BatchWriteBuilder):
+class PythonPostponeFixedBucketWriteBuilder(PythonBatchWriteBuilder):
     def __init__(self, table, bucket_plan=None):
         from pypaimon.table.bucket_mode import BucketMode
         if BucketMode.from_table(table) != BucketMode.POSTPONE_MODE:
@@ -52,19 +51,13 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
         static_partition: Optional[dict] = None,
         bucket_plan=None,
     ):
-        self._planner = PostponeBucketPlanner(
-            table,
-            known_num_buckets=(
-                bucket_plan.as_dict() if bucket_plan is not None
-                else {} if static_partition is not None else None
-            ),
-        )
-        self._bucket_plan = (
-            bucket_plan
-            if bucket_plan is not None
-            else self._planner.current_plan()
-        )
-        self._plan_provided = bucket_plan is not None
+        # A worker with a resolved plan only needs the counts to route its rows.
+        self._planner = None
+        if bucket_plan is None:
+            self._planner = table._write.create_postpone_bucket_planner(
+                table, overwrite=static_partition is not None)
+            bucket_plan = self._planner.current_plan()
+        self._bucket_plan = bucket_plan
         self._pending_inputs = []
         super().__init__(table, commit_user, static_partition)
 
@@ -95,19 +88,19 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
         )
 
     def _buffer_input(self, data) -> bool:
-        if self._plan_provided:
+        if self._planner is None:
             return False
         return any(
-            not self._bucket_plan.contains(partition)
+            partition not in self._bucket_plan
             for partition in self._planner.input_partition_stats(data)
         )
 
-    def write_arrow(self, table: pa.Table, bucket=None, *, write_batch=None):
+    def write_arrow(self, table: pa.Table, bucket=None):
         if bucket is not None:
             raise ValueError('Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables')
         table = self._prepare_arrow_data(table)
         if not self._buffer_input(table):
-            return super().write_arrow(table, write_batch=write_batch)
+            return super().write_arrow(table)
         self._pending_inputs.extend(
             ("batch", batch, self.file_store_write.write_cols) for batch in table.to_batches())
 
@@ -120,7 +113,7 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
         self._pending_inputs.append(("batch", data, self.file_store_write.write_cols))
 
     def write_row(self, row):
-        if self._plan_provided:
+        if self._planner is None:
             return super().write_row(row)
 
         values_by_name = self._row_input_values(row)
@@ -137,7 +130,7 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
             return
         partition = tuple(
             values_by_name[key] for key in self.table.partition_keys)
-        if self._bucket_plan.contains(partition):
+        if partition in self._bucket_plan:
             return super().write_named_row(row, values_by_name)
 
         row, values_by_name = normalize_inline_blob_row(
@@ -190,14 +183,8 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
         return super()._prepare_commit(commit_identifier)
 
     def _distributed_write_options(self, *, overwrite=False) -> Dict[str, Any]:
-        if overwrite and not self._plan_provided:
-            return {"postpone_bucket_planner": PostponeBucketPlanner(self.table, known_num_buckets={})}
-        return {"postpone_bucket_planner": self._planner}
-
-    def close(self):
-        self._pending_inputs = []
-        super().close()
-
-    def abort(self):
-        self._pending_inputs = []
-        super().abort()
+        planner = self._planner
+        if planner is None or overwrite:
+            planner = self.table._write.create_postpone_bucket_planner(
+                self.table, self._bucket_plan if planner is None else None, overwrite=overwrite)
+        return {"postpone_bucket_planner": planner}

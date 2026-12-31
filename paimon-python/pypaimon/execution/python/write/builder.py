@@ -19,8 +19,50 @@
 
 import uuid
 
+from pypaimon.execution.common.write import BatchWriteBuilder, WriteBuilder
+
 from pypaimon.execution.python.read.auth_support import _authorize_update
 from pypaimon.execution.python.common import table_options
+
+
+class PythonBatchWriteBuilder(BatchWriteBuilder):
+    def __init__(self, table):
+        self.table = table
+        self.commit_user = new_commit_user(table)
+        self.static_partition = None
+        self.restore_snapshot_id = None
+
+    def new_write(self):
+        return new_writer(self.table, self.commit_user, self.static_partition,
+                          restore_snapshot_id=self.restore_snapshot_id)
+
+    def new_update(self):
+        from pypaimon.write.table_update import BatchTableUpdate
+        if self.static_partition is not None:
+            raise ValueError('BatchTableUpdate does not support overwrite')
+        return BatchTableUpdate(self.table, self.commit_user)
+
+    def new_commit(self):
+        from pypaimon.write.table_commit import BatchTableCommit
+        return BatchTableCommit(self.table, self.commit_user, self.static_partition)
+
+
+class PythonStreamWriteBuilder(WriteBuilder):
+    def __init__(self, table):
+        self.table = table
+        self.commit_user = new_commit_user(table)
+        self.restore_snapshot_id = None
+
+    def new_write(self):
+        return new_writer(self.table, self.commit_user, stream=True, restore_snapshot_id=self.restore_snapshot_id)
+
+    def new_update(self):
+        from pypaimon.write.table_update import StreamTableUpdate
+        return StreamTableUpdate(self.table, self.commit_user)
+
+    def new_commit(self):
+        from pypaimon.write.table_commit import StreamTableCommit
+        return StreamTableCommit(self.table, self.commit_user)
 
 
 def new_commit_user(table):
@@ -28,6 +70,10 @@ def new_commit_user(table):
     prefix = table.options.get(table_options.COMMIT_USER_PREFIX)
     user = str(uuid.uuid4())
     return user if prefix is None else f"{prefix}_{user}"
+
+
+def stream_write_builder(table):
+    return PythonStreamWriteBuilder(table)
 
 
 def postpone_write_builder(table, bucket_plan=None):
@@ -41,11 +87,9 @@ def new_writer(table, commit_user, static_partition=None, stream=False, restore_
     return writer(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
 
-def prepare_commit(owner, messages):
-    if owner._execution is None:
-        from pypaimon.execution.python.write.table_commit import create_python_commit
-        owner._execution = create_python_commit(owner)
-    return owner._execution, messages
+def prepare_commit(owner):
+    from pypaimon.execution.python.write.table_commit import create_python_commit
+    return create_python_commit(owner)
 
 
 def configure_update(owner, columns):
@@ -85,12 +129,13 @@ def predicate_delete(request, predicate, commit_identifier):
     return PythonTableUpdate(request, commit_identifier, predicate).delete()
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, owner=None):
+def shard_update(request, shard, count, plan):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
+    table = request.table
     _authorize_update(table)
     if plan is not None:
         _check_row_id_plan(table, plan)
-    return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
+    return ShardTableUpdator(table, request.projection, request.update_cols, request.commit_user, shard, count,
                              splits=None if plan is None else plan.plan().splits())
 
 
@@ -118,7 +163,11 @@ def _check_row_id_plan(table, plan):
     plan.check_table(table)
 
 
-def create_row_id_update(table, commit_user, commit_identifier, precomputed=None, *, stream=None, owner=None):
+def row_id_update(request, commit_identifier):
+    return create_row_id_update(request.table, request.commit_user, commit_identifier)
+
+
+def create_row_id_update(table, commit_user, commit_identifier, precomputed=None):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
     from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
@@ -141,15 +190,17 @@ def delete_planned_rows(table, plan, row_ids):
     return PythonTableDeleteByRowId(table, plan).delete(row_ids)
 
 
-def upsert(request, data, upsert_keys, update_cols, *, commit_identifier):
+def upsert(request, data, upsert_keys, commit_identifier):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     return PythonTableUpsert(request.table, request.commit_user, commit_identifier).upsert(
-        data, upsert_keys, update_cols)
+        data, upsert_keys, request.update_cols)
 
 
-def create_postpone_bucket_planner(table, known_num_buckets=None):
+def create_postpone_bucket_planner(table, bucket_plan=None, *, overwrite=False):
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
-    return PythonPostponeBucketPlanner(table, known_num_buckets=known_num_buckets)
+    if overwrite and bucket_plan is None:
+        bucket_plan = {}
+    return PythonPostponeBucketPlanner(table, known_num_buckets=bucket_plan)
 
 
 def create_input_router(table, bucket_plan=None):
@@ -212,12 +263,11 @@ def build_global_index_drop(request, partition_filter, *, execute, dry_run=False
     return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run) if execute else messages
 
 
-def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *,
-               stream, owner=None):
+def merge_into(request, source, on, when_matched, when_not_matched, commit_identifier):
     from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
     return PythonTableMergeInto(
-        table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-        commit_user=commit_user, commit_identifier=commit_identifier).prepare_commit()
+        request.table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
+        commit_user=request.commit_user, commit_identifier=commit_identifier).prepare_commit()
 
 
 def merge_transforms():

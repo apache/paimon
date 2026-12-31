@@ -15,283 +15,51 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Direct public writer construction shares the builder execution boundary."""
+"""Writer preparation and backend isolation through the table builders."""
 
-from contextlib import ExitStack, contextmanager
-import inspect
 from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import Mock, call, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 
 
-WRITERS = [TableWrite, BatchTableWrite, StreamTableWrite]
-
-pytestmark = pytest.mark.python_only
-
-
-def _table(tmp_path, primary_key=False, native=True, postpone=False):
+def _table(tmp_path, native=True, postpone=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.direct', Schema.from_pyarrow_schema(
-        schema, primary_keys=['id'] if postpone or primary_key else [], options={
-            'bucket': '-2' if postpone else '1' if primary_key else '-1', 'postpone.default-bucket-num': '2',
+        schema, primary_keys=['id'] if postpone else [], options={
+            'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
         }), False)
     return catalog.get_table('default.direct'), schema
 
 
-def _prepare(writer):
-    if isinstance(writer, StreamTableWrite):
-        return writer.prepare_commit(7)
-    if isinstance(writer, BatchTableWrite):
-        return writer.prepare_commit()
-    return writer._execution.prepare_commit()
-
-
-@contextmanager
-def _native_backend(forbid_python=True):
-    """Use the real thin Native adapter without loading or building the SDK."""
-    native_table, builder, core = Mock(), Mock(), Mock()
-    core.input_schema.return_value = pa.schema([('id', pa.int32()), ('value', pa.int32())])
-    for name in ('new_batch_write_builder', 'new_stream_write_builder'):
-        getattr(native_table, name).return_value = builder
-    for name in ('with_commit_user', 'with_overwrite'):
-        getattr(builder, name).return_value = builder
-    builder.new_write.return_value = core
-    core.prepare_commit.return_value = ['message']
-    with ExitStack() as stack:
-        create = stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_write._native_table', return_value=native_table))
-        if forbid_python:
-            stack.enter_context(patch(
-                'pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
-                side_effect=AssertionError('Native initialized Python execution')))
-        yield core, create
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_writer_selects_native_without_python_initialization(tmp_path, writer_class):
-    table, schema = _table(tmp_path)
-    batch = pa.record_batch([[1], [10]], schema=schema)
-    with _native_backend() as (core, create):
-        writer = writer_class(table, 'direct-writer')
-        try:
-            assert type(writer) is writer_class
-            writer.write_arrow_batch(batch)
-            assert _prepare(writer) == ['message']
-        finally:
-            writer.close()
-        create.assert_called_once_with(table)
-    core.write_arrow.assert_called_once_with(batch, None)
-    core.prepare_commit.assert_called_once_with(*((True, 7) if writer_class is StreamTableWrite else ()))
-    core.close.assert_called_once_with()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_writer_metadata_inspection_does_not_select_python(tmp_path, writer_class):
-    table, _ = _table(tmp_path)
-    with _native_backend() as (core, create):
-        writer = writer_class(table, 'direct-writer')
-        try:
-            assert writer.table is table
-            assert writer.commit_user == 'direct-writer'
-            assert writer.static_partition is None
-            for name in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema',
-                         'restore_snapshot_id', 'batch_committed'):
-                assert not hasattr(writer, name)
-                with pytest.raises(AttributeError):
-                    getattr(writer, name)
-            assert not hasattr(writer, 'missing_writer_attribute')
-            with pytest.raises(AttributeError):
-                getattr(writer, 'missing_writer_attribute')
-            create.assert_called_once_with(table)
-            core.close.assert_not_called()
-        finally:
-            writer.close()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-@pytest.mark.parametrize('native', [False, True])
-def test_direct_writer_public_api_is_backend_independent(tmp_path, writer_class, native):
-    table, _ = _table(tmp_path, native=native)
-    with ExitStack() as stack:
-        if native:
-            stack.enter_context(_native_backend())
-        writer = writer_class(table, 'direct-writer')
-        try:
-            assert type(writer) is writer_class
-            assert writer.table is table
-            assert writer.commit_user == 'direct-writer'
-            assert writer.static_partition is None
-            for name in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema',
-                         'restore_snapshot_id', 'batch_committed'):
-                assert not hasattr(writer, name)
-                with pytest.raises(AttributeError):
-                    getattr(writer, name)
-            if writer_class is TableWrite:
-                # The base API intentionally leaves preparation to its subclass.
-                # Discovering optional methods must not leak the selected executor.
-                assert not hasattr(writer, 'prepare_commit')
-            else:
-                parameters = list(inspect.signature(writer.prepare_commit).parameters.values())
-                if writer_class is StreamTableWrite:
-                    assert [parameter.name for parameter in parameters] == ['commit_identifier']
-                    assert parameters[0].default is inspect.Parameter.empty
-                else:
-                    assert not parameters
-        finally:
-            writer.close()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_writer_native_write_failure_is_not_replayed(tmp_path, writer_class):
-    table, schema = _table(tmp_path)
-    failure = OSError('file write may already have succeeded')
-    with _native_backend() as (core, create):
-        core.write_arrow.side_effect = failure
-        writer = writer_class(table, 'direct-writer')
-        try:
-            with pytest.raises(OSError) as caught:
-                writer.write_arrow_batch(pa.record_batch([[1], [10]], schema=schema))
-            assert caught.value is failure
-            create.assert_called_once_with(table)
-        finally:
-            writer.close()
-    core.write_arrow.assert_called_once()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_native_writer_configuration_keeps_public_receiver(tmp_path, writer_class):
-    table, _ = _table(tmp_path)
-    with _native_backend() as (core, _):
-        writer = writer_class(table, 'direct-writer')
-        try:
-            assert writer.with_write_type(['id', 'value']) is writer
-            assert writer.with_blob_consumer(None) is writer
-            assert writer.with_blob_uri_reader_factory(None) is writer
-            core.with_blob_consumer.assert_called_once_with(None)
-            core.with_blob_uri_reader_factory.assert_called_once_with(None)
-        finally:
-            writer.close()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_writer_python_selection_is_not_revisited(tmp_path, writer_class):
-    table, schema = _table(tmp_path, native=False)
-    data = pa.table({'id': [1], 'value': [10]}, schema=schema)
-    with patch('pypaimon.execution.native.write.native_write.create_native_write') as prepare:
-        writer = writer_class(table, 'direct-writer')
-        try:
-            assert type(writer) is writer_class
-            writer.write_arrow(data)
-            messages = _prepare(writer)
-        finally:
-            writer.close()
-        prepare.assert_not_called()
-    commit = (StreamTableCommit(table, 'direct-writer') if writer_class is StreamTableWrite else
-              BatchTableCommit(table, 'direct-writer', None))
-    try:
-        commit.commit(messages, 7) if writer_class is StreamTableWrite else commit.commit(messages)
-    finally:
-        commit.close()
-    read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
-
-
-def test_pandas_reuses_native_layout_across_batches(tmp_path):
-    table, schema = _table(tmp_path)
-    data = pa.table({'id': [1], 'value': [10]}, schema=schema).to_pandas()
-    with _native_backend() as (core, create):
-        writer = BatchTableWrite(table, 'direct-writer')
-        try:
-            writer.write_pandas(data)
-            writer.write_pandas(data)
-            create.assert_called_once_with(table)
-            core.input_schema.assert_called_once_with()
-            assert core.write_arrow.call_count == 2
-        finally:
-            writer.close()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-@pytest.mark.parametrize('pandas', [False, True])
-def test_direct_native_writer_preserves_public_batch_override(tmp_path, writer_class, pandas):
-    table, schema = _table(tmp_path)
-
-    class ObservingWriter(writer_class):
-        def write_arrow_batch(self, data, bucket=None):
-            self.observed.append(data)
-            return super().write_arrow_batch(data, bucket)
-
-    with _native_backend() as (core, _):
-        writer = ObservingWriter(table, 'direct-writer')
-        writer.observed = []
-        data = pa.table({'id': [1, 2], 'value': [10, 20]}, schema=schema)
-        try:
-            writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
-            assert isinstance(writer, ObservingWriter)
-            assert len(writer.observed) == 1
-            assert writer.observed[0].to_pydict() == data.to_pydict()
-            core.write_arrow.assert_called_once()
-        finally:
-            writer.close()
-
-
-@pytest.mark.parametrize('writer_class', WRITERS)
-@pytest.mark.parametrize('pandas', [False, True])
-def test_direct_writer_pk_subset_rejection_preserves_outer_batch_override(tmp_path, writer_class, pandas):
-    table, schema = _table(tmp_path, primary_key=True)
-
-    class ObservingWriter(writer_class):
-        def write_arrow_batch(self, data, bucket=None):
-            self.observed.append(data)
-            return super().write_arrow_batch(data, bucket)
-
-    writer = ObservingWriter(table, 'direct-writer')
-    writer.observed = []
-    try:
-        with pytest.raises(ValueError, match='sparse-update'):
-            writer.with_write_type(['id'])
-        # A rejected write type leaves the outer hook and the native writer intact.
-        assert writer.with_write_type(['id', 'value']) is writer
-        data = pa.table({'id': [1], 'value': [10]}, schema=schema)
-        writer.write_pandas(data.to_pandas()) if pandas else writer.write_arrow(data)
-        assert len(writer.observed) == 1
-        assert writer.observed[0].to_pydict() == data.to_pydict()
-        assert _prepare(writer)
-    finally:
-        writer.close()
-
-
+@pytest.mark.python_only
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_selected_python_postpone_reuses_its_distributed_planner(tmp_path, overwrite):
+def test_explicit_python_postpone_only_builds_planner_for_distributed_input(tmp_path, overwrite):
     table, _ = _table(tmp_path, native=False, postpone=True)
-    from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
-    with patch('pypaimon.execution.native.write.native_write.create_native_write'):
-        writer = table._write.postpone_write_builder(table, PostponeBucketPlan({(): 2})).new_write()
+    with patch('pypaimon.execution.python.write.postpone_bucket.PythonPostponeBucketPlanner._load_bucket_metadata',
+               side_effect=AssertionError('worker reloaded table metadata')):
+        writer = table._write.postpone_write_builder(table, {(): 2}).new_write()
         try:
-            planner = writer._planner
-            with patch.object(table._write, 'create_postpone_bucket_planner',
-                              side_effect=AssertionError('distributed write selected a second planner')):
-                options = writer._distributed_write_options(overwrite=overwrite)
-            assert options['postpone_bucket_planner'] is planner
+            assert writer._planner is None
+            options = writer._distributed_write_options(overwrite=overwrite)
+            assert options['postpone_bucket_planner'].current_plan() == {(): 2}
         finally:
             writer.close()
 
 
-def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path):
+@pytest.mark.execution_defaults
+def test_native_batch_preparation_failure_consumes_one_attempt(tmp_path):
     table, _ = _table(tmp_path)
-    writer = BatchTableWrite(table, 'direct-writer')
+    writer = table.new_batch_write_builder().new_write()
     try:
-        writer._execution._native_writer.close()
+        writer._native_writer.close()
         with pytest.raises(TypeError):
             writer.prepare_commit(1)
         with pytest.raises(RuntimeError, match='closed'):
@@ -302,30 +70,29 @@ def test_direct_native_batch_preparation_failure_consumes_one_attempt(tmp_path):
         writer.close()
 
 
-def test_direct_native_stream_preparation_validates_before_io_and_supports_multiple_rounds(tmp_path):
-    table, _ = _table(tmp_path)
-    with _native_backend() as (core, _):
-        writer = StreamTableWrite(table, 'direct-writer')
-        try:
+@pytest.mark.execution_defaults
+def test_native_stream_preparation_validates_before_io_and_supports_multiple_rounds(tmp_path):
+    table, schema = _table(tmp_path)
+    writer = table.new_stream_write_builder().new_write()
+    try:
+        with pytest.raises(TypeError):
+            writer.prepare_commit()
+        for identifier in (None, 7.5, '7'):
             with pytest.raises(TypeError):
-                writer.prepare_commit()
-            for identifier in (None, 7.5, '7'):
-                with pytest.raises(TypeError):
-                    writer.prepare_commit(identifier)
-            core.prepare_commit.assert_not_called()
-            assert writer.prepare_commit(7) == ['message']
-            assert writer.prepare_commit(8) == ['message']
-            assert core.prepare_commit.call_args_list == [call(True, 7), call(True, 8)]
-        finally:
-            writer.close()
+                writer.prepare_commit(identifier)
+        for identifier in (7, 8):
+            writer.write_arrow(pa.table({'id': [identifier], 'value': [10]}, schema=schema))
+            assert writer.prepare_commit(identifier)
+    finally:
+        writer.close()
 
 
-@pytest.mark.parametrize('writer_class', WRITERS)
-def test_direct_native_writer_never_imports_python_execution(tmp_path, writer_class):
+@pytest.mark.parametrize('method', ['new_batch_write_builder', 'new_stream_write_builder'])
+@pytest.mark.execution_defaults
+def test_native_writer_never_imports_python_execution(tmp_path, method):
     source = r'''
 import importlib.abc
 import sys
-from unittest.mock import Mock, patch
 
 class BlockPythonExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -335,41 +102,23 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonExecution())
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 
-writer_class = globals()[sys.argv[1]]
 catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': True})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 catalog.create_table('default.direct', Schema.from_pyarrow_schema(
     schema, options={'bucket': '-1'}), False)
 table = catalog.get_table('default.direct')
-native_table, builder, core = Mock(), Mock(), Mock()
-for name in ('new_batch_write_builder', 'new_stream_write_builder'):
-    getattr(native_table, name).return_value = builder
-builder.with_commit_user.return_value = builder
-builder.new_write.return_value = core
-core.prepare_commit.return_value = []
-with patch('pypaimon.execution.native.write.native_write._native_table', return_value=native_table):
-    writer = writer_class(table, 'native-direct')
-    try:
-        assert type(writer) is writer_class
-        writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
-        if writer_class is StreamTableWrite:
-            assert writer.prepare_commit(7) == []
-        elif writer_class is TableWrite:
-            assert writer._execution.prepare_commit() == []
-        else:
-            assert writer.prepare_commit() == []
-    finally:
-        writer.close()
-core.write_arrow.assert_called_once()
-assert core.write_arrow.call_args[0][0].to_pydict() == {'id': [1], 'value': [10]}
-core.close.assert_called_once_with()
+writer = getattr(table, sys.argv[1])().new_write()
+try:
+    writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
+    assert writer.prepare_commit(7) if 'stream' in sys.argv[1] else writer.prepare_commit()
+finally:
+    writer.close()
 assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
 '''
     result = subprocess.run(
-        [sys.executable, '-c', source, writer_class.__name__, str(tmp_path / 'warehouse')],
+        [sys.executable, '-c', source, method, str(tmp_path / 'warehouse')],
         cwd=str(Path(__file__).resolve().parents[3]),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr

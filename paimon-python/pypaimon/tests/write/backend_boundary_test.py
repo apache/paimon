@@ -25,7 +25,6 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
-from pypaimon.write.table_write import BatchTableWrite
 
 
 def _table(tmp_path, options=None, *, native=False, partition_keys=None):
@@ -259,51 +258,11 @@ def test_dedicated_writer_reuses_row_values(tmp_path, native):
     assert reads == [0, 1]
 
 
-@pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('input_method', ['write_arrow', 'write_pandas'])
-@pytest.mark.parametrize('override', ['subclass', 'instance'])
-def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, override, native):
-    table = _table(tmp_path, native=native)
-    builder = table.new_batch_write_builder()
-    batches = []
-
-    class ObservedWriter(BatchTableWrite):
-        def write_arrow_batch(self, data, bucket=None):
-            batches.append(data)
-            return super().write_arrow_batch(data, bucket)
-
-    if override == 'subclass':
-        writer = ObservedWriter(table, builder.commit_user)
-    else:
-        writer = builder.new_write()
-        original = writer.write_arrow_batch
-
-        def observed(data, bucket=None):
-            batches.append(data)
-            return original(data, bucket)
-
-        writer.write_arrow_batch = observed
-    data = pa.table({'id': pa.array([1, 2], pa.int32()), 'value': ['one', 'two']})
-    getattr(writer, input_method)(data if input_method == 'write_arrow' else data.to_pandas())
-    assert len(batches) == 1
-    assert isinstance(batches[0], pa.RecordBatch)
-    assert batches[0].to_pydict() == data.to_pydict()
-    commit = builder.new_commit()
-    try:
-        commit.commit(writer.prepare_commit())
-    finally:
-        writer.close()
-        commit.close()
-    read = table.new_read_builder()
-    assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
-
-
-@pytest.mark.parametrize('direct', [False, True])
-def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct):
+def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path):
     table = _table(tmp_path, native=True)
     builder = table.new_batch_write_builder()
-    writer = BatchTableWrite(table, builder.commit_user) if direct else builder.new_write()
-    execution = writer._execution if direct else writer
+    writer = builder.new_write()
+    execution = writer
     data = pa.table({'id': pa.array([1], pa.int32()), 'value': ['one']})
     data = pa.concat_tables([data] * 8)
     core = execution._native_writer

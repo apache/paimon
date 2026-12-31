@@ -48,7 +48,7 @@ from pypaimon.execution.python.write.merge_inputs import (
     _normalize_on,
     _validate_source_columns,
 )
-from pypaimon.write.merge_types import (
+from pypaimon.table.data_evolution_merge_into import (
     OnSpec, WhenMatched, WhenNotMatched)
 
 

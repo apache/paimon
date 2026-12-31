@@ -16,38 +16,13 @@
 # under the License.
 
 from collections.abc import Mapping
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable
 
 import pyarrow as pa
 
 from pypaimon.schema.data_types import DataField, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobView
-from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.vector import Vector
-
-
-def batch_callback(writer, default):
-    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
-    callback = writer.write_arrow_batch
-    return None if getattr(callback, '__func__', None) is default else callback
-
-
-def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
-    fields = getattr(row, 'fields', None)
-    if fields is None:
-        if len(row) != len(table_fields):
-            raise ValueError(
-                "Rows without field metadata must have the same arity as the "
-                f"table schema: {len(row)} != {len(table_fields)}.")
-        fields = table_fields
-    values = {}
-    for i, field in enumerate(fields):
-        if selected is not None and field.name not in selected:
-            continue
-        if field.name in values:
-            raise ValueError(f"duplicate row field: {field.name}")
-        values[field.name] = row.get_field(i)
-    return values
 
 
 def require_format_columns(table, names):

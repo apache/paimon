@@ -422,7 +422,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_recovery_deadline(self, expire):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -790,7 +790,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         update_module = importlib.import_module('pypaimon.ray.update_by_row_id')
         target = self._create_table({

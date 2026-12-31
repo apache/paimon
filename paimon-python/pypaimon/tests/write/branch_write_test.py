@@ -28,7 +28,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.execution.native.write.native_commit import NativeTableCommit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier

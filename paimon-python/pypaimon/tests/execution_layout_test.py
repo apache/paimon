@@ -49,9 +49,9 @@ sys.meta_path.insert(0, RejectExecution())
 modules = [
     'pypaimon.read.table_read', 'pypaimon.common.read_support',
     'pypaimon.diagnostics.read_explain', 'pypaimon.table.source.vector_search_builder',
-    'pypaimon.write.write_builder',
+    'pypaimon.write.commit_callback',
     'pypaimon.write.table_update',
-    'pypaimon.write.merge_types',
+    'pypaimon.table.data_evolution_merge_into',
     'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_input',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',

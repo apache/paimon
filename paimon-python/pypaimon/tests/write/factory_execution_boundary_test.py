@@ -97,7 +97,6 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
     from pypaimon.execution.python.write.table_write import PythonTableWrite
     from pypaimon.execution.native.write import builder as native_builder
     from pypaimon.execution.python.write import builder as table_write
-    from pypaimon.write.table_write import BatchTableWrite
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': selection == 'unsupported-table'})
     catalog.create_database('default', True)
@@ -128,7 +127,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             writer = table_write.new_writer(table, 'selected-python')
         else:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                BatchTableWrite(table, 'selected-python')
+                table.new_batch_write_builder().with_commit_user('selected-python').new_write()
             native_writer.assert_called_once()
             native_plan.assert_not_called()
             return

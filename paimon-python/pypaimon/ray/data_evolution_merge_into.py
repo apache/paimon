@@ -40,7 +40,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
+from pypaimon.table.data_evolution_merge_into import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,

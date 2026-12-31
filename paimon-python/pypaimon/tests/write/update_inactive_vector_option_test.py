@@ -24,6 +24,7 @@ from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowI
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
+from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -56,7 +57,7 @@ def test_update_delegates_vector_formats_to_native_writer(tmp_path, vector, form
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'file.format': 'parquet', 'vector.file.format': format_,
     }), False)
-    assert create_native_update(catalog.get_table('default.t'), 'user', ['value']) is not None
+    assert create_native_update(BatchTableUpdate(catalog.get_table('default.t'), 'user'), ['value']) is not None
 
 
 def _write(table, rows):
@@ -153,10 +154,10 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, s
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
                      if isinstance(table, RustTable) else
-                     'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+                     'pypaimon.execution.native.write.native_commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
     finally:
         commit.close()

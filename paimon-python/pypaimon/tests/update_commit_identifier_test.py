@@ -30,14 +30,14 @@ from pypaimon.write.table_update import StreamTableUpdate
 pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
-    ('new_update_by_row_id', 'create_row_id_update', 2),
+    ('new_update_by_row_id', 'row_id_update', 1),
     ('update_by_arrow_with_row_id', 'row_update', 1),
-    ('upsert_by_arrow_with_key', 'upsert', None),
-    ('upsert_by_key', 'upsert', None),
+    ('upsert_by_arrow_with_key', 'upsert', 3),
+    ('upsert_by_key', 'upsert', 3),
     ('update_by_predicate', 'predicate_update', 3),
     ('delete_by_predicate', 'predicate_delete', 2),
     ('delete_by_row_id', 'delete_by_row_id', 2),
-    ('merge_into', 'merge_into', 6),
+    ('merge_into', 'merge_into', 5),
 ]
 _INVALID_IDENTIFIERS = [(1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError),
                         (1.5, TypeError), ('7', TypeError)]

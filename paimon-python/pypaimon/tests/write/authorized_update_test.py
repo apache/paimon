@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 from unittest.mock import Mock, patch
 
+from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
@@ -359,7 +360,7 @@ def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_p
     catalog, _ = rest_catalog
     table = _table(catalog)
     with patch('pypaimon.execution.native.write.native_update._native_table') as create:
-        create_native_update(table, 'test', ['value'])
+        create_native_update(BatchTableUpdate(table, 'test'), ['value'])
     create.assert_called_once_with(table)
 
 
@@ -415,9 +416,9 @@ def test_native_update_uses_only_rust_authorization(rest_catalog):
     table = _table(catalog)
     with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
                side_effect=AssertionError('Python authorization')):
-        from pypaimon_rust import BatchTableUpdate
-        update = create_native_update(table, 'test', ['value'])
-        assert isinstance(update, BatchTableUpdate)
+        from pypaimon_rust import BatchTableUpdate as RustBatchTableUpdate
+        update = create_native_update(BatchTableUpdate(table, 'test'), ['value'])
+        assert isinstance(update, RustBatchTableUpdate)
         assert update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]}))
 
 

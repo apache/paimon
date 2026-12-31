@@ -2792,7 +2792,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_rebases_again_after_second_compaction(self):
         from pypaimon.ray import data_evolution_merge_into as merge_module
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -2881,7 +2881,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_uncertain_commit_then_compaction_is_duplicate(self):
         self._use_python_commit_hooks()
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
-        from pypaimon.write.write_builder import BatchWriteBuilder
+        from pypaimon.execution.common.write import BatchWriteBuilder
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -4561,7 +4561,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_unconditional_set_excludes_target_update_col(self):
         from pypaimon.execution.python.write.merge_transform import plan_merge
-        from pypaimon.write.merge_types import SourceColumnRef
+        from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         plan = plan_merge(self._schema(['id', 'feature', 'image']), ['id', 'feature'], {'id': 'id'},
                           [self._clause({'feature': SourceColumnRef('feature')})], [])
@@ -4569,7 +4569,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_condition_adds_referenced_target_cols(self):
         from pypaimon.execution.python.write.merge_transform import plan_merge
-        from pypaimon.write.merge_types import SourceColumnRef
+        from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         fields = ['id', 'feature', 'age', 'image']
         clause = self._clause({'feature': SourceColumnRef('feature')}, condition='s.age > t.age')
@@ -4578,7 +4578,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_matched_source_projection_prunes_unneeded_cols(self):
         from pypaimon.execution.python.write.merge_transform import plan_merge
-        from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+        from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
         clause = self._clause(
             {'age': SourceColumnRef('id'), 'name': TargetColumnRef('name'), 'note': LiteralValue('literal')},
@@ -4591,7 +4591,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_literal_update_source_projection_keeps_only_join_key(self):
         from pypaimon.execution.python.write.merge_transform import plan_merge
-        from pypaimon.write.merge_types import LiteralValue
+        from pypaimon.table.data_evolution_merge_into import LiteralValue
 
         fields = ['id', 'name', 'age', 'payload']
         plan = plan_merge(self._schema(fields), fields, {'id': 'id'},
@@ -4600,7 +4600,7 @@ class TargetProjectionTest(unittest.TestCase):
 
     def test_matched_update_selects_needed_source_cols(self):
         from pypaimon.ray.data_evolution_merge_join import build_matched_ds
-        from pypaimon.write.merge_types import SourceColumnRef
+        from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4658,7 +4658,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_matched_ds,
         )
-        from pypaimon.write.merge_types import SourceColumnRef
+        from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([
@@ -4721,7 +4721,7 @@ class TargetProjectionTest(unittest.TestCase):
         from pypaimon.ray.data_evolution_merge_join import (
             build_not_matched_insert_ds,
         )
-        from pypaimon.write.merge_types import SourceColumnRef
+        from pypaimon.table.data_evolution_merge_into import SourceColumnRef
 
         source_ds = Mock()
         source_ds.schema.return_value = pa.schema([

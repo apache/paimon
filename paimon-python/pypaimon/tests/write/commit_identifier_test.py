@@ -28,7 +28,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.write.table_commit import StreamTableCommit
-from pypaimon.write.table_write import StreamTableWrite
+from pypaimon.execution.python.write.table_write import PythonStreamTableWrite
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
 
 pytestmark = pytest.mark.python_only
@@ -71,11 +71,11 @@ _INVALID = [
 
 @pytest.mark.parametrize('value, error', _INVALID)
 def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value, error):
-    writer = object.__new__(StreamTableWrite)
-    writer._execution = Mock()
+    writer = object.__new__(PythonStreamTableWrite)
+    writer.file_store_write = Mock()
     with pytest.raises(error):
         writer.prepare_commit(value)
-    writer._execution.prepare_commit.assert_not_called()
+    writer.file_store_write._prepare_commit_messages.assert_not_called()
 
 
 @pytest.mark.parametrize('value, error', _INVALID)
@@ -83,11 +83,11 @@ def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(va
     table = Mock()
     table.options.get.return_value = False
     commit = StreamTableCommit(table, 'user')
-    commit._prepare = Mock(side_effect=AssertionError('Native preparation started'))
+    commit.initialize = Mock(side_effect=AssertionError('Native preparation started'))
     messages = [CommitMessage((), 0, [], deleted_files=[Mock()])]
     with pytest.raises(error):
         commit.commit(messages, value)
-    commit._prepare.assert_not_called()
+    commit.initialize.assert_not_called()
     table.new_snapshot_commit.assert_not_called()
     assert commit._execution is None
     commit.close()

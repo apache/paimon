@@ -96,33 +96,57 @@ def prepare_publication(owner, messages):
     return messages
 
 
-def claim_batch(owner):
-    """Consume the one batch attempt even on an empty or failed publication."""
-    if owner._batch_committed:
-        raise RuntimeError("BatchTableCommit only supports one-time committing.")
-    owner._batch_committed = True
+class Commit:
+    """Own a lazy publisher and the lifetime of its Python callbacks."""
+
+    def __init__(self, table, commit_user, static_partition=None):
+        self.table = table
+        self.commit_user = commit_user
+        self.overwrite_partition = static_partition
+        self._commit_callbacks = []
+        self._execution = None
+        self._closed = False
+
+    def initialize(self):
+        if self._execution is None:
+            self._execution = self.table._write.prepare_commit(self)
+        return self._execution
+
+    def add_commit_callback(self, callback: CommitCallback) -> None:
+        """Register a callback to be invoked after each successful commit."""
+        self._commit_callbacks.append(callback)
+
+    def _publish(self, messages, identifier, snapshot_properties):
+        identifier = validate_commit_identifier(identifier)
+        messages = prepare_publication(self, messages)
+        if messages is not None:
+            # A failed response can follow publication. Never abort here.
+            self.initialize().commit(messages, identifier, snapshot_properties=snapshot_properties)
+
+    def abort(self, commit_messages):
+        """Delete only explicitly abandoned files known to be uncommitted."""
+        return self.initialize().abort(commit_messages)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._execution is not None:
+                self._execution.close()
+        finally:
+            for callback in self._commit_callbacks:
+                try:
+                    callback.close()
+                except Exception:
+                    pass
 
 
-def publish(owner, messages, identifier, snapshot_properties):
-    identifier = validate_commit_identifier(identifier)
-    messages = prepare_publication(owner, messages)
-    if messages is None:
-        return
-    # A failed response can follow a successful publication. Never abort here.
-    execution, messages = owner._prepare(messages)
-    return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
+class BatchCommit(Commit):
+    _batch_committed = False
 
-
-def close_commit(owner):
-    if owner._closed:
-        return
-    owner._closed = True
-    try:
-        if owner._execution is not None:
-            owner._execution.close()
-    finally:
-        for callback in owner._commit_callbacks:
-            try:
-                callback.close()
-            except Exception:
-                pass
+    def _claim_batch(self):
+        # Consume the attempt even on empty input or failed publication.
+        if self._batch_committed:
+            raise RuntimeError("BatchTableCommit only supports one-time committing.")
+        self._batch_committed = True

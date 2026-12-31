@@ -24,7 +24,7 @@ from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.execution.native.write.native_commit import NativeTableCommit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow

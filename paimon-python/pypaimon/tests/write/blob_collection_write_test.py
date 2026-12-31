@@ -112,7 +112,7 @@ def test_collection_blob_descriptors_are_payload_ranges(tmp_path, rest_client, o
                   if file.file_name.endswith('.parquet')]
         assert all(file.write_cols == (None if optimize else ['id']) for file in normal)
         commit.commit(messages)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
         rows = _read(table.copy({'blob-as-descriptor': 'true'}))
         assert rows[1]['items'] is None and rows[2]['items'] == []
@@ -214,9 +214,7 @@ def test_collection_commit_exception_preserves_files(
         files = _physical_files(tmp_path)
         assert {path.suffix for path in files} >= {'.parquet', '.blob'}
         if isinstance(table, RustTable):
-            prepared = commit._prepare(messages)
-            assert prepared is not None
-            native, native_messages = prepared
+            native = commit.initialize()
             proxy = Mock(wraps=native)
             publish = native.commit
         else:
@@ -231,7 +229,7 @@ def test_collection_commit_exception_preserves_files(
         if isinstance(table, RustTable):
             proxy.commit.side_effect = fail_commit
             failing_commit = patch.object(
-                commit, '_prepare', return_value=(proxy, native_messages))
+                commit, '_execution', proxy)
         else:
             failing_commit = patch('pypaimon.execution.python.write.file_store_commit.'
                                    'FileStoreCommit.commit',

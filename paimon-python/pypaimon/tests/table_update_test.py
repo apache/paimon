@@ -40,7 +40,8 @@ from pypaimon.tests.data_evolution_test_helpers import (
     StreamModeMixin,
 )
 from pypaimon.write.table_update import BatchTableUpdate
-from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
+from pypaimon.execution.python.write.builder import (
+    PythonBatchWriteBuilder as BatchWriteBuilder, PythonStreamWriteBuilder as StreamWriteBuilder)
 
 
 # ======================================================================

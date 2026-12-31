@@ -132,9 +132,8 @@ def test_builder_returns_backend_row_id_operation_without_wrapping():
     update = BatchTableUpdate(table, 'user')
     with patch.object(PythonTableUpdateByRowId, '__init__', side_effect=AssertionError('Python initialized')):
         worker = update.new_update_by_row_id()
-        assert worker is table._write.create_row_id_update.return_value
-        table._write.create_row_id_update.assert_called_once_with(
-            table, 'user', BATCH_COMMIT_IDENTIFIER, owner=update)
+        assert worker is table._write.row_id_update.return_value
+        table._write.row_id_update.assert_called_once_with(update, BATCH_COMMIT_IDENTIFIER)
 
 
 def test_selected_python_row_id_coordinator_reuses_captured_index():
@@ -201,13 +200,13 @@ class Execution:
         assert coerce_sequence and row_ids == [3]
         return self.commit_messages
 
-def create_update(table, user, identifier, plan, *, stream, owner):
-    assert user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
-    assert plan is None and stream is None and owner is None
+def create_update(request, identifier, plan):
+    assert request.table is table and request.commit_user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
+    assert plan is None and not request._stream
     return Execution()
 
 native_update.create_native_update_by_row_id = create_update
-native_update.create_native_update = lambda table, commit_user, plan: Execution()
+native_update.create_native_update = lambda request, plan: Execution()
 from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, options={}, identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))

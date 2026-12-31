@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.execution.native.write.native_commit import NativeTableCommit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -36,7 +36,6 @@ from pypaimon.execution.native.write.native_commit import (
     create_native_commit,
     validate_file_store_messages,
 )
-from pypaimon.write.table_write import StreamTableWrite
 
 
 def requires_native(test):
@@ -367,7 +366,7 @@ def test_overwrite_builder_api_is_batch_only(tmp_path):
     with pytest.raises(AttributeError):
         stream.overwrite({'pt': 'a'})
     with pytest.raises(TypeError):
-        StreamTableWrite(table, stream.commit_user, {'pt': 'a'})
+        stream.new_write({'pt': 'a'})
 
 
 @requires_native

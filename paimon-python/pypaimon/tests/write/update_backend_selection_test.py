@@ -51,8 +51,11 @@ with patch('pypaimon.execution.native.write.native_update.create_native_shard_up
     table = SimpleNamespace(_write=builder, identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 2)
-    prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2,
-                                    stream=False, plan=None, owner=None)
+    prepare.assert_called_once()
+    request, index, count, plan = prepare.call_args.args
+    assert request.table is table and request.commit_user == 'writer'
+    assert request.projection == request.update_cols == ['value'] and not request._stream
+    assert (index, count, plan) == (0, 2, None)
     assert shard.arrow_reader() is core.arrow_reader.return_value
     data = object()
     try:

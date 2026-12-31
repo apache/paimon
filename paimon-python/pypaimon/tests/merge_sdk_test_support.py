@@ -86,7 +86,8 @@ class MergePlan:
             names, dict(pairs), matched, inserts, partition_keys=partition_keys, self_merge=self_merge)
         if source_columns is not None:
             cls.validate_source_columns(source_columns, sources, required, table_source=True)
-        return pairs, updates, appends, self_merge
+        from types import SimpleNamespace
+        return SimpleNamespace(on=pairs, matched=updates, inserts=appends, self_merge=self_merge)
 
     @staticmethod
     def prepare_clauses(names, on, matched, inserts, *, partition_keys, self_merge):

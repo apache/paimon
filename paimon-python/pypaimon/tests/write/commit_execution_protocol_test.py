@@ -22,7 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from pypaimon.execution.native.write.commit import NativeTableCommit
+from pypaimon.execution.native.write.native_commit import NativeTableCommit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.common.commit_message import CommitMessage
@@ -121,16 +121,22 @@ def test_public_commit_calls_one_executor_protocol_without_replay(backend, failu
     if backend == 'python':
         owner._execution = executor
     else:
-        owner._prepare = Mock(return_value=(executor, prepared))
+        owner._execution = NativeTableCommit(Mock(), is_batch=True, table=table)
+        owner._execution._messages = Mock(return_value=prepared)
+        executor = owner._execution._native_commit
     if failure:
         executor.commit.side_effect = TimeoutError('outcome unknown')
         with pytest.raises(TimeoutError, match='outcome unknown'):
             owner.commit(messages)
     else:
         owner.commit(messages, snapshot_properties={'checkpoint': 'batch'})
-    executor.commit.assert_called_once_with(
-        prepared, BATCH_COMMIT_IDENTIFIER,
-        snapshot_properties=None if failure else {'checkpoint': 'batch'})
+    if backend == 'native':
+        kwargs = {} if failure else {'snapshot_properties': {'checkpoint': 'batch'}}
+        executor.commit.assert_called_once_with(prepared, **kwargs)
+    else:
+        executor.commit.assert_called_once_with(
+            prepared, BATCH_COMMIT_IDENTIFIER,
+            snapshot_properties=None if failure else {'checkpoint': 'batch'})
     table.new_snapshot_commit.assert_not_called()
     executor.abort.assert_not_called()
     with pytest.raises(RuntimeError, match='one-time'):

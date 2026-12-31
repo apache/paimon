@@ -19,7 +19,7 @@
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
     from pypaimon.execution.python.write.table_commit import PythonTableCommit
-    commit, _ = owner._prepare([])
+    commit = owner.initialize()
     assert isinstance(commit, PythonTableCommit)
     return commit
 
@@ -58,3 +58,26 @@ def python_message(message):
 
 def python_messages(messages):
     return [python_message(message) for message in messages]
+
+
+def bucket_plan(table, counts):
+    """Construct the backend's worker input without reading manifests."""
+    from pypaimon.table.table_factory import is_rust_table
+    if not is_rust_table(table):
+        return dict(counts)
+    import pyarrow as pa
+    from pypaimon.schema.data_types import PyarrowFieldParser
+    schema = PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
+    columns = [pa.array([key[i] for key in counts], type=field.type) for i, field in enumerate(schema)]
+    schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
+    return pa.RecordBatch.from_arrays(columns + [pa.array(list(counts.values()), type=pa.int32())], schema=schema)
+
+
+def plan_counts(batch):
+    if isinstance(batch, dict):
+        return batch
+    return {tuple(row[:-1]): row[-1] for row in zip(*(column.to_pylist() for column in batch.columns))}
+
+
+def partition_stats(batch):
+    return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in batch.columns))}

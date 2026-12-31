@@ -19,9 +19,30 @@
 
 import pyarrow as pa
 
-from pypaimon.schema.data_types import PyarrowFieldParser
+from typing import Any, Dict, List
+
+from pypaimon.schema.data_types import DataField, PyarrowFieldParser
+from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
+
+
+def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
+    fields = getattr(row, 'fields', None)
+    if fields is None:
+        if len(row) != len(table_fields):
+            raise ValueError(
+                "Rows without field metadata must have the same arity as the "
+                f"table schema: {len(row)} != {len(table_fields)}.")
+        fields = table_fields
+    values = {}
+    for i, field in enumerate(fields):
+        if selected is not None and field.name not in selected:
+            continue
+        if field.name in values:
+            raise ValueError(f"duplicate row field: {field.name}")
+        values[field.name] = row.get_field(i)
+    return values
 
 
 def normalize_inline_blob_row(table, row, values, columns, descriptors, views):

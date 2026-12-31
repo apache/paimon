@@ -17,8 +17,9 @@
 
 from typing import Dict, Tuple
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -237,8 +238,7 @@ class PythonPostponeBucketPlanner:
         self._field_dict = dict(table.field_dict)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table)
-        self._known_num_buckets = (known_num_buckets.as_dict() if isinstance(known_num_buckets, PostponeBucketPlan)
-                                   else dict(known_num_buckets))
+        self._known_num_buckets = dict(known_num_buckets)
 
     @staticmethod
     def _load_bucket_metadata(table):
@@ -262,29 +262,30 @@ class PythonPostponeBucketPlanner:
                 known[partition] = entry.total_buckets
         return known
 
-    def current_plan(self) -> PostponeBucketPlan:
-        return PostponeBucketPlan(self._known_num_buckets)
+    def current_plan(self) -> Dict[Tuple, int]:
+        return self._known_num_buckets.copy()
 
-    def partition_statistics(self, batch):
-        import pickle
-        import pyarrow as pa
+    def statistics_schema(self):
+        from pypaimon.schema.arrow_schema import read_arrow_schema
+        keys = read_arrow_schema([self._field_dict[key] for key in self._partition_keys])
+        return keys.append(pa.field("row_count", pa.int64())).append(pa.field("data_size", pa.int64()))
 
+    def input_statistics(self, batch):
         stats = self.input_partition_stats(batch)
-        return pa.table({
-            "partition": pa.array([pickle.dumps(key) for key in stats], type=pa.binary()),
-            "rows": pa.array([value[0] for value in stats.values()], type=pa.int64()),
-            "size": pa.array([value[1] for value in stats.values()], type=pa.int64()),
-        })
+        schema = self.statistics_schema()
+        columns = [pa.array([key[i] for key in stats], type=schema.field(i).type)
+                   for i in range(len(self._partition_keys))]
+        columns.extend(pa.array([values[i] for values in stats.values()], type=pa.int64()) for i in (0, 1))
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
 
     @staticmethod
     def combine_statistics(batches):
-        import pickle
         combined = {}
         for batch in batches:
-            for partition, rows, size in zip(*(column.to_pylist() for column in batch.columns)):
-                key = pickle.loads(partition)
+            for row in zip(*(column.to_pylist() for column in batch.columns)):
+                key = row[:-2]
                 count, total = combined.get(key, (0, 0))
-                combined[key] = count + rows, total + size
+                combined[key] = count + row[-2], total + row[-1]
         return combined
 
     def input_partition_stats(self, data) -> Dict[Tuple, Tuple[int, int]]:
@@ -315,8 +316,10 @@ class PythonPostponeBucketPlanner:
 
     def plan(
         self,
-        partition_stats: Dict[Tuple, Tuple[int, int]],
-    ) -> PostponeBucketPlan:
+        partition_stats,
+    ) -> Dict[Tuple, int]:
+        if isinstance(partition_stats, pa.RecordBatchReader):
+            partition_stats = self.combine_statistics(partition_stats)
         for partition, (row_count, data_size) in partition_stats.items():
             partition = tuple(partition)
             if partition in self._known_num_buckets:

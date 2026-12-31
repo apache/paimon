@@ -87,7 +87,7 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, logic
         tables._compact_all_data_files(current)
         latest = current.snapshot_manager().get_latest_snapshot()
         assert baseline.schema_id != latest.schema_id
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
         with patch.object(FileStoreCommit, 'commit', side_effect=AssertionError('Python publication')), patch.object(
@@ -133,7 +133,7 @@ def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(rest_client
         current = rest_client.get_table(target)
         tables._compact_all_data_files(current)
         before_snapshot = current.snapshot_manager().get_latest_snapshot().id
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
         with patch.object(FileStoreCommit, 'commit', side_effect=AssertionError('Python publication')), patch.object(

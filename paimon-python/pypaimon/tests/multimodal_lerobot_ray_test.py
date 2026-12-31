@@ -703,7 +703,7 @@ class LeRobotRayImportTest(unittest.TestCase):
 
                 def prepare(*args):
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
-                    from pypaimon.write.table_write import BatchTableWrite
+                    from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
                     from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
                     def failing_close(original):
@@ -797,7 +797,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                     raise TimeoutError("Late worker was not released")
                 time.sleep(0.01)
             # Record actual file creation before handing ownership over.
-            from pypaimon.write.table_write import BatchTableWrite
+            from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
             from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
             def recorded(original):

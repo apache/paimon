@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.execution.native.write import merge_transform as transforms
 from pypaimon.execution.common.merge_inputs import _NormalizedClause
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -36,7 +36,7 @@ def _project_value(rows):
 
 
 def test_prepared_self_merge_callback_preserves_read_columns_after_pickle():
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     schema = pa.schema([('value', pa.int64())])
     table = SimpleNamespace(field_names=schema.names, partition_keys=[])
@@ -51,7 +51,7 @@ def test_prepared_self_merge_callback_preserves_read_columns_after_pickle():
 
 
 def test_worker_uses_prepared_projection_for_identity_assignment():
-    from pypaimon.write.merge_types import WhenMatched, target_col
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, target_col
 
     schema = pa.schema([('id', pa.int64()), ('value', pa.int64()), ('name', pa.string())])
     table = SimpleNamespace(field_names=schema.names, partition_keys=[])

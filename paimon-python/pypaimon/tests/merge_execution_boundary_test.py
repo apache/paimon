@@ -48,7 +48,7 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.data_evolution_merge_into import merge_into, WhenMatched, WhenNotMatched
-from pypaimon.write.merge_types import source_col
+from pypaimon.table.data_evolution_merge_into import source_col
 
 catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': engine == 'native'})
 catalog.create_database('default', True)
@@ -81,17 +81,17 @@ else:
     builder = core.new_batch_write_builder.return_value
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
-    writer.merge_into.return_value = []
+    writer.merge_prepared.return_value = []
     def assignment(batch):
         assert batch.column_names == ['s.id', 's.value', 't.id', 't.value']
         return batch.column('s.value')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core):
         assert merge_into(table, data, on=['id'], when_matched=matched, commit_user='test') == []
-    writer.merge_into.assert_called_once()
-    callback = writer.merge_into.call_args[1]['when_matched'][0].assignments['value'].value
+    writer.merge_prepared.assert_called_once()
+    callback = writer.merge_prepared.call_args.args[1].matched[0].assignments['value'].value
     assert callback(pa.table({'t.id': [1], 't.value': [3], 's.value': [9]})).to_pylist() == [9]
-    assert writer.merge_into.call_args[1]['when_matched'][0].condition == 's.value > t.value'
+    assert writer.merge_prepared.call_args.args[1].matched[0].condition == 's.value > t.value'
 assert not any(name.startswith('pypaimon.ray') or name == blocked
                or name.startswith(blocked + '.') for name in sys.modules)
 """

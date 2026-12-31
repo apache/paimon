@@ -28,8 +28,7 @@ from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-from pypaimon.execution.common.bucket_plan import PostponeBucketPlan
-from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
+from pypaimon.tests.commit_utils import bucket_plan, plan_counts
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -80,7 +79,7 @@ def _write(table, rows, plan=None, overwrite=False):
 def test_fixed_buckets_are_visible_to_both_readers(
         tmp_path, rest_client, explicit_plan):
     table = _table(tmp_path, {}, rest_client)
-    plan = PostponeBucketPlan({('a/b',): 3, ('b',): 5}) if explicit_plan else None
+    plan = bucket_plan(table, {('a/b',): 3, ('b',): 5}) if explicit_plan else None
     builder = (table._write.postpone_write_builder(table, plan) if plan is not None
                else table.new_postpone_fixed_bucket_write_builder())
     writer, commit = builder.new_write(), builder.new_commit()
@@ -168,7 +167,7 @@ def test_default_bucket_validation_is_not_silently_ignored(tmp_path, count):
 def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
     table = _table(tmp_path)
     builder = table._write.postpone_write_builder(
-        table, PostponeBucketPlan({('a',): 2}))
+        table, bucket_plan(table, {('a',): 2}))
     writer = builder.new_write()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     try:
@@ -240,7 +239,7 @@ def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
     from pypaimon.execution.python.write.postpone_fixed_bucket_write import PythonPostponeFixedBucketWrite
 
     table = _table(tmp_path)
-    plan = PostponeBucketPlan({('a',): 7})
+    plan = {('a',): 7}
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
         writer = table._write.postpone_write_builder(table, plan).new_write()
     assert isinstance(writer, PythonPostponeFixedBucketWrite)
@@ -260,7 +259,7 @@ def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, cl
 
     table = _table(tmp_path)
     factory = UriReaderFactory.from_file_io(table.file_io)
-    plan = PostponeBucketPlan({('a',): 7})
+    plan = {('a',): 7}
     builder = table._write.postpone_write_builder(table, plan)
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
         writer = builder.new_write()
@@ -305,9 +304,9 @@ def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
     from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 
     table = _table(tmp_path)
-    plan = pickle.loads(pickle.dumps(PostponeBucketPlan({('a',): 3})))
+    plan = pickle.loads(pickle.dumps(bucket_plan(table, {('a',): 3})))
     sink = PaimonDatasink(table, postpone_bucket_plan=plan)
-    with patch.object(NativePostponeBucketPlanner, '_load_bucket_metadata',
+    with patch.object(table._write, 'create_postpone_bucket_planner',
                       side_effect=AssertionError('worker planner scan')), \
             patch.object(PostponeFixedBucketRowKeyExtractor, 'extract',
                          side_effect=AssertionError('Python routing'), create=True):
@@ -320,8 +319,8 @@ def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
 def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('total_buckets', pa.string()), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema, partition_keys=['total_buckets'])
-    plan = PostponeBucketPlan({('a',): 3})
-    encoded = plan.to_arrow(table)
+    plan = bucket_plan(table, {('a',): 3})
+    encoded = plan
     assert encoded.column(0).to_pylist() == ['a']
     assert encoded.column(1).to_pylist() == [3]
     builder = table._write.postpone_write_builder(table, plan)
@@ -339,20 +338,20 @@ def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
         commit.close()
 
 
-@pytest.mark.parametrize('partition, count, message', [
-    ((), 1, 'arity'), (('a',), 0, 'positive'), (('a',), -1, 'positive'),
-    (('a',), True, 'positive'), (('a',), 1.5, 'positive'),
-    (('a',), 2147483648, 'positive'),
+@pytest.mark.parametrize('counts', [
+    pa.array([0], pa.int32()), pa.array([-1], pa.int32()), pa.array([True]), pa.array([1.5]),
+    pa.array([2147483648]), pa.array([None], pa.int32()),
 ])
-def test_invalid_shared_plan_fails_before_writing(tmp_path, partition, count, message):
+def test_invalid_worker_plan_fails_before_writing(tmp_path, counts):
     table = _table(tmp_path)
-    with pytest.raises(ValueError, match=message):
-        PostponeBucketPlan({partition: count}).to_arrow(table)
+    invalid = pa.record_batch([['a'], counts], names=['p', 'total_buckets'])
+    with pytest.raises(ValueError):
+        table._write.postpone_write_builder(table, invalid).new_write()
 
 
 def test_empty_plan_has_typed_schema(tmp_path):
     table = _table(tmp_path)
-    plan = PostponeBucketPlan({}).to_arrow(table)
+    plan = table._write.create_postpone_bucket_planner(table).current_plan()
     assert plan.num_rows == 0
     assert plan.schema.names == ['p', 'total_buckets']
     assert plan.schema.field(0).type == pa.string()
@@ -402,7 +401,7 @@ def test_disjoint_bucket_owners_can_commit_concurrently(tmp_path, rest_client):
     from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 
     table = _table(tmp_path, {}, rest_client)
-    extractor = PostponeFixedBucketRowKeyExtractor(table, PostponeBucketPlan({('a',): 3}))
+    extractor = PostponeFixedBucketRowKeyExtractor(table, {('a',): 3})
     representatives = {}
     for i in range(50):
         _, bucket = extractor.extract_partition_bucket_row(dict(id=i, p='a', v=i))
@@ -503,10 +502,11 @@ def test_ray_coordinator_uses_new_default_for_overwrite(
     changed = table.copy({'postpone.default-bucket-num': '5'})
     dataset = Mock()
     with patch('pypaimon.ray.write._collect_partition_stats',
-               return_value=(dataset, {('a',): (1, 0)})), \
+               side_effect=lambda ds, planner, table: (ds, planner.input_statistics(
+                   pa.table({'id': [1], 'p': ['a'], 'v': [1]}, schema=_SCHEMA)))), \
             patch('pypaimon.ray.write._write_primary_key_groups') as write:
         write_paimon_dataset(dataset, changed, overwrite=overwrite, static_partition=static_partition)
-    assert write.call_args.kwargs['postpone_bucket_plan'].as_dict() == {('a',): expected}
+    assert plan_counts(write.call_args.kwargs['postpone_bucket_plan']) == {('a',): expected}
 
 
 def test_fixed_writer_baseline_survives_message_serialization(tmp_path):
@@ -562,7 +562,7 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
     type_, values = types[kind]
     schema = pa.schema([('id', pa.int32()), ('p', type_), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema)
-    plan = PostponeBucketPlan({(value,): i + 2 for i, value in enumerate(values)})
+    plan = bucket_plan(table, {(value,): i + 2 for i, value in enumerate(values)})
     builder = table._write.postpone_write_builder(table, plan)
     writer, commit = builder.new_write(), builder.new_commit()
     expected = [dict(id=i, p=value, v=i * 10) for i, value in enumerate(values)]
@@ -570,7 +570,7 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)
         writer.write_arrow(pa.Table.from_pylist(expected, schema=schema))
         messages = writer.prepare_commit()
-        assert {python_message(m).partition: m.total_buckets() for m in messages} == plan.as_dict()
+        assert {python_message(m).partition: m.total_buckets() for m in messages} == plan_counts(plan)
         commit.commit(messages)
         copied = table
         assert _rows(copied) == expected

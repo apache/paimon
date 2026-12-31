@@ -15,32 +15,54 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from abc import ABC
-from typing import Optional
+"""Configuration and distributed operations shared by file-store writers."""
 
-from pypaimon.table import Table, sink
-from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
-                                         TableCommit)
-from pypaimon.write.table_update import (BatchTableUpdate, StreamTableUpdate,
-                                         TableUpdate)
-from pypaimon.write.table_write import StreamTableWrite, TableWrite
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+from pypaimon.table import sink
+
+if TYPE_CHECKING:
+    from ray.data import Dataset
 
 
-class WriteBuilder(ABC):
-    def __init__(self, table: Table):
-        self.table = table
-        self.commit_user = table._write.new_commit_user(table)
-        self.restore_snapshot_id = None
+class DistributedWrite:
+    def write_ray(
+        self,
+        dataset: "Dataset",
+        overwrite: bool = False,
+        concurrency: Optional[int] = None,
+        ray_remote_args: Optional[Dict[str, Any]] = None,
+        hash_fixed_precluster: str = "auto",
+        static_partition: Optional[dict] = None,
+    ) -> None:
+        """
+        Write a Ray Dataset to Paimon table.
 
-    def new_write(self) -> TableWrite:
-        """Returns a table write."""
+        Args:
+            dataset: Ray Dataset to write. This is a distributed data collection
+                from Ray Data (ray.data.Dataset).
+            overwrite: Whether to overwrite existing data. Defaults to False.
+                Builder-level or static_partition overwrite mode takes precedence.
+            concurrency: Optional max number of Ray tasks to run concurrently.
+                By default, dynamically decided based on available resources.
+            ray_remote_args: Optional kwargs passed to :func:`ray.remote` in write tasks.
+                For example, ``{"num_cpus": 2, "max_retries": 3}``.
+            hash_fixed_precluster: Pre-clustering mode. ``"auto"`` follows
+                table options, ``"off"`` disables it, and ``"map_groups"``
+                explicitly enables HASH_FIXED grouping.
+            static_partition: Optional partition spec to overwrite. When set,
+                the Ray write runs in overwrite mode for this partition and
+                overrides any builder-level partition spec.
+        """
+        from pypaimon.ray.write import _write_ray
+        _write_ray(self, dataset, overwrite, concurrency, ray_remote_args,
+                   hash_fixed_precluster, static_partition)
 
-    def new_update(self) -> TableUpdate:
-        """Returns a table update."""
+    def _distributed_write_options(self, *, overwrite=False):
+        return {}
 
-    def new_commit(self) -> TableCommit:
-        """Returns a table commit."""
 
+class WriteBuilder:
     def with_restore_snapshot(self, snapshot_id: int):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
@@ -64,37 +86,6 @@ class WriteBuilder(ABC):
 
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
-
-    def __init__(self, table: Table):
-        super().__init__(table)
-        self.static_partition = None
-
     def overwrite(self, static_partition: Optional[dict] = None):
         self.static_partition = static_partition if static_partition is not None else {}
         return self
-
-    def new_write(self) -> sink.BatchTableWrite:
-        return self.table._write.new_writer(
-            self.table, self.commit_user, self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
-
-    def new_update(self) -> BatchTableUpdate:
-        """Create a batch updater. Updates cannot use an overwrite builder."""
-        if self.static_partition is not None:
-            raise ValueError('BatchTableUpdate does not support overwrite')
-        return BatchTableUpdate(self.table, self.commit_user)
-
-    def new_commit(self) -> BatchTableCommit:
-        return BatchTableCommit(self.table, self.commit_user, self.static_partition)
-
-
-class StreamWriteBuilder(WriteBuilder):
-
-    def new_write(self) -> StreamTableWrite:
-        return self.table._write.new_writer(
-            self.table, self.commit_user, stream=True, restore_snapshot_id=self.restore_snapshot_id)
-
-    def new_update(self) -> StreamTableUpdate:
-        return StreamTableUpdate(self.table, self.commit_user)
-
-    def new_commit(self) -> StreamTableCommit:
-        return StreamTableCommit(self.table, self.commit_user)

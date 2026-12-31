@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 from unittest.mock import MagicMock, patch
 
+from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -270,7 +271,7 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     native_table = MagicMock()
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=native_table):
-        selected = upsert_by_key(table, 'null-keys', source, ['key'], ['value'])
+        selected = upsert_by_key(BatchTableUpdate(table, 'null-keys').with_update_type(['value']), source, ['key'])
     assert selected is not None
     native_table.new_batch_write_builder.assert_called_once()
 

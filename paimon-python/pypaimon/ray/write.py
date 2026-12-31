@@ -47,13 +47,6 @@ def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_ar
         **writer._distributed_write_options(overwrite=overwrite or overwrite_partition is not None))
 
 
-def postpone_distributed_write_options(table, bucket_plan, overwrite):
-    """Build a distributed bucket plan before worker writers receive data."""
-    if bucket_plan is None and overwrite:
-        bucket_plan = {}
-    return {'postpone_bucket_planner': table._write.create_postpone_bucket_planner(table, bucket_plan)}
-
-
 def write_paimon_dataset(
     dataset,
     table,
@@ -88,10 +81,10 @@ def write_paimon_dataset(
         if postpone:
             planner = postpone_bucket_planner
             if planner is None:
-                known = {} if overwrite or static_partition is not None else None
-                planner = table._write.create_postpone_bucket_planner(table, known_num_buckets=known)
+                planner = table._write.create_postpone_bucket_planner(
+                    table, overwrite=overwrite or static_partition is not None)
             plan = planner.current_plan()
-            if table.partition_keys or not plan.contains(()):
+            if table.partition_keys or not len(plan):
                 dataset, stats = _collect_partition_stats(dataset, planner, table)
                 plan = planner.plan(stats)
             options = dict(bucket_router=table._write.create_input_router(table, plan), postpone_bucket_plan=plan)
@@ -177,10 +170,17 @@ def _consume_write_results(
 def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
     schema = read_arrow_schema(table.fields)
-    partials = materialized.map_batches(
-        lambda batch: planner.partition_statistics(_cast_to_table_schema(batch, schema)),
-        batch_format="pyarrow", zero_copy_batch=True)
-    return materialized, planner.combine_statistics(partials.iter_batches(batch_format="pyarrow"))
+    stats_schema = planner.statistics_schema()
+
+    def statistics(batch):
+        stats = planner.input_statistics(_cast_to_table_schema(batch, schema))
+        # Ray requires unique names, including when a partition is named row_count.
+        return pa.Table.from_arrays(stats.columns, names=[str(i) for i in range(stats.num_columns)])
+
+    partials = materialized.map_batches(statistics, batch_format="pyarrow", zero_copy_batch=True)
+    batches = (pa.RecordBatch.from_arrays(batch.columns, schema=stats_schema)
+               for part in partials.iter_batches(batch_format="pyarrow") for batch in part.to_batches())
+    return materialized, pa.RecordBatchReader.from_batches(stats_schema, batches)
 
 
 def _write_primary_key_groups(

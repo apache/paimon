@@ -165,9 +165,9 @@ def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
     table = _writer_table(tmp_path, mode='data-evolution')
     failure = _ForkSafetyError('Jindo SDK cannot be reused after process fork')
     native = Mock()
-    native.merge_into.side_effect = failure
-    from pypaimon.write.merge_types import WhenMatched
-    with patch('pypaimon.execution.native.write.native_merge_into.create_native_update',
+    native.merge_prepared.side_effect = failure
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+    with patch('pypaimon.execution.native.write.native_update.create_native_update',
                side_effect=failure if phase == 'prepare' else None, return_value=native), patch(
             'pypaimon.execution.python.write.merge_into.PythonTableMergeInto',
             side_effect=_PythonFallbackEntered) as pure:
@@ -177,6 +177,6 @@ def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
         assert raised.value is failure
         pure.assert_not_called()
         if phase == 'prepare':
-            native.merge_into.assert_not_called()
+            native.merge_prepared.assert_not_called()
         else:
-            native.merge_into.assert_called_once()
+            native.merge_prepared.assert_called_once()

@@ -21,6 +21,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from pypaimon.write.table_update import BatchTableUpdate
 import pyarrow as pa
 import pytest
 
@@ -300,7 +301,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
     from pypaimon.execution.common.merge_inputs import _NormalizedClause
-    from pypaimon.write.merge_types import TargetColumnRef
+    from pypaimon.table.data_evolution_merge_into import TargetColumnRef
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
     _append(table, [1, 2])
@@ -396,7 +397,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     core = Mock()
     update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core):
-        operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
+        operation = create_native_update_by_row_id(BatchTableUpdate(table, 'user'), (1 << 63) - 1, captured)
     update.with_plan.assert_called_once()
     wire, = update.with_plan.call_args.args
     assert wire is captured

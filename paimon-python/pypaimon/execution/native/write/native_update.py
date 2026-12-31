@@ -22,29 +22,27 @@ from copy import copy
 
 import pyarrow as pa
 
-from pypaimon.execution.native.read.builder import _with_snapshot
+from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import AtomicType, RowType
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 
 
-def update_template(table, commit_user, columns, *, stream, owner):
-    """Validate the projection without binding an operation to a snapshot."""
+def update_template(request, columns):
+    """Cache projection validation, never a snapshot or a worker plan."""
     from pypaimon.execution.native.write.builder import _WriteContext
-    native = _native_table(table)
-    context = getattr(owner, '_write_context', None)
-    if (context is None or context.native is not native or context.user != commit_user
-            or context.stream != stream):
-        context = _WriteContext(native, stream, commit_user)
-        if owner is not None:
-            owner._write_context = context
+    native = _native_table(request.table)
+    context = getattr(request, '_write_context', None)
+    if (context is None or context.native is not native or context.user != request.commit_user
+            or context.stream != request._stream):
+        context = _WriteContext(native, request._stream, request.commit_user)
+        request._write_context = context
     return context.update(columns)
 
 
-def create_native_update(table, commit_user, columns=None, *, stream=False, plan=None, owner=None):
-    # Snapshots, row-ID plans and BLOB readers belong to one operation.
-    update = copy(update_template(table, commit_user, columns, stream=stream, owner=owner))
+def create_native_update(request, columns=None, *, plan=None):
+    table = request.table
+    update = copy(update_template(request, columns))
     if plan is None:
         return _with_snapshot(table, update)
     from pypaimon_rust import Plan, RowIdPlan
@@ -54,14 +52,11 @@ def create_native_update(table, commit_user, columns=None, *, stream=False, plan
     return update
 
 
-def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None, *, stream=None, owner=None):
-    """Create a core updater sharing one snapshot across incremental calls."""
-    if stream is None:
-        stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
-    update = create_native_update(table, commit_user, stream=stream, plan=plan, owner=owner)
+def create_native_update_by_row_id(request, commit_identifier, plan=None):
+    update = create_native_update(request, plan=plan)
     from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    encoder = NativeBlobRows.update_encoder(table)
-    if stream:
+    encoder = NativeBlobRows.update_encoder(request.table)
+    if request._stream:
         return update.new_update_by_row_id(commit_identifier, blob_row_encoder=encoder)
     return update.new_update_by_row_id(blob_row_encoder=encoder)
 
@@ -76,10 +71,9 @@ def _simple_projection(table, names):
                for name in names)
 
 
-def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
-                                stream=False, plan=None, owner=None):
-    """Core owns whole-file sharding, the captured reader and positional updates."""
-    update = create_native_update(table, commit_user, columns, stream=stream, plan=plan, owner=owner)
+def create_native_shard_updator(request, shard, shard_count, plan=None):
+    table, projection = request.table, request.projection
+    update = create_native_update(request, request.update_cols, plan=plan)
     names = table.field_names if projection is None else projection
     if _simple_projection(table, names):
         return update.new_shard_updator(shard, shard_count, projection=names).with_pyarrow_reader()
@@ -94,18 +88,48 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
         shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
 
 
-def upsert_by_key(table, commit_user, data, keys, columns, *, owner=None, stream=False):
-    """Validate keys and read Arrow, dictionaries and positional rows in the SDK."""
-    writer = create_native_update(table, commit_user, columns, owner=owner, stream=stream)
+def upsert_by_key(request, data, keys):
+    writer = create_native_update(request, request.update_cols)
     if not isinstance(data, (pa.Table, pa.RecordBatch)):
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        encoder = NativeBlobRows.update_encoder(table)
+        encoder = NativeBlobRows.update_encoder(request.table)
         if encoder is not None:
             return writer.upsert_by_key(data, keys, blob_row_encoder=encoder)
     return writer.upsert_by_key(data, keys)
 
 
-def create_native_predicate_update(table, commit_user, predicate, *, stream=False, owner=None):
+def create_native_predicate_update(request, predicate):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    return create_native_update(table, commit_user, stream=stream, owner=owner), native_predicate
+    return create_native_update(request), native_predicate
+
+
+def create_native_merge_into(request, source, on, matched, not_matched, commit_identifier):
+    from pypaimon.execution.common.merge_arrow import _normalize_memory_source
+    from pypaimon.execution.common.merge_inputs import _same_read_view, _is_table_like
+    from pypaimon.execution.native.runtime import unsupported_native
+    from pypaimon.execution.native.write.merge_transform import _adapt_spec
+    from pypaimon_rust.datafusion import MergePlan
+
+    table = request.table
+    table_source = _is_table_like(source)
+    # Callbacks run only during execution. Bind their source/target aliases
+    # from the SDK's ordered keys without iterating the user's ON input twice.
+    aliases = []
+    plan = MergePlan.prepare(
+        table.field_names, on,
+        [(c.condition, _adapt_spec(c.update, aliases)) for c in matched],
+        [(c.condition, _adapt_spec(c.insert)) for c in not_matched],
+        partition_keys=table.partition_keys, source_columns=source.field_names if table_source else None,
+        same_view=_same_read_view(table, source))
+    aliases.extend((s, t) for t, s in plan.on)
+    if table_source:
+        if not plan.self_merge and source.is_primary_key_table and not source.trimmed_primary_keys:
+            unsupported_native("MERGE source")
+        source = None if plan.self_merge else _native_read_builder(source)
+    else:
+        source = _normalize_memory_source(source)
+
+    writer = create_native_update(request)
+    kwargs = dict(commit_identifier=commit_identifier) if request._stream else {}
+    return writer.merge_prepared(source, plan, **kwargs)

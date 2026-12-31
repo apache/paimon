@@ -160,7 +160,8 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
     receive = Mock()
     try:
-        writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names), write_batch=receive)
+        with patch.object(writer, 'write_arrow_batch', receive):
+            writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
         receive.assert_called_once()
         transported = receive.call_args[0][0]
         assert writer._native_writer is not None
@@ -168,7 +169,7 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
         writer.close()
     assert transported.to_pylist() == rows
     assert transported.schema.field('value').nullable
-    assert not writer._schema.field('value').nullable
+    assert not schema.field('value').nullable
 
 
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'pk-without-filter'])
@@ -195,14 +196,15 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
             # The native facade preserves nullable KV transport; the actual
             # core writer enforces logical INSERT nullability, covered by the
             # retained DELETE integration tests.
-            facade.write_pandas(data, write_batch=receive)
+            with patch.object(facade, 'write_arrow_batch', receive):
+                facade.write_pandas(data)
             transported = receive.call_args[0][0]
             assert transported.column('value').to_pylist() == [None]
             assert transported.schema.field('value').nullable
-            assert not facade._schema.field('value').nullable
+            assert not schema.field('value').nullable
         else:
-            with pytest.raises(ValueError, match='non-nullable'):
-                facade.write_pandas(data, write_batch=receive)
+            with patch.object(facade, 'write_arrow_batch', receive), pytest.raises(ValueError, match='non-nullable'):
+                facade.write_pandas(data)
             receive.assert_not_called()
         assert not writer.file_store_write.data_writers
     finally:
@@ -251,17 +253,15 @@ def test_bridge_leaves_nested_value_validation_to_core():
 
 
 def test_schema_only_writer_keeps_strict_nested_validation():
-    from pypaimon.write.table_write import TableWrite
     from pypaimon.execution.python.write.table_write import PythonTableWrite
 
-    writer = TableWrite.__new__(TableWrite)
-    writer._execution = object.__new__(PythonTableWrite)
-    writer._execution.file_store_write = SimpleNamespace(write_cols=None)
-    writer._execution.table_pyarrow_schema = pa.schema([
+    writer = object.__new__(PythonTableWrite)
+    writer.file_store_write = SimpleNamespace(write_cols=None)
+    writer.table_pyarrow_schema = pa.schema([
         ('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])
     data = pa.table({'items': [[None]]}, schema=pa.schema([('items', pa.list_(pa.int32()))]))
     with pytest.raises(ValueError, match='consistent'):
-        writer._execution._prepare_arrow_data(data)
+        writer._prepare_arrow_data(data)
 
 
 def test_python_filters_before_nested_normalization(tmp_path):

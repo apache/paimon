@@ -280,7 +280,7 @@ def test_blob_abort_preserves_files_after_commit_exception(tmp_path, published):
         writer.write_arrow(_data())
         messages = writer.prepare_commit()
         prepared = _physical_files(tmp_path)
-        from pypaimon.execution.native.write.commit import NativeTableCommit
+        from pypaimon.execution.native.write.native_commit import NativeTableCommit
         original_commit = NativeTableCommit.commit
 
         def fail_commit(*args, **kwargs):

@@ -75,27 +75,19 @@ def test_native_writer_validates_dynamic_sequence_fields(tmp_path, streaming, se
         builder.new_write()
 
 
-@pytest.mark.parametrize('type_,order,supported', [
-    (pa.int64(), 'ascending', True),
-    (pa.int64(), 'descending', True),
-    (pa.float32(), 'ascending', True),
-    (pa.float64(), 'ascending', True),
+@pytest.mark.parametrize('type_,order', [
+    (pa.int64(), 'ascending'), (pa.int64(), 'descending'),
+    (pa.float32(), 'ascending'), (pa.float64(), 'ascending'),
 ])
-def test_sequence_write_capabilities(tmp_path, type_, order, supported):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as RawNativeWrite, create_native_write
-
+def test_sequence_write_capabilities(tmp_path, type_, order):
     table = _table(tmp_path, primary_key=True, id_type=type_, table_options={
         'sequence.field': 'id', 'sequence.field.sort-order': order,
     })
-    with patch('pypaimon.execution.native.write.native_write._native_table') as native:
-        writer = create_native_write(table, 'test')
-        if supported:
-            assert isinstance(writer, RawNativeWrite)
-            native.assert_called_once()
-            writer.close()
-        else:
-            assert writer is None
-            native.assert_not_called()
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        assert isinstance(writer, NativeTableWrite)
+    finally:
+        writer.close()
 
 
 @requires_native
@@ -334,9 +326,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
         assert isinstance(writer, NativeTableWrite)
         writer.write_arrow_batch(_batch([1, 2], ['a', 'b']))
         messages = writer.prepare_commit()
-        prepared = commit._prepare(messages)
-        assert prepared is not None
-        native, native_messages = prepared
+        native = commit.initialize()
         proxy = Mock(wraps=native)
 
         def publish(*args, **kwargs):
@@ -346,7 +336,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
                 raise RuntimeError('Native commit outcome is unknown')
 
         proxy.commit.side_effect = publish
-        with patch.object(commit, '_prepare', return_value=(proxy, native_messages)), \
+        with patch.object(commit, '_execution', proxy), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.commit',
                       side_effect=AssertionError('Python commit fallback')):

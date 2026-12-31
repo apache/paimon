@@ -28,7 +28,7 @@ from pypaimon.execution.python.write.row_id_rewrite import (
 from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.common.row_id import RowIdExistenceConflict
 
 
 class RayRowIdConflictRewriterTest(unittest.TestCase):
