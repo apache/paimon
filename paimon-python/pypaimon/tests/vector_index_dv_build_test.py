@@ -25,9 +25,7 @@ import pytest
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 import pypaimon.multimodal as pm
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.globalindex.vindex_options import (
-    VINDEX_IDENTIFIERS,
-)
+from pypaimon.globalindex.index_types import VINDEX_IDENTIFIERS
 from pypaimon.tests.global_index_build_test import _FakeVectorIndexTrainer, _FakeVectorIndexWriter
 
 

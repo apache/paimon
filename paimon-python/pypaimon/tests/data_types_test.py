@@ -317,6 +317,26 @@ class DataTypesTest(unittest.TestCase):
         self.assertEqual(paimon_row.fields[1].type.type, "INT")
         self.assertEqual(paimon_row.fields[2].type.type, "DOUBLE")
 
+    def test_import_nested_field_description(self):
+        length = pa.field("length", pa.int32(), nullable=False,
+                          metadata={b"description": "长度".encode("utf-8")})
+        schema = pa.schema([("items", pa.list_(pa.struct([length]))), ("id", pa.int64())])
+
+        items, id_field = PyarrowFieldParser.to_paimon_schema(schema)
+        child = items.type.element.fields[0]
+        self.assertEqual(child.description, "长度")
+        self.assertFalse(child.type.nullable)
+        self.assertEqual((items.id, child.id, id_field.id), (0, 1, 2))
+
+    def test_export_nested_field_description(self):
+        child = DataField(1, "tags", ArrayType(False, AtomicType("STRING")), "Item tags")
+        row = RowType(True, [child])
+
+        field = PyarrowFieldParser.from_paimon_type(row, array_element_name="element")[0]
+        self.assertEqual(field.metadata, {b"description": b"Item tags"})
+        self.assertFalse(field.nullable)
+        self.assertEqual(field.type.value_field.name, "element")
+
     def test_nested_field_roundtrip(self):
         nested_field = RowType(
             nullable=True,

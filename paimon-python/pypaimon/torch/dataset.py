@@ -149,6 +149,21 @@ def _balanced_slice(values: List[Any], shard_id: int, shard_count: int):
     return values[start:end]
 
 
+def _open_shared_metadata(storage):
+    with pa.ipc.open_stream(pa.py_buffer(storage.numpy())) as reader:
+        return reader.read_all()
+
+
+class _ReopenSharedMetadata:
+    """Rebuild the Arrow view from the Tensor already present in the pickle."""
+
+    def __init__(self, storage):
+        self.storage = storage
+
+    def __reduce__(self):
+        return _open_shared_metadata, (self.storage,)
+
+
 class TorchDataset(Dataset):
     """
     Map-style PyTorch Dataset for Paimon table data.
@@ -222,11 +237,35 @@ class TorchDataset(Dataset):
         else:
             self._materialize()
 
+    def share_memory_(self):
+        """Share preloaded Arrow metadata with PyTorch workers before spawning them."""
+        if not hasattr(self, '_blob_name'):
+            raise ValueError("share_memory_ requires cache_blob_descriptors=True")
+        storage = getattr(self, '_shared_metadata', None)
+        if storage is not None and storage.is_shared():
+            return self
+
+        def write(sink):
+            with pa.ipc.new_stream(sink, self._data.schema) as writer:
+                writer.write_table(self._data)
+
+        # Size the IPC stream without buffering it, then write directly to shared CPU memory.
+        counter = pa.MockOutputStream()
+        write(counter)
+        storage = torch.empty(counter.size(), dtype=torch.uint8, device='cpu').share_memory_()
+        with pa.FixedSizeBufferWriter(pa.py_buffer(storage.numpy())) as sink:
+            write(sink)
+        self._data = _open_shared_metadata(storage)
+        self._shared_metadata = storage
+        return self
+
     def __getstate__(self):
         # Keep pickle's (dict, slots) layout for subclasses, including inherited
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
         state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
+        if state.get('_shared_metadata') is not None:
+            state['_data'] = _ReopenSharedMetadata(state['_shared_metadata'])
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
                  if name not in ('_io_session', '_scalar_cache') and hasattr(self, name)}
         return (state, slots) if slots else state

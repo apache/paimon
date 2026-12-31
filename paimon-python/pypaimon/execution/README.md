@@ -452,6 +452,49 @@ to it through the Native adapters.
 
 ## Migrating index implementations
 
+* Import shared identifiers such as `VINDEX_IDENTIFIERS` and
+  `FULL_TEXT_IDENTIFIER` from `pypaimon.globalindex.index_types`. The
+  `pypaimon.globalindex.vindex_options` and `pypaimon.globalindex.full_text_options`
+  modules have been removed. The option keys passed to builders are unchanged.
+  Python reader implementations use `NPROBE_PARAMETER`, `L_SEARCH_PARAMETER`
+  and `READ_PARALLELISM_PARAMETER` in `execution/python/globalindex/vindex_options.py`.
+  The full-text prefix belongs to the Python codec in the same directory.
+* The private batch reader and range-file selection helper now live in
+  `execution/python/globalindex/batch_vector_reader.py` and
+  `execution/python/globalindex/vindex/vindex_input.py`. Use the public
+  `GlobalIndexReader` contract for custom readers.
+* Use the `$table_indexes` system table for index metadata. Python execution
+  reads raw entries with `IndexManifestFile(table).read_snapshot(snapshot)`.
+  A snapshot with no index manifest
+  has no index entries. A referenced manifest must be readable because it
+  can contain deletion vectors. Restore a missing file before retrying.
+  Python counts repeated identical ADD records in older manifests once.
+  Conflicting records for one file and duplicate explicit deletes still fail.
+* For Python primary-key vector search, capture the plan with
+  `plan = builder.new_vector_search_scan().scan()` and pass it to
+  `builder.new_vector_search_read().read_plan(plan)`. Calling `read(plan.splits())`
+  with nonempty splits now raises `ValueError` because it loses the snapshot.
+  Full-text and vector readers apply the same file selections, row ranges
+  and deletion vectors before choosing the top hits.
+* Python primary-key full-text search supports FAST mode only. Use
+  `read_plan(plan)` for the captured scan. The private raw full-text
+  fallback and the reader's unused definition argument have been removed.
+* Reload the table after a sorted key type change. Python validates key IDs
+  and types at planning and again on each commit attempt. Discard stale
+  staged builds and repeat `create_global_index` with the current schema.
+  Commit all staged messages together, including deletes for replaced files.
+  Renames and unrelated schema changes preserve compatible indexes.
+* Python skips sorted runs with incompatible key types, snapshot-only
+  source metadata, or an unknown build schema ID. Files without source
+  metadata are also skipped after schema evolution. A Python rebuild
+  replaces these runs without a separate drop. Use full search mode until
+  all affected partitions have been rebuilt.
+* Update checks use the IDs from each file's write schema. A coordinator
+  that predates a new column can report its ID instead of its name.
+  The internal update checker returns manifest deletes directly.
+* Partition pruning preserves the vector column's metric from the captured
+  snapshot for raw search, including batch and distributed execution.
+  Import `LUMINA_IDENTIFIERS` from `pypaimon.globalindex.index_types`.
 * Use the table search builder for vector queries. The standalone
   `pypaimon.globalindex.vindex_reader` facade has been removed. Python
   callback streams live in `pypaimon.execution.python.globalindex.vindex.vindex_input`
@@ -469,14 +512,13 @@ to it through the Native adapters.
 * Upgrade Python readers before writing new Bitmap indexes. Readers accept
   both legacy byte order and the logical key order used by Native. A legacy
   Python Bitmap index with no build schema can still require a full scan
-  in Native. Drop and rebuild it to enable ordered probes. If you tested an
+  in Native. Rebuild it to enable ordered probes. If you tested an
   earlier build that recorded a schema ID on a byte-ordered dictionary,
   rebuild that index before using it with Native.
 * Rebuild Python Bitmap and BTree indexes on timestamps with precision
-  greater than six. Old Python builds lost sub-microsecond digits. Python
-  skips scalar indexes for the affected field if any shard has snapshot-only
-  source metadata. Native can still use an old BTree, so disable global
-  indexes for affected reads until the rebuild completes.
+  greater than six. Old Python builds lost sub-microsecond digits.
+  Native can still use an old BTree, so disable global indexes for
+  affected reads until the rebuild completes.
 * `IndexFileMeta` equality includes deletion vector ranges, the external
   path and global index metadata. To group files by type and name alone,
   use `(file.index_type, file.file_name)`.

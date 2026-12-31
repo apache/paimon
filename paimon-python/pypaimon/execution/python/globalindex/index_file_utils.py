@@ -87,32 +87,7 @@ def write_var_len_int(value: int) -> bytes:
     return bytes(result)
 
 
-def write_var_len_long(value: int) -> bytes:
-    if value < 0:
-        raise ValueError("negative value: v=%s" % value)
-    result = bytearray()
-    while value & ~0x7F:
-        result.append((value & 0x7F) | 0x80)
-        value >>= 7
-    result.append(value)
-    return bytes(result)
-
-
 def var_len_int_size(value: int) -> int:
     if value < 0:
         raise ValueError("negative value: v=%s" % value)
-    size = 1
-    while value & ~0x7F:
-        value >>= 7
-        size += 1
-    return size
-
-
-def var_len_long_size(value: int) -> int:
-    if value < 0:
-        raise ValueError("negative value: v=%s" % value)
-    size = 1
-    while value & ~0x7F:
-        value >>= 7
-        size += 1
-    return size
+    return max(1, (value.bit_length() + 6) // 7)

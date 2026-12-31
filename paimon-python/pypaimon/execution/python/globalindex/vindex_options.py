@@ -23,6 +23,9 @@ from typing import Dict, Mapping, Optional
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataType, VectorType
 
 DEFAULT_DIMENSION = 128
+NPROBE_PARAMETER = "ivf.nprobe"
+L_SEARCH_PARAMETER = "diskann.l_search"
+READ_PARALLELISM_PARAMETER = "vindex.read.parallelism"
 
 
 def is_multi_vector_type(data_type: DataType) -> bool:

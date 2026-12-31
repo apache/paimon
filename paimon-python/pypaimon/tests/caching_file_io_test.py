@@ -84,6 +84,35 @@ def _read_rest_cached_twice(file_io, path, connection):
     connection.close()
 
 
+class FileSizeCacheTest(unittest.TestCase):
+
+    @patch("pypaimon.execution.python.filesystem.caching_file_io._MAX_FILE_SIZE_ENTRIES", 2)
+    def test_file_size_lru_preserves_cached_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for cache in (LocalMemoryCacheManager(128, 64), LocalDiskCacheManager(directory, 128, 64)):
+                with self.subTest(cache=type(cache).__name__):
+                    cache.put_block("cold", 0, b"data")
+                    cache.put_file_size("hot", 0)
+                    cache.put_file_size("cold", 4)
+                    self.assertEqual(0, cache.get_file_size("hot"))
+                    cache.put_file_size("new", 1)
+                    self.assertEqual(1, cache.get_file_size("new"))
+                    self.assertEqual(-1, cache.get_file_size("cold"))
+                    self.assertEqual(0, cache.get_file_size("hot"))
+                    self.assertEqual(b"data", cache.get_block("cold", 0))
+
+                    source = MagicMock()
+                    source.get_file_size.return_value = 4
+                    with CachingInputStream(source, "cold", cache) as stream:
+                        self.assertEqual(b"data", stream.read())
+                    source.get_file_size.assert_called_once_with("cold")
+                    source.new_input_stream.assert_not_called()
+                    self.assertEqual(4, cache.get_file_size("cold"))
+                    self.assertEqual(-1, cache.get_file_size("new"))
+                    cache.invalidate("cold")
+                    self.assertEqual(-1, cache.get_file_size("cold"))
+
+
 class LocalDiskCacheManagerTest(unittest.TestCase):
 
     def setUp(self):

@@ -244,7 +244,9 @@ To expire tags by time. Arguments:
 
 - `table`: the target table identifier. Cannot be empty.
 
-- `older_than`: tagCreateTime before which tags will be removed.
+- `older_than`: remove tags created before this cutoff. The procedure also removes
+  tags whose retention period has elapsed. If the creation time or retention period
+  is missing, the cutoff check uses the tag file's modification time.
 
 **Syntax**
 
@@ -255,7 +257,10 @@ CALL [catalog.]sys.expire_tags('identifier', 'older_than');
 **Example**
 
 ```sql
-CALL sys.expire_tags(table => 'default.T', older_than => '2024-09-06 11:00:00');
+-- Check tag creation and retention times before expiring tags.
+SELECT tag_name, create_time, time_retained FROM `default`.`T$tags`;
+
+CALL sys.expire_tags(`table` => 'default.T', older_than => '2024-09-06 11:00:00');
 ```
 
 ## trigger_tag_automatic_creation
@@ -273,7 +278,7 @@ CALL [catalog.]sys.trigger_tag_automatic_creation('identifier');
 **Example**
 
 ```sql
-CALL sys.trigger_tag_automatic_creation(table => 'default.T');
+CALL sys.trigger_tag_automatic_creation(`table` => 'default.T');
 ```
 
 ## create_branch

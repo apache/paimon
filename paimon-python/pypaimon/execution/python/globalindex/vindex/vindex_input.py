@@ -24,8 +24,8 @@ from urllib.parse import urlparse
 
 from pypaimon.common.file_io import pread, supports_pread
 from pypaimon.common.read_support import close_read_source, close_read_sources
-from pypaimon.globalindex.global_index_meta import range_vector_index_file
-from pypaimon.globalindex.vindex_options import READ_PARALLELISM_PARAMETER
+from pypaimon.globalindex.global_index_meta import _is_centroid_index
+from pypaimon.execution.python.globalindex.vindex_options import READ_PARALLELISM_PARAMETER
 
 
 class PaimonVindexInput:
@@ -98,7 +98,7 @@ class VindexReaderResources:
     def __init__(self, file_io, index_path, io_metas, options=None):
         self._file_io = file_io
         self._index_path = index_path
-        self._io_meta = range_vector_index_file(io_metas)
+        self._io_meta = _range_vector_index_file(io_metas)
         self._options = dict(options or {})
         self._stream = None
         self._index_input = None
@@ -169,3 +169,11 @@ def _filter_bytes(include_row_ids):
     if include_row_ids is None:
         return None
     return include_row_ids.serialize()
+
+
+def _range_vector_index_file(io_metas):
+    if any(_is_centroid_index(meta.metadata) for meta in io_metas):
+        raise NotImplementedError("Centroid-sharded vector indexes require table-level search with pypaimon-rust.")
+    if len(io_metas) != 1:
+        raise ValueError("Expected exactly one index file per shard, got %d" % len(io_metas))
+    return io_metas[0]

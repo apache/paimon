@@ -492,6 +492,24 @@ class SnapshotManager(SnapshotPaths):
             The snapshot with the specified ID, or None if not found
         """
         snapshot_file = self.get_snapshot_path(snapshot_id)
+        if snapshot_file.startswith("oss://"):
+            from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+
+            # Only a direct read proves the snapshot still exists. Wrappers
+            # may return cached bytes even after the snapshot has expired.
+            if type(self.file_io) is OssFileIO:
+                try:
+                    content = self.file_io.read_file_utf8(snapshot_file)
+                except FileNotFoundError:
+                    return None
+                except PermissionError:
+                    raise
+                except OSError:
+                    # Some providers do not distinguish a missing key.
+                    if not self.file_io.exists(snapshot_file):
+                        return None
+                    raise
+                return JSON.from_json(content, Snapshot)
         if not self.file_io.exists(snapshot_file):
             return None
         snapshot_content = self.file_io.read_file_utf8(snapshot_file)

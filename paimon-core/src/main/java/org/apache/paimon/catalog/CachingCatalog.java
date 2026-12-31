@@ -313,6 +313,10 @@ public class CachingCatalog extends DelegateCatalog {
 
     private void invalidateCache(Identifier identifier) {
         tableCache.invalidate(identifier);
+        invalidatePartitionCache(identifier);
+    }
+
+    private void invalidatePartitionCache(Identifier identifier) {
         if (partitionCache != null) {
             synchronized (partitionCacheLock) {
                 partitionLoadTokens.invalidate(identifier);
@@ -456,9 +460,7 @@ public class CachingCatalog extends DelegateCatalog {
     public void createPartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         wrapped.createPartitions(identifier, partitions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
@@ -477,26 +479,33 @@ public class CachingCatalog extends DelegateCatalog {
                 statistics,
                 replaceStatistics,
                 partitionOptions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
     public void dropPartitions(Identifier identifier, List<Map<String, String>> partitions)
             throws TableNotExistException {
         wrapped.dropPartitions(identifier, partitions);
-        if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
-        }
+        invalidatePartitionCache(identifier);
     }
 
     @Override
     public void alterPartitions(Identifier identifier, List<PartitionStatistics> partitions)
             throws TableNotExistException {
         wrapped.alterPartitions(identifier, partitions);
+        invalidatePartitionCache(identifier);
+    }
+
+    @Override
+    public void markDonePartitions(Identifier identifier, List<Map<String, String>> partitions)
+            throws TableNotExistException {
+        wrapped.markDonePartitions(identifier, partitions);
         if (partitionCache != null) {
-            partitionCache.invalidate(identifier);
+            synchronized (partitionCacheLock) {
+                // also stops a pending load from caching the listing it read before the mark
+                partitionLoadTokens.invalidate(identifier);
+                partitionCache.invalidate(identifier);
+            }
         }
     }
 

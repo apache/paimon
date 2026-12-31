@@ -35,6 +35,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /** Test class for {@link SortedFileMetaSelector}. */
@@ -187,6 +188,28 @@ public class SortedFileMetaSelectorTest {
         result = selector.visitBetween(ref, 20, 10);
         Assertions.assertThat(result).isNotEmpty();
         Assertions.assertThat(result.get()).isEmpty();
+    }
+
+    @Test
+    public void testInDeserializesBoundsOncePerFile() {
+        FieldRef ref = new FieldRef(1, "testField", new IntType());
+        AtomicInteger deserializations = new AtomicInteger();
+        KeySerializer serializer =
+                new KeySerializer.IntSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice slice) {
+                        deserializations.incrementAndGet();
+                        return super.deserialize(slice);
+                    }
+                };
+        SortedFileMetaSelector selector = new SortedFileMetaSelector(files, serializer);
+
+        List<GlobalIndexIOMeta> selected =
+                selector.visitIn(ref, Arrays.asList(31, null, 0, 20)).get();
+
+        assertFiles(selected, Arrays.asList("file2", "file5"));
+        // Two bounds for each of the five files with non-null keys.
+        Assertions.assertThat(deserializations.get()).isEqualTo(10);
     }
 
     @Test

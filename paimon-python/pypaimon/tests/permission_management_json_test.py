@@ -22,7 +22,7 @@ from enum import Enum
 from pypaimon.execution.python.rest.api_request import (
     GrantPermissionRequest, RevokePermissionRequest
 )
-from pypaimon.execution.python.rest.api_response import ListPermissionsResponse
+from pypaimon.execution.python.rest.api_response import ListPermissionsResponse, ListPoliciesResponse
 from pypaimon.common.json_util import JSON
 from pypaimon.management.list_policies_request import ListPoliciesRequest
 from pypaimon.management.list_permissions_request import \
@@ -239,6 +239,26 @@ class PermissionManagementJsonTest(unittest.TestCase):
     def test_a_string_is_not_a_column_list(self):
         with self.assertRaisesRegex(TypeError, "not a string"):
             PermissionColumns(None, "email")
+
+    def test_column_ranges_require_json_arrays_on_requests_and_responses(self):
+        for key in ("columnNames", "excludedColumnNames"):
+            for invalid in ({"id": False}, "id", 1):
+                with self.subTest(key=key, invalid=invalid):
+                    data = json.loads(COLUMN_ASSIGNMENT_JSON)
+                    data["columns"] = {key: invalid}
+                    with self.assertRaisesRegex(TypeError, key):
+                        GrantPermissionRequest.from_dict(data)
+                    with self.assertRaisesRegex(TypeError, key):
+                        ListPermissionsResponse.from_dict({"permissions": [data]})
+        self.assertEqual(("id",), PermissionColumns(iter(["id"])).get_column_names())
+
+    def test_management_pages_keep_nulls_and_opaque_tokens(self):
+        for cls, field in ((ListPermissionsResponse, "permissions"), (ListPoliciesResponse, "policies")):
+            for items in (None, [], [None]):
+                wire = {field: items, "nextPageToken": "x+y="}
+                page = cls.from_dict(wire)
+                self.assertEqual(items, page.data())
+                self.assertEqual(wire, page.to_dict())
 
     def test_assignment_json_owns_nested_column_ranges(self):
         for key in ("columnNames", "excludedColumnNames"):

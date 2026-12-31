@@ -335,7 +335,7 @@ def _index_candidate_limit(splits, limit):
 
 def _create_full_text_reader(index_type, file_io, index_path, index_io_meta_list, max_candidates=None):
     """Create a global index reader for full-text search."""
-    from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+    from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
     if index_type == FULL_TEXT_IDENTIFIER:
         from pypaimon.execution.python.read.native_full_text_global_index_reader import NativeFullTextGlobalIndexReader
         return NativeFullTextGlobalIndexReader(file_io, index_path, index_io_meta_list, max_candidates)
@@ -343,7 +343,7 @@ def _create_full_text_reader(index_type, file_io, index_path, index_io_meta_list
 
 
 def _supports_full_text_search(index_type):
-    from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
+    from pypaimon.globalindex.index_types import FULL_TEXT_IDENTIFIER
     return index_type == FULL_TEXT_IDENTIFIER
 
 

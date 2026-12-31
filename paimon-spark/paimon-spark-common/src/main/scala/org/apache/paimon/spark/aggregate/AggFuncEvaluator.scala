@@ -22,8 +22,8 @@ import org.apache.paimon.data.BinaryString
 import org.apache.paimon.predicate.CompareUtils
 import org.apache.paimon.spark.SparkTypeUtils
 import org.apache.paimon.stats.SimpleStatsEvolutions
-import org.apache.paimon.table.source.DataSplit
-import org.apache.paimon.types.DataField
+import org.apache.paimon.table.source.{DataSplit, PushDownUtils}
+import org.apache.paimon.types.{DataField, RowType}
 
 import org.apache.spark.sql.types.{DataType, LongType}
 import org.apache.spark.unsafe.types.UTF8String
@@ -52,6 +52,21 @@ class CountStarEvaluator extends AggFuncEvaluator[Long] {
   override def resultType: DataType = LongType
 
   override def prettyName: String = "count_star"
+}
+
+case class CountEvaluator(column: String, rowType: RowType, evolutions: SimpleStatsEvolutions)
+  extends AggFuncEvaluator[Long] {
+  private var _result: Long = 0L
+
+  override def update(dataSplit: DataSplit): Unit = {
+    _result += PushDownUtils.nonNullCount(dataSplit, column, rowType, evolutions).getAsLong
+  }
+
+  override def result(): Long = _result
+
+  override def resultType: DataType = LongType
+
+  override def prettyName: String = "count"
 }
 
 case class MinEvaluator(idx: Int, dataField: DataField, evolutions: SimpleStatsEvolutions)

@@ -21,6 +21,7 @@ from typing import List, Optional, Sequence
 
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
+from pypaimon.execution.python.globalindex.sorted_index_schema import incompatible_sorted_runs, sorted_run
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.table.source.split import DataSplit
@@ -44,32 +45,12 @@ def calc_row_range(split) -> Range:
     return Range(merged[0].from_, merged[-1].to)
 
 
-def unindexed_row_ranges(
-    table,
-    snapshot,
-    partition_filter,
-    index_field_id: int,
-    index_type: str,
-) -> List[Range]:
+def plan_index_ranges(table, snapshot, partition_filter, index_field_id, index_type):
+    """Plan uncovered rows and delete incompatible runs in the same commit as their replacements."""
     next_row_id = getattr(snapshot, "next_row_id", None)
-    if snapshot is None or next_row_id is None or next_row_id <= 0:
-        return []
-
-    indexed_ranges = indexed_row_ranges(
-        table, snapshot, partition_filter, index_field_id, index_type)
-    return Range.sort_and_merge_overlap(
-        Range(0, next_row_id - 1).exclude(indexed_ranges), True)
-
-
-def indexed_row_ranges(
-    table,
-    snapshot,
-    partition_filter,
-    index_field_id: int,
-    index_type: str,
-) -> List[Range]:
-
-    ranges = []
+    if not next_row_id or next_row_id <= 0:
+        return [], []
+    entries = []
     for entry in IndexManifestFile(table).read_snapshot(snapshot):
         if getattr(entry, "kind", 0) != 0:
             continue
@@ -85,8 +66,18 @@ def indexed_row_ranges(
             or index_field_ids(meta) != (index_field_id,)
         ):
             continue
-        ranges.append(Range(meta.row_range_start, meta.row_range_end))
-    return Range.sort_and_merge_overlap(ranges, True)
+        entries.append(entry)
+
+    excluded = incompatible_sorted_runs(table, (e.index_file for e in entries), table.fields)
+    ranges, replace = [], []
+    for entry in entries:
+        if sorted_run(entry.index_file) in excluded:
+            replace.append(entry)
+        else:
+            meta = entry.index_file.global_index_meta
+            ranges.append(Range(meta.row_range_start, meta.row_range_end))
+    indexed = Range.sort_and_merge_overlap(ranges, True)
+    return Range.sort_and_merge_overlap(Range(0, next_row_id - 1).exclude(indexed), True), replace
 
 
 def split_by_contiguous_row_range(splits):
