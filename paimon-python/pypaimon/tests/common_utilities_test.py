@@ -16,6 +16,7 @@
 # under the License.
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import List, Optional
 
 import pytest
@@ -37,6 +38,17 @@ def test_direct_and_fluent_options_share_conversion_and_defaults():
         assert Options({"count": None}).get(option, 0) == 0
         assert Options({}).get(option) == 4
     assert commit_options.commit_timeout(CoreOptions.from_dict({"commit.timeout": "1500micro"})) == 2
+
+
+@pytest.mark.parametrize("key, read", [
+    ("commit.timeout", commit_options.commit_timeout),
+    ("commit.min-retry-wait", commit_options.min_retry_wait),
+    ("commit.max-retry-wait", commit_options.max_retry_wait),
+])
+def test_commit_durations_preserve_whole_milliseconds(key, read):
+    assert read(CoreOptions.from_dict({key: "1001ms"})) == 1001
+    assert read(CoreOptions.from_dict({key: timedelta(microseconds=1999)})) == 1
+    assert read(CoreOptions.from_dict({key: timedelta(microseconds=-1999)})) == -1
 
 
 def test_table_options_use_one_map_and_keep_overrides_local():

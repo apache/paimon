@@ -18,6 +18,7 @@
 """Commit identity, coordinator notifications and shared message contracts."""
 
 import sys
+from datetime import timedelta
 
 from pypaimon.write.commit_callback import CommitCallback
 
@@ -136,22 +137,28 @@ def close_commit(owner):
                 pass
 
 
+def _millis(duration: timedelta) -> int:
+    # Avoid a float round trip and keep truncation toward zero for sub-millisecond inputs.
+    millis = abs(duration) // timedelta(milliseconds=1)
+    return -millis if duration.days < 0 else millis
+
+
 def commit_timeout(options) -> int:
     from pypaimon.write import commit_options
     timeout = options.get(commit_options.COMMIT_TIMEOUT)
     if timeout is None:
         return sys.maxsize
-    return int(timeout.total_seconds() * 1000)
+    return _millis(timeout)
 
 
 def min_retry_wait(options):
     from pypaimon.write import commit_options
-    return int(options.get(commit_options.COMMIT_MIN_RETRY_WAIT).total_seconds() * 1000)
+    return _millis(options.get(commit_options.COMMIT_MIN_RETRY_WAIT))
 
 
 def max_retry_wait(options):
     from pypaimon.write import commit_options
-    return int(options.get(commit_options.COMMIT_MAX_RETRY_WAIT).total_seconds() * 1000)
+    return _millis(options.get(commit_options.COMMIT_MAX_RETRY_WAIT))
 
 
 def rewrite_max_size(options):
