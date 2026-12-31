@@ -35,10 +35,10 @@ from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 SCHEMA = pa.schema([('id', pa.int32()), ('first', pa.string()), ('second', pa.string())])
 
 
-def _table(catalog, multipartition=False):
+def _table(catalog, multipartition=False, data_evolution=True):
     catalog.create_table('default.index_predicates', Schema.from_pyarrow_schema(
         SCHEMA, partition_keys=['second', 'first'] if multipartition else ['second'], options={
-            'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+            'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': str(data_evolution).lower(),
         }), False)
     table = catalog.get_table('default.index_predicates')
     builder = table.new_batch_write_builder()
@@ -212,12 +212,29 @@ def test_local_native_index_actions_execute_in_rust(tmp_path):
         assert table.latest_snapshot().id == before + 1
 
 
+def test_ordinary_append_rejects_indexes_after_source_rows_are_overwritten(rest_client):
+    table = _table(rest_client, data_evolution=False)
+    messages = GlobalIndexBuilder(table, 'id', partitions={'second': 'x'}).build()
+    assert messages
+    overwrite = table.new_batch_write_builder().overwrite({'second': 'x'})
+    with closing(overwrite.new_write()) as writer, closing(overwrite.new_commit()) as commit:
+        writer.write_arrow(pa.Table.from_pylist([dict(id=4, first='C', second='x')], schema=SCHEMA))
+        commit.commit(writer.prepare_commit())
+    before = table.latest_snapshot().id
+    with closing(table.new_batch_write_builder().new_commit()) as commit:
+        with pytest.raises(Exception, match='Global index row ID existence conflict'):
+            commit.commit(messages)
+    assert table.latest_snapshot().id == before
+    assert table.metadata_reader().index_entries() == []
+
+
 def test_index_changes_preserve_commit_prefix_and_empty_snapshot(rest_client):
     table = _table(rest_client).copy({'commit.user-prefix': 'loader'})
     empty = table.copy_with_snapshot(None)
     count = table.create_global_index('id')
     created = table.latest_snapshot()
-    assert count > 0 and created.commit_user.startswith('loader_')
+    assert count > 0
+    assert created.commit_user.startswith('loader_')
     assert table.metadata_reader().index_entries()
     assert table.metadata_reader().index_entries(empty.resolve_snapshot()) == []
     assert table.drop_global_index('id') == count

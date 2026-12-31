@@ -84,7 +84,9 @@ Both file methods honor an explicit external location.
 Use `table.metadata_reader().index_entries(snapshot, entry_filter)` in place of
 `IndexFileHandler(table).scan(snapshot, entry_filter)`. Both arguments are
 optional. Omit the snapshot to read the branch head or pass the captured
-snapshot to inspect the same index manifest throughout a read.
+snapshot to inspect the same index manifest throughout a read. An explicit
+`index_entries(None)` returns an empty list, even if a writer has since committed
+to the branch. Pass `table.resolve_snapshot()` to inspect a pinned read view.
 
 Create and drop global indexes on a fresh table handle for the target branch.
 This also applies to `dry_run=True` and the explicit builders. A pinned view,
@@ -98,11 +100,32 @@ a time travel selector or an incremental scan cannot be used for these operation
 | `partition_filter=predicate` | Partitions matching a predicate on partition columns |
 | An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
 
+A partition spec and the equivalent predicate accept the same Arrow scalar
+literals. For example, `partitions={"region": pa.scalar("us")}` selects the same
+rows as `partition_filter=builder.equal("region", "us")`.
+
 Local native calls to `create_global_index()` and `drop_global_index()` now
 execute in Rust and still return file counts. For a separate commit, use
 `GlobalIndexBuilder.build()` or `GlobalIndexDropper.build()` to obtain commit
 messages. Ray builds also stage their outputs before the driver commits them.
-A low-level range vector reader now raises `ValueError` for zero or multiple files.
+Index commits can retry after an unrelated append. They still reject missing
+source rows, changed indexed columns in Data Evolution tables and stale file
+deletions. Set `commit.user-prefix` to label commits as `<prefix>_<uuid>`. A
+low-level range vector reader now raises `ValueError` for zero or multiple files.
+
+The package exports `create_global_index` and `drop_global_index` as functions
+regardless of import order. Replace `import pypaimon.globalindex.create_global_index as m`
+and `m.GlobalIndexBuilder` with a direct import. The same rule applies to drop.
+
+```python
+from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
+from pypaimon.globalindex import create_global_index, drop_global_index
+```
+
+Direct imports such as
+`from pypaimon.globalindex.create_global_index import GlobalIndexBuilder`
+also work. Use `importlib.import_module("pypaimon.globalindex.create_global_index")`
+when you need the module object.
 
 For direct imports of Python writer internals, replace `pypaimon.index.dynamic_bucket`
 with `pypaimon.execution.python.write.dynamic_bucket` for HASH index constants and
@@ -111,7 +134,9 @@ bucket validation. Import `resolve_bucket_snapshot` and `bucket_read_builder` fr
 for the maximum bucket ID.
 
 Permission and policy types, list request constructors, `with_page_token()`,
-`to_dict()` and `from_dict()` retain their public interfaces. The Java string
+`to_dict()` and `from_dict()` retain their public interfaces. Paging returns
+a copy of the same request type. Native permission and policy conversion
+requires an SDK with `PermissionAssignment` and `DataPolicy`. The Java string
 helpers moved from `pypaimon.management.java_string` to `pypaimon.common.java_string`.
 
 ## Predicates and execution backends

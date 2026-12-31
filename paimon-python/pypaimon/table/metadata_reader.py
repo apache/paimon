@@ -18,7 +18,7 @@
 
 """Access to versioned and physical metadata without exposing storage managers."""
 
-from typing import Callable, List, Optional, TYPE_CHECKING
+from typing import Callable, List, Optional, TYPE_CHECKING, cast
 
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pypaimon.table.paths import TablePaths
 
 
-_SNAPSHOT_UNSET = object()
+_SNAPSHOT_UNSET = cast(Optional["Snapshot"], object())
 
 
 class TableMetadataReader:

@@ -312,13 +312,19 @@ their bucket-level routing. Row IDs must be integers before any payload casts.
 Python dynamic bucket assignment, HASH index restoration and publication live
 in `execution/python/write`. The native input assigner uses Rust. Both backends
 expose index manifest entries through `table.metadata_reader().index_entries()`.
-Callers that have already selected a snapshot pass it to the reader.
+Callers that have already selected a snapshot pass it to the reader, including
+`None` for an empty view. Only omitting the argument looks up the branch head.
 
 Local native global index changes use the Rust builder's `execute()` method.
-Explicit builders and Ray planning still produce staged messages. Python binds
-partition predicate positions to its partition row layout. Rust binds by name.
+Both local execution and staged builds use the same request validation and
+partition literal normalization. Explicit builders and Ray planning produce
+staged messages. Python binds partition predicate positions to its partition
+row layout. Rust binds by name. Publication checks row ID coverage on tracked
+append tables and indexed column changes on Data Evolution tables.
+Primary-key tables use their own file indexes.
 The public sorted index metadata type delegates binary encoding to
-`execution/python/globalindex`. The Python manifest layer handles centroid groups.
+`execution/python/globalindex`. Centroid marker checks are pure metadata
+operations. The Python manifest layer validates complete centroid groups.
 
 Permissions and policies share request validation and pagination. REST codecs
 live in `execution/python/rest/management.py`. Native catalogs convert the models

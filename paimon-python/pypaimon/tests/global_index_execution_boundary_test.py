@@ -296,6 +296,12 @@ from pypaimon.globalindex import create_global_index, drop_global_index
 from pypaimon.globalindex import GlobalIndexBuilder, GlobalIndexDropper
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder as Builder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper as Dropper
+from typing import get_type_hints, List, Optional
+from pypaimon.common.predicate import Predicate
+from pypaimon.table.sink import BatchCommitMessage
+for action, builder in [(create_global_index, Builder), (drop_global_index, Dropper)]:
+    assert get_type_hints(action)['partition_filter'] == Optional[Predicate]
+    assert get_type_hints(builder.build)['return'] == List[BatchCommitMessage]
 assert Builder is GlobalIndexBuilder and Dropper is GlobalIndexDropper
 assert callable(create_global_index) and callable(drop_global_index)
 """

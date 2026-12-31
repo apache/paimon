@@ -17,21 +17,19 @@
 
 """Drop global index files from Python."""
 
-from typing import Dict, List, Optional, Sequence, TYPE_CHECKING, Union
+from typing import Dict, List, Optional, Sequence, Union
 
+from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-
-if TYPE_CHECKING:
-    from pypaimon.common.predicate import Predicate
-    from pypaimon.table.sink import BatchCommitMessage
+from pypaimon.table.sink import BatchCommitMessage
 
 
 def drop_global_index(
     table,
     index_column: Union[str, Sequence[str]],
     index_type: str = BTREE_IDENTIFIER,
-    partition_filter: Optional['Predicate'] = None,
+    partition_filter: Optional[Predicate] = None,
     partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
     dry_run: bool = False,
 ) -> int:
@@ -59,10 +57,10 @@ class GlobalIndexDropper(IndexRequest):
         table,
         index_column: Union[str, Sequence[str]],
         index_type: str = BTREE_IDENTIFIER,
-        partition_filter: Optional['Predicate'] = None,
+        partition_filter: Optional[Predicate] = None,
         partitions: Optional[Union[Dict[str, object], Sequence[Dict[str, object]]]] = None,
     ):
         super().__init__(table, index_column, index_type, partition_filter, partitions)
 
-    def build(self) -> List['BatchCommitMessage']:
+    def build(self) -> List[BatchCommitMessage]:
         return self._run(self._table._write.build_global_index_drop)

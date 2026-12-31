@@ -213,14 +213,14 @@ def _index_partition_filter(request, predicate):
 
 def build_global_index(request, partition_filter, *, execute, **kwargs):
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-    from pypaimon.globalindex.index_request import commit_index_changes
+    from pypaimon.execution.common.commit import commit_index_changes
     messages = PythonGlobalIndexBuilder(request).build(_index_partition_filter(request, partition_filter), **kwargs)
     return commit_index_changes(request._table, messages) if execute else messages
 
 
 def build_global_index_drop(request, partition_filter, *, execute, dry_run=False):
     from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as build
-    from pypaimon.globalindex.index_request import commit_index_changes
+    from pypaimon.execution.common.commit import commit_index_changes
     messages = build(request, _index_partition_filter(request, partition_filter))
     return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run) if execute else messages
 

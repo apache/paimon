@@ -17,10 +17,9 @@
 
 """Shared request semantics for creating and dropping global indexes."""
 
-from typing import List, Optional, Sequence, TYPE_CHECKING, Union
+from typing import List, Optional, Sequence, Union
 
-if TYPE_CHECKING:
-    from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import Predicate
 
 
 class IndexRequest:
@@ -62,8 +61,7 @@ class IndexRequest:
                 selection = None
         return operation(self, selection, execute=execute, **kwargs)
 
-    def _resolve_partition_filter(self) -> Optional['Predicate']:
-        from pypaimon.common.predicate import Predicate
+    def _resolve_partition_filter(self) -> Optional[Predicate]:
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.common.predicate_utils import partition_selector
 
@@ -101,19 +99,6 @@ class IndexRequest:
         if not partition_predicates:
             return predicate_builder.always_false()
         return partition_selector(self._table, predicate_builder.or_predicates(partition_predicates))
-
-
-def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
-    if not messages:
-        return 0
-    count = sum(m.deleted_index_count() if drop else m.added_index_count() for m in messages)
-    if not dry_run:
-        commit = table.new_batch_write_builder().new_commit()
-        try:
-            commit.commit(messages)
-        finally:
-            commit.close()
-    return count
 
 
 def _normalize_index_columns(index_column: Union[str, Sequence[str]]) -> List[str]:
