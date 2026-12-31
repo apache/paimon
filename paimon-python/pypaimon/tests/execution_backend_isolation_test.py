@@ -153,6 +153,11 @@ for name in SYSTEM_TABLES:
     assert rows.column_names == [field.name for field in read.read_type()]
 results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with_score().order_by_score().to_arrow()
 assert [t['id'][0].as_py() for t in results] == [0, 1]
+before_index = table.latest_snapshot()
+assert table.create_global_index('id', 'btree') > 0
+metadata = table.metadata_reader()
+assert {entry.partition.values[0] for entry in metadata.index_entries()} == {'a', 'b'}
+assert metadata.index_entries(before_index) == []
 rest = CatalogFactory.create({
     'metastore': 'rest', 'uri': sys.argv[3], 'warehouse': 'warehouse', 'native.enabled': sys.argv[2],
     'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
