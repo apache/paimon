@@ -60,8 +60,8 @@ def shard_updator(table, update, projection, shard, shard_count):
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
-    from pypaimon.execution.native.read.table_read import output_projection
-    output = output_projection(read_builder.new_read())
+    projected = read_builder.new_read().output_projection
+    output = projected.columns if projected is not None else None
     return update.new_shard_updator(
         shard, shard_count, read_type=read_type_json(read_builder.read_type())).with_pyarrow_reader(output)
 

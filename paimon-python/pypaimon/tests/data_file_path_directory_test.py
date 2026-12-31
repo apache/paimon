@@ -28,7 +28,6 @@ from unittest import mock
 import pyarrow as pa
 
 from pypaimon.utils import path_options
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 
 
@@ -105,8 +104,8 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         table = self._create_with_options(
             "db.t_native", {"data-file.path-directory": "data"})
         scan = table.new_read_builder().new_scan()
-        with mock.patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=True):
-            self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        self.assertIsInstance(scan._execution, RustTableScan)
 
     @pytest.mark.execution_defaults
     def test_write_dispatches_with_configured_directory(self):

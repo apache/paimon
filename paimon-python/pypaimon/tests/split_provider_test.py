@@ -42,7 +42,7 @@ def test_pre_resolved_schema_respects_table_builder_override():
             assert projected is fields and not runtime
             return pa.schema([('id', pa.int64())])
 
-    table = SimpleNamespace(_read_builder_type=CustomBuilder)
+    table = SimpleNamespace(_read=CustomBuilder)
     assert PreResolvedSplitProvider(table, [], fields).arrow_schema().field('id').type == pa.int64()
 
 

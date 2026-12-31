@@ -38,8 +38,8 @@ rjmod = importlib.import_module("pypaimon.execution.python.read.range_distributi
 
 
 def _bounds(planner, key):
-    from pypaimon.execution.native.read.plan import NativeTableScan
-    if isinstance(planner, NativeTableScan):
+    from pypaimon_rust import TableScan as RustTableScan
+    if isinstance(planner, RustTableScan):
         plan = planner.plan()
         return [(s, *(pair or (None, None))) for s, pair in zip(plan.splits(), plan.split_min_max(key))]
     return planner.ranged_splits(key)
@@ -48,7 +48,7 @@ def _bounds(planner, key):
 def _plan_bounds(name, options, projection, key):
     from pypaimon.ray.range_join import _range_scan
     scan, schema_id = _range_scan(CatalogFactory.create(options).get_table(name), projection, None)
-    return _bounds(scan, key), schema_id
+    return _bounds(scan._execution, key), schema_id
 
 
 def test_orc_char_bounds_keep_matching_range():

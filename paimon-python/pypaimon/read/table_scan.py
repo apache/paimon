@@ -21,6 +21,7 @@ from typing import Optional, Tuple, TYPE_CHECKING
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common import cached_property
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.utils.arrow_utils import as_array
@@ -39,13 +40,22 @@ class TableScan(source.TableScan):
     def __init__(self, table: "Table", request: ScanRequest):
         self.table = table
         self._request = request
-        self._execution = table._read_builder_type.create_scan(self)
+
+    @cached_property
+    def _execution(self):
+        return self.table._read.create_scan(self)
+
+    def __getstate__(self):
+        return {'table': self.table, '_request': self._request}
 
     def __copy__(self):
         return type(self)(self.table, self._request)
 
     def _configure(self, **options):
         self._request = replace(self._request, **options)
+        # Python reads the current request at plan time. Rust binds it when creating the scan.
+        if '_execution' in vars(self) and self.table._read.captures_scan_request:
+            del self._execution
         return self
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
@@ -95,12 +105,14 @@ class TableScan(source.TableScan):
     def plan(self) -> ScanPlan:
         return self._execution.plan()
 
-    def list_partition_entries(self):
-        return self._execution.list_partition_entries()
+    def list_partition_entries(self, *, include_level0=False):
+        backend = self.table._read
+        return backend.planner.list_partition_entries(backend.metadata_scan(self), include_level0=include_level0)
 
     def file_group_ranges(self):
         """List overlapping row-ID ranges before projection, row selection and LIMIT."""
-        return self._execution.file_group_ranges()
+        backend = self.table._read
+        return backend.planner.file_group_ranges(backend.metadata_scan(self))
 
     def plan_all(self) -> ScanPlan:
         """Plan splits including L0 and all matching data-evolution column files.
@@ -110,10 +122,19 @@ class TableScan(source.TableScan):
         """
         return self._execution.plan_all()
 
+    def group_by_bucket(self):
+        """Group unrestricted splits by their physical bucket for a bucket join."""
+        return self.table._read.planner.group_by_bucket(self._execution)
+
+    def group_by_range(self, other, key, other_key, count, maximum):
+        """Plan two scans against the same key ranges for a range join."""
+        return self.table._read.planner.group_by_range(
+            self._execution, other._execution, key, other_key, count, maximum)
+
     def scan_with_stats(self) -> Tuple[ScanPlan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
         Native scans collect counters during planning. This method also
         returns the shared ScanStats representation for both backends.
         """
-        return self._execution.scan_with_stats()
+        return self.table._read.planner.scan_with_stats(self._execution)

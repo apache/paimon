@@ -78,9 +78,6 @@ def _track(cls, method, operation, exercised):
 
 def _track_operations():
     """Observe successful operations without changing the selected backend."""
-    from pypaimon.execution.native.read.plan import NativeTableScan
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-    from pypaimon.execution.native.read.table_read import NativeTableRead
     import pypaimon_rust as sdk
 
     def prepared(owner, result, *args, **kwargs):
@@ -95,9 +92,10 @@ def _track_operations():
     def updated(_receiver, messages, *args, **kwargs):
         return messages
 
-    _track(NativeTableScan, '_plan', 'plan', prepared)
-    _track(StreamTableScan, 'plan', 'plan', prepared)
-    _track(NativeTableRead, 'read_batches', 'read', read)
+    _track(sdk.TableScan, 'plan', 'plan', prepared)
+    _track(sdk.TableScan, 'plan_all', 'plan', prepared)
+    _track(sdk.StreamTableScan, 'plan', 'plan', prepared)
+    _track(sdk.TableRead, 'read_arrow', 'read', read)
     for cls in (sdk.BatchTableWrite, sdk.StreamTableWrite):
         _track(cls, 'write_arrow', 'write', written)
         _track(cls, 'write_arrow_batch', 'write', written)

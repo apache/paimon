@@ -396,7 +396,7 @@ def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
 @pytest.mark.execution_defaults
 def test_stream_read_builder_combines_native_nested_projection_and_row_kind(
         catalog):
-    from pypaimon.execution.common.stream_cursor import StreamCursor
+    from pypaimon_rust import StreamTableScan
 
     schema = pa.schema([
         ('k', pa.int64()),
@@ -429,7 +429,7 @@ def test_stream_read_builder_combines_native_nested_projection_and_row_kind(
                .with_include_row_kind())
     # Restore the public stream scan to consume this snapshot as a delta.
     scan = builder.new_streaming_scan()
-    assert isinstance(scan, StreamCursor)
+    assert isinstance(scan, StreamTableScan)
     snapshot = native_table.snapshot_manager().get_latest_snapshot()
     scan.restore(snapshot.id)
     plan = scan.plan()

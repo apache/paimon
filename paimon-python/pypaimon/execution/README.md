@@ -95,7 +95,6 @@ pypaimon/
     common/
       write.py                  Shared builder options and distributed write methods
       catalog.py                Load data and system tables on the selected branch
-      stream_cursor.py          Polling, restore and progress for both streaming backends
       commit.py                 Batch and stream lifecycle and callbacks
       commit_message.py         Mutable file increments for Python writers and native imports
       commit_options.py         Commit settings and retry limits shared with Ray
@@ -525,9 +524,9 @@ types at that boundary.
 
 | Operation | Python execution | Native execution / Rust Core |
 | --- | --- | --- |
-| Batch scan | `PythonTableScan` | `NativeTableScan` / `TableScan` |
-| Split read | `PythonTableRead` | `NativeTableRead` / `TableRead` |
-| Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
+| Batch scan | `PythonTableScan` | `TableScan` |
+| Split read | `PythonTableRead` | `TableRead` |
+| Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` |
 | Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
@@ -537,13 +536,20 @@ types at that boundary.
 | Dynamic bucket assignment | `PythonDynamicBucketAssigner` | `DynamicBucketAssigner` |
 | Index build, drop and search | Python index/search executors | Native index/search adapters / Core index builders and readers |
 
-Both commit adapters expose `commit(messages, commit_identifier,
-snapshot_properties=None)`, `abort(messages)`,
-`truncate_table(commit_identifier)`,
-`truncate_partitions(partitions, commit_identifier)` and `close()`.
-Message conversion happens during preparation; publication uses the selected
-executor's prepared messages. Batch/stream binding details stay in the Native
-adapter, and overwrite details stay in each backend.
+The public scan and reader hold Rust SDK objects directly. Each scan binds
+its current filters, projection and distribution settings. Metadata scans
+use the filters before projection and limit. Reads can override BLOB worker
+counts and request row kinds independently on each Arrow stream. The SDK
+stream scan owns polling and acknowledges consumed frames on resume.
+Worker serialization retains the table and request and rebuilds SDK handles
+locally. Row iterators expose standard `BlobRef` values. The Rust file system
+opens their descriptor ranges directly.
+
+Native write builders share one SDK builder per configuration. The public
+writer and committer hold the SDK objects directly. Native publication converts
+messages once, registers callbacks on the chosen committer and passes the
+checkpoint identifier only for streams. Batch truncation uses the identifier
+owned by the committer.
 Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.
@@ -552,10 +558,8 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. Both backends use `StreamCursor` for polling, cancellation
-and checkpoint acknowledgement. Each cursor owns its generation
-and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
-late restore cannot reopen a closed cursor.
+batch arguments. Restoring or closing either stream scan invalidates any
+in-flight plan. A closed scan cannot be reopened.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;

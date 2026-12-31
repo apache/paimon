@@ -17,14 +17,14 @@
 
 """Configure streaming reads and consumer progress."""
 
-from typing import Callable, List, Optional, TYPE_CHECKING
+from typing import Callable, List, Optional, TYPE_CHECKING, Union
 
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.read.read_builder import _ReadOptions
 
 
 if TYPE_CHECKING:
-    from pypaimon.execution.common.stream_cursor import StreamCursor
+    from pypaimon_rust import StreamTableScan
+    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 
 
 class StreamReadBuilder(_ReadOptions):
@@ -89,12 +89,10 @@ class StreamReadBuilder(_ReadOptions):
         """
         return self.with_bucket_filter(frozenset(bucket_ids).__contains__)
 
-    def new_streaming_scan(self) -> "StreamCursor":
+    def new_streaming_scan(self) -> "Union[StreamTableScan, AsyncStreamingTableScan]":
         """Create a stateful streaming scan using the configured backend."""
         self._validate_map_key_filter()
-        if self.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
-        return self.table._read_builder_type.stream_scan(
+        return self.table._read.stream_scan(
             self.table, predicate=self._predicate, read_type=self.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)

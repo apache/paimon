@@ -209,7 +209,7 @@ class ContiguousWindowDataset(Dataset):
 
     def _get_window_index(self):
         if self._window_index is None:
-            self._window_index = self._table._read_builder_type.window_index(
+            self._window_index = self._table._read.window_index(
                 self._row_ids, self._group_starts)
         return self._window_index
 
@@ -578,7 +578,7 @@ class ContiguousWindowDataset(Dataset):
             self._reads[key] = self._table.new_read_builder().with_projection(projection).new_read()
 
         # __getitems__ already coalesced IDs across overlapping windows.
-        arrow = self._reads[key]._execution.read_row_ids(
+        arrow = self._reads[key]._read_row_ids(
             self._row_id_index, row_ids, blob_parallelism=self.blob_parallelism)
         rows = arrow.drop([SpecialFields.ROW_ID.name]).to_pylist()
         for name in columns:

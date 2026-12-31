@@ -99,8 +99,8 @@ def _read(catalog, options):
     scan = builder.new_scan()
     plan = scan.plan()
     if is_rust_table(table):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -217,8 +217,8 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
     assert all(is_dedicated(f) for split in splits for f in split_files(split))
     if native_plan:
         from pypaimon.execution.python.read import table_read
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
         monkeypatch.setattr(table_read, 'PythonTableRead', lambda *_: pytest.fail('Python reader ran'))
     assert reader.new_read().to_arrow(splits).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
@@ -268,8 +268,8 @@ def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, nat
         reader.with_filter(reader.new_predicate_builder().is_null('id'))
         scan = reader.new_scan()
         assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == rows
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        assert isinstance(scan._execution, NativeTableScan)
+        from pypaimon_rust import TableScan as RustTableScan
+        assert isinstance(scan._execution, RustTableScan)
 
 
 def test_from_file_creation_time_is_inclusive_and_option_implied(catalog, staged):

@@ -878,6 +878,12 @@ class BlobRef(Blob):
         return self._uri_reader
 
     def new_input_stream(self) -> BinaryIO:
+        # A standard file reader can open a bounded range directly. Custom
+        # readers own their streams and must still receive the original URI.
+        if type(self._uri_reader) is FileUriReader:
+            file_io = self._uri_reader.file_io
+            if hasattr(type(file_io), 'open_blob'):
+                return file_io.open_blob(self._descriptor)
         uri = self._descriptor.uri
         offset = self._descriptor.offset
         length = self._descriptor.length
