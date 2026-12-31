@@ -18,10 +18,12 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryArray;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
@@ -193,11 +195,14 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
     @Override
     public Iterator<ManifestEntry> readManifestEntries(
             List<ManifestFileMeta> manifestFiles, boolean useSequential) {
+        CoreOptions options = new CoreOptions(schema.options());
         if (inputFilter != null
                 || limit == null
                 || limit <= 0
                 || deletionVectorsEnabled
-                || !allContainsRowId(manifestFiles)) {
+                || !allContainsRowId(manifestFiles)
+                || options.scanIgnoreLostFile()
+                || options.scanIgnoreCorruptFile()) {
             return super.readManifestEntries(manifestFiles, useSequential);
         }
 
@@ -207,6 +212,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         Queue<List<ManifestFileMeta>> queue =
                 new ArrayDeque<>(rangeHelper.mergeOverlappingRanges(manifestFiles));
 
+        FileFormatDiscover formatDiscover = FileFormatDiscover.of(options);
         long accumulatedRowCount = 0;
         while (!queue.isEmpty()) {
             List<ManifestFileMeta> groupMetas = queue.poll();
@@ -218,6 +224,9 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
 
             for (List<ManifestEntry> group : splitByRowId) {
                 filtered.addAll(group);
+                if (maySkipRecords(group, formatDiscover)) {
+                    continue;
+                }
                 long groupRowCount =
                         group.stream()
                                 .mapToLong(e -> e.file().rowCount())
@@ -230,6 +239,16 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             }
         }
         return filtered.iterator();
+    }
+
+    private static boolean maySkipRecords(
+            List<ManifestEntry> group, FileFormatDiscover formatDiscover) {
+        for (ManifestEntry entry : group) {
+            if (FileFormatDiscover.canSkipRecords(formatDiscover, entry.file().fileName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

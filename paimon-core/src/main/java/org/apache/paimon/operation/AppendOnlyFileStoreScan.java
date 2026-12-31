@@ -19,7 +19,9 @@
 package org.apache.paimon.operation;
 
 import org.apache.paimon.AppendOnlyFileStore;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fileindex.FileIndexPredicate;
+import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -103,11 +105,14 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
     @Override
     public Iterator<ManifestEntry> readManifestEntries(
             List<ManifestFileMeta> manifestFiles, boolean useSequential) {
+        CoreOptions options = new CoreOptions(schema.options());
         if (limit == null
                 || limit <= 0
                 || deletionVectorsEnabled
                 || dataEvolutionEnabled
-                || inputFilter != null) {
+                || inputFilter != null
+                || options.scanIgnoreLostFile()
+                || options.scanIgnoreCorruptFile()) {
             return super.readManifestEntries(manifestFiles, useSequential);
         }
 
@@ -115,11 +120,15 @@ public class AppendOnlyFileStoreScan extends AbstractFileStoreScan {
         // batches instead of scheduling every manifest before the first entry is consumed.
         // Keep the normal merge path so later DELETE entries still invalidate earlier ADDs.
         Iterator<ManifestEntry> result = super.readManifestEntries(manifestFiles, true);
+        FileFormatDiscover formatDiscover = FileFormatDiscover.of(options);
         List<ManifestEntry> filtered = new ArrayList<>();
         long accumulatedRowCount = 0;
         while (result.hasNext()) {
             ManifestEntry next = result.next();
             filtered.add(next);
+            if (FileFormatDiscover.canSkipRecords(formatDiscover, next.file().fileName())) {
+                continue;
+            }
             accumulatedRowCount += next.file().rowCount();
             if (accumulatedRowCount >= limit) {
                 break;

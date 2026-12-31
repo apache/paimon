@@ -14,3 +14,4 @@
 # limitations under the License.
 
 org.apache.paimon.format.FileStatsExtractingAvroFormatFactory
+org.apache.paimon.format.UnloadableFormatFactory

@@ -58,6 +58,11 @@ public class CompactedChangelogReadOnlyFormat extends FileFormat {
         wrapped.validateDataFields(rowType);
     }
 
+    @Override
+    public boolean canSkipRecords() {
+        return wrapped.canSkipRecords();
+    }
+
     public static String getIdentifier(String wrappedFormat) {
         return "cc-" + wrappedFormat;
     }

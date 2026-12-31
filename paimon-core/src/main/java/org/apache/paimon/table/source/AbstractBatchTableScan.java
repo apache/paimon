@@ -21,6 +21,8 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.format.FileFormatDiscover;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.SortValue;
@@ -236,7 +238,9 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         // when neither is present.
         if (pushDownLimit == null
                 || snapshotReader.hasNonPartitionFilter()
-                || authHasNonPartitionFilter) {
+                || authHasNonPartitionFilter
+                || options().scanIgnoreLostFile()
+                || options().scanIgnoreCorruptFile()) {
             return Optional.empty();
         }
         snapshotReader.withLimit(pushDownLimit);
@@ -255,7 +259,12 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
 
         LOG.info("Applying limit pushdown. Original splits count: {}", splits.size());
         List<Split> limitedSplits = new ArrayList<>();
+        FileFormatDiscover formatDiscover = FileFormatDiscover.of(options());
         for (Split split : splits) {
+            if (mayReadFewerRows(split, formatDiscover)) {
+                limitedSplits.add(split);
+                continue;
+            }
             OptionalLong mergedRowCount = split.mergedRowCount();
             if (mergedRowCount.isPresent()) {
                 limitedSplits.add(split);
@@ -278,6 +287,22 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
             }
         }
         return Optional.of(result);
+    }
+
+    /**
+     * A split's metadata row count is not a lower bound when a file format can drop malformed or
+     * empty records during reading.
+     */
+    private boolean mayReadFewerRows(Split split, FileFormatDiscover formatDiscover) {
+        if (!(split instanceof DataSplit)) {
+            return false;
+        }
+        for (DataFileMeta file : ((DataSplit) split).dataFiles()) {
+            if (FileFormatDiscover.canSkipRecords(formatDiscover, file.fileName())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Optional<StartingScanner.Result> applyPushDownTopN() {

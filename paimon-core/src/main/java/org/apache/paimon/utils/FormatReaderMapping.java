@@ -23,6 +23,7 @@ import org.apache.paimon.CoreOptions.MapStorageLayout;
 import org.apache.paimon.casting.CastFieldGetter;
 import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.variant.VariantMetadataUtils;
+import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.partition.PartitionUtils;
@@ -252,22 +253,19 @@ public class FormatReaderMapping {
             // a data filter may not be pushed down to this file, TopN and limit must wait for it
             boolean pushTopNAndLimit = onlyPartitionFilters(tableSchema);
 
+            FileFormat fileFormat = formatDiscover.discover(formatIdentifier);
             return new FormatReaderMapping(
                     indexCastMapping.getIndexMapping(),
                     indexCastMapping.getCastMapping(),
                     trimmedKeyPair.getLeft(),
                     partitionMapping,
-                    formatDiscover
-                            .discover(formatIdentifier)
-                            .createReaderFactory(
-                                    new RowType(allDataFieldsInFile),
-                                    actualReadRowType,
-                                    readFilters),
+                    fileFormat.createReaderFactory(
+                            new RowType(allDataFieldsInFile), actualReadRowType, readFilters),
                     dataSchema,
                     readFilters,
                     systemFields,
                     pushTopNAndLimit ? evolutionTopN(tableSchema, dataSchema) : null,
-                    pushTopNAndLimit ? limit : null);
+                    pushTopNAndLimit && !fileFormat.canSkipRecords() ? limit : null);
         }
 
         /** All rows of a file have the same partition, so partition filters keep all or none. */

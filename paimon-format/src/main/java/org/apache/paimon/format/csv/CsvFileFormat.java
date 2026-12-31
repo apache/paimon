@@ -63,6 +63,11 @@ public class CsvFileFormat extends FileFormat {
     }
 
     @Override
+    public boolean canSkipRecords() {
+        return options.mode() == CsvOptions.Mode.DROPMALFORMED || options.skipEmptyLines();
+    }
+
+    @Override
     public void validateDataFields(RowType rowType) {
         List<DataType> fieldTypes = rowType.getFieldTypes();
         for (DataType dataType : fieldTypes) {
