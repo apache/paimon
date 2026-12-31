@@ -18,7 +18,6 @@
 """Exercise the public table contract without constructing a file-store table."""
 
 import pickle
-from dataclasses import replace
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -316,9 +315,7 @@ def test_snapshot_and_version_operations(catalog):
     _write(table)
     snapshot = table.latest_snapshot()
     assert table.snapshot(snapshot.id).id == snapshot.id
-    reader = table.metadata_reader()
-    assert reader.index_entries(snapshot) == []
-    assert reader.index_entries(replace(snapshot, index_manifest="missing")) == []
+    assert _read(catalog.get_table("db.events$table_indexes"), ["index_type"]) == {"index_type": []}
     assert _read(catalog.get_table("db.events$manifests"), ["num_added_files"]) == {"num_added_files": [1]}
     assert _read(Table.from_path(table.location()), ["id"]) == {"id": [7]}
 

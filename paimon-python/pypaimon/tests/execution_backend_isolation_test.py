@@ -155,9 +155,10 @@ results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with
 assert [t['id'][0].as_py() for t in results] == [0, 1]
 before_index = table.latest_snapshot()
 assert table.create_global_index('id', 'btree') > 0
-metadata = table.metadata_reader()
-assert {entry.partition.values[0] for entry in metadata.index_entries()} == {'a', 'b'}
-assert metadata.index_entries(before_index) == []
+for view, count in ((table, 2), (table.copy_with_snapshot(before_index), 0)):
+    builder = load('table_indexes', view).new_read_builder().with_projection(['index_type', 'index_field_name'])
+    indexes = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert indexes.to_pydict() == {'index_type': ['btree'] * count, 'index_field_name': ['id'] * count}
 rest = CatalogFactory.create({
     'metastore': 'rest', 'uri': sys.argv[3], 'warehouse': 'warehouse', 'native.enabled': sys.argv[2],
     'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})

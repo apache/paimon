@@ -453,7 +453,7 @@ class FileScanner:
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}
-        entries = self.table.metadata_reader().index_entries(
+        entries = IndexManifestFile(self.table).read_snapshot(
             snapshot,
             lambda entry: (
                 entry.kind == 0
@@ -977,17 +977,8 @@ class FileScanner:
 
         Reference: SnapshotReaderImpl.scanDvIndex() in Java
         """
-        if not snapshot or not snapshot.index_manifest:
-            return {}
-
         result = {}
-
-        # Read index manifest file
-        index_manifest_file = IndexManifestFile(self.table)
-        index_entries = index_manifest_file.read(snapshot.index_manifest)
-
-        # Filter by DELETION_VECTORS_INDEX type and requested buckets
-        for entry in index_entries:
+        for entry in IndexManifestFile(self.table).read_snapshot(snapshot):
             if entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:
                 continue
 

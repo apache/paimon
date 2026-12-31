@@ -287,17 +287,9 @@ class ConflictDetection:
 
         delete_entries = [entry for entry in hash_entries if entry.kind == 1]
         add_entries = [entry for entry in hash_entries if entry.kind == 0]
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
-            ]
-
         current_names = {
-            entry.index_file.file_name for entry in current_entries
+            entry.index_file.file_name for entry in IndexManifestFile(self.table).read_snapshot(latest_snapshot)
+            if entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.HASH_INDEX
         }
         for delete in delete_entries:
             if delete.index_file.file_name not in current_names:
@@ -343,14 +335,9 @@ class ConflictDetection:
         add_entries = [entry for entry in dv_entries if entry.kind == 0]
         delete_names = {entry.index_file.file_name for entry in delete_entries}
 
-        current_entries = []
-        if latest_snapshot is not None and latest_snapshot.index_manifest is not None:
-            current_entries = [
-                entry for entry in IndexManifestFile(self.table).read(
-                    latest_snapshot.index_manifest)
-                if entry.kind == 0
-                and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX
-            ]
+        current_entries = IndexManifestFile(self.table).read_snapshot(
+            latest_snapshot,
+            lambda entry: entry.kind == 0 and entry.index_file.index_type == IndexManifestFile.DELETION_VECTORS_INDEX)
 
         current_names = {entry.index_file.file_name for entry in current_entries}
         for delete in delete_entries:

@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.execution.python.read.plan import Plan
@@ -164,7 +165,7 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     # A real data file without its HASH index must still fail validation. The
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
-    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries') as indexes, \
+    with patch.object(IndexManifestFile, 'read_snapshot') as indexes, \
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python assigner entered Native')) as native_plan:
         indexes.return_value = []

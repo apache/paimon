@@ -26,7 +26,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
-from pypaimon.table.metadata_reader import TableMetadataReader
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -51,7 +51,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
     with patch('pypaimon.execution.native.table._native_table') as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
-            patch.object(TableMetadataReader, 'index_entries', side_effect=AssertionError('Python fallback')):
+            patch.object(IndexManifestFile, 'read_snapshot', side_effect=AssertionError('Python fallback')):
         native_table.return_value.new_global_index_drop_builder.return_value = native
         with pytest.raises(OSError, match='metadata read failed'):
             GlobalIndexDropper(table, 'id').build()
@@ -69,7 +69,7 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
     indexes._append(table, indexes.ROWS)
     table.create_global_index('name', index_type=kind)
     table.create_global_index('id', index_type=kind)
-    entries = table.metadata_reader().index_entries()
+    entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
     all_files = [entry.index_file for entry in entries]
     predicates = table.new_read_builder().new_predicate_builder()
     kwargs = {
@@ -86,7 +86,7 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
                 if entry.index_file.global_index_meta.index_field_id == table.field_dict['name'].id
                 and entry.partition.values[0] in selected_partitions}
     before = table.snapshot_manager().get_latest_snapshot().id
-    with patch.object(TableMetadataReader, 'index_entries', side_effect=AssertionError('Python drop planning')):
+    with patch.object(IndexManifestFile, 'read_snapshot', side_effect=AssertionError('Python drop planning')):
         messages = GlobalIndexDropper(table, 'name', index_type=kind, **kwargs).build()
         with patch.object(BatchTableCommit, 'commit', side_effect=AssertionError('dry run committed')):
             assert table.drop_global_index('name', index_type=kind, dry_run=True, **kwargs) == len(expected)

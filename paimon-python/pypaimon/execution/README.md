@@ -154,7 +154,7 @@ pypaimon/
       runtime.py                Lazy SDK discovery and process safety
       schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
-      metadata.py               Rust metadata managers and index manifest reads
+      metadata.py               Rust metadata managers and table paths
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -330,10 +330,10 @@ Deletion vectors are shared within a partition and bucket, so deletes keep
 their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Python dynamic bucket assignment, HASH index restoration and publication live
-in `execution/python/write`. The native input assigner uses Rust. Both backends
-expose index manifest entries through `table.metadata_reader().index_entries()`.
-Callers that have already selected a snapshot pass it to the reader, including
-`None` for an empty view. Only omitting the argument looks up the branch head.
+in `execution/python/write`. The native input assigner uses Rust. Use the
+`$table_indexes` system table to inspect indexes on either backend. Python
+execution reads raw entries with `IndexManifestFile(table).read_snapshot(snapshot)`.
+Callers pass the selected snapshot explicitly, including `None` for an empty view.
 
 Local native global index changes use the Rust builder's `execute()` method.
 Both local execution and staged builds use the same request validation and

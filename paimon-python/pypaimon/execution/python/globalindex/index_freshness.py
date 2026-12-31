@@ -19,6 +19,7 @@
 
 import logging
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
@@ -52,7 +53,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                         [meta.index_field_id] + (meta.extra_field_ids or [])))
                     and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
-        indexes = table.metadata_reader().index_entries(snapshot, relevant_index)
+        indexes = IndexManifestFile(table).read_snapshot(snapshot, relevant_index)
         if not indexes:
             return True
         baselines = []

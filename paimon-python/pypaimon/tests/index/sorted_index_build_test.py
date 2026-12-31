@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
@@ -95,7 +96,7 @@ def _commit(table, messages):
 
 
 def _files(table):
-    return [entry.index_file for entry in table.metadata_reader().index_entries()]
+    return [entry.index_file for entry in IndexManifestFile(table).read_snapshot(table.latest_snapshot())]
 
 
 def _assert_index_source(files, snapshot_id, schema_id):

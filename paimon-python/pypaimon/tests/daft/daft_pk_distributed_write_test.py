@@ -34,6 +34,7 @@ pypaimon = pytest.importorskip("pypaimon")
 daft = pytest.importorskip("daft")
 
 from daft.recordbatch.micropartition import MicroPartition
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.daft import daft_datasink
@@ -287,7 +288,7 @@ def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in table.metadata_reader().index_entries(snapshot)
+        for entry in IndexManifestFile(table).read_snapshot(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert hash_indexes
@@ -325,9 +326,8 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
         expected['dt'] = ['a', 'b', 'c']
     assert _read_table(table).sort('id').to_pydict() == expected
     if bucket == '-1':
-        indexes = [entry for entry in table.metadata_reader().index_entries(
-            table.snapshot_manager().get_latest_snapshot())
-            if entry.index_file.index_type == 'HASH']
+        entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+        indexes = [entry for entry in entries if entry.index_file.index_type == 'HASH']
         assert sum(entry.index_file.row_count for entry in indexes) == len(expected['id'])
         assert len({(tuple(entry.partition.values), entry.bucket) for entry in indexes}) == len(indexes)
 
@@ -344,8 +344,8 @@ def test_grouped_dynamic_row_kind_filter_keeps_surviving_key_indexed(catalog, ig
     _write_table(daft.from_pydict({'id': [1, 1], 'value': ['ignored', 'retained'],
                                   'op': [kind, '+I']}), table).to_pydict()
     assert _read_table(table).to_pydict() == {'id': [1], 'value': ['retained'], 'op': ['+I']}
-    indexes = [entry for entry in table.metadata_reader().index_entries(
-        table.snapshot_manager().get_latest_snapshot()) if entry.index_file.index_type == 'HASH']
+    entries = IndexManifestFile(table).read_snapshot(table.latest_snapshot())
+    indexes = [entry for entry in entries if entry.index_file.index_type == 'HASH']
     assert len(indexes) == 1
     assert indexes[0].index_file.row_count == 1
 
@@ -452,7 +452,7 @@ def test_hash_dynamic_pk_overwrite_replaces_hash_index(catalog):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     hash_indexes = [
         entry
-        for entry in table.metadata_reader().index_entries(snapshot)
+        for entry in IndexManifestFile(table).read_snapshot(snapshot)
         if entry.index_file.index_type == "HASH"
     ]
     assert sum(entry.index_file.row_count for entry in hash_indexes) == 1

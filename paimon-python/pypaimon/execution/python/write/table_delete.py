@@ -237,13 +237,9 @@ class PythonTableDeleteByRowId:
             snapshot_manager.get_snapshot_by_id(snapshot_id)
             if snapshot_id >= 0 else snapshot_manager.get_latest_snapshot()
         )
-        if snapshot is None or not snapshot.index_manifest:
-            return [], {}
-
-        index_manifest_file = IndexManifestFile(self.table)
         entries = []
         deletion_vectors: Dict[str, DeletionVector] = {}
-        for entry in index_manifest_file.read(snapshot.index_manifest):
+        for entry in IndexManifestFile(self.table).read_snapshot(snapshot):
             if entry.kind != _ADD:
                 continue
             if entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:

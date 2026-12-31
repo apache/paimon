@@ -19,6 +19,7 @@
 
 from typing import List, Optional, Sequence
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.indexed_split import IndexedSplit
@@ -69,7 +70,7 @@ def indexed_row_ranges(
 ) -> List[Range]:
 
     ranges = []
-    for entry in table.metadata_reader().index_entries(snapshot):
+    for entry in IndexManifestFile(table).read_snapshot(snapshot):
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None

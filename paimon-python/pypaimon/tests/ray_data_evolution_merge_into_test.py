@@ -32,6 +32,7 @@ import pyarrow.compute as pc
 import pytest
 import ray
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
@@ -3778,7 +3779,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in table.metadata_reader().index_entries(snapshot)
+            for entry in IndexManifestFile(table).read_snapshot(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 

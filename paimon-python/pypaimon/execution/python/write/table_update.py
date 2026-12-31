@@ -342,7 +342,9 @@ class PythonTableUpdate:
             )
             message.deleted_files.append(entry.file)
 
-        for entry in self._partition_index_entries(snapshot, partition_filter):
+        for entry in IndexManifestFile(context.table).read_snapshot(snapshot):
+            if not evaluate(partition_filter, entry.partition):
+                continue
             message = self._partition_delete_message(
                 messages,
                 tuple(entry.partition.values),
@@ -369,16 +371,6 @@ class PythonTableUpdate:
                 check_from_snapshot=snapshot_id,
             )
         return messages[key]
-
-    def _partition_index_entries(self, snapshot, partition_filter: Predicate):
-        context = self._context
-        if snapshot.index_manifest is None:
-            return []
-        return [
-            entry for entry in IndexManifestFile(context.table).read(
-                snapshot.index_manifest)
-            if evaluate(partition_filter, entry.partition)
-        ]
 
     def _partition_only_delete_filter(
             self, predicate: Optional[Predicate]) -> Optional[Predicate]:

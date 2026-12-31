@@ -26,6 +26,7 @@ from pypaimon.execution.python.index.pk.primary_key_index_source_meta import Pri
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.execution.python.file_store_table import FileStoreTable
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScan
@@ -452,16 +453,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         snapshot = SimpleNamespace(id=17)
         copied_options = []
         source_snapshots = []
-        index_snapshots = []
 
         class _ScanTable:
-            def metadata_reader(self):
-                return self
-
-            def index_entries(self, selected_snapshot, entry_filter):
-                index_snapshots.append(selected_snapshot)
-                return []
-
             table_schema = schema
             fields = schema.fields
 
@@ -490,13 +483,14 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         with mock.patch(
                 "pypaimon.execution.python.read.search.primary_key_vector_scan."
                 "TimeTravelUtil.try_travel_to_snapshot",
-                return_value=snapshot):
+                return_value=snapshot), mock.patch.object(
+                IndexManifestFile, "read_snapshot", return_value=[]) as indexes:
             plan = PrimaryKeyVectorScan(
                 _Table(), schema.fields[0], index_type="vindex").scan()
 
         self.assertEqual(17, plan.snapshot_id)
         self.assertEqual([snapshot], source_snapshots)
-        self.assertEqual([snapshot], index_snapshots)
+        indexes.assert_called_once_with(snapshot, mock.ANY)
         self.assertEqual("from-snapshot", copied_options[0]["scan.mode"])
         self.assertEqual("17", copied_options[0]["scan.snapshot-id"])
         self.assertIsNone(copied_options[0]["scan.tag-name"])

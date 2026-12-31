@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
@@ -102,7 +103,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
             return False
 
         if partition_entries is None:
-            entries = self._table.metadata_reader().index_entries(snapshot, index_file_filter)
+            entries = IndexManifestFile(self._table).read_snapshot(snapshot, index_file_filter)
         else:
             entries = [entry for entry in partition_entries if index_file_filter(entry)]
         all_index_files = [entry.index_file for entry in entries]

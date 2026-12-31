@@ -17,13 +17,14 @@
 
 from typing import Sequence, Set, Tuple
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 
 
 def scan_global_index_entries(table, snapshot):
 
-    return table.metadata_reader().index_entries(
+    return IndexManifestFile(table).read_snapshot(
         snapshot, lambda e: e.index_file.global_index_meta is not None
     )
 

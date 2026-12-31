@@ -3344,25 +3344,36 @@ def test_failed_widening_append_preserves_training_read_and_shape(setup, operati
         assert dataset[0]["joints"].tolist() == [3., 4., 5.]
 
 
-@pytest.mark.parametrize("index_type", ["btree", "bitmap"])
-def test_append_rejects_widening_an_indexed_frame_column(setup, index_type):
+@pytest.mark.parametrize("index_type,columns", [
+    ("btree", "score"), ("bitmap", "score"), ("btree", "score,rank"),
+    pytest.param("btree", ["frame_index", "score"], id="composite-btree"),
+    pytest.param("btree", ["frame_index", "index", "score,rank"], id="composite-comma"),
+])
+def test_append_rejects_widening_an_indexed_frame_column(setup, index_type, columns):
     conn, (narrow, wide) = setup
-    add_frame_feature(narrow, "score", "int32", [1] * 5)
-    add_frame_feature(wide, "score", "int64", [2**40] * 5)
+    column = columns if isinstance(columns, str) else columns[-1]
+    add_frame_feature(narrow, column, "int32", [1] * 5)
+    add_frame_feature(wide, column, "int64", [2**40] * 5)
     conn.load_from_lerobot("merged", narrow)
     raw = conn.get_table("merged_frames").raw_table
-    assert raw.create_global_index("score", index_type=index_type) > 0
+    index_table = raw
+    if isinstance(columns, list):
+        # Only Rust builds composite keys. Both backends must check them on append.
+        pytest.importorskip("pypaimon_rust")
+        from pypaimon.tests.table_utils import rust_table
+        index_table = rust_table(raw)
+    assert index_table.create_global_index(columns, index_type=index_type) > 0
     assert raw.create_global_index("frame_index", index_type="btree") > 0
     before = raw.snapshot_manager().get_latest_snapshot().id
-    with pytest.raises(ValueError, match="score.*existing %s index" % index_type):
+    with pytest.raises(ValueError, match="%s.*existing %s index" % (column, index_type)):
         conn.append_to_lerobot("merged", wide)
     raw = conn.get_table("merged_frames").raw_table
     assert raw.snapshot_manager().get_latest_snapshot().id == before
-    assert _target_schema(raw).field("score").type == pa.int32()
+    assert _target_schema(raw).field(column).type == pa.int32()
     assert_dataset_uuids(conn, "merged", 1)
-    assert raw.drop_global_index("score", index_type=index_type) > 0
+    assert index_table.drop_global_index(columns, index_type=index_type) > 0
     conn.append_to_lerobot("merged", wide)
-    assert frame_rows(conn, "merged_frames")["score"].to_pylist() == [1] * 5 + [2**40] * 5
+    assert frame_rows(conn, "merged_frames")[column].to_pylist() == [1] * 5 + [2**40] * 5
 
 
 @pytest.mark.parametrize("append", [False, True])

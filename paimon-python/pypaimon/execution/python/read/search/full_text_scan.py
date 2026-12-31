@@ -19,6 +19,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (FullTextScanPlan, FullTextScan)
@@ -86,7 +87,7 @@ class DataEvolutionFullTextScan(FullTextScan):
             return (meta is not None and file.index_type in ('btree', 'bitmap')
                     and bool(filter_ids.intersection([meta.index_field_id] + list(meta.extra_field_ids or []))))
 
-        entries = self._table.metadata_reader().index_entries(snapshot, selected)
+        entries = IndexManifestFile(self._table).read_snapshot(snapshot, selected)
         all_index_files = [entry.index_file for entry in entries if index_file_filter(entry)]
         scalar_files = [entry.index_file for entry in entries if entry.index_file.index_type in ('btree', 'bitmap')]
         # Java requires an existing full-text definition before admitting raw ranges.

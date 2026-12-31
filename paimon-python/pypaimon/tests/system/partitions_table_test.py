@@ -179,8 +179,8 @@ class PartitionsTableTest(unittest.TestCase):
         ]
 
         table.base_table.options.set(CoreOptions.DELETION_VECTORS_ENABLED, True)
-        with patch(
-            "pypaimon.table.metadata_reader.TableMetadataReader.index_entries",
+        with patch.object(
+            IndexManifestFile, 'read_snapshot',
             return_value=entries,
         ):
             arrow_table = _read(table)

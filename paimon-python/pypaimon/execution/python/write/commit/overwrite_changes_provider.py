@@ -150,12 +150,11 @@ class OverwriteChangesProvider:
         # Resolve every index type from this attempt's snapshot. A concurrent
         # writer can replace or add indexes while the data-entry cache remains
         # reusable; deleting only the first attempt's HASH files would miss it.
-        if latest_snapshot is not None and latest_snapshot.index_manifest:
-            for entry in IndexManifestFile(self.table).read(latest_snapshot.index_manifest):
-                if self.partition_filter is None or evaluate(self.partition_filter, entry.partition):
-                    index_deletes.append(IndexManifestEntry(
-                        kind=1, partition=entry.partition, bucket=entry.bucket,
-                        index_file=entry.index_file))
+        for entry in IndexManifestFile(self.table).read_snapshot(latest_snapshot):
+            if self.partition_filter is None or evaluate(self.partition_filter, entry.partition):
+                index_deletes.append(IndexManifestEntry(
+                    kind=1, partition=entry.partition, bucket=entry.bucket,
+                    index_file=entry.index_file))
         # New files being written by this overwrite.
         for msg in self.commit_messages:
             index_adds.extend(msg.index_adds)
