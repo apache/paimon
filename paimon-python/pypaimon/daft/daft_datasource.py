@@ -40,16 +40,9 @@ from pypaimon.daft.daft_explain import (
     READER_MODE_PYPAIMON_FALLBACK,
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
-from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
+from pypaimon.table.source.split import DataSplit, is_native_split, split_partition
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.schema.data_types import (
-    ArrayType,
-    AtomicType,
-    DataField,
-    DataType,
-    MapType,
-    RowType,
-    VectorType,
     is_array_blob_type,
     is_blob_type,
     is_map_blob_type,
@@ -73,12 +66,6 @@ logger = logging.getLogger(__name__)
 PAIMON_FILE_FORMAT_PARQUET = "parquet"
 PAIMON_FILE_FORMAT_ORC = "orc"
 PAIMON_FILE_FORMAT_AVRO = "avro"
-
-
-# Daft's Parquet reader applies casts independently of PyPaimon. Keep this
-# list limited to promotions whose results are covered by end-to-end parity
-# tests; logical schema-change support alone is not sufficient.
-_NATIVE_READ_ATOMIC_PROMOTIONS = frozenset({("INT", "BIGINT")})
 
 
 def _promote_time32_type_for_daft(data_type: pa.DataType) -> pa.DataType:
@@ -124,67 +111,6 @@ def _promote_time32_schema_for_daft(schema: pa.Schema) -> pa.Schema:
 def _promote_time32_batch_for_daft(batch: pa.RecordBatch) -> pa.RecordBatch:
     schema = _promote_time32_schema_for_daft(batch.schema)
     return batch if schema == batch.schema else cast_arrow(batch, schema, safe=False)
-
-
-def _native_read_fields_compatible(
-    file_fields: list[DataField],
-    current_fields: list[DataField],
-) -> bool:
-    """Whether Daft can align the selected current fields by physical name."""
-    file_fields_by_id = {field.id: field for field in file_fields}
-    file_fields_by_name = {field.name: field for field in file_fields}
-
-    for current_field in current_fields:
-        file_field = file_fields_by_id.get(current_field.id)
-        if file_field is None:
-            # A missing nullable field is a later addition and Daft fills it
-            # with NULL. The same physical name under another id is instead a
-            # drop-then-readd and must be resolved by PyPaimon.
-            if (
-                current_field.name in file_fields_by_name
-                or not current_field.type.nullable
-            ):
-                return False
-            continue
-        if file_field.name != current_field.name:
-            return False
-        if not _native_read_types_compatible(file_field.type, current_field.type):
-            return False
-    return True
-
-
-def _native_read_types_compatible(
-    file_type: DataType,
-    current_type: DataType,
-) -> bool:
-    if file_type.nullable and not current_type.nullable:
-        return False
-    if type(file_type) is not type(current_type):
-        return False
-    if isinstance(file_type, RowType) and isinstance(current_type, RowType):
-        return _native_read_fields_compatible(file_type.fields, current_type.fields)
-    if isinstance(file_type, ArrayType) and isinstance(current_type, ArrayType):
-        return _native_read_types_compatible(file_type.element, current_type.element)
-    if isinstance(file_type, VectorType) and isinstance(current_type, VectorType):
-        return (
-            file_type.length == current_type.length
-            and _native_read_types_compatible(file_type.element, current_type.element)
-        )
-    if isinstance(file_type, MapType) and isinstance(current_type, MapType):
-        return (
-            _native_read_types_compatible(file_type.key, current_type.key)
-            and _native_read_types_compatible(file_type.value, current_type.value)
-        )
-    if not isinstance(file_type, AtomicType):
-        return False
-    file_type_name = file_type.type.upper()
-    current_type_name = current_type.type.upper()
-    if file_type_name == "TIME" or file_type_name.startswith("TIME("):
-        return False
-    return (
-        file_type_name == current_type_name
-        or (file_type_name, current_type_name) in _NATIVE_READ_ATOMIC_PROMOTIONS
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,79 +363,6 @@ def _cast_blob_columns_to_file(
     return RecordBatch.from_pydict(columns)
 
 
-def _blob_native_covering_files(
-    files: list[DataFileMeta],
-    task_columns: list[str],
-    blob_column_names: set[str],
-    partition_keys: list[str],
-) -> list[DataFileMeta] | None:
-    """Return the parquet files that can serve a blob-table split via Daft's
-    native reader, or ``None`` if the split must use the pypaimon fallback.
-
-    A blob table stores each column bunch in its own file: scalar columns in
-    parquet, BLOB / ARRAY<BLOB> / MAP<X, BLOB> columns in ``.blob`` or
-    ``.video`` files, vector columns in
-    ``.vector`` files, aligned by row id. Reading the base parquet files
-    natively is only correct when every projected data column lives in parquet
-    files that each fully cover the projection over disjoint row-id ranges --
-    i.e. no blob / vector file carries a projected column, no cross-file field
-    merge is required, and no two covering files overlap. Partition columns are
-    path-derived, so they are excluded from file coverage. File-name
-    conventions mirror ``DataFileMeta.is_blob_file`` / ``is_vector_file``.
-    """
-    partitions = set(partition_keys)
-    projected = {c for c in task_columns if c not in partitions}
-    if projected & set(blob_column_names):
-        return None
-
-    covering: list[DataFileMeta] = []
-    for f in files:
-        name = f.file_name
-        write_cols = set(f.write_cols if f.write_cols is not None else f.physical_columns or [])
-        carried = write_cols & projected
-        if name.endswith((".blob", ".video")) or ".vector." in name:
-            if carried:
-                return None  # a projected column lives in a blob/vector bunch
-            continue
-        if not name.endswith(".parquet"):
-            return None  # unknown bunch format; stay on the safe fallback path
-        if projected <= write_cols:
-            covering.append(f)
-        elif carried:
-            return None  # partial coverage -> cross-file field merge required
-        # else: parquet file irrelevant to the projection -> skip it
-
-    if not covering:
-        return None
-
-    # The covering parquet files must not overlap (else rows are duplicated)
-    # and together must span every row-id range present in the split. Otherwise
-    # a row-id range whose projected column is absent from any covering file --
-    # e.g. an older data-evolution range written before the column existed --
-    # would be silently dropped here, whereas the pypaimon fallback returns
-    # those rows with the column read as null via schema evolution.
-    covering_ranges = []
-    for f in covering:
-        if f.first_row_id is None:
-            return None
-        covering_ranges.append((f.first_row_id, f.first_row_id + f.row_count))
-    covering_ranges.sort()
-    merged: list[tuple[int, int]] = []
-    for start, end in covering_ranges:
-        if merged and start < merged[-1][1]:
-            return None
-        if merged and start == merged[-1][1]:
-            merged[-1] = (merged[-1][0], end)  # adjacent -> extend
-        else:
-            merged.append((start, end))
-
-    for f in files:
-        start, end = f.first_row_id, f.first_row_id + f.row_count
-        if not any(ms <= start and end <= me for ms, me in merged):
-            return None  # a present row-id range is not covered -> would drop rows
-    return covering
-
-
 class PaimonDataSource(DataSource):
     """DataSource for Apache Paimon tables.
 
@@ -671,51 +524,23 @@ class PaimonDataSource(DataSource):
         plan = read_builder.new_scan().plan()
 
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
-        schema_incompatibility_cache: dict[int, bool] = {}
+        cache = {}
 
         for split in plan.splits():
             if self._partition_filter_skips_split(split, pushdowns, pv_cache):
                 continue
 
-            # File-level reads cannot apply row selections or query policies.
-            native_files = None
-            native = is_native_split(split)
-            physical = isinstance(split, DataSplit) or (
-                native and read_table._table_type_name not in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
-                and split.row_ranges() is None and split.auth_result() is None)
-            if physical:
-                deletions = split.deletion_files() if native else split.data_deletion_files
-                has_deletion_vectors = any(d is not None for d in deletions or ())
-                routing = self._reader_routing(
-                    raw_convertible=split.raw_convertible() if native else split.raw_convertible,
-                    has_deletion_vectors=has_deletion_vectors,
-                )
-                if routing.use_native_reader:
-                    native_files = split.files() if native else split.files
-                elif self._has_blob_columns:
-                    native_files = self._blob_table_native_files(
-                        split_files(split), read_pushdowns.task_columns, has_deletion_vectors, has_auth=False,
-                    )
-                if native_files is not None and self._has_incompatible_file_schema(
-                    read_table,
-                    [data_file.schema_id for data_file in native_files],
-                    read_pushdowns.task_columns,
-                    schema_incompatibility_cache,
-                ):
-                    native_files = None
-
+            _, native_files = self._route_split(
+                read_table, split, read_pushdowns.task_columns, cache)
             if native_files is not None:
-                task_schema = (
-                    self._schema
-                    if routing.use_native_reader
-                    else self._project_schema(read_pushdowns.task_columns)
-                )
+                task_schema = (self._project_schema(read_pushdowns.task_columns)
+                               if self._has_blob_columns else self._schema)
                 pv = None
                 if self._table.partition_keys:
                     pv = self._partition_values(split, pv_cache)
 
                 for data_file in native_files:
-                    path = (to_file_io_path(data_file.path) if native and routing.use_native_reader
+                    path = (to_file_io_path(data_file.path) if is_native_split(split)
                             else self._data_file_path(data_file))
                     file_uri = self._build_file_uri(path)
                     yield DataSourceTask.parquet(
@@ -731,7 +556,11 @@ class PaimonDataSource(DataSource):
                 task_columns = read_pushdowns.task_columns
                 read_columns = read_pushdowns.read_columns
                 partition_filter = None
-                if not physical:
+                if not isinstance(split, DataSplit) and (
+                    not is_native_split(split)
+                    or read_table._table_type_name in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
+                    or split.row_ranges() is not None or split.auth_result() is not None
+                ):
                     # Daft binds residual expressions to positions in the source schema.
                     if task_columns is not None:
                         task_columns = [field.name for field in self._schema if field.name in task_columns]
@@ -774,48 +603,16 @@ class PaimonDataSource(DataSource):
         fallback_reasons: dict[str, int] = {}
         explained_splits: list[PaimonReaderSplitExplain] | None = [] if verbose else None
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
-        schema_incompatibility_cache: dict[int, bool] = {}
+        cache = {}
 
         for split in split_details:
             if self._partition_filter_skips_explain_split(split, pushdowns, pv_cache):
                 continue
 
-            routing = self._reader_routing(
-                raw_convertible=split.raw_convertible,
-                has_deletion_vectors=split.has_deletion_vectors,
-                has_auth=paimon_scan.has_auth,
-            )
-            blob_native_files = (
-                None
-                if routing.use_native_reader
-                else self._blob_table_native_files(
-                    getattr(split, "data_files", None) or [],
-                    read_pushdowns.task_columns,
-                    split.has_deletion_vectors,
-                    paimon_scan.has_auth,
-                )
-            )
-            candidate_files = (
-                getattr(split, "data_files", None)
-                if routing.use_native_reader
-                else blob_native_files
-            )
-            candidate_schema_ids = [
-                data_file.schema_id for data_file in candidate_files or []
-            ]
-            if candidate_schema_ids and self._has_incompatible_file_schema(
-                read_table,
-                candidate_schema_ids,
-                read_pushdowns.task_columns,
-                schema_incompatibility_cache,
-            ):
-                blob_native_files = None
-                routing = self._reader_routing(
-                    raw_convertible=split.raw_convertible,
-                    has_deletion_vectors=split.has_deletion_vectors,
-                    has_auth=paimon_scan.has_auth,
-                    has_incompatible_schema=True,
-                )
+            routing, native_files = self._route_split(
+                read_table, split._source_split, read_pushdowns.task_columns, cache, detail=split,
+                has_auth=paimon_scan.has_auth)
+            blob_native_files = native_files if self._has_blob_columns else None
 
             # For a blob-native split only the covering parquet files are read
             # natively; report their counts so the verbose per-split detail
@@ -835,7 +632,8 @@ class PaimonDataSource(DataSource):
                     split_file_count = len(blob_native_files)
                     split_file_size = sum(f.file_size for f in blob_native_files)
                     split_file_paths = [
-                        f.file_path for f in blob_native_files if f.file_path is not None
+                        f.path if is_native_split(split._source_split) else self._data_file_path(f)
+                        for f in blob_native_files
                     ]
                     split_row_count = sum(f.row_count for f in blob_native_files)
                 native_file_count += split_file_count
@@ -886,6 +684,54 @@ class PaimonDataSource(DataSource):
             splits=explained_splits,
         )
 
+    def _route_split(self, table, split, columns, cache, *, detail=None, has_auth=False):
+        """Use the same physical files for task creation and verbose explain."""
+        native = is_native_split(split)
+        if native:
+            raw = split.raw_convertible()
+            deletions = split.deletion_files()
+            has_auth = has_auth or split.auth_result() is not None
+        elif isinstance(split, DataSplit):
+            raw, deletions = split.raw_convertible, split.data_deletion_files
+        elif detail is not None:
+            return self._reader_routing(detail.raw_convertible, detail.has_deletion_vectors, has_auth), None
+        else:
+            return self._reader_routing(False, False), None
+        deleted = any(d is not None for d in deletions or ())
+        routing = self._reader_routing(raw, deleted, has_auth)
+        if not self._is_parquet or deleted or has_auth:
+            return routing, None
+        if self._has_blob_columns:
+            if columns is None or table.is_primary_key_table:
+                return routing, None
+            blobs = self._scalar_blob_column_names | self._array_blob_column_names | self._map_blob_column_names
+            if blobs.intersection(columns):
+                return routing, None
+        elif not raw:
+            return routing, None
+
+        if native:
+            if table._table_type_name in (table.FORMAT_TABLE, table.OBJECT_TABLE) or split.row_ranges() is not None:
+                return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, "table reader required"), None
+            if "schema" not in cache:
+                cache["schema"] = table._native_table().schema()
+            files = split.convert_to_raw_files(cache["schema"], columns)
+            parquet = all(f.file_format == PAIMON_FILE_FORMAT_PARQUET for f in files or ())
+        else:
+            from pypaimon.execution.python.read.raw_files import (
+                _blob_native_covering_files, _has_incompatible_file_schema,
+            )
+            files = (_blob_native_covering_files(split.files, columns, blobs, table.partition_keys)
+                     if self._has_blob_columns else split.files)
+            parquet = all(f.file_name.endswith(".parquet") for f in files or ())
+            if files and _has_incompatible_file_schema(table, [f.schema_id for f in files], columns, cache):
+                files = None
+        if not parquet:
+            return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, "non-parquet format"), None
+        if not files:
+            return self._reader_routing(raw, deleted, has_auth, has_incompatible_schema=True), None
+        return _ReaderRouting(READER_MODE_NATIVE_PARQUET, None), files
+
     def _reader_routing(
         self,
         raw_convertible: bool,
@@ -923,72 +769,6 @@ class PaimonDataSource(DataSource):
         else:
             reason = "data-evolution merge required"
         return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, reason)
-
-    def _blob_table_native_files(
-        self,
-        files: list[DataFileMeta],
-        task_columns: list[str] | None,
-        has_deletion_vectors: bool,
-        has_auth: bool,
-    ) -> list[DataFileMeta] | None:
-        """Files of a blob-table split that can be read via the native parquet
-        reader because no BLOB column is projected, or ``None`` to keep the
-        pypaimon fallback. Only applies to non-PK parquet blob tables without
-        deletion vectors, without query authorization, and with an explicit
-        projection. A blob table never reaches ``use_native_reader``, so this is
-        where authorization has to stop the native reader."""
-        if (
-            not self._has_blob_columns
-            or not self._is_parquet
-            or has_deletion_vectors
-            or has_auth
-            or self._table.is_primary_key_table
-            or task_columns is None
-        ):
-            return None
-        blob_column_names = (
-            self._scalar_blob_column_names
-            | self._array_blob_column_names
-            | self._map_blob_column_names
-        )
-        return _blob_native_covering_files(
-            files,
-            task_columns,
-            blob_column_names,
-            self._table.partition_keys,
-        )
-
-    @staticmethod
-    def _has_incompatible_file_schema(
-        table: Table,
-        schema_ids: list[int],
-        task_columns: list[str] | None,
-        cache: dict[int, bool],
-    ) -> bool:
-        current_schema = table.schema()
-        if task_columns is None:
-            current_fields = current_schema.fields
-        else:
-            task_column_set = set(task_columns)
-            current_fields = [
-                field
-                for field in current_schema.fields
-                if field.name in task_column_set
-            ]
-        for schema_id in schema_ids:
-            if schema_id not in cache:
-                file_schema = (
-                    current_schema
-                    if schema_id == current_schema.id
-                    else table.metadata_reader().schema(schema_id)
-                )
-                cache[schema_id] = not _native_read_fields_compatible(
-                    file_schema.fields,
-                    current_fields,
-                )
-            if cache[schema_id]:
-                return True
-        return False
 
     def _partition_filter_skips_split(
         self,

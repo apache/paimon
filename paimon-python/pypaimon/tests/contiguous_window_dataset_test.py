@@ -679,7 +679,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
 
     def test_error_tail_rejects_an_incomplete_scheduled_window(self):
         with self.assertRaisesRegex(
-                ValueError, "episode-a.*incomplete.*window_size=3"):
+                ValueError, r"episode-a.*incomplete.*offset bounds=\[0, 2\]"):
             self._dataset(self._table(), tail="error")
 
     def test_stride_controls_scheduled_window_anchors(self):

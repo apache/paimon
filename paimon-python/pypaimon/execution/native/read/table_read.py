@@ -29,7 +29,7 @@ from pypaimon.execution.native.schema import arrow_schema
 def project_reader(reader, read, *, internal_rows=False):
     columns = read.output_projection.columns if read.output_projection is not None else None
     kind = 'rowkind' if internal_rows else ROW_KIND_COLUMN if read.include_row_kind else None
-    if columns is None and kind is None:
+    if kind is None and (columns is None or columns == [(f.name, [f.name]) for f in read.read_type]):
         return reader
     return reader.project(columns, row_kind_name=kind)
 
@@ -67,7 +67,8 @@ def to_arrow(read, splits, parallelism, blob_parallelism):
 
 def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
     _resolve_blob_parallelism(blob_parallelism)
-    reader = read._execution.read_row_ids(index, pa.array(row_ids, type=pa.int64()),
+    from pypaimon.utils.arrow_utils import as_array
+    reader = read._execution.read_row_ids(index, as_array(pa.array(row_ids, type=pa.int64())),
                                           blob_parallelism=blob_parallelism)
     with pa.RecordBatchReader.from_stream(project_reader(reader, read)) as batches:
         return batches.read_all()

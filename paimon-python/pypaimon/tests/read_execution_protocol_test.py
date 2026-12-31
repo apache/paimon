@@ -556,3 +556,21 @@ def test_table_scan_validates_selection_for_each_table_type(tmp_path, native):
     table = _table(tmp_path / 'tracked', native, options={'row-tracking.enabled': 'true', 'bucket': '-1'})
     with pytest.raises(ValueError, match='data evolution'):
         table.new_read_builder().new_scan().with_row_ranges([Range(0, 1)])
+
+
+def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):
+    from pypaimon.execution.native.read import builder as native_builder
+
+    table = _table(tmp_path, native=True, options={'row-tracking.enabled': 'true'})
+    builder = table.new_read_builder().with_projection(['id'])
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    index = table._row_id_index(plan)
+    with patch.object(native_builder, 'read_type_json', side_effect=AssertionError('serialized flat fields')), \
+            patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
+        for ids in ([2, 0, 2], [1], [2, 2]):
+            assert read._read_row_ids(index, ids).to_pydict() == {'id': [i + 1 for i in ids]}
+        assert create.call_count == 1
+        restored = pickle.loads(pickle.dumps(read))
+        assert restored._read_row_ids(index, [2]).to_pydict() == {'id': [3]}
+        assert create.call_count == 2

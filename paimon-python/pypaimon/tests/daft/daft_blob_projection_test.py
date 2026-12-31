@@ -44,8 +44,8 @@ from pypaimon.daft import explain_paimon_scan, read_paimon
 from pypaimon.daft.daft_compat import has_file_range_reads
 from pypaimon.daft.daft_datasource import (
     READER_MODE_NATIVE_PARQUET,
-    _blob_native_covering_files,
 )
+from pypaimon.execution.python.read.raw_files import _blob_native_covering_files
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 

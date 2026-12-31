@@ -173,7 +173,7 @@ class PythonRowIdPlan:
     def _positions(self, row_ids):
         import numpy as np
 
-        from pypaimon.execution.common.row_input import normalize_row_ids
+        from pypaimon.write.row_input import normalize_row_ids
 
         if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
             raise TypeError('_ROW_ID input must be an integer Arrow array')

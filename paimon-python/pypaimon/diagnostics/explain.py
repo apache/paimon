@@ -68,6 +68,7 @@ class ExplainSplitInfo:
     # row-id ranges, e.g. projection-aware reader routing. Optional so callers
     # constructing ExplainSplitInfo without file objects stay compatible.
     data_files: Optional[List[Any]] = None
+    _source_split: Any = field(default=None, repr=False, compare=False)
 
 
 @dataclass

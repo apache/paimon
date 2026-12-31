@@ -681,3 +681,24 @@ def test_explain_scan_reports_auth_fallback(catalog_options, monkeypatch):
     assert len(result.splits) == 1
     assert result.splits[0].reader_mode == READER_MODE_PYPAIMON_FALLBACK
     assert result.splits[0].fallback_reason == "query auth active"
+
+
+def test_mixed_formats_use_physical_files_for_explain_and_execution(catalog_options):
+    from pypaimon.daft.daft_paimon import _read_table
+
+    schema = pa.schema([("id", pa.int32())])
+    _, table = _create_table(catalog_options, "mixed_files", schema,
+                             options={"file.format": "orc", "write-only": "true"})
+    _write_arrow(table, pa.table({"id": [1, 2]}, schema=schema))
+    table = table.copy({"file.format": "parquet"})
+    _write_arrow(table, pa.table({"id": [3, 4]}, schema=schema))
+    from daft import context
+    from daft.daft import StorageConfig
+    from daft.io.pushdowns import Pushdowns
+    from pypaimon.daft.daft_datasource import PaimonDataSource
+    config = StorageConfig(True, context.get_context().daft_planning_config.default_io_config)
+    source = PaimonDataSource(table, storage_config=config, catalog_options=catalog_options)
+    result = source.explain_scan(Pushdowns(columns=["id"]), verbose=True)
+    assert result.fallback_reasons.get("non-parquet format", 0) > 0
+    data = _read_table(table, catalog_options=catalog_options).select("id").to_pydict()
+    assert sorted(data["id"]) == [1, 2, 3, 4]

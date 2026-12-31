@@ -35,7 +35,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.execution.common.row_input import require_columns
+from pypaimon.execution.python.write.row_input import require_columns
 from pypaimon.execution.python.write.builder import create_row_id_update, create_python_writer
 
 # Composite key is represented as a tuple of values
@@ -184,7 +184,7 @@ class PythonTableUpsert:
                 yield tuple(c[i] for c in partitions), tuple(c[i] for c in columns), (batch, i)
 
     def _row_entries(self, rows, keys):
-        from pypaimon.execution.common.row_input import row_to_named_values
+        from pypaimon.execution.python.write.row_input import row_to_named_values
         from pypaimon.table.row.generic_row import GenericRow
 
         for row in rows:

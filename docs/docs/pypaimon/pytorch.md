@@ -103,8 +103,9 @@ Each sample uses the specified aliases in projection order. Indexing preserves
 the requested order and duplicate indices. Values and supported reads follow
 `to_arrow`, including its table, format, and authorization restrictions.
 
-On Data Evolution tables with row tracking, the reader can load nested
-fields on demand by row ID. Filters may require scanning the matching IDs
+With row tracking enabled, the native reader loads rows on demand on both
+ordinary append and Data Evolution tables. The Python reader supports lazy
+lookup on Data Evolution tables. Filters may require scanning the matching IDs
 during construction. If row ID lookup is unavailable, the dataset loads the
 Arrow result into memory during construction.
 
@@ -144,8 +145,8 @@ including repeats. Empty input returns `[]`. An ID outside the selected
 ranges raises `KeyError` before reading the batch. Negative IDs do not
 count backwards from the end.
 
-This method requires a lazy Data Evolution Dataset with row tracking
-and disjoint row ID ranges. Materialized datasets, limits, row filters,
+This method requires a lazy dataset with row tracking and disjoint row ID
+ranges. Ordinary append tables require native execution for lazy lookup. Materialized datasets, limits, row filters,
 deletion vectors and authorization wrappers raise `ValueError`.
 For an Arrow table or an explicit snapshot or tag, use
 [`MultimodalTable.take_batch`](./multimodal-reading#row-ids).

@@ -69,6 +69,7 @@ def _split_info(split, table):
         deletion_file_count=deletion_count,
         file_paths=[f.file_path for f in files] if native else list(getattr(split, 'file_paths', []) or []),
         data_files=list(files),
+        _source_split=split,
     )
 
 

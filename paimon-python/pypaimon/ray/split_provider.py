@@ -350,7 +350,14 @@ class PreResolvedSplitProvider(SplitProvider):
     def __init__(self, table, splits: Union[ScanPlan, List[PlannedSplit]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False, **options):
-        self._splits = resolve_read_input(splits)
+        splits = resolve_read_input(splits)
+        self._splits = splits
+        if isinstance(splits, (list, tuple)) and splits and all(map(is_native_split, splits)):
+            from pypaimon_rust import Plan
+            snapshot = splits[0].snapshot_id()
+            if all(split.snapshot_id() == snapshot for split in splits):
+                splits = Plan(snapshot, splits)
+        self._read_input = splits
         self._table = table
         self._read_type = read_type
         self._predicate = predicate
@@ -367,7 +374,7 @@ class PreResolvedSplitProvider(SplitProvider):
         return splits.splits() if is_native_plan(splits) else splits
 
     def read_input(self):
-        return self._splits
+        return self._read_input
 
     def read_type(self):
         return self._read_type

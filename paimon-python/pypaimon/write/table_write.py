@@ -44,9 +44,8 @@ class TableWrite:
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        from pypaimon.execution.common.row_input import batch_callback
-        callback = batch_callback(self, TableWrite.write_arrow_batch)
-        if callback is None:
+        callback = self.write_arrow_batch
+        if getattr(callback, '__func__', None) is TableWrite.write_arrow_batch:
             return self._execution.write_arrow(data, bucket)
         return self.table._write.write_batches(self._execution, data, bucket, callback)
 

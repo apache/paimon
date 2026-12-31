@@ -100,7 +100,6 @@ pypaimon/
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
       merge_inputs.py           MERGE clauses and source column validation
       pandas_input.py           DataFrame conversion using the writer's column layout
-      row_input.py              Named row values, upsert iterators and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -125,6 +124,9 @@ pypaimon/
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
+        raw_files.py            Physical file coverage for external readers
+        torch_prefetch.py       Concurrent Python row producers for PyTorch
+        window_index.py         Contiguous window planning and frame selection
         push_down.py            Predicate pruning and Arrow filter eligibility
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
         arrow_predicate.py      Arrow predicate and transform helpers
@@ -592,8 +594,8 @@ preserve the configured changelog sequence.
 Row and Pandas inputs use the selected writer's routing columns and required
 fields. Rust selects the current input projection for each row. Projected rows
 read only selected and routing values. Python passes the same values through
-bucket assignment and dedicated column writers. Shared adapters in
-`execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.
+bucket assignment and dedicated column writers. The Python writer converts
+row values in `execution/python/write/row_input.py`.
 Rust accepts iterators of batches or named rows directly.
 Incremental row-ID updates share the same captured file groups and overlap
 checks across Arrow and row inputs. Row updates read only the selected values.

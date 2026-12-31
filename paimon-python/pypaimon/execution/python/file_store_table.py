@@ -48,7 +48,7 @@ class PythonReadBuilder(ReadBuilder):
     supports_prefetch = False
     captures_scan_request = False
     window_index = PythonWindowIndex
-    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
+    plan_windows = staticmethod(PythonWindowIndex.plan)
 
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):

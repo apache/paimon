@@ -32,7 +32,7 @@ class _SearchScanPlan:
     """Keep a captured execution plan until the mutable split list is requested."""
 
     def __init__(self, splits, snapshot=None):
-        self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
+        self._splits = splits if callable(splits) or isinstance(splits, (list, tuple)) else list(splits)
         self._snapshot = snapshot
 
     def splits(self):
@@ -151,7 +151,7 @@ class PrimaryKeyVectorSearchSplit(SearchSplit):
 
 class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and snapshot.id != snapshot_id:
+        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id
@@ -167,7 +167,7 @@ class PrimaryKeyFullTextSearchSplit(SearchSplit):
 
 class PrimaryKeyFullTextScanPlan(FullTextScanPlan):
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and snapshot.id != snapshot_id:
+        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id
