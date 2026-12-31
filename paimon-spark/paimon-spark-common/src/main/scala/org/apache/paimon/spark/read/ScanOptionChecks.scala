@@ -53,8 +53,8 @@ object ScanOptionChecks {
    * Whether a scan of `table` returns the same rows whatever columns it reads. The statement's
    * options override those of the table, as in `newScanBuilder`. The other branch of a
    * `FallbackReadFileStoreTable` is checked the same way (a chain table nests its delta branch one
-   * level deeper). A boolean that does not parse withholds it. A CSV mode that does not parse does
-   * not, since every CSV read then fails whatever columns it reads.
+   * level deeper). A boolean that does not parse withholds it. By default an unrecognized CSV mode
+   * is allowed, since a Parquet table can use the fallback key `mode` for another purpose.
    *
    * @param csvModeAllowed
    *   the CSV modes under which the rows do not depend on the columns read
@@ -62,17 +62,18 @@ object ScanOptionChecks {
   def readsSameRowsForAnyColumns(
       table: Table,
       statementOptions: JMap[String, String],
-      csvModeAllowed: CsvOptions.Mode => Boolean): Boolean = {
+      csvModeAllowed: CsvOptions.Mode => Boolean,
+      allowInvalidCsvMode: Boolean = true): Boolean = {
     val ownOptions = Try {
       val merged = new JHashMap[String, String](table.options())
       merged.putAll(statementOptions)
       val options = Options.fromMap(merged)
       !booleanOptions.exists(option => options.get(option)) &&
-      Try(options.get(CsvOptions.MODE)).toOption.forall(csvModeAllowed)
+      Try(options.get(CsvOptions.MODE)).toOption.fold(allowInvalidCsvMode)(csvModeAllowed)
     }.getOrElse(false)
     ownOptions && (table match {
       case f: FallbackReadFileStoreTable =>
-        readsSameRowsForAnyColumns(f.other(), statementOptions, csvModeAllowed)
+        readsSameRowsForAnyColumns(f.other(), statementOptions, csvModeAllowed, allowInvalidCsvMode)
       case _ => true
     })
   }
