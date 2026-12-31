@@ -1041,8 +1041,8 @@ def cmd_table_import(args):
         
         # Get table schema and convert DataFrame to match it
         import pyarrow as pa
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
+        from pypaimon.common.read_projection import table_arrow_schema
+        pa_schema = table_arrow_schema(table)
         
         # Convert DataFrame to PyArrow Table with the correct schema
         table_data = pa.Table.from_pandas(df, schema=pa_schema)

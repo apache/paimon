@@ -40,6 +40,9 @@ def arrow_schema(fields, *, runtime=False):
     from pypaimon_rust.data import read_arrow_schema
     if runtime:
         fields = runtime_read_type(RowType(True, fields)).fields
+    else:
+        # Both the Rust conversion and the declared metadata need the same fields.
+        fields = tuple(fields)
     schema = read_arrow_schema(json.dumps([field.to_dict() for field in fields]))
     if runtime:
         return schema

@@ -24,6 +24,7 @@ import pyarrow as pa
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.multimodal.query import (
     BatchVectorQuery,
@@ -32,9 +33,7 @@ from pypaimon.multimodal.query import (
     TextQuery,
     VectorQuery,
 )
-from pypaimon.schema.data_types import (
-    PyarrowFieldParser, is_array_blob_type, is_blob_file_type, is_map_blob_type,
-)
+from pypaimon.schema.data_types import is_array_blob_type, is_blob_file_type, is_map_blob_type
 from pypaimon.table.data_evolution_merge_into import (
     WhenMatched,
     WhenNotMatched,
@@ -1107,7 +1106,7 @@ def _validate_row_id_update_schema(owner):
 
 
 def _target_schema(table):
-    return PyarrowFieldParser.from_paimon_schema(table.fields)
+    return table_arrow_schema(table)
 
 
 def _video_payload(video, first_frame):

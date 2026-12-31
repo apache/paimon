@@ -112,8 +112,11 @@ def arrow_schemas_compatible(source, target, check_top_level_nullability=True, a
 
 def cast_arrow_read_table(table, schema):
     """Apply a declared schema to a read table without casting hidden child nulls."""
-    if table.schema == schema:
+    if table.schema.equals(schema, check_metadata=True):
         return table
+    if table.schema == schema:
+        # Reuse the arrays and retain the row count of zero-column batches.
+        return pa.Table.from_batches(table.to_batches(), schema=schema)
     # Arrow cast checks every struct child, including the unused slots of NULL
     # parents. Restore child declarations after validating only visible values.
     if table.column_names != schema.names:
