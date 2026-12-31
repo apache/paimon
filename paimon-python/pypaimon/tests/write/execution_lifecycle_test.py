@@ -33,7 +33,7 @@ from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 def _table():
     options = CoreOptions.from_dict({"snapshot.ignore-empty-commit": "false"})
     from pypaimon.execution.native.write import builder
-    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(),
+    return SimpleNamespace(options=options, identifier='test', partition_keys_fields=[], new_snapshot_commit=Mock(),
                            _table_type_name=Table._table_type_name, _write=builder, _native_table=Mock())
 
 
@@ -210,7 +210,7 @@ def test_native_coordinator_needs_only_the_exact_snapshot_id(tmp_path):
         commit.add_commit_callback(recorder)
         retained = Mock()
         commit.add_commit_callback(retained)
-        with patch('pypaimon.execution.native.read.file_scan.manifest_entries',
+        with patch('pypaimon_rust.CommitCallbackContext._commit_entries_with_paths',
                    side_effect=AssertionError('converted unused manifest entries')), \
                 patch('pypaimon.execution.native.write.native_commit.JSON.from_json',
                       side_effect=AssertionError('decoded unused snapshot')):
@@ -476,7 +476,7 @@ def test_callback_error_keeps_publication_outside_fallback_and_closes_once(nativ
         total_record_count=0, delta_record_count=0, commit_user='user',
         commit_identifier=BATCH_COMMIT_IDENTIFIER, commit_kind='APPEND', time_millis=0)
     context = SimpleNamespace(
-        commit_entries=[], identifier=BATCH_COMMIT_IDENTIFIER,
+        _commit_entries_with_paths=lambda: [], identifier=BATCH_COMMIT_IDENTIFIER,
         _snapshot_json=lambda: JSON.to_json(snapshot))
 
     def publish(*args, **kwargs):

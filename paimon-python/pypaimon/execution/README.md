@@ -558,7 +558,9 @@ Public write builders share one SDK builder per configuration. The public
 writer and committer hold the SDK objects directly. Native publication converts
 messages once, registers callbacks on the chosen committer and passes the
 checkpoint identifier only for streams. Batch truncation uses the identifier
-owned by the committer.
+owned by the committer. The first listener to read `commit_entries` triggers
+one batch of path resolutions using the committer's partition and bucket rules.
+All listeners share the converted entries, even after the committer closes.
 Native messages retain their Rust representation through publication and
 serialization. For edited metadata the adapter supplies individual file and
 index rows to Rust, avoiding a round trip through a version 14 message body.

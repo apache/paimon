@@ -79,7 +79,8 @@ def prepare_native_commit(owner, messages):
     # Callbacks may be registered after the native committer is created.
     # The public commit lifecycle owns callback closure in either execution path.
     if owner._commit_callbacks and not owner._callbacks_registered:
-        owner._execution.add_commit_callback(native_commit_callback(owner.table, owner._commit_callbacks))
+        owner._execution.add_commit_callback(native_commit_callback(
+            owner.table.partition_keys_fields, owner._commit_callbacks))
         owner._callbacks_registered = True
     return owner._execution, native_messages
 
@@ -143,8 +144,8 @@ def prepare_native_row_id_conflict_check(table, messages):
 class _NativeCommitContext(CommitCallbackContext):
     """All listeners share the same lazily converted notification."""
 
-    def __init__(self, table, context):
-        self._table = table
+    def __init__(self, partition_fields, context):
+        self._partition_fields = partition_fields
         self._context = context
         self.identifier = context.identifier
 
@@ -159,13 +160,21 @@ class _NativeCommitContext(CommitCallbackContext):
 
     @cached_property
     def commit_entries(self):
-        from pypaimon.execution.native.read.file_scan import manifest_entries
-        return manifest_entries(self._table, self._context.commit_entries)
+        from pypaimon.execution.native.file_metadata import data_file
+        from pypaimon.manifest.schema.manifest_entry import ManifestEntry
+        from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+        entries = []
+        for entry, path in self._context._commit_entries_with_paths():
+            partition = GenericRowDeserializer.from_bytes(entry.partition, self._partition_fields)
+            file = data_file(entry.file, file_path=path)
+            entries.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
+        return entries
 
 
-def native_commit_callback(table, callbacks):
+def native_commit_callback(partition_fields, callbacks):
     def notify(native_context):
-        context = _NativeCommitContext(table, native_context)
+        context = _NativeCommitContext(partition_fields, native_context)
         for callback in callbacks:
             callback.call(context)
 

@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.source.split import split_files
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -184,19 +184,22 @@ def test_incremental_facade_retains_level_zero(tmp_path):
 
 def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     messages = _append(table, [{'id': 1, 'pt': '甲🙂'}])
-    entry_message = messages[0]
-    execution = table.new_read_builder().new_scan()._execution
+    written, = message_files(messages[0])
+    scan = table.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        from pypaimon.execution.native.read.file_scan import manifest_entries
-        decoded, = manifest_entries(table, execution.plan_files().files())
+        entry, = scan._execution.plan_files().files()
+        split, = scan.plan().splits()
+        partition = split_partition(split)
+        file, = split_files(split)
+        assert file.file_name == entry.file.file_name
+        assert file.file_path == written.file_path
     else:
-        decoded, = execution.plan_files()
-    assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
-    assert decoded.file.file_name == entry_message.written_files()[0].file_name
-    if isinstance(table, RustTable):
-        assert decoded.file.file_path == message_files(entry_message)[0].file_path
-    assert decoded.file.max_sequence_number == message_files(entry_message)[0].max_sequence_number
-    assert decoded.file.schema_id == message_files(entry_message)[0].schema_id
+        entry, = scan._execution.plan_files()
+        partition = entry.partition
+    assert partition.values == ['甲🙂'] and entry.total_buckets == table.total_buckets
+    assert entry.file.file_name == written.file_name
+    assert entry.file.max_sequence_number == written.max_sequence_number
+    assert entry.file.schema_id == written.schema_id
 
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):

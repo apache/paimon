@@ -34,7 +34,7 @@ pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason="Requires the Rust backend")]
 
 
-def _write_table(tmp_path, data, **schema_options):
+def _write_table(tmp_path, data, callback=None, **schema_options):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.create_database("db", True)
     catalog.create_table("db.t", Schema.from_pyarrow_schema(data.schema, **schema_options), False)
@@ -42,6 +42,8 @@ def _write_table(tmp_path, data, **schema_options):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
+        if callback is not None:
+            commit.add_commit_callback(callback)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
@@ -55,16 +57,20 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
-def _planned_entries(table):
-    from pypaimon.execution.native.read.file_scan import manifest_entries
+def _planned_files(table):
+    from pypaimon.execution.native.file_metadata import data_file
 
     entries = table._native_table().new_read_builder().new_scan().plan_files().files()
-    return manifest_entries(table, entries)
+    return [data_file(entry.file) for entry in entries]
 
 
-def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp_path):
-    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}), partition_keys=["pt"])
-    entry, = _planned_entries(table)
+def test_callback_preserves_logical_uri_after_commit_close(tmp_path):
+    callback = Mock()
+    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}),
+                         callback=callback, partition_keys=["pt"])
+    context, = callback.call.call_args.args
+    with patch.object(table, "_native_table", side_effect=AssertionError("callback reopened the table")):
+        entry, = context.commit_entries
     logical = entry.file.logical_path
     assert logical.startswith("file:")
     assert "/pt=a%2Fb/bucket-0/" in logical
@@ -80,9 +86,10 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
 
     data = pa.table({'id': [1], 'created': [datetime(2024, 1, 2, 3, 4, 5, 123456)],
                      'amount': [Decimal('2.30')], 'pt': ['a/b']})
-    table = _write_table(tmp_path, data, partition_keys=['pt', 'amount', 'created'],
+    callback = Mock()
+    table = _write_table(tmp_path, data, callback=callback, partition_keys=['pt', 'amount', 'created'],
                          options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
-    entry, = _planned_entries(table)
+    entry, = callback.call.call_args.args[0].commit_entries
     metadata = table.metadata_reader()
     assert list(metadata.partition_spec(entry.partition).items()) == [
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
@@ -135,7 +142,7 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
 def test_file_plan_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
-    stats = _planned_entries(table)[0].file.key_stats
+    stats = _planned_files(table)[0].key_stats
     assert [field.name for field in stats.min_values.fields] == ["id"]
     assert stats.min_values.get_field(0) == 10
     assert stats.max_values.get_field(0) == 20
@@ -147,8 +154,7 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     table = _write_table(tmp_path, data, options={
         "row-tracking.enabled": "true", "data-evolution.enabled": "true",
         "data-evolution.write-cols-optimization.enabled": "true"})
-    files = _planned_entries(table)
-    values = next(entry.file for entry in files if entry.file.write_cols is None)
+    values = next(file for file in _planned_files(table) if file.write_cols is None)
     assert values.physical_columns == ["id"]
     split, = table.new_read_builder().new_scan().plan().splits()
     base = next(file for file in split.data_files() if file.write_cols is None)
@@ -206,11 +212,11 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     current = catalog.get_table("db.t")
     assert current.schema().id != original.schema().id
     with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
-        entry, = _planned_entries(current)
+        planned, = _planned_files(current)
         split, = current.new_read_builder().new_scan().plan().splits()
         restored = pickle.loads(pickle.dumps(split))
         file, = split_files(restored)
-    for metadata in (entry.file, file):
+    for metadata in (planned, file):
         assert metadata.physical_columns == ["id"]
         assert [f.name for f in metadata.value_stats.min_values.fields] == ["id"]
         assert metadata.value_stats.min_values.get_field(0) == 1
@@ -222,19 +228,21 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
                          options={"bucket": "1", "merge-engine": "sparse-update"})
     assert table.field_names == ["id", "v"]
-    entry, = _planned_entries(table)
-    assert entry.file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
-    assert entry.file.write_cols is None
+    file, = _planned_files(table)
+    assert file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
+    assert file.write_cols is None
 
 
-def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
+def test_callback_resolves_all_paths_in_one_batch(tmp_path):
     data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
-    table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
-    native = Mock(wraps=table._native_table())
-    with patch.object(table, "_native_table", return_value=native):
-        entries = _planned_entries(table)
-    native.data_file_paths.assert_called_once()
-    assert len(native.data_file_paths.call_args.args[0]) == len(entries) == 2
+    callback = Mock()
+    _write_table(tmp_path, data, callback=callback, partition_keys=["pt"], options={"bucket": "-1"})
+    context, = callback.call.call_args.args
+    with patch.object(context, "_context", wraps=context._context) as native:
+        entries = context.commit_entries
+        assert context.commit_entries is entries
+        native._commit_entries_with_paths.assert_called_once_with()
+    assert len(entries) == 2
     for entry in entries:
         partition = entry.partition.values[0].replace("/", "%2F")
         assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
