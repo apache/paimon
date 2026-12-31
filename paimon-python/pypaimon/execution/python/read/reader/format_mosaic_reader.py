@@ -235,7 +235,10 @@ def _convert_stats_value(
         return struct.unpack(">d", value)[0]
     if base_type in ("DECIMAL", "NUMERIC"):
         scale = _type_scale(type_name)
-        return Decimal(int.from_bytes(value, byteorder="big", signed=True)).scaleb(-scale)
+        # Rounding a bound to the active decimal context can skip a matching row group.
+        unscaled = int.from_bytes(value, byteorder="big", signed=True)
+        parts = Decimal(unscaled).as_tuple()
+        return Decimal((parts.sign, parts.digits, -scale))
     if base_type in ("TIMESTAMP", "TIMESTAMP_LTZ"):
         precision = _type_precision(type_name, default=6)
         if precision <= 3:
