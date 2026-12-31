@@ -27,7 +27,7 @@ from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManage
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
@@ -40,9 +40,26 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
-    row_id_index = PythonRowIdReadIndex
+    from pypaimon.execution.python.read import table_read as reader
+    from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
+
+    prepare_read = reader.PythonTableRead
+    torch = reader.PythonTableRead
+    supports_prefetch = False
+    captures_scan_request = False
     window_index = PythonWindowIndex
     take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
+
+    def _with_row_ids(self, ids):
+        if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            return super()._with_row_ids(ids)
+        # Ordinary Python append readers evaluate row IDs as a residual filter.
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.table.special_fields import SpecialFields
+        fields = self.table.fields + [SpecialFields.ROW_ID]
+        selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
+        return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
+                                if self._predicate is not None else selection)
 
     @staticmethod
     def selected_row_count(table, split):
@@ -90,21 +107,28 @@ class PythonReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        return PythonTableRead(read)
+    def batches():
+        return PythonReadBuilder.reader.PythonTableRead
+
+    def new_scan(self):
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
+        validate_scan_options(self.table)
+        return super().new_scan()
 
     @staticmethod
     def create_scan(scan):
         from pypaimon.execution.python.read.auth_support import table_query_auth
-        from pypaimon.execution.python.read.scan_config import validate_scan_options
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
-        validate_scan_options(scan.table)
-        return PythonTableScan(scan, table_query_auth(scan.table))
+        return PythonReadBuilder.planner(scan, table_query_auth(scan.table))
+
+    @staticmethod
+    def metadata_scan(scan):
+        return scan._execution
 
     @staticmethod
     def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         return AsyncStreamingTableScan(table, **options)
 
 
@@ -137,7 +161,12 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        # Directory names are literal, including any '$branch_' suffix.
+        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
+        return cls(file_io, identifier, table_path, table_schema)
 
     def location(self) -> str:
         return self.table_path
@@ -391,13 +420,13 @@ class FileStoreTable(Table):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
-    _read_builder_type = PythonReadBuilder
+    _read = PythonReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(read_splits(self, splits))
+        return PythonRowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
-        return self._read_builder_type(self)
+        return self._read(self)
 
     @property
     def _search(self):

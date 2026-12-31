@@ -28,7 +28,6 @@ from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.table.source.plan import is_native_plan
@@ -58,6 +57,34 @@ def _append(table, rows):
     finally:
         writer.close()
         commit.close()
+
+
+def test_read_type_does_not_expose_table_fields(table):
+    builder = table.new_read_builder()
+    builder.read_type().clear()
+    assert [field.name for field in table.fields] == ['id', 'pt']
+    assert [field.name for field in builder.read_type()] == ['id', 'pt']
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_scan_and_reader_keep_the_same_projection_after_input_changes(table, streaming):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    fields = [table.fields[0]]
+    builder = table.new_stream_read_builder() if streaming else table.new_read_builder()
+    builder.with_read_type(fields)
+    scan = builder.new_streaming_scan() if streaming else builder.new_scan()
+    try:
+        reader = builder.new_read()
+        plan = scan.plan()
+        fields[:] = [table.fields[1]]
+        builder.read_type().clear()
+        result = reader.to_arrow(plan)
+        assert result.column_names == ['id']
+        assert sorted(result['id'].to_pylist()) == [1, 2]
+        assert [field.name for field in builder.read_type()] == ['id']
+    finally:
+        if streaming:
+            scan.close()
 
 
 def test_iterator_uses_an_explicit_split_selection(table):
@@ -147,7 +174,7 @@ def test_incremental_facade_retains_level_zero(tmp_path):
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     if isinstance(table, RustTable):
-        with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('planning failed')):
+        with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=OSError('planning failed')):
             with pytest.raises(OSError, match='planning failed'):
                 scan.plan()
     plan = scan.plan()
@@ -161,7 +188,7 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     execution = table.new_read_builder().new_scan()._execution
     if isinstance(table, RustTable):
         from pypaimon.execution.native.read.file_scan import manifest_entries
-        decoded, = manifest_entries(table, execution._file_scan().plan_files().files())
+        decoded, = manifest_entries(table, execution.plan_files().files())
     else:
         decoded, = execution.plan_files()
     assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
@@ -174,8 +201,9 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
-    scan._execution._query_auth_fn = object()
-    with patch.object(NativeTableScan, '_file_scan', side_effect=PermissionError('access denied')), \
+    if not isinstance(table, RustTable):
+        scan._execution._query_auth_fn = object()
+    with patch('pypaimon.execution.native.read.builder.metadata_scan', side_effect=PermissionError('access denied')), \
             patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
         if isinstance(table, RustTable):

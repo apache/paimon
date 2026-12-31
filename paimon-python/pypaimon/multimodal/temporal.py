@@ -650,6 +650,7 @@ def _pin_scan_to_snapshot(query):
         table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
+    pinned._row_ids = query._row_ids
     pinned._projection = query._projection
     pinned._limit = query._limit
     pinned._include_row_id = query._include_row_id
@@ -718,7 +719,7 @@ def _metadata_batches(query, on, by, batch_size):
             yield metadata
 
     try:
-        for batch in read._execution.rebatch(validated(), batch_size):
+        for batch in read.table._read.batches().rebatch(validated(), batch_size):
             yield pa.Table.from_batches([batch])
     finally:
         reader.close()
@@ -731,8 +732,7 @@ def _metadata_builders(query, on, by):
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     plan_builder = table.new_read_builder()
-    if query._predicate is not None:
-        plan_builder = plan_builder.with_filter(query._predicate)
+    query._apply_filters(plan_builder)
     plan_builder = plan_builder.with_projection(key_columns)
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
@@ -794,8 +794,7 @@ class _RowIdFetcher:
                 plan_projection = list(dict.fromkeys(
                     path[0] for path in projected_paths))
             plan_builder = plan_builder.with_projection(plan_projection)
-        if query._predicate is not None:
-            plan_builder = plan_builder.with_filter(query._predicate)
+        query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema = table._temporal.payload_read(
             query, plan_builder, projection, new_read, self._schema, visible_paths)
@@ -813,7 +812,7 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._read._execution.read_row_ids(self._row_id_index, row_ids)
+            arrow = self._read._read_row_ids(self._row_id_index, row_ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.

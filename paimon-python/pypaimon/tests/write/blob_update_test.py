@@ -17,7 +17,7 @@
 
 """Native updates share the Java Blob placeholder and row-id layout."""
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
@@ -38,7 +38,6 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -60,7 +59,7 @@ def _table(tmp_path, extra=None, catalog=None, payloads=None, payload_type=None)
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.table({'id': [0, 1, 2, 3], 'pt': ['a', 'a', 'b', 'b'],
                                      'value': [10, 11, 12, 13],
@@ -559,7 +558,8 @@ def test_row_update_streams_blob_objects_without_materializing(tmp_path, kind):
     assert [row['payload'] for row in _read(table)] == [original[0], expected, original[2], original[3]]
 
 
-def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
+@pytest.mark.parametrize('stream', [False, True])
+def test_one_live_blob_can_update_multiple_file_groups(tmp_path, stream):
     from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
 
     table, _ = _table(tmp_path)
@@ -567,14 +567,16 @@ def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
     fields = [table.field_dict['payload']]
     value = _StreamingOnlyBlob(b'shared')
     unused = _StreamingOnlyBlob(b'unused')
-    builder = table.new_batch_write_builder()
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     with _native_only():
-        updater = builder.new_update().new_update_by_row_id()
+        update = builder.new_update()
+        updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+        assert isinstance(updater, RustTableUpdateByRowId)
         messages = updater.update_rows_columns(
             [GenericRow([value], fields), GenericRow([unused], fields)],
             [[ids[3], ids[0]], []], ['payload'])
     assert value.opened and not unused.opened
-    _commit(builder, messages, False)
+    _commit(builder, messages, stream)
     assert [row['payload'] for row in _read(table)] == [b'shared', None, b'', b'shared']
 
 
@@ -658,8 +660,7 @@ def test_blob_row_upsert_batches_raw_values(tmp_path):
     table, _ = _table(tmp_path)
     builder = table.new_batch_write_builder()
     rows = [GenericRow([i, 'a', i, b'bytes'], table.fields) for i in range(50)]
-    with patch('pypaimon.execution.native.write.native_blob_rows.NativeBlobRows.to_batch',
-               side_effect=AssertionError('per-cell conversion')):
+    with _native_only():
         messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
     _commit(builder, messages, False)
     assert all(row['payload'] == b'bytes' for row in _read(table) if row['pt'] == 'a')

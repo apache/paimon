@@ -24,9 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('op', pa.string()), ('value', pa.int32())])
@@ -43,7 +42,7 @@ def _table(catalog, dynamic):
 def _write(builder, data, overwrite=False):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(commit.table, RustTable)
+        assert is_native_writer(writer) == isinstance(commit.table, RustTable)
         writer.write_arrow(pa.Table.from_pylist(data, schema=_SCHEMA))
         messages = writer.prepare_commit()
         with ExitStack() as guards:

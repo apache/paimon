@@ -26,12 +26,14 @@ from unittest import mock
 from pytest import MonkeyPatch
 
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.vindex_input import (
+from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
     _read_parallelism,
 )
-from pypaimon.globalindex.vindex_reader import (
-    VindexVectorGlobalIndexReader,
+
+
+from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+    PythonVindexVectorGlobalIndexReader,
 )
 
 
@@ -175,6 +177,14 @@ class VindexInputTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "positive integer"):
                 _read_parallelism({"vindex.read.parallelism": value}, "x")
 
+    def test_cleanup_errors_preserve_the_first_failure(self):
+        for phase in ("initialize", "query", "close"):
+            with self.subTest(phase=phase):
+                self._check_reader_cleanup(phase, stream_close_fails=True)
+
+    def test_cancelled_initialization_releases_input_even_when_both_closes_fail(self):
+        self._check_reader_cleanup("cancel", stream_close_fails=True)
+
     def test_reader_releases_workers_and_stream_on_open_failure(self):
         self._check_reader_cleanup("initialize")
 
@@ -192,9 +202,11 @@ class VindexInputTest(unittest.TestCase):
             with self.subTest(phase=phase):
                 self._check_reader_cleanup(phase, KeyboardInterrupt)
 
-    def _check_reader_cleanup(self, phase, error_type=OSError):
+    def _check_reader_cleanup(self, phase, error_type=OSError, stream_close_fails=False):
         stream = mock.Mock(spec=["read_at", "close"])
         stream.read_at.return_value = b"x"
+        if stream_close_fails:
+            stream.close.side_effect = OSError("stream cleanup failed")
         io_ = mock.Mock()
         io_.new_input_stream.return_value = stream
         native = mock.Mock()
@@ -212,22 +224,29 @@ class VindexInputTest(unittest.TestCase):
         error = error_type("native reader failed")
         if phase == "initialize":
             native.optimize_for_search.side_effect = error
-        if phase == "close":
+        if phase == "cancel":
+            native.optimize_for_search.side_effect = GeneratorExit()
+        if phase in ("close", "cancel"):
             native.close.side_effect = error
         module = mock.Mock()
         module.VectorIndexReader.side_effect = open_reader
         with MonkeyPatch.context() as monkeypatch:
             monkeypatch.setitem(sys.modules, "paimon_vindex", module)
-            reader = VindexVectorGlobalIndexReader(
+            reader = PythonVindexVectorGlobalIndexReader(
                 io_, "s3://bucket", [GlobalIndexIOMeta(file_name="index", file_size=2)],
                 options={"native.enabled": False})
-            if phase in ("constructor", "initialize"):
+            if phase in ("constructor", "initialize", "cancel"):
                 with self.assertRaises(error_type) as raised:
                     reader._ensure_loaded()
                 self.assertIs(error, raised.exception)
             else:
                 reader._ensure_loaded()
-            if phase == "close":
+            if phase == "query":
+                with self.assertRaises(OSError) as raised:
+                    with reader:
+                        raise error
+                self.assertIs(error, raised.exception)
+            elif phase == "close":
                 with self.assertRaises(OSError) as raised:
                     reader.close()
                 self.assertIs(error, raised.exception)

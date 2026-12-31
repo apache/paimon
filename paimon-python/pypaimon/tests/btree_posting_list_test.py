@@ -22,7 +22,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from pypaimon.execution.python.globalindex.btree.btree_posting_list import add_row_ids
+from pypaimon.execution.python.globalindex.btree.btree_posting_list import add_row_ids, posting_rows
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
@@ -62,6 +62,29 @@ class BTreePostingListTest(unittest.TestCase):
         result = RoaringBitmap64()
         add_row_ids(data, 2, result)
         self.assertEqual(list(range((1 << 32) - 64, (1 << 32) + 64)), result.to_list())
+
+    def test_short_singletons_do_not_construct_a_stream(self):
+        from pypaimon.execution.python.globalindex.btree import btree_posting_list
+
+        rows = [0, 1, 127, 128, 129, 16383]
+        for version, prefix in [(1, b'\x01'), (2, b'\x00')]:
+            result = RoaringBitmap64()
+            with patch.object(btree_posting_list, 'MemorySliceInput', side_effect=AssertionError('stream')):
+                for row in rows:
+                    data = prefix + _varint(row)
+                    add_row_ids(data, version, result)
+                    self.assertEqual((row,), posting_rows(data, version))
+            self.assertEqual(rows, result.to_list())
+
+    def test_truncated_singletons(self):
+        for version, prefix in [(1, b'\x01'), (2, b'\x00')]:
+            for suffix in (b'', b'\x80', b'\x80\x80'):
+                result = RoaringBitmap64()
+                with self.assertRaises(IndexError):
+                    add_row_ids(prefix + suffix, version, result)
+                self.assertTrue(result.is_empty())
+                with self.assertRaises(IndexError):
+                    posting_rows(prefix + suffix, version)
 
     def test_single_and_delta_numeric_boundaries(self):
         values = [0, 127, 128, 16383, 16384, (1 << 32) - 1, 1 << 32, (1 << 63) - 1]

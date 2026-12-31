@@ -107,8 +107,9 @@ class MultimodalTemporalTest(unittest.TestCase):
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
         from pypaimon.execution.python.read.table_read import PythonTableRead
         fetcher._read = mock.Mock(output_projection=None)
-        fetcher._read._execution = PythonTableRead.__new__(PythonTableRead)
-        fetcher._read._execution.request = fetcher._read
+        execution = PythonTableRead.__new__(PythonTableRead)
+        execution.request = fetcher._read
+        fetcher._read._read_row_ids = execution.read_row_ids
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
             temporal._ROW_ID: pa.array(ids, type=pa.int64()),
@@ -323,7 +324,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
         builder = mock.Mock()
         from pypaimon.execution.python.read.batches import _sized_record_batches
-        builder.new_read.return_value._execution.rebatch = _sized_record_batches
+        builder.new_read.return_value.table._read.batches.return_value.rebatch = _sized_record_batches
         builder.new_read.return_value._to_managed_arrow_batch_reader.return_value = Reader()
         query = mock.Mock(_temporal_empty=False)
         with mock.patch.object(temporal, "_metadata_builders", return_value=(

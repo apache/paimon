@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.read_projection import OutputProjection
@@ -30,6 +31,19 @@ from pypaimon.ray.split_provider import (
     CatalogSplitProvider,
     PreResolvedSplitProvider,
 )
+
+
+def test_pre_resolved_schema_respects_table_builder_override():
+    fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])).fields
+
+    class CustomBuilder:
+        @staticmethod
+        def schema_for_fields(projected, *, runtime=False):
+            assert projected is fields and not runtime
+            return pa.schema([('id', pa.int64())])
+
+    table = SimpleNamespace(_read=CustomBuilder)
+    assert PreResolvedSplitProvider(table, [], fields).arrow_schema().field('id').type == pa.int64()
 
 
 class SplitProviderTest(unittest.TestCase):

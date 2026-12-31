@@ -100,6 +100,14 @@ public class PrimaryKeyPartialLookupTable implements LookupTable {
                             + coreOptions.sequenceField());
         }
 
+        // First-row is left to the check in LocalTableQuery, the full cache can not replace it as a
+        // first-row table with clustering override has no changelog to keep the first row.
+        if (coreOptions.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
+                && coreOptions.pkClusteringOverride()) {
+            throw new UnsupportedOperationException(
+                    "Unsupported 'pk-clustering-override' for partial lookup, data files are not sorted by the primary key.");
+        }
+
         TableSchema schema = table.schema();
         this.partitionFromPk =
                 CodeGenUtils.newProjection(

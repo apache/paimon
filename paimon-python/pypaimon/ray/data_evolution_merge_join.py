@@ -107,7 +107,7 @@ def build_self_merge_update_plan(
     from pypaimon.common.options.core_options import (
         CoreOptions, GlobalIndexSearchMode,
     )
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
 
     dynamic_options = {}
     if snapshot_id is not None:
@@ -121,7 +121,7 @@ def build_self_merge_update_plan(
         if dynamic_options else table
     )
     scan_table = scan_table.pin_read_view()
-    read_builder = scan_table.new_read_builder().with_projection(projection.target_columns)
+    read_builder = scan_table.new_read_builder().for_update().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
     scan_plan = read_builder.new_scan().plan_all()
@@ -165,6 +165,7 @@ def _apply_self_merge_update_group(context, group_plan):
         context.scan_table,
         context.predicate,
         context.read_type,
+        update_read=True,
     )
     row_id_name, *update_columns = context.update_schema.names
     transforms = context.table._write.merge_transforms()
@@ -418,7 +419,7 @@ def distributed_update_apply(
         table.copy_without_time_travel({CoreOptions.SCAN_SNAPSHOT_ID.key(): str(base_snapshot_id)})
         if base_snapshot_id is not None else table
     )
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
     # Recovery can reuse a partition-pruned plan with complete file groups.
     # capture_row_id_plan validates it against the pinned snapshot.
     scan_table = scan_table.pin_read_view()
@@ -536,10 +537,10 @@ def distributed_update_apply(
 def _read_output_schema(table, read_cols: Sequence[str]) -> "pa.Schema":
     """Result schema: each projected column's type plus int64 ``_ROW_ID``, in
     ``read_cols`` order. Shared by the empty-result paths so they can't drift."""
-    from pypaimon.schema.arrow_schema import read_arrow_schema
+    from pypaimon.common.read_projection import table_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
-    full = read_arrow_schema(table.fields + [SpecialFields.ROW_ID])
+    full = table_arrow_schema(table, table.fields + [SpecialFields.ROW_ID], runtime=True)
     return pa.schema([full.field(col) for col in read_cols])
 
 
@@ -573,7 +574,7 @@ def distributed_read_by_row_id(
     empty_out = _read_output_schema(table, read_cols).empty_table()
 
     # The caller pinned the resolved snapshot, including any retained tag metadata.
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
     table = table.pin_read_view()
     planner = capture_row_id_plan(table)
     group_count = len(planner)
@@ -635,7 +636,7 @@ def distributed_delete_apply(
         if base_snapshot_id is not None else table
     )
 
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
     scan_table = scan_table.pin_read_view()
     anchor_info = capture_row_id_plan(scan_table)
     unique_group_count = anchor_info.bucket_count()

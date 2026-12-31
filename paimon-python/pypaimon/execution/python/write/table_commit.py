@@ -16,6 +16,9 @@
 # under the License.
 
 
+from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+
+
 class PythonTableCommit:
     """Adapt Python publication to the common table-commit execution protocol."""
 
@@ -39,11 +42,11 @@ class PythonTableCommit:
     def abort(self, messages):
         return self.file_store_commit.abort(messages)
 
-    def truncate_table(self, commit_identifier):
-        return self.file_store_commit.truncate_table(commit_identifier)
+    def truncate_table(self):
+        return self.file_store_commit.truncate_table(BATCH_COMMIT_IDENTIFIER)
 
-    def truncate_partitions(self, partitions, commit_identifier):
-        return self.file_store_commit.drop_partitions(partitions, commit_identifier)
+    def truncate_partitions(self, partitions):
+        return self.file_store_commit.drop_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
 
     def close(self):
         return self.file_store_commit.close()

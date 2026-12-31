@@ -27,9 +27,11 @@ from pypaimon.schema.data_types import (DataField, AtomicType, ArrayType, Multis
 class DataTypesTest(unittest.TestCase):
     def test_decimal_arrow_precision(self):
         from pypaimon.execution.python.common.transform_schema import _paimon_type_to_arrow
+        from pypaimon.schema.data_types import ArrayType, contains_decimal256
 
         for arrow_type in (pa.decimal128(38, 2), pa.decimal256(39, 0), pa.decimal256(76, 38)):
             data_type = PyarrowFieldParser.to_paimon_type(arrow_type, True)
+            self.assertEqual(contains_decimal256(ArrayType(True, data_type)), pa.types.is_decimal256(arrow_type))
             self.assertEqual(PyarrowFieldParser.from_paimon_type(data_type), arrow_type)
             self.assertEqual(_paimon_type_to_arrow(str(data_type)), arrow_type)
         self.assertEqual(PyarrowFieldParser.from_paimon_type(AtomicType("DECIMAL(76)")),
@@ -315,6 +317,26 @@ class DataTypesTest(unittest.TestCase):
         self.assertEqual(paimon_row.fields[1].type.type, "INT")
         self.assertEqual(paimon_row.fields[2].type.type, "DOUBLE")
 
+    def test_import_nested_field_description(self):
+        length = pa.field("length", pa.int32(), nullable=False,
+                          metadata={b"description": "长度".encode("utf-8")})
+        schema = pa.schema([("items", pa.list_(pa.struct([length]))), ("id", pa.int64())])
+
+        items, id_field = PyarrowFieldParser.to_paimon_schema(schema)
+        child = items.type.element.fields[0]
+        self.assertEqual(child.description, "长度")
+        self.assertFalse(child.type.nullable)
+        self.assertEqual((items.id, child.id, id_field.id), (0, 1, 2))
+
+    def test_export_nested_field_description(self):
+        child = DataField(1, "tags", ArrayType(False, AtomicType("STRING")), "Item tags")
+        row = RowType(True, [child])
+
+        field = PyarrowFieldParser.from_paimon_type(row, array_element_name="element")[0]
+        self.assertEqual(field.metadata, {b"description": b"Item tags"})
+        self.assertFalse(field.nullable)
+        self.assertEqual(field.type.value_field.name, "element")
+
     def test_nested_field_roundtrip(self):
         nested_field = RowType(
             nullable=True,
@@ -375,7 +397,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         # TIMESTAMP(0) -> pyarrow 's'; Avro's coarsest timestamp is millis, which
         # holds seconds losslessly and matches Java AvroSchemaConverter (precision<=3).
@@ -421,7 +443,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         table = pa.table({"values": pa.array(values, type=list_type)})
         with tempfile.TemporaryDirectory() as directory:
@@ -445,7 +467,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         if not hasattr(time, "tzset"):
             self.skipTest("time.tzset is unavailable on this platform")

@@ -40,7 +40,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import pyarrow as pa
-from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.native.read.temporal import payload_reader
 from pypaimon.read.read_builder import ReadBuilder
 schema = pa.schema([('value', pa.int32())])
@@ -48,8 +48,8 @@ batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
 assert payload_reader() is ReadBuilder.new_read
 read = SimpleNamespace(include_row_kind=False)
 source = pa.RecordBatchReader.from_batches(schema, [batch])
-with patch.object(NativeTableRead, 'read_batches', return_value=source):
-    assert NativeTableRead(read)._materialize([object()]).to_pydict() == {'value': [7]}
+with patch.object(native_read_api, 'read_batches', return_value=source):
+    assert native_read_api.to_arrow(read, [object()], None, None).to_pydict() == {'value': [7]}
 assert not hasattr(read, "_parquet_row_group_cache")
 loaded = [name for name in sys.modules if name.startswith('pypaimon.execution.python.')]
 assert not loaded, loaded

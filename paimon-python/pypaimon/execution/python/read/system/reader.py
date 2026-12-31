@@ -48,7 +48,7 @@ def read_system_table(read, splits):
         _validate_filter(predicate, read.system_table) or not predicate_supports_arrow_filter(predicate)
     )
     if not splits:
-        return read._empty_table()
+        return PyarrowFieldParser.from_paimon_schema(read.read_type).empty_table()
 
     row_predicate = None
     if requires_row_filter:

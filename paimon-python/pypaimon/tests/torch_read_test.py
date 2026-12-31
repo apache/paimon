@@ -58,12 +58,23 @@ def _collect_spawned_worker_splits(dataset, output):
     output.put(dataset._worker_splits(None))
 
 
+def _check_shared_metadata(rows):
+    dataset = torch.utils.data.get_worker_info().dataset
+    storage = dataset._shared_metadata
+    # Check both keys and descriptors. A shared Tensor alone does not rule out Arrow copies.
+    start = storage.data_ptr()
+    buffers = [buf for column in dataset._data.columns for chunk in column.chunks
+               for buf in chunk.buffers() if buf is not None and buf.size]
+    end = start + storage.numel()
+    return rows, storage.is_shared(), all(start <= buf.address <= end - buf.size for buf in buffers)
+
+
 class _LabeledDataset(TorchDataset):
     __slots__ = ('label',)
 
 
 class _EmptyTableRead:
-    _execution = PythonTableRead
+    table = FileStoreTable
     read_type = []
 
     def __init__(self, limit=None):
@@ -732,7 +743,7 @@ class TorchReadTest(unittest.TestCase):
         from threading import Barrier, Event
 
         from pypaimon.common.options import Options
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
@@ -829,7 +840,7 @@ class TorchReadTest(unittest.TestCase):
         expected = read.to_arrow(splits).to_pylist()
         self.assertEqual(b'', expected[3]['image'])
         self.assertIsNone(expected[7]['image'])
-        reader = read._execution
+        reader = read.table._read.torch
         with patch.object(reader, 'read_cached_blobs', wraps=reader.read_cached_blobs) as fetch:
             dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
             self.addCleanup(dataset.close)
@@ -872,6 +883,39 @@ class TorchReadTest(unittest.TestCase):
         self.addCleanup(bounded.close)
         self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
                          bounded.__getitems__([2, 8, 3, 2]))
+
+    def test_share_descriptor_cache_with_spawned_worker(self):
+        table, _, _ = self._map_blob_source('default.test_share_descriptor_cache')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        with self.assertRaisesRegex(ValueError, 'cache_blob_descriptors'):
+            read.to_torch(splits).share_memory_()
+        dataset = _LabeledDataset(read, splits, cache_blob_descriptors=True)
+        dataset.label = 'preserved'
+        self.addCleanup(dataset.close)
+        self.assertIs(dataset, dataset.share_memory_())
+        shared = dataset._shared_metadata
+        self.assertIs(shared, dataset.share_memory_()._shared_metadata)
+        positions = [8, 2, 0, 8, 7]
+        expected = read.to_arrow(splits).take(positions).to_pylist()
+        self.assertEqual(expected, dataset.__getitems__(positions))
+        restored = pickle.loads(pickle.dumps(dataset))
+        self.addCleanup(restored.close)
+        self.assertEqual('preserved', restored.label)
+        self.assertIsNone(restored._io_session)
+        self.assertIsNone(restored._scalar_cache)
+        self.assertEqual(expected, restored.__getitems__(positions))
+        self.assertIs(restored, restored.share_memory_())
+        loader = DataLoader(restored, batch_sampler=[positions, positions[::-1]],
+                            collate_fn=_check_shared_metadata, num_workers=2,
+                            multiprocessing_context='spawn')
+        batches = list(loader)
+        self.assertEqual(2, len(batches))
+        for (rows, shared, zero_copy), wanted in zip(batches, [expected, expected[::-1]]):
+            self.assertEqual(wanted, rows)
+            self.assertTrue(shared)
+            self.assertTrue(zero_copy)
 
     def test_map_descriptor_cache_restrictions(self):
         from pypaimon.table.source.indexed_split import IndexedSplit
@@ -919,6 +963,47 @@ class TorchReadTest(unittest.TestCase):
             path.rename(path.with_suffix(".hidden"))
         with self.assertRaises(KeyError):
             dataset.get_by_row_ids([0, 9])
+
+    def test_torch_blob_batch_array_types(self):
+        from pypaimon.execution.python.read.torch_blob_batch import _batch_field_supported
+        from pypaimon.schema.data_types import ArrayType, AtomicType
+
+        for element in ('TINYINT', 'SMALLINT', 'INT', 'BIGINT'):
+            self.assertTrue(_batch_field_supported(ArrayType(True, AtomicType(element))))
+        for element in (AtomicType('STRING'), AtomicType('BLOB'), ArrayType(True, AtomicType('INT'))):
+            self.assertFalse(_batch_field_supported(ArrayType(True, element)))
+
+    def test_torch_integer_labels_with_blob(self):
+        from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
+
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        identifier = 'default.torch_image_labels'
+        fields = [DataField(0, 'id', AtomicType('BIGINT')),
+                  DataField(1, 'image', AtomicType('BLOB')),
+                  DataField(2, 'labels', ArrayType(True, AtomicType('INT')))]
+        catalog.create_table(identifier, Schema(fields=fields, options={
+            'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+            'file.format': 'parquet'}), False)
+        table = catalog.get_table(identifier)
+        expected = [{'id': i, 'image': bytes([i]) if i else None, 'labels': a}
+                    for i, a in enumerate([None, [], [2, None], [7, 17]])]
+        write = table.new_batch_write_builder()
+        writer, commit = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(expected, schema=PyarrowFieldParser.from_paimon_schema(fields)))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+        builder = table.new_read_builder().with_projection(['image', 'labels', 'id'])
+        ds = builder.new_read().to_torch(builder.new_scan().plan().splits())
+        self.addCleanup(ds.close)
+        ids = [3, 0, 1, 3, 2]
+        with patch.object(ds, '_read_batch', side_effect=AssertionError('unexpected generic read')):
+            values = ds.__getitems__(ids)
+        self.assertEqual([expected[i] for i in ids], values)
+        values[0]['labels'].append(4)
+        self.assertEqual([7, 17], values[3]['labels'])
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
@@ -1089,6 +1174,7 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
+            self.assertIsInstance(alt._data, pa.Table)
             self.assertIsNone(alt._scalar_cache)
             self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
         with self.assertRaises(ValueError):
@@ -1254,10 +1340,18 @@ class TorchReadTest(unittest.TestCase):
 
         read_builder = table.new_read_builder().with_projection(
             ['user_id', 'behavior'])
-        splits = read_builder.new_scan().plan().splits()
+        plan = read_builder.new_scan().plan()
+        splits = plan.splits()
         self.assertGreater(len(splits), 1)
         table_read = read_builder.new_read()
         expected = table_read.to_arrow(splits).to_pylist()
+        from pypaimon.table.source.plan import is_native_plan
+        if is_native_plan(plan):
+            with patch.object(type(plan), 'splits', side_effect=AssertionError('expanded captured splits')):
+                lazy = table_read.to_torch(plan, streaming=False)
+                self.assertEqual(len(lazy), len(expected))
+                self.assertEqual(lazy[0], expected[0])
+            lazy.close()
 
         with patch.object(
                 TableRead, 'to_arrow', side_effect=AssertionError(

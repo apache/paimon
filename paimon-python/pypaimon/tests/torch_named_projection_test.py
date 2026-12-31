@@ -44,7 +44,7 @@ from pypaimon.utils.range import Range
 def _check_reader(table):
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            for method in ('_materialize', 'to_arrow_batch_reader', 'read_rows'):
+            for method in ('_materialize', '_arrow_reader', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
         yield table
@@ -250,6 +250,8 @@ def test_lazy_named_columns_respect_deletion_vectors(projected_table):
     dataset = read.to_torch(splits, streaming=False)
 
     assert dataset._data is None
+    assert dataset._row_id_index.supports_lookup()
+    assert dataset._row_id_index.position_count() is None
     assert isinstance(dataset._row_ids, pa.Array)
     assert len(dataset) == 5
     assert dataset[::-1] == expected[::-1]
@@ -268,7 +270,8 @@ def test_named_columns_respect_masking(projected_table, masked_column):
 
     dataset = read.to_torch(splits, streaming=False)
 
-    assert (dataset._data is None) == (masked_column != '_ROW_ID')
+    assert not table._row_id_index(splits).supports_lookup()
+    assert isinstance(dataset._data, pa.Table)
     assert dataset[:] == expected
     if masked_column == 'id':
         assert expected == [{'_ROW_ID': None, 'id_copy': None}] * 6
@@ -331,7 +334,7 @@ def test_lazy_named_columns_after_column_update(tmp_path, filtered, limit):
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
 @pytest.mark.parametrize('plan_before_limit', [False, True])
 @pytest.mark.parametrize('user_filter', [False, True])
-@pytest.mark.parametrize('mode', ['append', pytest.param('data_evolution', marks=pytest.mark.python_only)])
+@pytest.mark.parametrize('mode', ['append', 'data_evolution'])
 def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_before_limit, user_filter):
     catalog, server = rest_catalog
     schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
@@ -374,9 +377,11 @@ def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_bef
 
         dataset = read.to_torch(splits, streaming=False)
 
-        assert (dataset._data is None) == (mode == 'data_evolution')
-        if mode == 'data_evolution' and splits:
-            assert isinstance(dataset._row_ids, pa.Array)
+        if splits:
+            assert isinstance(dataset._data, pa.Table)
+            assert dataset._row_ids is None
+        if mode == 'data_evolution':
+            assert table._row_id_index(splits).supports_lookup() == (not splits)
         assert len(dataset) == len(expected)
         assert dataset.__getitems__(range(len(dataset))) == read.to_arrow(splits).to_pylist() == expected
         if expected:

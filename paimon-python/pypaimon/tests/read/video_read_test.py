@@ -19,12 +19,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_commit, message_files
 from pypaimon.tests.split_utils import python_split
-from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow
@@ -140,7 +139,7 @@ def test_update_of_normal_columns_keeps_packed_video_frames(tmp_path, rest_clien
         with patch('pypaimon.execution.python.write.table_commit.create_python_commit',
                    side_effect=AssertionError('unexpected Python publication')):
             commit.commit(messages)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert is_native_commit(commit._execution)
     finally:
         commit.close()
     after = _read(table)[0].to_pylist()

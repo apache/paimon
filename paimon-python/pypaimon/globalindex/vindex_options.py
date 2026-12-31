@@ -15,23 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Vector index names and logical column types."""
-
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataType, VectorType
+"""Vector index identifiers and shared option names."""
 
 VINDEX_IDENTIFIERS = ("ivf-flat", "ivf-pq", "ivf-sq", "ivf-rq", "diskann")
 NPROBE_PARAMETER = "ivf.nprobe"
 L_SEARCH_PARAMETER = "diskann.l_search"
 READ_PARALLELISM_PARAMETER = "vindex.read.parallelism"
-
-
-def is_multi_vector_type(data_type: DataType) -> bool:
-    return (isinstance(data_type, ArrayType) and isinstance(data_type.element, (ArrayType, VectorType))
-            and _is_float_type(data_type.element.element))
-
-
-def _is_float_type(data_type: DataType) -> bool:
-    return (
-        isinstance(data_type, AtomicType)
-        and data_type.type.upper() == "FLOAT"
-    )

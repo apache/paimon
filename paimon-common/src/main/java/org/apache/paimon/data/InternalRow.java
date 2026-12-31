@@ -19,6 +19,7 @@
 package org.apache.paimon.data;
 
 import org.apache.paimon.annotation.Public;
+import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.RowKind;
@@ -78,6 +79,8 @@ import static org.apache.paimon.types.DataTypeChecks.getScale;
  * | ARRAY                          | {@link InternalArray}                   |
  * +--------------------------------+-----------------------------------------+
  * | MAP / MULTISET                 | {@link InternalMap}                     |
+ * +--------------------------------+-----------------------------------------+
+ * | VARIANT                        | {@link Variant}                         |
  * +--------------------------------+-----------------------------------------+
  * </pre>
  *
@@ -157,6 +160,8 @@ public interface InternalRow extends DataGetters {
                 return InternalMap.class;
             case ROW:
                 return InternalRow.class;
+            case VARIANT:
+                return Variant.class;
             case BLOB:
                 return Blob.class;
             default:

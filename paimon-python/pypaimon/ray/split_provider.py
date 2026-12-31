@@ -32,7 +32,7 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
 from pypaimon.table.source.plan import ScanPlan, is_native_plan, resolve_read_input
 from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
@@ -72,7 +72,7 @@ def _chunk_row_count(splits, table):
     total = 0
     for split in splits:
         if table is not None and (isinstance(split, IndexedSplit) or has_nested_selection(split)):
-            rows = table._read_builder_type.selected_row_count(table, split)
+            rows = table._read.selected_row_count(table, split)
         else:
             count = getattr(split, "merged_row_count", None)
             rows = count() if count is not None else None
@@ -127,8 +127,8 @@ class SplitProvider(ABC):
     _worker_options = {}
 
     def _read_schema(self):
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+        from pypaimon.common.read_projection import table_arrow_schema
+        return table_arrow_schema(self.table(), self.read_type())
 
     def arrow_schema(self):
         from pypaimon.common.read_projection import output_schema

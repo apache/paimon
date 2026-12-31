@@ -15,16 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import sys
+"""Equality for metadata records that allow client subclasses."""
 
-__all__ = ['LocalFileIO', 'FuseLocalFileIO']
-
-if sys.version_info < (3, 7):
-    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, FuseLocalFileIO
+from dataclasses import fields
 
 
-def __getattr__(name):
-    if name not in __all__:
-        raise AttributeError(name)
-    from pypaimon.execution.python.filesystem import local_file_io
-    return getattr(local_file_io, name)
+def same_fields(cls, left, right) -> bool:
+    """Compare declared fields of the base class, ignoring subclass annotations."""
+    return isinstance(right, cls) and all(
+        getattr(left, field.name) == getattr(right, field.name) for field in fields(cls))

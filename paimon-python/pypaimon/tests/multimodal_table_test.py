@@ -2034,8 +2034,10 @@ class MultimodalTableTest(unittest.TestCase):
             thread.start()
             try:
                 uri = "http://127.0.0.1:%d/object" % server.server_port
-                with patch("pypaimon.execution.native.write.native_blob_rows._BlobRowReader.new_input_stream",
-                           side_effect=AssertionError("standard input opened in Python")):
+                with patch("pypaimon.table.row.blob.BlobRef.new_input_stream",
+                           side_effect=AssertionError("HTTP reference opened in Python")), patch(
+                        "pypaimon.table.row.blob.BlobData.new_input_stream",
+                        side_effect=AssertionError("ordinary bytes opened as a stream")):
                     store.put_object("http", uri=uri, offset=2, length=4)
                     store.put_object("open", uri=uri + "/open", offset=2)
                     store.put_object("inline", body=b"bytes")
@@ -2156,7 +2158,7 @@ class MultimodalTableTest(unittest.TestCase):
     @pytest.mark.python_only
     def test_blob_store_managed_object_reads_through_fuse_file_io(self):
         from pypaimon.common.file_io import FileIO
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
         from pypaimon.table.row.blob import BlobDescriptor
 
         table = self.conn.create_table(
@@ -2201,7 +2203,7 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertEqual(b"hdf5-payload", normalized.read())
 
     def test_blob_store_external_uris_do_not_use_fuse_file_io(self):
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
         from pypaimon.multimodal.blob_store import BlobObject
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -2825,7 +2827,11 @@ class MultimodalTableTest(unittest.TestCase):
         table = pmm.MultimodalTable(catalog, "default.tracked", catalog.get_table("default.tracked"))
         table.add([{"id": 10}, {"id": 20}])
         ids = pa.chunked_array([[1], [0, 1]], type=pa.int64())
-        assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
+        with patch("pypaimon.multimodal.table._coerce_row_ids", side_effect=AssertionError("scalar conversion")):
+            query = table.take_row_ids(ids).where("id > 10").select("id")
+            assert query.to_list() == [{"id": 20}]
+            assert table.take_row_ids(ids).select("id").limit(1).to_arrow().num_rows == 1
+            assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
         assert table.take_batch([], columns="id").num_rows == 0
         with self.assertRaisesRegex(KeyError, "Row IDs not found"):
             table.take_batch([0, 9])
@@ -3747,7 +3753,7 @@ class MultimodalTableTest(unittest.TestCase):
                 ray.shutdown()
 
     def test_map_with_blobs_rejects_foreign_nested_descriptors(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray.ray_paimon import _map_blob_batch
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -3830,7 +3836,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_ray_filter_preserves_map_blob_bytes(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray import map_with_blobs
 
         schema = _schema({"id": pa.int32(), "assets": pa.map_(pa.string(), pa.large_binary())})
@@ -3863,7 +3869,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_map_with_blobs_python_object_columns(self):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         from pypaimon.ray.ray_paimon import _map_blob_batch
         from pypaimon.table.row.blob import BlobDescriptor
 
@@ -4362,6 +4368,22 @@ class MultimodalTableTest(unittest.TestCase):
         users.update(where="name NOT IN ('Alice', NULL)", values={"name": "unexpected"})
         users.delete(where="name IN ('Alice', NULL)")
         self.assertEqual(rows[1:], sorted(users.scan().to_list(), key=lambda row: row["id"]))
+
+    def test_invalid_in_lists_do_not_commit(self):
+        rows = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+        users = self.conn.create_table(
+            "users", data=rows, schema=_schema({"id": pa.int32(), "name": pa.string()}),
+            options=_PARQUET_OPTIONS)
+        snapshots = users.raw_table.snapshot_manager()
+        before = snapshots.get_latest_snapshot().id
+
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.update(where="id IN (1 2)", values={"name": "unexpected"})
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.delete(where="id NOT IN (,)")
+
+        self.assertEqual(before, snapshots.get_latest_snapshot().id)
+        self.assertEqual(rows, sorted(users.scan().to_list(), key=lambda row: row["id"]))
 
     def test_delete_by_filter(self):
         users = self.conn.create_table(

@@ -179,6 +179,14 @@ temporary buffers and Python object overhead. Each spawned worker may hold
 its own copy. For short jobs or large snapshots, keep the default on-demand
 behavior.
 
+To reuse the same Arrow buffers across spawned DataLoader workers, call
+`dataset.share_memory_()` **before** creating workers. This requires
+`cache_blob_descriptors=True` and moves the compact metadata to a shared
+CPU tensor using Arrow IPC. Allow room for both buffers during the move.
+Each worker keeps its own file handles and fetches its own payloads.
+Sharing applies to PyTorch multiprocessing. A separate, ordinary pickle
+round trip restores a readable Dataset but may copy the tensor.
+
 ### Distributed Sharding
 
 Streaming reads shard splits across DDP ranks and DataLoader workers:

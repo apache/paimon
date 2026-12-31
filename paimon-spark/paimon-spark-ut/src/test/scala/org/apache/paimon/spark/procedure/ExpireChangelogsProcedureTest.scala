@@ -99,12 +99,26 @@ class ExpireChangelogsProcedureTest extends PaimonSparkTestBase {
     spark.sql("""
                 |ALTER TABLE T SET TBLPROPERTIES (
                 |  'changelog.num-retained.max' = '8',
-                |  'changelog.num-retained.min' = '4'
+                |  'changelog.num-retained.min' = '4',
+                |  'snapshot.expire.limit' = '1',
+                |  'changelog.expire.limit' = '3'
                 |)
                 |""".stripMargin)
 
     checkAnswer(spark.sql("CALL sys.expire_changelogs(table => 'test.T')"), Row(2) :: Nil)
     checkChangelogs(changelogManager, 3, 6)
+
+    checkAnswer(
+      spark.sql(
+        "CALL sys.expire_changelogs(table => 'test.T', retain_max => 4, options => 'changelog.expire.limit=1')"),
+      Row(1) :: Nil)
+    checkChangelogs(changelogManager, 4, 6)
+
+    checkAnswer(
+      spark.sql(
+        "CALL sys.expire_changelogs(table => 'test.T', retain_max => 4, max_deletes => 2, options => 'changelog.expire.limit=1')"),
+      Row(2) :: Nil)
+    checkChangelogs(changelogManager, 6, 6)
   }
 
   test("Paimon Procedure: expire changelogs add options parameter") {

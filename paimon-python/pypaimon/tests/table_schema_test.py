@@ -17,14 +17,17 @@
 
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon.execution.python.schema.data_file import data_file_fields, partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema import Schema
+from pypaimon.schema.schema_change import RenameColumn, SchemaChange
 from pypaimon.schema.table_schema import TableSchema
 
 
@@ -34,6 +37,29 @@ def _bigint_field(idx: int, name: str) -> DataField:
 
 def _string_field(idx: int, name: str) -> DataField:
     return DataField(idx, name, AtomicType('STRING'))
+
+
+def test_from_path_reports_missing_schema():
+    file_io = Mock()
+    file_io.read_file_utf8.side_effect = FileNotFoundError
+    with pytest.raises(RuntimeError, match='Schema file not found: schema/schema-1'):
+        TableSchema.from_path(file_io, 'schema/schema-1')
+
+
+def test_copy_preserves_dynamic_options():
+    schema = TableSchema(options={'scan.snapshot-id': '7'})
+    copied = schema.copy()
+    assert copied == schema
+    copied.options.clear()
+    assert schema.options == {'scan.snapshot-id': '7'}
+    assert schema.copy(new_options={}).options == {}
+
+
+def test_schema_change_field_paths_and_default_action():
+    assert SchemaChange.rename_column('x', 'y').field_names == ['x']
+    nested = SchemaChange.rename_column(['row', 'x'], 'y')
+    assert nested == RenameColumn(['row', 'x'], 'y', action=None)
+    assert nested.action == 'renameColumn'
 
 
 class TableSchemaBucketKeysTest(unittest.TestCase):

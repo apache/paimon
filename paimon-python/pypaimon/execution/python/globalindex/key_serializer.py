@@ -26,6 +26,7 @@ import re
 from typing import Callable, Tuple
 import struct
 
+from pypaimon.data.timestamp import Timestamp
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.data_types import DataType
 
@@ -274,6 +275,9 @@ class TimestampSerializer(KeySerializer):
         nano_of_millisecond = 0
         if self._precision > 3 and len(data) > 8:
             nano_of_millisecond, _ = _read_var_len_int(data, 8)
+        # datetime would collapse distinct dictionary keys within a microsecond.
+        if nano_of_millisecond % 1000:
+            return Timestamp.from_epoch_millis(millis, nano_of_millisecond)
         total_micros = millis * 1000 + nano_of_millisecond // 1000
         return (
             datetime.datetime(1970, 1, 1)
@@ -392,7 +396,9 @@ def _timestamp_to_millis_nanos(
             + delta.microseconds
         )
         millis, micros_in_milli = divmod(total_micros, 1000)
-        return millis, micros_in_milli * 1000
+        # Arrow may supply a pandas Timestamp with a sub-microsecond remainder.
+        nanos = getattr(value, 'nanosecond', 0) % 1000 if precision > 6 else 0
+        return millis, micros_in_milli * 1000 + nanos
     if precision <= 3:
         return int(value), 0
     micros = int(value)

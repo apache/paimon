@@ -20,6 +20,8 @@
 from dataclasses import dataclass
 from typing import List, Optional
 
+from pypaimon.common.metadata import same_fields
+
 
 CENTROID_INDEX_MAGIC = b"PAIMCENT"
 
@@ -45,16 +47,7 @@ class GlobalIndexMeta:
         return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexMeta):
-            return False
-        return (
-            self.row_range_start == other.row_range_start and
-            self.row_range_end == other.row_range_end and
-            self.index_field_id == other.index_field_id and
-            self.extra_field_ids == other.extra_field_ids and
-            self.index_meta == other.index_meta and
-            self.source_meta == other.source_meta
-        )
+        return same_fields(GlobalIndexMeta, self, other)
 
     def __hash__(self) -> int:
         extra_ids_tuple = tuple(self.extra_field_ids) if self.extra_field_ids else None
@@ -84,15 +77,7 @@ class GlobalIndexIOMeta:
     row_count: int = -1
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, GlobalIndexIOMeta):
-            return False
-        return (
-            self.file_name == other.file_name and
-            self.file_size == other.file_size and
-            self.metadata == other.metadata and
-            self.external_path == other.external_path and
-            self.row_count == other.row_count
-        )
+        return same_fields(GlobalIndexIOMeta, self, other)
 
     def __hash__(self) -> int:
         return hash((self.file_name, self.file_size, self.external_path, self.row_count))

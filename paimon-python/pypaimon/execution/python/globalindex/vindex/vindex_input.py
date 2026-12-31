@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urlparse
 
 from pypaimon.common.file_io import pread, supports_pread
+from pypaimon.common.read_support import close_read_source, close_read_sources
 from pypaimon.globalindex.global_index_meta import range_vector_index_file
 from pypaimon.globalindex.vindex_options import READ_PARALLELISM_PARAMETER
 
@@ -47,11 +48,7 @@ class PaimonVindexInput:
             if self._closed:
                 raise ValueError("Vector index input is closed")
             if not self._supports_pread:
-                chunks = []
-                for offset, length in ranges:
-                    self._stream.seek(offset)
-                    chunks.append(self._stream.read(length))
-                return chunks
+                return [self._read_range(offset, length) for offset, length in ranges]
             if self._parallelism > 1 and len(ranges) > 1:
                 if self._executor is None:
                     self._executor = ThreadPoolExecutor(
@@ -61,7 +58,7 @@ class PaimonVindexInput:
 
         if self._parallelism == 1:
             with self._read_slots:
-                return [pread(self._stream, length, offset) for offset, length in ranges]
+                return [self._read_range(offset, length) for offset, length in ranges]
         if executor is None or len(ranges) <= 1:
             return [self._pread(offset, length) for offset, length in ranges]
 
@@ -77,7 +74,13 @@ class PaimonVindexInput:
     def _pread(self, offset, length):
         # Native query workers may also issue single-range callbacks concurrently.
         with self._read_slots:
+            return self._read_range(offset, length)
+
+    def _read_range(self, offset, length):
+        if self._supports_pread:
             return pread(self._stream, length, offset)
+        self._stream.seek(offset)
+        return self._stream.read(length)
 
     def close(self):
         """Release workers; the owner remains responsible for closing the stream."""
@@ -114,26 +117,15 @@ class VindexReaderResources:
                          if self._io_meta.external_path
                          else os.path.join(self._index_path, self._io_meta.file_name))
             parallelism = _read_parallelism(self._options, file_path)
-            stream = self._file_io.new_input_stream(file_path)
+            self._stream = self._file_io.new_input_stream(file_path)
             reader = None
-            index_input = None
             try:
-                index_input = PaimonVindexInput(stream, parallelism)
-                reader = self._create_reader(index_input, file_path)
+                self._index_input = PaimonVindexInput(self._stream, parallelism)
+                reader = self._create_reader(self._index_input, file_path)
                 self._initialize_reader(reader)
-                self._index_input = index_input
                 self._reader = reader
-                self._stream = stream
-            except BaseException:
-                try:
-                    if reader is not None:
-                        reader.close()
-                finally:
-                    try:
-                        if index_input is not None:
-                            index_input.close()
-                    finally:
-                        stream.close()
+            except BaseException as error:
+                self._release(reader, error)
                 raise
 
     def _create_reader(self, index_input, file_path):
@@ -146,23 +138,15 @@ class VindexReaderResources:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.close()
-        return False
+        close_read_source(self, exc_val)
 
     def close(self):
-        try:
-            if self._reader is not None:
-                self._reader.close()
-        finally:
-            self._reader = None
-            try:
-                if self._index_input is not None:
-                    self._index_input.close()
-            finally:
-                self._index_input = None
-                if self._stream is not None:
-                    self._stream.close()
-                    self._stream = None
+        self._release(self._reader)
+
+    def _release(self, reader, primary_error=None):
+        index_input, stream = self._index_input, self._stream
+        self._reader = self._index_input = self._stream = None
+        close_read_sources(reader, index_input, stream, primary_error=primary_error)
 
 
 def _read_parallelism(options, file_path):

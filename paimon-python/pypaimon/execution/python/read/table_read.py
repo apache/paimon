@@ -54,13 +54,13 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.table.source.split import Split
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
-from pypaimon.common.read_support import _add_row_kind_to_schema, _resolve_blob_parallelism, close_read_source
+from pypaimon.common.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
-from pypaimon.common.read_projection import ROW_KIND_COLUMN, output_fields
+from pypaimon.common.read_projection import ROW_KIND_COLUMN, _add_row_kind_to_schema, output_fields
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ class PythonTableRead:
     @staticmethod
     def supports_row_id_projection(read):
         projection = read.output_projection
-        return not read.include_row_kind and (projection is None or not projection.nested_name_paths())
+        return not read.include_row_kind and not (projection and projection.nested_name_paths())
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
@@ -208,8 +208,6 @@ class PythonTableRead:
         take = dataset._row_id_index.take_indices(batch.column(-1), row_ids)
         return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
-    schema_for_read = staticmethod(read_arrow_schema)
-
     def __init__(self, request):
         self.request = request
         self.table = request.table
@@ -252,7 +250,7 @@ class PythonTableRead:
         return self.request.include_row_kind
 
     def _validate_projection(self):
-        from pypaimon.schema.variant_read_type import has_variant_extractions
+        from pypaimon.execution.python.schema.nested_types import has_variant_extractions
         if has_variant_extractions(self.read_type):
             raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
 
@@ -1043,12 +1041,6 @@ class PythonTableRead:
         finally:
             close_read_source(batches, failure)
 
-    def to_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
-        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=False)
-
-    def managed_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
-        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=True)
-
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, managed):
         """Read lazily in split order."""
         blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
@@ -1111,3 +1103,23 @@ def _has_blob_payloads(read) -> bool:
         return True
     inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()
     return any(field.name in inline_fields for field in read._scan_read_type)
+
+
+def read_rows(read, splits):
+    return read._execution.read_rows(splits)
+
+
+def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+    return read._execution.read_row_ids(index, row_ids, blob_parallelism=blob_parallelism)
+
+
+def arrow_batch_reader(read, splits, parallelism, blob_parallelism, *, managed=False):
+    return read._execution._arrow_reader(splits, parallelism, blob_parallelism, managed=managed)
+
+
+def to_arrow(read, splits, parallelism, blob_parallelism):
+    return read._execution._materialize(splits, parallelism, blob_parallelism)
+
+
+def schema_for_read(read):
+    return read_arrow_schema(read.read_type)

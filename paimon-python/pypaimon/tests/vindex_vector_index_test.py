@@ -23,13 +23,10 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.globalindex.vector_search import VectorSearch
-from pypaimon.globalindex.vindex_reader import (
-    VindexVectorGlobalIndexReader,
-)
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
     _build_scores,
     _search_params,
@@ -200,7 +197,7 @@ class VindexVectorIndexTest(unittest.TestCase):
         _FakeVectorIndexReader.instances = []
 
         try:
-            reader = VindexVectorGlobalIndexReader(
+            reader = PythonVindexVectorGlobalIndexReader(
                 file_io=_BytesFileIO(),
                 index_path="/tmp",
                 io_metas=[GlobalIndexIOMeta(file_name="index", file_size=1)],

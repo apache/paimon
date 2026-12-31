@@ -106,8 +106,15 @@ class ReadBuilder(ABC):
 
     def arrow_schema(self):
         """Arrow types of the columns before output aliases are applied."""
+        return self.schema_for_fields(self.read_type())
+
+    @staticmethod
+    def schema_for_fields(fields, *, runtime=False):
+        if runtime:
+            from pypaimon.schema.arrow_schema import read_arrow_schema
+            return read_arrow_schema(fields)
         from pypaimon.schema.data_types import PyarrowFieldParser
-        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+        return PyarrowFieldParser.from_paimon_schema(fields)
 
     @abstractmethod
     def with_limit(self, limit: int) -> "ReadBuilder":

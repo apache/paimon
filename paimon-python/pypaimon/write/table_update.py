@@ -17,13 +17,10 @@
 
 from typing import TYPE_CHECKING, Any, Iterable, List, Mapping, Optional, Sequence, Union
 
-import pyarrow
 import pyarrow as pa
 
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.utils.range import Range
 
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -36,7 +33,7 @@ if TYPE_CHECKING:
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 
-__all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
+__all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate"]
 
 
 class TableUpdate:
@@ -227,30 +224,3 @@ class StreamTableUpdate(TableUpdate):
         return prepare_merge(
             self.table, source, on, when_matched, when_not_matched, self.commit_user,
             commit_identifier, stream=True, owner=self)
-
-
-class ShardTableUpdator:
-    """Read and rewrite one shard using one selected execution backend."""
-
-    def __init__(self, table, projection: Optional[List[str]],
-                 write_cols: List[str], commit_user, shard_num: int, total_shard_count: int):
-        from pypaimon.execution.common.row_id import create_shard_update_execution
-        self._execution = create_shard_update_execution(
-            table, projection, write_cols, commit_user, shard_num, total_shard_count)
-
-    @staticmethod
-    def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        from pypaimon.execution.python.write.table_update import compute_from_files
-        return compute_from_files(files)
-
-    def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
-        return self._execution.arrow_reader()
-
-    def prepare_commit(self) -> List[BatchCommitMessage]:
-        return self._execution.prepare_commit()
-
-    def close(self):
-        return self._execution.close()
-
-    def update_by_arrow_batch(self, data: pa.RecordBatch):
-        return self._execution.update_by_arrow_batch(data)

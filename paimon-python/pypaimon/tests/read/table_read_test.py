@@ -28,7 +28,7 @@ from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
-from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.native.read import builder as native_builder, table_read as native_read_api
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.projection import extract_array, reader_adapter
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
@@ -58,8 +58,7 @@ class _Split:
 
 def _table_read(limit=None):
     read = TableRead.__new__(TableRead)
-    read._execution = NativeTableRead(read)
-    read.table = Mock()
+    read.table = Mock(_read=native_builder)
     read.table.is_primary_key_table = False
     read.table.options.get.side_effect = CoreOptions.from_dict({}).get
     read.table.options.file_format.return_value = 'parquet'
@@ -132,31 +131,21 @@ def test_read_keeps_primary_file_with_row_sidecar():
     split.data_files()[0].extra_files = ['point-read.row']
     batch = _id_batch([1])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
-        assert list(NativeTableRead(read).read_batches([split])) == [batch]
+        assert list(native_read_api.read_batches(read, [split])) == [batch]
     assert native.call_args[0][1] == [split]
 
 
-def _read_projected(read, split, batch, columns):
-    from pypaimon.execution.native.read import table_read as native
-
+def _read_projected(read, split, batch):
     builder = Mock()
     stream = builder.new_read.return_value.read_arrow.return_value
-    if read.include_row_kind:
-        projected = stream.project.return_value
-        projected.schema = batch.schema
-
-        def rename(names):
-            renamed = batch.rename_columns(names)
-            projected.schema = renamed.schema
-            projected.__arrow_c_stream__ = _stream(renamed).__arrow_c_stream__
-
-        projected.rename_columns.side_effect = rename
-    else:
-        stream.project.return_value = _stream(batch)
-    with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
-            patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder) as configure:
+    kind = '_row_kind' if read.include_row_kind else None
+    if kind:
+        batch = batch.rename_columns([kind, *batch.schema.names[1:]])
+    stream.project.return_value = _stream(batch)
+    with patch.object(native_builder, '_native_read_builder', return_value=builder), \
+            patch.object(native_builder, '_configure_native_read_builder', return_value=builder) as configure:
         result = read.to_arrow([split])
-    stream.project.assert_called_once_with(columns)
+    stream.project.assert_called_once_with(read.output_projection.columns, row_kind_name=kind)
     assert configure.call_args.kwargs['read_type'] == read.read_type
     assert configure.call_args.kwargs['include_row_kind'] == read.include_row_kind
     return result
@@ -190,8 +179,7 @@ def test_read_returns_named_variant_expression_columns():
         pa.array([1.25, 2.5, None], type=pa.float32()),
         pa.array([None, None, None], type=pa.float32())
     ], names=['identifier', 'ratio', 'missing'])
-    result = _read_projected(read, split, batch, {
-        'identifier': 'id', 'ratio': ('payload', '0'), 'missing': ('payload', '1')})
+    result = _read_projected(read, split, batch)
 
     assert result.column_names == ['identifier', 'ratio', 'missing']
     assert result.schema.field('ratio').type == pa.float32()
@@ -214,7 +202,7 @@ def test_variant_fields_never_silently_falls_back_to_python():
     read._scan_read_type = read._adapter_read_type
     read._output_column_names = ['payload']
     read.output_projection = OutputProjection([('ratio', ['payload', '0'])], True)
-    read._execution = PythonReadBuilder.prepare_read(read)
+    read.table._read = PythonReadBuilder
 
     with pytest.raises(RuntimeError, match='native.enabled is false'):
         read.to_arrow([_Split()])
@@ -229,7 +217,7 @@ def test_floating_sequence_uses_native_read(type_):
     split = mock_native_split()
     batch = _id_batch([1])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
-        assert list(NativeTableRead(read).read_batches([split])) == [batch]
+        assert list(native_read_api.read_batches(read, [split])) == [batch]
         native.assert_called_once()
 
 
@@ -238,14 +226,14 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
     first, second = mock_native_split(), mock_native_split()
     batches = _stream(_id_batch([1, 2]))
 
-    with patch('pypaimon.execution.native.read.table_read._table_reader') as reader:
+    with patch('pypaimon.execution.native.read.builder.prepare_read') as reader:
         reader.return_value.read_arrow.return_value = batches
         result = read.to_arrow([first, second])
 
     assert result.to_pydict() == {'id': [1, 2]}
-    reader.assert_called_once_with(read, None, internal_rows=False)
+    reader.assert_called_once_with(read)
     reader.return_value.read_arrow.assert_called_once_with(
-        [first, second], parallelism=None, ordered=True)
+        [first, second], parallelism=None, ordered=True, blob_parallelism=None, include_row_kind=False)
 
 
 def test_read_propagates_native_fork_safety_error():
@@ -263,7 +251,7 @@ def test_read_propagates_native_fork_safety_error():
             'pypaimon.execution.native.read.table_read.native_read',
             side_effect=ForkSafetyError('cannot reuse Jindo after fork')):
         with pytest.raises(ForkSafetyError):
-            NativeTableRead(read).read_batches([split])
+            native_read_api.read_batches(read, [split])
 
 
 def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
@@ -288,8 +276,7 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
         pa.array([7, None, None], type=pa.int32()),
         pa.array([10, None, None], type=pa.int32()),
     ], names=['payload_score', 'attrs_selected'])
-    result = _read_projected(read, split, batch, {
-        'payload_score': ('payload', 'details', 'score'), 'attrs_selected': ('attrs', 'selected')})
+    result = _read_projected(read, split, batch)
 
     assert result.to_pydict() == {
         'payload_score': [7, None, None],
@@ -308,7 +295,7 @@ def test_read_preserves_physical_row_kinds():
     ], names=['rowkind', 'id'])
     read.output_projection = OutputProjection([('id', ['id']), ('id', ['id'])])
     batch = batch.select([0, 1, 1])
-    result = _read_projected(read, split, batch, ['rowkind', 'id', 'id'])
+    result = _read_projected(read, split, batch)
 
     assert result.schema.names == ['_row_kind', 'id', 'id']
     assert result.column('_row_kind').to_pylist() == ['+I', '-U', '+U', '-D']
@@ -318,9 +305,9 @@ def test_read_rejects_unserializable_python_split():
     read = _table_read()
     split = _Split()
 
-    with patch('pypaimon.execution.native.read.table_read._table_reader') as native:
+    with patch('pypaimon.execution.native.read.builder.prepare_read') as native:
         with pytest.raises(TypeError, match='SplitSerializer'):
-            NativeTableRead(read).read_batches([split])
+            native_read_api.read_batches(read, [split])
 
     native.return_value.read_arrow.assert_not_called()
 
@@ -333,15 +320,16 @@ def test_read_bridges_python_planned_split():
     with patch(
             'pypaimon.execution.native.read.split_adapter.read_split',
             return_value=converted) as bridge, patch(
-                'pypaimon.execution.native.read.table_read._table_reader',
+                'pypaimon.execution.native.read.builder.prepare_read',
                 return_value=Mock()) as native:
         native.return_value.read_arrow.return_value = _stream(_id_batch([1]))
-        result = list(NativeTableRead(read).read_batches([split]))
+        result = list(native_read_api.read_batches(read, [split]))
 
     assert result[0].column('id').to_pylist() == [1]
     bridge.assert_called_once_with(read.table, split)
-    native.assert_called_once_with(read, 1, internal_rows=False)
-    native.return_value.read_arrow.assert_called_once_with([converted], parallelism=None, ordered=False)
+    native.assert_called_once_with(read)
+    native.return_value.read_arrow.assert_called_once_with(
+        [converted], parallelism=None, ordered=False, blob_parallelism=1, include_row_kind=False)
 
 
 def test_split_bridge_failure_propagates_before_starting_reader():
@@ -350,9 +338,9 @@ def test_split_bridge_failure_propagates_before_starting_reader():
     with patch(
             'pypaimon.execution.native.read.split_adapter.read_split',
             side_effect=ValueError('not serializable')), patch(
-                'pypaimon.execution.native.read.table_read._table_reader') as native:
+                'pypaimon.execution.native.read.builder.prepare_read') as native:
         with pytest.raises(ValueError, match='not serializable'):
-            NativeTableRead(read).read_batches([split])
+            native_read_api.read_batches(read, [split])
     native.return_value.read_arrow.assert_not_called()
 
 
@@ -362,10 +350,10 @@ def test_query_auth_transports_rules_for_core_authorization():
     converted = object()
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                return_value=converted) as convert, \
-            patch('pypaimon.execution.native.read.table_read._table_reader',
+            patch('pypaimon.execution.native.read.builder.prepare_read',
                   return_value=Mock()) as native:
         native.return_value.read_arrow.return_value = _stream(_id_batch([2]))
-        batches = list(NativeTableRead(read).read_batches([wrapped]))
+        batches = list(native_read_api.read_batches(read, [wrapped]))
     assert batches[0].column('id').to_pylist() == [2]
     convert.assert_called_once_with(read.table, wrapped)
     assert native.return_value.read_arrow.call_args.args[0] == [converted]
@@ -422,8 +410,8 @@ def test_read_transports_explicit_order_without_opening_groups(ordered):
     splits = [mock_native_split(), mock_native_split()]
     with patch('pypaimon.execution.native.read.table_read.native_read',
                return_value=_stream(_id_batch([0, 1]))) as native:
-        batches = list(NativeTableRead(read).read_batches(
-            splits, parallelism=2, ordered=ordered))
+        batches = list(native_read_api.read_batches(
+            read, splits, parallelism=2, ordered=ordered))
     assert batches[0].column('id').to_pylist() == [0, 1]
     native.assert_called_once()
     assert native.call_args.args[1] == splits
@@ -434,8 +422,6 @@ def test_read_transports_explicit_order_without_opening_groups(ordered):
 @pytest.mark.parametrize('ordered', [None, False, True])
 @pytest.mark.parametrize('nullable', [False, True])
 def test_read_bridge_transports_current_ordered_api(ordered, nullable):
-    from pypaimon.execution.native.read import table_read as native
-
     read = _table_read(limit=2)
     read.table.fields[0].type.nullable = nullable
     splits = [mock_native_split(), mock_native_split()]
@@ -444,8 +430,8 @@ def test_read_bridge_transports_current_ordered_api(ordered, nullable):
     builder.with_read_type.return_value = builder
     builder.with_limit.return_value = builder
     kwargs = {} if ordered is None else {'ordered': ordered}
-    with patch.object(native.native_builder, '_native_read_builder', return_value=builder):
-        result = native.native_read(read, splits, parallelism=2, **kwargs)
+    with patch.object(native_builder, '_native_read_builder', return_value=builder):
+        result = native_read_api.native_read(read, splits, parallelism=2, **kwargs)
     assert result is reader.read_arrow.return_value
     result.project.assert_not_called()
     builder.with_limit.assert_called_once_with(2)
@@ -456,14 +442,14 @@ def test_read_bridge_transports_current_ordered_api(ordered, nullable):
         assert json.loads(builder.with_read_type.call_args.args[0])['fields'][0]['type'] == 'INT'
         assert not read.table.fields[0].type.nullable
     reader.read_arrow.assert_called_once_with(
-        splits, parallelism=2, ordered=bool(ordered))
+        splits, parallelism=2, ordered=bool(ordered), blob_parallelism=None, include_row_kind=False)
 
 
 def test_python_batch_reader_closes_retained_batch_iterator():
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
     read = _table_read()
-    read._execution = PythonReadBuilder.prepare_read(read)
+    read.table._read = PythonReadBuilder
     read._read_parallelism = 2
     closed = []
 
@@ -540,18 +526,14 @@ def test_read_forwards_one_global_limit(method_name, limit):
 
 @pytest.mark.parametrize('requested', [None, 1, 8])
 def test_blob_parallelism_only_overrides_explicit_values(requested):
-    from pypaimon.execution.native.read import table_read as native
-
     read = _table_read()
     builder = Mock()
     builder.with_blob_parallelism.return_value = builder
-    with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
-            patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder):
-        native.native_read(read, [], blob_parallelism=requested)
-    if requested is None:
-        builder.with_blob_parallelism.assert_not_called()
-    else:
-        builder.with_blob_parallelism.assert_called_once_with(requested)
+    with patch.object(native_builder, '_native_read_builder', return_value=builder), \
+            patch.object(native_builder, '_configure_native_read_builder', return_value=builder):
+        native_read_api.native_read(read, [], blob_parallelism=requested)
+    builder.with_blob_parallelism.assert_not_called()
+    assert builder.new_read.return_value.read_arrow.call_args.kwargs['blob_parallelism'] == requested
 
 
 def test_row_iterator_keeps_serial_blob_reads():
@@ -560,7 +542,7 @@ def test_row_iterator_keeps_serial_blob_reads():
     split = mock_native_split()
     with patch('pypaimon.execution.native.read.table_read.native_read',
                return_value=[]) as native:
-        assert list(NativeTableRead(read).read_rows([split])) == []
+        assert list(native_read_api.read_rows(read, [split])) == []
     native.assert_called_once()
     assert native.call_args.kwargs['blob_parallelism'] == 1
     assert native.call_args.kwargs['parallelism'] == 1
@@ -604,7 +586,7 @@ def test_read_transports_blob_parallelism_for_one_core_read(
 def test_default_blob_parallelism_stays_serial_on_python(method_name, parallelism):
     read = _table_read()
     read._read_parallelism = None
-    read._execution = PythonReadBuilder.prepare_read(read)
+    read.table._read = PythonReadBuilder
     split = _Split()
     schema = pa.schema([('id', pa.int32())])
     python_path = 'pypaimon.execution.python.read.table_read.PythonTableRead.'
@@ -649,7 +631,7 @@ def test_empty_read_preserves_native_schema_without_polling_for_a_batch(method_n
 
 def test_python_batch_reader_preserves_blob_worker_cap():
     read = _table_read()
-    read._execution = PythonReadBuilder.prepare_read(read)
+    read.table._read = PythonReadBuilder
     splits = [_Split() for _ in range(16)]
     schema = pa.schema([('id', pa.int32())])
     with patch('pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator',
@@ -666,17 +648,17 @@ def test_reader_setup_failure_propagates_before_batches(ordered):
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('setup failed')) as native:
         with pytest.raises(RuntimeError, match='setup failed'):
-            NativeTableRead(read).read_batches(
-                splits, parallelism=2, ordered=ordered)
+            native_read_api.read_batches(
+                read, splits, parallelism=2, ordered=ordered)
     native.assert_called_once()
 
 
 @pytest.mark.parametrize('split', [FormatDataSplit('data.parquet', 1), ObjectSplit(Mock(), 'objects')])
 def test_reader_rejects_python_directory_splits_before_starting_core(split):
     read = _table_read()
-    with patch('pypaimon.execution.native.read.table_read._table_reader') as reader:
+    with patch('pypaimon.execution.native.read.builder.prepare_read') as reader:
         with pytest.raises(TypeError, match=f'SplitSerializer.*{type(split).__name__}'):
-            NativeTableRead(read).read_batches([mock_native_split(), split], parallelism=2)
+            native_read_api.read_batches(read, [mock_native_split(), split], parallelism=2)
     reader.return_value.read_arrow.assert_not_called()
 
 
@@ -716,7 +698,7 @@ def test_read_failure_propagates():
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=RuntimeError('unsupported')):
         with pytest.raises(RuntimeError, match='unsupported'):
-            NativeTableRead(read).read_batches([split])
+            native_read_api.read_batches(read, [split])
 
 
 @pytest.mark.parametrize('file_format', ['avro', 'vortex', 'Parquet'])
@@ -727,8 +709,8 @@ def test_format_read_uses_native_path(file_format):
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
                return_value=_stream(_id_batch([7]))) as native:
-        batches = list(NativeTableRead(read).read_batches(
-            [split]))
+        batches = list(native_read_api.read_batches(
+            read, [split]))
 
     assert batches[0].column('id').to_pylist() == [7]
     native.assert_called_once()
@@ -755,7 +737,7 @@ def test_read_uses_planned_split_without_rechecking_file_names():
     with patch('pypaimon.execution.native.read.table_read.native_read',
                side_effect=ValueError("unsupported file format")) as native:
         with pytest.raises(ValueError, match='unsupported file format'):
-            NativeTableRead(read).read_batches([split])
+            native_read_api.read_batches(read, [split])
     assert native.call_args[0][1] == [split]
 
 
@@ -767,8 +749,8 @@ def test_read_supports_dedicated_files_and_forwards_parallelism(file_name):
     with patch(
             'pypaimon.execution.native.read.table_read.native_read',
             return_value=_stream(_id_batch([1]))) as native:
-        batches = list(NativeTableRead(read).read_batches(
-            [split], blob_parallelism=3))
+        batches = list(native_read_api.read_batches(
+            read, [split], blob_parallelism=3))
 
     assert batches[0].column('id').to_pylist() == [1]
     assert native.call_args.kwargs['blob_parallelism'] == 3
@@ -826,8 +808,8 @@ def test_primary_key_blob_limit_passes_quota_to_rust(descriptor):
 
     batch = pa.record_batch([pa.array([b'first'], type=pa.large_binary())], names=['payload'])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
-        assert list(NativeTableRead(read).read_batches(
-            [split],
+        assert list(native_read_api.read_batches(
+            read, [split],
             blob_parallelism=1)) == [batch]
     native.assert_called_once()
     assert native.call_args.args[0].limit == 1
@@ -848,8 +830,8 @@ def test_read_pruning_blob_limit_uses_data_evolution_reader(descriptor):
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
                return_value=_stream(batch)) as native:
-        actual = list(NativeTableRead(read).read_batches(
-            [split],
+        actual = list(native_read_api.read_batches(
+            read, [split],
             blob_parallelism=1))
 
     assert actual == [batch]
@@ -873,8 +855,8 @@ def test_read_pruning_blob_limit_allows_predicate(layout):
         [pa.array([b'selected'], type=pa.large_binary())], names=['payload'])
 
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
-        actual = list(NativeTableRead(read).read_batches(
-            [split]))
+        actual = list(native_read_api.read_batches(
+            read, [split]))
 
     assert actual == [batch]
     native.assert_called_once()
@@ -896,8 +878,8 @@ def test_read_pruning_descriptor_limit_allows_non_blob_predicate():
                return_value={'id'}):
         with patch('pypaimon.execution.native.read.table_read.native_read',
                    return_value=_stream(batch)) as native:
-            actual = list(NativeTableRead(read).read_batches(
-                [split]))
+            actual = list(native_read_api.read_batches(
+                read, [split]))
 
     assert actual == [batch]
     native.assert_called_once()
@@ -918,8 +900,8 @@ def test_read_supports_precision_zero_timestamps(data_type, values):
 
     with patch('pypaimon.execution.native.read.table_read.native_read',
                return_value=_stream(batch)) as native:
-        actual = list(NativeTableRead(read).read_batches(
-            [split]))
+        actual = list(native_read_api.read_batches(
+            read, [split]))
 
     native.assert_called_once()
     assert actual[0].schema == pa.schema([('ts', data_type)])

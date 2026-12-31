@@ -30,6 +30,7 @@ from pypaimon.execution.python.schema.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
 )
+from pypaimon.execution.python.schema.nested_types import contains_type, is_variant
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -37,6 +38,7 @@ from pypaimon.schema.data_types import (
     MultisetType,
     RowType,
     VectorType,
+    is_blob_type,
 )
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.python.write.writer.parquet_writer_options import create_parquet_writer_options
@@ -109,11 +111,10 @@ class MapSharedShreddingWriter:
         if options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "MAP shared-shredding does not support postpone bucket mode.")
-        if any(_contains_type(field.type, _is_variant)
-               for field in fields):
+        if any(contains_type(field.type, is_variant) for field in fields):
             raise ValueError(
                 "MAP shared-shredding cannot be used with VARIANT fields.")
-        if any(_contains_type(field.type, lambda t: isinstance(t, MultisetType))
+        if any(contains_type(field.type, lambda t: isinstance(t, MultisetType))
                for field in fields):
             raise ValueError(
                 "MAP shared-shredding cannot be used with MULTISET fields.")
@@ -248,10 +249,10 @@ class MapSharedShreddingWriter:
             raise ValueError(
                 "Shared-shredding MAP keys cannot be nullable for column '{}'."
                 .format(field.name))
-        if _contains_type(field.type.value, _is_blob):
+        if contains_type(field.type.value, is_blob_type):
             raise ValueError(
                 "MAP shared-shredding cannot contain BLOB fields.")
-        if _contains_type(field.type.value, lambda t: isinstance(t, VectorType)):
+        if contains_type(field.type.value, lambda t: isinstance(t, VectorType)):
             raise ValueError(
                 "MAP shared-shredding cannot contain VECTOR fields.")
 
@@ -630,27 +631,3 @@ def _map_key_id(field_id, depth):
 
 def _map_value_id(field_id, depth):
     return _FIELD_ID_BASE + field_id * _FIELD_ID_DEPTH_LIMIT + depth
-
-
-def _contains_type(data_type, predicate):
-    if predicate(data_type):
-        return True
-    if isinstance(data_type, RowType):
-        return any(_contains_type(field.type, predicate)
-                   for field in data_type.fields)
-    if isinstance(data_type, (ArrayType, VectorType, MultisetType)):
-        return _contains_type(data_type.element, predicate)
-    if isinstance(data_type, MapType):
-        return (_contains_type(data_type.key, predicate)
-                or _contains_type(data_type.value, predicate))
-    return False
-
-
-def _is_variant(data_type):
-    return (isinstance(data_type, AtomicType)
-            and data_type.type.upper() == "VARIANT")
-
-
-def _is_blob(data_type):
-    return (isinstance(data_type, AtomicType)
-            and data_type.type.upper() == "BLOB")

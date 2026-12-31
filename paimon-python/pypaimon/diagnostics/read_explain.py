@@ -29,7 +29,8 @@ from pypaimon.table.bucket_mode import BucketMode
 
 def explain(builder, verbose: bool = False) -> ExplainResult:
     table = builder.table
-    plan, summary = builder.new_scan()._execution.explain()
+    scan = builder.new_scan()
+    plan, summary = scan.table._read.planner.explain(scan._execution)
     snapshot_id = plan_snapshot_id(plan)
     projection = None
     if builder.output_projection() is not None or builder.read_type() != table.fields:

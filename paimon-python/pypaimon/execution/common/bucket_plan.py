@@ -19,11 +19,11 @@
 
 import pyarrow as pa
 
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.common.read_projection import table_arrow_schema
 
 
 def _partition_schema(table):
-    return PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
+    return table_arrow_schema(table, [table.field_dict[name] for name in table.partition_keys])
 
 
 def _partition_columns(values, schema, label):
@@ -41,4 +41,15 @@ def bucket_plan_batch(table, plan):
         raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
     schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
     columns.append(pa.array(list(plan.values()), type=pa.int32()))
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def statistics_schema(table):
+    schema = _partition_schema(table).append(pa.field('row_count', pa.int64(), nullable=False))
+    return schema.append(pa.field('data_size', pa.int64(), nullable=False))
+
+
+def statistics_batch(schema, stats):
+    columns = _partition_columns(stats, list(schema)[:-2], 'Input statistics')
+    columns.extend(pa.array([value[i] for value in stats.values()], type=pa.int64()) for i in range(2))
     return pa.RecordBatch.from_arrays(columns, schema=schema)

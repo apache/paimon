@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_rows
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 pytestmark = pytest.mark.python_only
 
@@ -205,7 +205,7 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id() == 2
         assert plan.stats() is not None
-        with patch('pypaimon.execution.native.read.plan.NativeTableScan.plan_all',
+        with patch('pypaimon_rust.TableScan.plan_all',
                    side_effect=AssertionError('built a split plan for file metadata')):
             ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
@@ -403,7 +403,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     wire, = update.with_plan.call_args.args
     assert wire is captured
     assert wire.snapshot_id() == captured.snapshot_id()
-    update.new_update_by_row_id.assert_called_once_with(blob_row_encoder=None)
+    update.new_update_by_row_id.assert_called_once_with()
     assert operation is update.new_update_by_row_id.return_value
 
 

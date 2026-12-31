@@ -23,99 +23,13 @@ from copy import copy
 from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.read.split_adapter import read_split, read_splits
+from pypaimon.execution.native.read.split_adapter import read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
 from pypaimon.tag.tag import Tag
-
-
-class NativeReadBuilder(ReadBuilder):
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex(splits)
-
-    @staticmethod
-    def take_indices(found, requested):
-        from pypaimon_rust import RowIdReadIndex
-        from pypaimon.utils.arrow_utils import as_array
-        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
-
-    @staticmethod
-    def selected_row_count(table, split):
-        return read_split(table, split).merged_row_count()
-
-    @staticmethod
-    def prepare_blob_read(query, names, parallelism):
-        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=False)
-
-        videos = builder.table.options.video_frame_fields().intersection(blobs)
-
-        def materialize(batch):
-            # Video columns retain frame descriptors even on a payload scan.
-            bodies = {name: batch.column(index).to_pylist()
-                      for name, index in blobs.items() if name not in videos}
-            if videos:
-                from pypaimon.multimodal.blob_read import read_payloads
-                from pypaimon.utils.arrow_utils import as_array
-                frames = {name: as_array(batch.column(blobs[name])) for name in videos}
-                bodies.update(read_payloads(builder.table.file_io, frames, parallelism))
-            return batch.select(scalar), bodies
-
-        return builder, materialize, parallelism
-
-    def new_indexed_lookup(self, key):
-        from pypaimon.execution.native.read.builder import _native_read_builder
-        return _native_read_builder(self.table).new_indexed_lookup(key)
-
-    @staticmethod
-    def system_table_type(table):
-        from pypaimon.execution.native.read.system_table import system_table_type
-        return system_table_type(table)
-
-    @staticmethod
-    def read_system_table(read, splits):
-        from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read, splits[0]) if splits else read._empty_table()
-
-    @staticmethod
-    def window_index(row_ids, group_starts):
-        import pyarrow as pa
-        from pypaimon_rust.data import WindowIndex
-        return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
-
-    @staticmethod
-    def frame_reader(table, snapshot, columns):
-        from pypaimon.execution.native.read.plan import FrameReader
-        return FrameReader(table, snapshot, columns)
-
-    @staticmethod
-    def episode_reader():
-        from pypaimon.execution.native.read.episode_reader import EpisodeReader
-        return EpisodeReader
-
-    @staticmethod
-    def prepare_read(read):
-        from pypaimon.execution.native.read.table_read import NativeTableRead
-        return NativeTableRead(read)
-
-    @staticmethod
-    def create_scan(scan):
-        from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan(scan)
-
-    @staticmethod
-    def stream_scan(table, **options):
-        from pypaimon.execution.native.runtime import propagate_fork_safety_error
-        try:
-            from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-            return StreamTableScan(table, **options)
-        except Exception as error:
-            propagate_fork_safety_error(error)
-            raise
 
 
 class RustTable(Table):
@@ -230,16 +144,20 @@ class RustTable(Table):
     def bucket_mode(self):
         return BucketMode.from_table(self)
 
-    _read_builder_type = NativeReadBuilder
+    @property
+    def _read(self):
+        from pypaimon.execution.native.read import builder
+        return builder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(read_splits(self, splits))
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self):
         from pypaimon_rust import TableType
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return self._read_builder_type(self)
+        return ReadBuilder(self)
 
     @property
     def _search(self):
@@ -262,15 +180,8 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        return self._write.NativeBatchWriteBuilder(self)
-
-    def new_postpone_fixed_bucket_write_builder(self):
-        self._require_file_store("postponed bucket writes")
-        return self._write.NativePostponeFixedBucketWriteBuilder(self)
-
-    def new_stream_write_builder(self):
-        self._require_file_store("stream write")
-        return self._write.NativeStreamWriteBuilder(self)
+        from pypaimon.write.write_builder import BatchWriteBuilder
+        return BatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):

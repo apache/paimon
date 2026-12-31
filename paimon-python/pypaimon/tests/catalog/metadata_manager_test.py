@@ -181,7 +181,7 @@ def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path)
 
 def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_path):
     from datetime import date
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
 
     day = date(2025, 1, 1)
     data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})
@@ -366,7 +366,7 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
 
 def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     pytest.importorskip('torch')
-    from pypaimon.execution.native.read.table_read import NativeTableRead
+    from pypaimon.execution.native.read import table_read as native_read_api
     from pypaimon.torch.dataset import TorchIterDataset
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
@@ -376,9 +376,9 @@ def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     expected = builder.new_read().to_arrow(plan)["id"].to_pylist()[:2]
     reader = builder.with_limit(2).new_read()
     dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
-    read_batches = NativeTableRead.read_batches
+    read_batches = native_read_api.read_batches
     with patch.object(TorchIterDataset, '_iter_rows', side_effect=AssertionError("Python prefetch")), \
-            patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=read_batches) as read:
+            patch.object(native_read_api, 'read_batches', autospec=True, side_effect=read_batches) as read:
         assert [row['id'] for row in dataset] == expected
         read.assert_called_once()
         assert read.call_args[1] == {'parallelism': 3, 'ordered': True, 'internal_rows': True}
@@ -431,7 +431,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
         indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
-        data = indexed_read._execution.read_row_ids(index, index.row_ids_at([0]))
+        data = indexed_read._read_row_ids(index, index.row_ids_at([0]))
         assert data.to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 

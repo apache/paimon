@@ -28,7 +28,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import (FormatPyArrowReader)
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (FilterRecordBatchReader)
 

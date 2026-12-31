@@ -18,22 +18,15 @@
 """Python positional I/O delegates vector-index queries and scores to Rust core."""
 
 import io
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.vector_search import VectorSearch
-from pypaimon.globalindex.vindex_input import (
+from pypaimon.execution.python.globalindex.vindex.vindex_input import (
     PaimonVindexInput,
 )
 from pypaimon.globalindex.vindex_options import (
     VINDEX_IDENTIFIERS,
-)
-from pypaimon.globalindex.vindex_reader import (
-    VindexVectorGlobalIndexReader,
 )
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -146,72 +139,6 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
     stream.close()
     with pytest.raises(ValueError, match='closed'):
         reader.search([[1., 1.]], 1)
-
-
-@pytest.mark.parametrize('batch', [False, True])
-def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
-    kind, data = index_bytes
-    reference = _reference_scores(kind, data, [[1., 1.]])[0]
-
-    class FileIO:
-        def __init__(self):
-            self.stream = io.BytesIO(data)
-
-        def new_input_stream(self, path):
-            assert path == '/indexes/file'
-            return self.stream
-
-    file_io = FileIO()
-    reader = VindexVectorGlobalIndexReader(
-        file_io, '/indexes', [GlobalIndexIOMeta('file', len(data))], {'native.enabled': True})
-    with patch('paimon_vindex.VectorIndexReader', side_effect=AssertionError('third-party FFI used')):
-        try:
-            assert reader.vector_metric() == 'l2'
-            include = _bitmap([1, 2, 4])
-            if batch:
-                query = BatchVectorSearch(
-                    [[1., 1.], [0., 1.]], 64, 'embedding', options=_options(kind))
-                results = reader.visit_batch_vector_search(query.with_include_row_ids(include)).result()
-            else:
-                query = VectorSearch([1., 1.], 64, 'embedding', options=_options(kind))
-                results = [reader.visit_vector_search(query.with_include_row_ids(include)).result()]
-            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
-            from pypaimon_rust import GlobalIndexResult
-            for result in results:
-                assert not result.is_empty()
-                first = to_native_scored_result(result.offset(0))
-                assert isinstance(first, GlobalIndexResult)
-                assert sorted(first.row_ids()) == [1, 4]
-                best = result.top_k(1)
-                assert "_bitmap" not in vars(result) and "_bitmap" not in vars(best)
-                assert "_id_to_scores" not in vars(result)
-                assert len(best._native_result) == 1
-            assert [sorted(result.results()) for result in results] == [[1, 4]] * len(results)
-            assert results[0].score_getter()(1) == pytest.approx(reference[1])
-
-            from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
-            shard = OffsetGlobalIndexReader(reader, 100, 104)
-            shifted = (shard.visit_batch_vector_search(query).result()[0] if batch
-                       else shard.visit_vector_search(query).result())
-            best = shifted.top_k(1)
-            assert len(best._native_result) == 1
-            assert '_id_to_scores' not in vars(shifted)
-            assert list(best.results()) == [103]
-            filtered = query.with_include_row_ids(_bitmap([103]))
-            if batch:
-                matches = shard.visit_batch_vector_search(filtered).result()
-            else:
-                matches = [shard.visit_vector_search(filtered).result()]
-            for hit in matches:
-                assert hit._native_result is not None and "_bitmap" not in vars(hit)
-                assert '_id_to_scores' not in vars(hit)
-            assert [list(result.results()) for result in matches] == [[103]] * len(results)
-            assert matches[0].score_getter()(103) == pytest.approx(reference[3])
-        finally:
-            reader.close()
-    assert file_io.stream.closed
-    assert reader._reader is None
-    assert reader._index_input is None
 
 
 def test_core_errors_and_query_option_overrides(index_bytes):

@@ -41,7 +41,7 @@ def _pyarrow_lt_7():
 
 
 def _read_ranges_coalesced(file_io, ranges, parallelism, max_gap, max_span, lane_limit,
-                           max_retained_amplification, return_views, session=None):
+                           max_retained_amplification, return_views, session=None, destination=None):
     from concurrent.futures import ThreadPoolExecutor
 
     # Threads write disjoint results[idx]; safe under the GIL (no list resize).
@@ -215,6 +215,14 @@ def _read_ranges_coalesced(file_io, ranges, parallelism, max_gap, max_span, lane
         if kind == "span":
             path, span_off, span_len, members = payload
             buf = reader.read_fully(path, span_off, span_len)
+            if destination is not None:
+                # Each input position owns a disjoint slice, even for duplicate ranges.
+                data, offsets = destination
+                source = memoryview(buf).cast('B')
+                for idx, off, length in members:
+                    start = off - span_off
+                    data[offsets[idx]:offsets[idx + 1]] = source[start:start + length]
+                return
             if return_views:
                 buf = memoryview(buf)
                 useful = sum(length for _, _, length in members)
@@ -526,8 +534,8 @@ class PythonFileIO(FileIO):
                    compression: str = 'zstd', zstd_level: int = 1, **kwargs):
         import fastavro
         if avro_schema is None:
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
+            from pypaimon.execution.python.schema.avro import to_avro_schema
+            avro_schema = to_avro_schema(data.schema)
 
         codec = compression.lower()
         codecs = ('bzip2', 'deflate', 'null', 'snappy', 'xz', 'zstandard', 'zstd')

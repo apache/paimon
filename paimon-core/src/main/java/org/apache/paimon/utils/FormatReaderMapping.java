@@ -25,6 +25,10 @@ import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.variant.VariantMetadataUtils;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldMergeMapWithKeyTimeAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedPartialUpdateAggFactory;
+import org.apache.paimon.mergetree.compact.aggregate.factory.FieldNestedUpdateAggFactory;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateVisitor;
@@ -195,6 +199,80 @@ public class FormatReaderMapping {
             this.nestedFieldEnabled = nestedFieldEnabled;
         }
 
+        // Resolve names against the full target schema before projection. Sibling fields may
+        // have identical types but only the merge keys and ordering fields need the old cast.
+        public static Set<Integer> mergeFieldIds(TableSchema table) {
+            if (table.primaryKeys().isEmpty()) {
+                return Collections.emptySet();
+            }
+            CoreOptions options = new CoreOptions(table.options());
+            Set<String> ordering = new HashSet<>(options.sequenceField());
+            CoreOptions.MergeEngine engine = options.mergeEngine();
+            if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                for (String key : table.options().keySet()) {
+                    if (PartialUpdateMergeFunction.isSequenceGroupOption(key)) {
+                        ordering.addAll(
+                                PartialUpdateMergeFunction.sequenceGroupOrderingFields(key));
+                    }
+                }
+            }
+
+            Set<Integer> ids = new HashSet<>();
+            for (DataField field : table.fields()) {
+                if (ordering.contains(field.name())) {
+                    addMergeField(ids, field);
+                } else if (engine == CoreOptions.MergeEngine.AGGREGATE
+                        || engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+                    addNestedMergeFields(ids, field, options);
+                }
+            }
+            return ids;
+        }
+
+        private static void addMergeField(Set<Integer> ids, DataField field) {
+            ids.add(field.id());
+            field.type().collectFieldIds(ids);
+        }
+
+        private static void addNestedMergeFields(
+                Set<Integer> ids, DataField field, CoreOptions options) {
+            if (!(field.type() instanceof ArrayType || field.type() instanceof MapType)) {
+                return;
+            }
+            String name = field.name();
+            String function = options.fieldAggFunc(name);
+            if (function == null) {
+                function = options.fieldsDefaultFunc();
+            }
+            if (field.type() instanceof ArrayType
+                    && (FieldNestedUpdateAggFactory.NAME.equals(function)
+                            || FieldNestedPartialUpdateAggFactory.NAME.equals(function))) {
+                DataType element = ((ArrayType) field.type()).getElementType();
+                if (element instanceof RowType) {
+                    Set<String> keys = new HashSet<>(options.fieldNestedUpdateAggNestedKey(name));
+                    if (FieldNestedUpdateAggFactory.NAME.equals(function)) {
+                        keys.addAll(options.fieldNestedUpdateAggNestedSequenceField(name));
+                    }
+                    for (DataField child : ((RowType) element).getFields()) {
+                        if (keys.contains(child.name())) {
+                            addMergeField(ids, child);
+                        }
+                    }
+                }
+            } else if (field.type() instanceof MapType
+                    && FieldMergeMapWithKeyTimeAggFactory.NAME.equals(function)) {
+                DataType value = ((MapType) field.type()).getValueType();
+                if (value instanceof RowType) {
+                    RowType row = (RowType) value;
+                    String ts = options.fieldMergeMapTsField(name);
+                    int index = ts == null ? row.getFieldCount() - 1 : row.getFieldIndex(ts);
+                    if (index >= 0) {
+                        addMergeField(ids, row.getFields().get(index));
+                    }
+                }
+            }
+        }
+
         /**
          * There are three steps here to build {@link FormatReaderMapping}:
          *
@@ -232,7 +310,12 @@ public class FormatReaderMapping {
                             selectedKeysFieldIds,
                             nestedFieldEnabled);
             IndexCastMapping indexCastMapping =
-                    SchemaEvolutionUtil.createIndexCastMapping(expectedFields, readDataFields);
+                    SchemaEvolutionUtil.createIndexCastMapping(
+                            expectedFields,
+                            readDataFields,
+                            tableSchema.id() == dataSchema.id()
+                                    ? Collections.emptySet()
+                                    : mergeFieldIds(tableSchema));
 
             // map from key fields reading to value fields reading
             Pair<int[], List<DataField>> trimmedKeyPair =

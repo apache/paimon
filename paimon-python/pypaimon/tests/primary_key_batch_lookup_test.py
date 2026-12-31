@@ -27,9 +27,8 @@ import pytest
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.execution.python.read.split_read import SplitRead
 from pypaimon.multimodal.query import BatchVectorQuery
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes,
-)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
 from pypaimon.tests.split_utils import python_split
 

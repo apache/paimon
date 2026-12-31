@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
-from pypaimon.execution.python.common import cached_property
+from pypaimon.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import (
     CoreOptions,
@@ -36,7 +36,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.execution.common.row_input import require_columns
-from pypaimon.execution.python.write.builder import create_row_id_update, create_write_execution
+from pypaimon.execution.python.write.builder import create_row_id_update, create_python_writer
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]
@@ -154,7 +154,7 @@ class PythonTableUpsert:
                     # Reuse one writer for validation only. Staging later owns
                     # at most one open partition writer at a time.
                     if validator is None:
-                        validator = resources.enter_context(closing(create_write_execution(self.table, self._user)))
+                        validator = resources.enter_context(closing(create_python_writer(self.table, self._user)))
                     validator.with_write_type(columns)
                     new = validator._prepare_arrow_data(self._take(new, columns))
                 else:
@@ -246,7 +246,7 @@ class PythonTableUpsert:
         return RowIdFileIndex.from_table(self.table)
 
     def _append(self, data, columns):
-        with closing(create_write_execution(self.table, self._user)) as writer:
+        with closing(create_python_writer(self.table, self._user)) as writer:
             writer.with_write_type(columns)
             if isinstance(data, pa.Table):
                 for batch in data.to_batches():

@@ -1271,7 +1271,8 @@ public class SnapshotReaderImpl implements SnapshotReader {
         }
         MergeEngine mergeEngine = options.mergeEngine();
         if (mergeEngine == MergeEngine.FIRST_ROW) {
-            return false;
+            // level 0 files are only visible with merge-on-read
+            return deletionVectors;
         }
         return mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty();
     }
@@ -1285,7 +1286,13 @@ public class SnapshotReaderImpl implements SnapshotReader {
             Set<ManifestEntry> unchangedEntries,
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries) {
-        if (unchangedEntries.isEmpty()) {
+        if (unchangedEntries.isEmpty() || (beforeEntries.isEmpty() && dataEntries.isEmpty())) {
+            return;
+        }
+        if (options.pkClusteringOverride()) {
+            // the min and max keys of a clustered file are not primary keys
+            beforeEntries.addAll(unchangedEntries);
+            dataEntries.addAll(unchangedEntries);
             return;
         }
         RecordComparator comparator = keyComparator();

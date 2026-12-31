@@ -78,11 +78,7 @@ def _track(cls, method, operation, exercised):
 
 def _track_operations():
     """Observe successful operations without changing the selected backend."""
-    from pypaimon.execution.native.read.plan import NativeTableScan
-    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-    from pypaimon.execution.native.read.table_read import NativeTableRead
     import pypaimon_rust as sdk
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
     from pypaimon.execution.native.write import builder, native_merge_into
     from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
@@ -92,8 +88,8 @@ def _track_operations():
     def read(owner, result, splits, *args, **kwargs):
         return result is not None and splits
 
-    def written(owner, result, data, *args, **kwargs):
-        return owner._native_writer is not None and data.num_rows
+    def written(owner, result, batch, *args, **kwargs):
+        return batch.num_rows
 
     def native_row_update(owner, messages, *args, **kwargs):
         return messages and owner.table._write is builder
@@ -101,10 +97,13 @@ def _track_operations():
     def updated(_receiver, messages, *args, **kwargs):
         return messages
 
-    _track(NativeTableScan, '_plan', 'plan', prepared)
-    _track(StreamTableScan, 'plan', 'plan', prepared)
-    _track(NativeTableRead, 'read_batches', 'read', read)
-    _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
+    _track(sdk.TableScan, 'plan', 'plan', prepared)
+    _track(sdk.TableScan, 'plan_all', 'plan', prepared)
+    _track(sdk.StreamTableScan, 'plan', 'plan', prepared)
+    _track(sdk.TableRead, 'read_arrow', 'read', read)
+    for cls in (sdk.BatchTableWrite, sdk.StreamTableWrite):
+        _track(cls, 'write_arrow', 'write', written)
+        _track(cls, 'write_arrow_batch', 'write', written)
     _track(builder, 'prepare_commit', 'commit', prepared)
     for cls in (BatchTableUpdate, StreamTableUpdate):
         _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', native_row_update)

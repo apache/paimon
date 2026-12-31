@@ -89,7 +89,7 @@ def _native_only(stack, table):
                 'PythonTableUpdateByRowId._load_existing_files_info',
                 'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_partition',
                 'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId._scan_anchor_ranges',
-                'pypaimon.write.table_update.ShardTableUpdator',
+                'pypaimon.execution.python.write.table_update.ShardTableUpdator',
                 'pypaimon.execution.python.write.merge_into._build_tables',
                 'pypaimon.read.table_read.TableRead.to_arrow'):
             stack.enter_context(patch(method, side_effect=AssertionError('Python mutation fallback')))
@@ -254,7 +254,7 @@ def _restricted(server, table, policy):
 def _new_update_executor(table, entrypoint):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
     from pypaimon.write.table_delete import TableDeleteByRowId
-    from pypaimon.write.table_update import ShardTableUpdator
+    from pypaimon.execution.common.row_id import create_shard_update_execution
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     builder = table.new_stream_write_builder() if entrypoint == 'stream' else table.new_batch_write_builder()
@@ -263,7 +263,7 @@ def _new_update_executor(table, entrypoint):
     if entrypoint == 'direct-delete':
         return TableDeleteByRowId(table)
     if entrypoint == 'direct-shard':
-        return ShardTableUpdator(table, ['id'], ['value'], builder.commit_user, 0, 1)
+        return create_shard_update_execution(table, ['id'], ['value'], builder.commit_user, 0, 1)
     update = builder.new_update().with_update_type(['value'])
     update.with_read_projection(['id'])
     return update.new_shard_updator(0, 1)

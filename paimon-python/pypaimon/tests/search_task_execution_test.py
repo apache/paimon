@@ -132,15 +132,18 @@ def test_scheduler_cancellation_is_not_replaced_by_cleanup_failure_or_python_rep
     assert caught.value is failure
 
 
-def test_distributed_native_failure_does_not_start_python_search():
+@pytest.mark.parametrize('batch', [False, True])
+def test_distributed_native_failure_does_not_start_python_search(batch):
     failure = CancelledError('remote task failed')
     table = SimpleNamespace(options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}))
-    native = SimpleNamespace(_read_plan_with_executor=Mock(side_effect=failure))
-    reader = NativeSearchRead(table, native, False)
+    execute = Mock(side_effect=failure)
+    native = SimpleNamespace(_read_batch_plan_with_executor=execute, _read_plan_with_executor=execute)
+    reader = NativeSearchRead(table, native, False, batch=batch)
+    call = reader.read_batch_plan if batch else reader.read_plan
     with pytest.raises(CancelledError) as caught:
-        reader.read_plan(object(), executor=InlineExecutor())
+        call(object(), executor=InlineExecutor())
     assert caught.value is failure
-    native._read_plan_with_executor.assert_called_once()
+    execute.assert_called_once()
 
 
 def test_core_failure_prevents_additional_work_from_its_scheduler_callback():
