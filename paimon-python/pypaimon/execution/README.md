@@ -243,11 +243,13 @@ loaded by the metadata reader. Pinning the head preserves the current read schem
 Use the `$files` system table for live data files and `$manifests` for data manifests.
 Native system tables read through Rust. Python execution merges snapshot entries
 in `ManifestFileManager` and owns its Avro codecs and commit conflict merging.
-The two raw manifest commands use Python Avro readers with the configured
-table's FileIO, including Native FileIO. `table list-manifests` shares the
-`$manifests` schema and row conversion but reads the selected lists separately
-to retain their names and base, delta or changelog labels. `table manifest`
-reads a named file directly to preserve ADD and DELETE entries in file order.
+Both raw manifest commands use the selected execution backend and its FileIO.
+Native calls Rust's `Table.list_manifests` and `Table.inspect_manifest` directly.
+Python execution uses its own Avro readers. `table list-manifests` reads the
+requested lists in snapshot order, retaining base, delta and changelog labels
+and list names alongside the `$manifests` columns. `table manifest` reads a named
+file directly and decodes statistics with each file's schema, preserving ADD
+and DELETE entries in file order.
 
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.

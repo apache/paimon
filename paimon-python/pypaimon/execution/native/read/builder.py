@@ -133,6 +133,14 @@ def prepare_blob_read(query, names, parallelism):
     return builder, materialize, parallelism
 
 
+def list_manifests(table, snapshot, *, kind, limit):
+    return native_table._native_table(table).list_manifests(snapshot, kind=kind, limit=limit)
+
+
+def inspect_manifest(table, name):
+    return native_table._native_table(table).inspect_manifest(name)
+
+
 def load_system_table(table, name):
     from pypaimon.execution.native.read.system_table import RustSystemTable
     return RustSystemTable(table, name)

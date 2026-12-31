@@ -15,31 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import sys
 from dataclasses import dataclass
 from typing import Any, List
 
+# Preserve existing imports and pickled references to the codecs.
+from pypaimon.common.generic_row_codec import (  # noqa: F401
+    GenericRowDeserializer, GenericRowSerializer, _datetime_to_millis_and_nanos,
+    _decimal_to_unscaled_with_check, _is_ltz_type, _millis_nanos_to_datetime,
+    _normalize_ltz, _parse_type_precision_scale)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.internal_row import InternalRow, RowKind
-
-
-# Keep legacy imports and pickles working without loading execution for a row.
-_CODEC_NAMES = (
-    'GenericRowDeserializer', 'GenericRowSerializer', '_datetime_to_millis_and_nanos',
-    '_decimal_to_unscaled_with_check', '_is_ltz_type', '_millis_nanos_to_datetime',
-    '_normalize_ltz', '_parse_type_precision_scale',
-)
-
-
-def __getattr__(name):
-    if name not in _CODEC_NAMES:
-        raise AttributeError(name)
-    from pypaimon.execution.common import generic_row_codec
-    return getattr(generic_row_codec, name)
-
-
-if sys.version_info < (3, 7):
-    globals().update({name: __getattr__(name) for name in _CODEC_NAMES})
 
 
 @dataclass

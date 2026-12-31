@@ -1071,7 +1071,8 @@ class CliTableTest(unittest.TestCase):
             result = json.loads(self._run_table_command_success('list-manifests', identifier, *args, '-f', 'json'))
             self.assertEqual([expected], [row['type'] for row in result['manifests']])
 
-    def test_cli_table_raw_manifests_use_catalog_file_io(self):
+    def test_cli_table_raw_manifests_use_python_catalog_file_io(self):
+        self._use_python_metadata()
         identifier, table, _ = self._create_manifest_table()
         with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table), \
                 patch.object(table.file_io, 'new_input_stream', wraps=table.file_io.new_input_stream) as opened:
@@ -1081,6 +1082,33 @@ class CliTableTest(unittest.TestCase):
             self._run_table_command_success('manifest', identifier, '--file', row['file_name'])
         names = [Path(args[0]).name for args, _ in opened.call_args_list if '/manifest/' in str(args[0])]
         self.assertEqual([row['manifest_list'], row['file_name']], names)
+
+    def test_cli_table_native_manifest_diagnostics_match_python_without_python_avro(self):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if not native_runtime_available():
+            self.skipTest('pypaimon-rust not installed')
+        self._use_python_metadata()
+        identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
+        # The Avro union distinguishes missing counts from a present, empty array.
+        empty = replace(entry.file.value_stats, null_counts=[])
+        missing = replace(SimpleStats.empty_stats(), null_counts=None)
+        self._replace_manifest(table, 'manifest-delta', [
+            replace(entry, file=replace(entry.file, value_stats=empty)),
+            replace(entry, kind=1, file=replace(entry.file, value_stats=missing)),
+        ])
+
+        def inspect(table):
+            with patch('pypaimon.cli.cli_table._open_schema_table', return_value=table):
+                lists = self._run_table_command_success('list-manifests', identifier, '-f', 'json')
+                entries = self._run_table_command_success('manifest', identifier, '--file', 'manifest-delta')
+                return json.loads(lists), json.loads(entries)
+
+        expected = inspect(table)
+        native = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': True}).get_table(identifier)
+        with patch.object(ManifestListManager, 'read', side_effect=AssertionError('Python manifest list')), \
+                patch.object(ManifestFileManager, 'read', side_effect=AssertionError('Python manifest file')), \
+                patch.object(native.file_io, 'new_input_stream', side_effect=AssertionError('Python stream')):
+            self.assertEqual(expected, inspect(native))
 
     def test_cli_table_list_manifests_checks_snapshot_list_names(self):
         identifier, _ = self._create_snapshot_table(

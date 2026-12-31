@@ -502,34 +502,6 @@ def _check_raw_file_access(table):
         raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
 
 
-def _check_manifest_name(name):
-    if not name or name in ('.', '..') or any(char in name for char in ('/', '\\', '\x00')):
-        raise ValueError('Expected a file name within the table manifest directory.')
-
-
-def _manifest_rows(table, snapshot, kinds, limit):
-    """Read each requested list separately to retain its kind and name."""
-    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-    from pypaimon.execution.python.read.system.manifests import manifest_row
-
-    if snapshot is None:
-        return []
-
-    lists = ManifestListManager(table)
-    rows = []
-    for kind in kinds:
-        name = getattr(snapshot, kind + '_manifest_list')
-        if not name:
-            continue
-        _check_manifest_name(name)
-        size = getattr(snapshot, kind + '_manifest_list_size')
-        for meta in lists.read(name, size):
-            rows.append({'type': kind, 'manifest_list': name, **manifest_row(meta)})
-            if len(rows) == limit:
-                return rows
-    return rows
-
-
 def cmd_table_list_manifests(args):
     """
     Execute the 'table list-manifests' command.
@@ -544,8 +516,8 @@ def cmd_table_list_manifests(args):
         _check_raw_file_access(table)
         snapshot = table.latest_snapshot() if args.snapshot_id is None else table.snapshot(args.snapshot_id)
 
-        kinds = ('base', 'delta', 'changelog') if args.type == 'all' else (args.type,)
-        manifests = _manifest_rows(table, snapshot, kinds, args.limit)
+        manifests = [] if snapshot is None else table._read.list_manifests(
+            table, snapshot, kind=args.type, limit=args.limit)
 
         snapshot_id = snapshot.id if snapshot is not None else None
         if args.format == 'json':
@@ -557,13 +529,11 @@ def cmd_table_list_manifests(args):
                 print(f"No manifests found for table '{args.table}'.")
                 return
             import pandas as pd
+            from itertools import groupby
             from pypaimon.table.system.manifests_table import TABLE_TYPE
             columns = [field.name for field in TABLE_TYPE.fields]
-            for kind in kinds:
-                group = [meta for meta in manifests if meta['type'] == kind]
-                if not group:
-                    continue
-                print('\n{} ({}):'.format(kind, group[0]['manifest_list']))
+            for (kind, name), group in groupby(manifests, key=lambda row: (row['type'], row['manifest_list'])):
+                print('\n{} ({}):'.format(kind, name))
                 # Convert before Pandas can coerce nullable row IDs to floats.
                 rows = [[_snapshot_display_value(meta[column]) for column in columns] for meta in group]
                 print(pd.DataFrame(rows, columns=columns).to_string(index=False))
@@ -583,20 +553,12 @@ def cmd_table_manifest(args):
     """
     table = _open_schema_table(args)
     try:
-        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
-
         _check_raw_file_access(table)
-        name = args.file
-        _check_manifest_name(name)
-        paths = table.path_factory()
-        # A named manifest can be unreferenced. The files system table merges away DELETE entries.
-        entries = ManifestFileManager(table).read(name, drop_stats=False)
-        key_fields = {}
         result = {
             'table': args.table,
-            'manifest_file': name,
-            'manifest_path': paths.manifest_path() + '/' + name,
-            'entries': [_manifest_entry_to_dict(table, entry, paths, key_fields) for entry in entries],
+            'manifest_file': args.file,
+            'manifest_path': table.path_factory().manifest_path() + '/' + args.file,
+            'entries': table._read.inspect_manifest(table, args.file),
         }
         result = _manifest_json_value(result)
         if getattr(args, 'format', 'json') == 'json':
@@ -1364,59 +1326,14 @@ def _open_schema_table(args):
         sys.exit(1)
 
 
-def _manifest_entry_to_dict(table, entry, paths, key_fields):
-    """Keep all stored file metadata and add the resolved data-file path and format."""
-    from dataclasses import fields
-    from pypaimon.execution.python.table_paths import manifest_data_file_path
-    from pypaimon.utils.path import format_identifier
-
-    meta = entry.file
-    file = {field.name: getattr(meta, field.name) for field in fields(meta)}
-    if table.primary_keys and meta.schema_id != table.schema().id:
-        if meta.schema_id not in key_fields:
-            schema = table.schema_manager.get_schema(meta.schema_id)
-            key_fields[meta.schema_id] = [name for name in schema.primary_keys if name not in schema.partition_keys]
-        key_names = key_fields[meta.schema_id]
-        # Key types cannot change, but the reader uses the latest key names.
-        # Restore the names recorded by this file's schema after a rename.
-        for name in ('min_key', 'max_key', 'key_stats'):
-            file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = file['logical_path'] = manifest_data_file_path(paths, entry)
-    file['file_format'] = format_identifier(meta.file_name)
-    file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
-    return {
-        'kind': {0: 'ADD', 1: 'DELETE'}.get(entry.kind, entry.kind),
-        'partition': entry.partition,
-        'bucket': entry.bucket,
-        'total_buckets': entry.total_buckets,
-        'file': file,
-    }
-
-
-def _manifest_json_value(value, field_names=None):
+def _manifest_json_value(value):
     """Render decoded metadata without losing integers, decimal precision or binary values."""
     import base64
     import math
     from datetime import date, time
     from decimal import Decimal
     from pypaimon.data.timestamp import Timestamp
-    from pypaimon.manifest.schema.simple_stats import SimpleStats
-    from pypaimon.table.row.internal_row import InternalRow
 
-    if isinstance(value, InternalRow):
-        names = [field.name for field in value.fields] if field_names is None else field_names
-        # Empty stats can retain schema fields even when the stored row has no values.
-        return {name: _manifest_json_value(value.get_field(i)) for i, name in enumerate(names[:len(value)])}
-    if isinstance(value, SimpleStats):
-        counts = value.null_counts
-        names = [field.name for field in value.min_values.fields] if field_names is None else field_names
-        return {
-            'min_values': _manifest_json_value(value.min_values, names),
-            'max_values': _manifest_json_value(value.max_values, names),
-            'null_counts': None if counts is None else {
-                name: counts[i] if i < len(counts) else None for i, name in enumerate(names)
-            },
-        }
     if isinstance(value, dict):
         return {key: _manifest_json_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

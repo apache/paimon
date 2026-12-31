@@ -38,6 +38,7 @@ from pypaimon.table.table import Table
 
 
 class PythonReadBuilder(ReadBuilder):
+    from pypaimon.execution.python.manifest.diagnostics import inspect_manifest, list_manifests
     from pypaimon.execution.python.read import table_read as reader
     from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.read.table_scan import PythonTableScan as planner

@@ -208,8 +208,6 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._native.load_snapshot(native_identifier(identifier))
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
-        from pypaimon.execution.native.metadata import _native_snapshot
-
         if snapshot is None or statistics is None:
             raise ValueError("Snapshot and statistics cannot be None")
         return self._native.commit_snapshot(

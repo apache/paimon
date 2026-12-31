@@ -245,6 +245,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/catalog/filesystem_catalog.py",
             "pypaimon/execution/python/catalog/rest_catalog.py",
             "pypaimon/execution/native/catalog/rust_catalog.py",
+            "pypaimon/execution/python/manifest/diagnostics.py",
             "pypaimon/execution/python/manifest/manifest_file_manager.py",
             "pypaimon/execution/python/manifest/manifest_list_manager.py",
             "pypaimon/execution/python/manifest/index_manifest_file.py",
