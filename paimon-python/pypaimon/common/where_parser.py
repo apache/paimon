@@ -325,13 +325,17 @@ class _Parser:
     def in_list(self, field_type):
         if not self.accept('('):
             raise ValueError("Expected '(' after IN")
+        if self.accept(')'):
+            return []
         values = []
-        while not self.accept(')'):
-            if self.peek() is None:
-                raise ValueError("Missing closing ')' in IN list")
+        while True:
+            if self.peek() in (None, ',', ')', '('):
+                raise ValueError("Expected a literal in IN list")
+            values.append(_cast_literal(self.literal(), field_type))
+            if self.accept(')'):
+                return values
             if not self.accept(','):
-                values.append(_cast_literal(self.literal(), field_type))
-        return values
+                raise ValueError("Expected ',' or ')' in IN list")
 
     def literal(self):
         if self.peek() is None:
