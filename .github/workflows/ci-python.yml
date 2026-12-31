@@ -44,7 +44,7 @@ jobs:
         with:
           # Combined paimon-rust PRs #2073–2077, #2079 and #2080 pending merge.
           repository: JingsongLi/paimon-rust
-          ref: 9c86f72ae30843cdd2f7e4d746720a91e6dfaf7a
+          ref: 7de0862916a5543d88492498d2ffb05de9ba59df
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash

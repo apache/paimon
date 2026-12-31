@@ -867,7 +867,10 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             plan = plan_scan(scan)
             if scan.table.table_path == episodes_path:
                 self.assertEqual(3, len(plan.splits()))
-                return plan._with_splits(reversed(plan.splits()))
+                from pypaimon.read.plan import SplitPlan, is_native_plan
+                if is_native_plan(plan):
+                    return plan[::-1]
+                return SplitPlan(plan.splits()[::-1], plan.snapshot_id)
             return plan
 
         def record_aggregation(parts, mapping):

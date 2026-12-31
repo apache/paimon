@@ -161,6 +161,8 @@ def test_daft_dynamic_assignment_dispatches_pinned_snapshot_and_arrow_hashes(tmp
 def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     table = _table(tmp_path, '-1')
     snapshot, _ = _seed_snapshot(table)
+    from pypaimon.tests.table_utils import python_table
+    table = python_table(table)
     # A real data file without its HASH index must still fail validation. The
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.

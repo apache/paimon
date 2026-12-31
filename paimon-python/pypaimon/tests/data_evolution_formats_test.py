@@ -1444,7 +1444,9 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         # streaming flag. The dedicated files still define the row-ID range.
         if native:
             delta = table.copy({'incremental-between': '2,3'})
+            from pypaimon.tests.split_utils import python_split
             source, = delta.new_read_builder().new_scan().plan().splits()
+            source = python_split(source)
             for fields in (['embedding'], ['image'], ['embedding', 'image']):
                 files = [f for f in source.files if set(f.write_cols).intersection(fields)]
                 split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,

@@ -661,7 +661,7 @@ class LeRobotRayImportTest(unittest.TestCase):
             def get(self, ref, **kwargs):
                 result = ray.get(ref, **kwargs)
                 prepared = result[0] if isinstance(result, tuple) else result
-                if prepared and hasattr(prepared[0], "new_files"):
+                if prepared and isinstance(result, tuple):
                     table = connection.get_table("broken_frames").raw_table
                     files_before_failure.extend(_bucket_files(table))
                     received.touch()

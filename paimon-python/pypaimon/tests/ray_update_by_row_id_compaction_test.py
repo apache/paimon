@@ -39,7 +39,7 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
-from pypaimon.read.split import split_files
+from pypaimon.read.split import split_files, split_partition
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
@@ -331,7 +331,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         def track(scan):
             plan = original(scan)
-            planned.append({tuple(split.partition.values) for split in plan.splits()})
+            planned.append({tuple(split_partition(split).values) for split in plan.splits()})
             return plan
 
         with patch.object(TableScan, 'plan_all', new=track), patch(
@@ -346,6 +346,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
         from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+        from pypaimon.table.table_factory import is_rust_table
+        plan_type = PythonRowIdPlan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -375,10 +377,13 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         finally:
             commit.close()
         plan = table.new_read_builder().new_scan().plan_all()
+        if is_rust_table(table):
+            from pypaimon_rust import RowIdPlan
+            plan_type = RowIdPlan
         expected_files = {}
         for split in plan.splits():
-            expected_files.setdefault(tuple(split.partition.values), set()).update(
-                file.file_name for file in split.files)
+            expected_files.setdefault(tuple(split_partition(split).values), set()).update(
+                file.file_name for file in split_files(split))
 
         # A later append in the same bucket is outside both compacted groups.
         self._write(target, pa.table({'id': [17], 'name': ['a'], 'age': [170]}, schema=self.pa_schema))
@@ -387,12 +392,12 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, PythonRowIdPlan):
-                partitions = {tuple(split.partition.values) for _, _, split in value.groups()}
+            if isinstance(value, plan_type):
+                partitions = {tuple(split_partition(split).values) for _, _, split in value.groups()}
                 self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)
                 partition = next(iter(partitions))
-                names = {file.file_name for _, _, split in value.groups() for file in split.files}
+                names = {file.file_name for _, _, split in value.groups() for file in split_files(split)}
                 self.assertEqual(names, expected_files[partition])
                 self.assertGreater(len(names), 1)
                 routed.append(partition)

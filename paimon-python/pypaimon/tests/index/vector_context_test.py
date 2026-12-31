@@ -54,8 +54,15 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     native_table.new_vector_search_builder.return_value = core
     native_table.new_batch_vector_search_builder.return_value = core
     expected = [{7: -0.25, 9: -1.5}, {11: -2.0}]
-    core.execute.return_value = ([Mock(row_ids=Mock(return_value=scores)) for scores in expected]
-                                 if batch else Mock(row_ids=Mock(return_value=expected[0])))
+
+    def selection(scores):
+        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+        bitmap = RoaringBitmap64()
+        for row_id in scores:
+            bitmap.add(row_id)
+        return SimpleNamespace(bitmap=bitmap.serialize, score=scores.get)
+
+    core.execute.return_value = [selection(scores) for scores in expected] if batch else selection(expected[0])
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
             patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:

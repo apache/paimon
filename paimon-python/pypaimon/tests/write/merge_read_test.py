@@ -136,9 +136,9 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, paralle
     ({'sequence.field': 'seq', 'merge-engine': 'first-row'}, 'FIRST_ROW'),
 ])
 def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, options, match):
-    table = _table(tmp_path).copy(options)
+    builder = _table(tmp_path).copy(options).new_read_builder()
     with pytest.raises(ValueError, match=match):
-        table.new_read_builder().new_read()
+        builder.new_read().to_arrow(builder.new_scan().plan())
 
 
 @pytest.mark.python_only

@@ -126,7 +126,14 @@ class RustReader:
         assert options == dict(query_options, **{'ivf.nprobe': '3'})
         if self.failure_phase == 'search':
             raise failure
-        return [SimpleNamespace(row_ids=lambda: {7: .5}) for _ in vectors]
+        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+        def to_global(offset):
+            rows = RoaringBitmap64()
+            rows.add(7 + offset)
+            return SimpleNamespace(bitmap=rows.serialize, score={7 + offset: .5}.get)
+
+        return [SimpleNamespace(to_global=to_global) for _ in vectors]
 
     def close(self):
         pass

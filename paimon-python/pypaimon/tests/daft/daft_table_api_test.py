@@ -118,7 +118,9 @@ def test_format_task_preserves_layout_and_discards_retried_append(rest):
             assert not table.new_read_builder().new_scan().plan().splits()
         sink.finalize(list(worker.write(iter([block]))))
         splits = table.new_read_builder().new_scan().plan().splits()
-        assert {s.file_path.split("/")[-2] for s in splits} == {"A", "__NULL__"}
+        from pypaimon.read.split import is_native_split
+        paths = [s.files()[0].path if is_native_split(s) else s.file_path for s in splits]
+        assert {path.split("/")[-2] for path in paths} == {"A", "__NULL__"}
         assert _read_table(table, options).to_pydict()["id"] == [value, value]
 
 

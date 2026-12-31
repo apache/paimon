@@ -19,7 +19,6 @@
 from collections.abc import Mapping
 
 import pyarrow as pa
-from pypaimon_rust import data
 
 
 def _map_chunks(column, apply):
@@ -44,6 +43,7 @@ def _map_chunks(column, apply):
 
 
 def variant_get(column, path, data_type=None):
+    from pypaimon_rust import data
     mapping = isinstance(path, Mapping)
     if mapping and data_type is not None:
         raise TypeError("VARIANT data_type must be omitted for path mappings")
@@ -58,10 +58,12 @@ def variant_get(column, path, data_type=None):
 
 
 def variant_set(column, path, value=None):
+    from pypaimon_rust import data
     return _edit(data.variant_set, column, path, value)
 
 
 def variant_replace(column, path, replacement=None, strict=False):
+    from pypaimon_rust import data
     if not isinstance(strict, bool):
         raise TypeError("VARIANT strict must be a boolean")
     return _edit(data.variant_replace, column, path, replacement, strict=strict)
@@ -100,6 +102,7 @@ def _edit(operation, column, path, value, **kwargs):
 
 
 def variant_to_pylist(column, fields):
+    from pypaimon_rust import data
     if isinstance(fields, (str, bytes)):
         raise TypeError("VARIANT fields must be a sequence of field names")
     names = list(dict.fromkeys(fields))

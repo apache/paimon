@@ -308,10 +308,8 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         name = 'selective-manifest.avro'
         manager.write(name, entries)
 
-        class KeepPartition:
-            @staticmethod
-            def test(row):
-                return row.get_field(0) == 'keep'
+        from pypaimon.common.predicate import Predicate
+        keep = Predicate('equal', 0, 'pt', ['keep'])
 
         with mock.patch.object(
                 manager_module, '_read_record',
@@ -322,7 +320,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
             actual = manager.read(
                 name,
                 early_entry_filter=lambda bucket, _: bucket == 1,
-                partition_filter=KeepPartition())
+                partition_filter=keep)
 
         self.assertEqual([entry.file.file_name for entry in actual],
                          ['selected.parquet'])
@@ -398,13 +396,11 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         with table.file_io.new_output_stream('{}/{}'.format(manager.manifest_path, name)) as output:
             output.write(buffer.getvalue())
 
-        class KeepPartition:
-            @staticmethod
-            def test(row):
-                return row.get_field(0) == 'keep'
+        from pypaimon.common.predicate import Predicate
+        keep = Predicate('equal', 0, 'pt', ['keep'])
 
         actual = manager.read(name, early_entry_filter=lambda bucket, _: bucket == 1,
-                              partition_filter=KeepPartition())
+                              partition_filter=keep)
         self.assertEqual([entry.file.file_name for entry in actual], ['selected.parquet'])
 
     def test_manifest_bucket_and_level_stats(self):
