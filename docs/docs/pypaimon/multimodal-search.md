@@ -394,6 +394,11 @@ in input order. Both objects support pickle for remote execution. The SDK
 closes the result iterator and signals cancellation across the query's routes
 on failure.
 
+Ray uses `restore, context, payload = task.worker_args()` for both Python and
+Native tasks. It stores each shared context once per batch and schedules
+dependencies separately. The worker calls `restore(context, payload)` to
+reconstruct the task, then runs `task.execute(*dependency_results)`.
+
 To search only a subset of the planned sources, pass the selected splits
 and the original snapshot to the plan constructor. Native execution returns
 Rust SDK scans, readers, plans and results directly. In this vector example,

@@ -30,7 +30,7 @@ import pytest
 ray = pytest.importorskip("ray")
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.ray.search_execution import RaySearchTaskExecutor
+from pypaimon.ray.search_execution import RaySearchTaskExecutor, _execute_task
 from pypaimon.table.source.search_execution import SearchTask
 
 
@@ -68,8 +68,9 @@ builder = SimpleNamespace(new_vector_search_read=lambda: reader,
 for execute in (_execute_vector_search, _execute_batch_vector_search,
                 _execute_full_text_search, _execute_hybrid_search):
     assert execute(builder, concurrency=2) is result
-assert _execute_task(lambda context, item, dependency: context + item + dependency,
-                     b'context', b'item', b'dependency') == b'contextitemdependency'
+def restore(context, item):
+    return SimpleNamespace(execute=lambda dependency: context + item + dependency)
+assert _execute_task(restore, b'context', b'item', b'dependency') == b'contextitemdependency'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
@@ -84,16 +85,16 @@ def test_shared_dependencies_resolve_once_without_dependent_worker_allocation():
         contexts.append(value)
         return ('context', len(contexts))
 
-    def submit(operation, context_ref, item, *dependencies):
+    def submit(restore, context_ref, item, *dependencies):
         ref = len(submitted)
-        submitted.append((operation, context_ref, item, dependencies))
+        submitted.append((restore, context_ref, item, dependencies))
         return ref
 
     def get(ref):
         if ref not in values:
-            operation, context_ref, item, dependencies = submitted[ref]
+            restore, context_ref, item, dependencies = submitted[ref]
             value = contexts[context_ref[1] - 1]
-            values[ref] = operation(value, item, *(get(dependency) for dependency in dependencies))
+            values[ref] = _execute_task(restore, value, item, *(get(dependency) for dependency in dependencies))
         return values[ref]
 
     remote = SimpleNamespace(remote=submit)
@@ -112,6 +113,8 @@ def test_shared_dependencies_resolve_once_without_dependent_worker_allocation():
     # The dependency is a top-level argument so Ray can resolve it before
     # allocating either dependent worker, even if each task needs all CPUs.
     assert submitted[1][3] == submitted[2][3] == (0,)
+    for restore, _, item, _ in submitted:
+        assert not restore(context, item).dependencies
 
 
 def test_concurrent_callback_maps_share_global_budget_and_release_slots_on_close():
@@ -121,7 +124,7 @@ def test_concurrent_callback_maps_share_global_budget_and_release_slots_on_close
     lock = Lock()
     submitted, outstanding, peak = [], set(), 0
 
-    def submit(operation, context, item, *dependencies):
+    def submit(restore, context, item, *dependencies):
         nonlocal peak
         with lock:
             ref = len(submitted)
@@ -233,7 +236,7 @@ class _CallbackDriver:
         self.peak = 0
         self.lock = Lock()
 
-    def submit(self, operation, context, item, *dependencies):
+    def submit(self, restore, context, item, *dependencies):
         with self.lock:
             ref = len(self.items)
             self.items.append(item)

@@ -98,7 +98,7 @@ def test_route_failure_cancels_sibling_ray_tasks():
     waiting = Event()
     submitted, cancelled = [], []
 
-    def submit(operation, context, item, *dependencies):
+    def submit(restore, context, item, *dependencies):
         submitted.append(item)
         return item
 

@@ -21,7 +21,7 @@ from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import threading
 
-from pypaimon.table.source.search_execution import SearchTask, SearchTaskExecutor
+from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
 def execution_options(concurrency, ray_remote_args):
@@ -43,13 +43,9 @@ def require_ray():
         raise ImportError("Ray vector search requires pypaimon[ray].") from error
 
 
-def _execute_task(operation, context, item, *dependencies):
-    return operation(context, item, *dependencies)
-
-
-def _execute_pickled_task(context, item):
-    restore, frame = item
-    return restore(context, frame).execute()
+def _execute_task(restore, context, payload, *dependencies):
+    task = restore(context, payload)
+    return task.execute(*dependencies)
 
 
 class _TaskBudget:
@@ -140,13 +136,7 @@ class RaySearchTaskExecutor(SearchTaskExecutor):
         cancelled = self._cancellations.cancellation_events()
 
         def submit(task):
-            if isinstance(task, SearchTask):
-                operation, context, item = task.operation, task.context, task.item
-            else:
-                # SDK pickle arguments separate the batch context from each task.
-                # Put the shared object once even across independent Ray calls.
-                restore, (context, frame) = task.__reduce__()
-                operation, item = _execute_pickled_task, (restore, frame)
+            restore, context, payload = task.worker_args()
             identity = id(context)
             if identity not in contexts:
                 # Keep the object as well: context identity must not be reused.
@@ -157,7 +147,7 @@ class RaySearchTaskExecutor(SearchTaskExecutor):
                     dependencies[dependency] = submit(dependency)
                 refs.append(dependencies[dependency])
             # Top-level dependencies resolve before Ray allocates the worker.
-            return remote.remote(operation, contexts[identity][1], item, *refs)
+            return remote.remote(restore, contexts[identity][1], payload, *refs)
 
         try:
             while True:

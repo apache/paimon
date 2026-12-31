@@ -70,6 +70,30 @@ def add_rows(table, vectors, start=0):
                         "embedding": vectors}, schema=SCHEMA))
 
 
+def test_worker_executes_opaque_tasks_with_one_shared_input(ray_cluster):
+    class Task:
+        dependencies = ()
+
+        def __init__(self, values, offset):
+            self.values = values
+            self.offset = offset
+
+        def worker_args(self):
+            return type(self), self.values, self.offset
+
+        def execute(self):
+            return self.values[self.offset]
+
+        def __reduce__(self):
+            raise AssertionError("Only the worker arguments should be transported")
+
+    values = bytes(range(256)) * 4096
+    tasks = [Task(values, offset) for offset in (2, 0, 1)]
+    with patch.object(ray, "put", wraps=ray.put) as put:
+        assert list(RaySearchTaskExecutor(2).map(tasks, ordered=True)) == [(0, 2), (1, 0), (2, 1)]
+        put.assert_called_once_with(values)
+
+
 @pytest.mark.execution_defaults
 def test_native_ray_workers_execute_sdk_search_tasks(tmp_path, ray_cluster):
     sdk = pytest.importorskip("pypaimon_rust")
@@ -499,7 +523,7 @@ def test_single_vector_top_k_in_either_split_order(table, ray_cluster, first_val
 def test_slow_first_task_bounds_completed_results(ordered, early_close):
     submitted, completed, consumed, cancelled = [], [], [], []
 
-    def submit(operation, context, item, *dependencies):
+    def submit(restore, context, item, *dependencies):
         # A slow prefix must not allow all later tasks/results to accumulate.
         assert len(submitted) - len(consumed) < 3
         submitted.append(item)
