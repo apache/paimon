@@ -21,6 +21,8 @@ import tempfile
 import unittest
 import uuid
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pyarrow as pa
 
@@ -74,6 +76,20 @@ class IndexManifestWriteTest(unittest.TestCase):
             ),
         )
         return IndexManifestEntry(kind=0, partition=partition, bucket=0, index_file=index_file)
+
+    def test_read_snapshot_uses_only_the_selected_manifest(self):
+        table = self._table()
+        manifest = IndexManifestFile(table)
+        entries = [self._entry("first", 0), self._entry("second", 1)]
+        snapshot = SimpleNamespace(index_manifest=manifest.write(entries))
+        with patch.object(table, "latest_snapshot", side_effect=AssertionError("unexpected head lookup")):
+            self.assertEqual([], manifest.read_snapshot(None))
+            self.assertEqual([], manifest.read_snapshot(SimpleNamespace(index_manifest=None)))
+            with self.assertRaises(FileNotFoundError):
+                manifest.read_snapshot(SimpleNamespace(index_manifest="missing"))
+            self.assertEqual(entries, manifest.read_snapshot(snapshot))
+            selected = manifest.read_snapshot(snapshot, lambda e: e.index_file.file_name == "second")
+            self.assertEqual(entries[1:], selected)
 
     def test_varint_lengths_cover_offsets_and_row_ids(self):
         from pypaimon.execution.python.globalindex.index_file_utils import var_len_int_size, write_var_len_int

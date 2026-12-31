@@ -23,6 +23,7 @@ from functools import reduce
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.search.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
@@ -89,7 +90,7 @@ class PrimaryKeyVectorScan(VectorSearchScan):
             index_type = VectorIndexOptions.resolve(
                 Options(dict(scan_table.table_schema.options)), None,
                 self._vector_column.name, default_metric=False).index_type
-        entries = scan_table.metadata_reader().index_entries(
+        entries = IndexManifestFile(scan_table).read_snapshot(
             snapshot,
             lambda entry: _matches(entry, self._vector_column.id, index_type,
                                    self._partition_filter))

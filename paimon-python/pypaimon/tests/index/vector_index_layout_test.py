@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
@@ -419,12 +420,13 @@ def test_bitmap_column_update_drops_only_its_partition_index(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 8
 
-    metadata = table.metadata_reader()
-    retained = {entry.index_file.file_name for entry in metadata.index_entries() if entry.partition.values == [1]}
+    manifest = IndexManifestFile(table)
+    retained = {entry.index_file.file_name for entry in manifest.read_snapshot(table.latest_snapshot())
+                if entry.partition.values == [1]}
     updater = table.new_batch_write_builder().new_update()
     indexes._commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'status': ['keep']})))
     assert len(retained) == 4
-    assert {entry.index_file.file_name for entry in metadata.index_entries()} == retained
+    assert {entry.index_file.file_name for entry in manifest.read_snapshot(table.latest_snapshot())} == retained
 
 
 @pytest.mark.parametrize('extra_fields', [None, {'status': 'bitmap'}], ids=['vector', 'bitmap'])

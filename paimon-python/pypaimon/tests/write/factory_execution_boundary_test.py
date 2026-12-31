@@ -121,15 +121,15 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
                       wraps=native_builder.prepare_native) as native_preparation, \
             patch('pypaimon.execution.native.write.builder.create_native_write',
                   side_effect=NotImplementedError) as native_writer, \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
+            patch('pypaimon.execution.native.read.plan.create_scan',
+                  side_effect=AssertionError('Selected Python writer entered Native')) as native_scan:
         if selection == 'explicit-python':
             writer = table_write.new_writer(table, 'selected-python')
         else:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 table.new_batch_write_builder().with_commit_user('selected-python').new_write()
             native_writer.assert_called_once()
-            native_plan.assert_not_called()
+            native_scan.assert_not_called()
             return
         assert isinstance(writer, PythonTableWrite)
         assert not hasattr(writer, '_execution')
@@ -143,7 +143,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             writer.close()
         native_preparation.assert_not_called()
         native_writer.assert_not_called()
-        native_plan.assert_not_called()
+        native_scan.assert_not_called()
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)

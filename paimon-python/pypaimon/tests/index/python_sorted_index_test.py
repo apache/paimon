@@ -136,7 +136,7 @@ def test_changed_key_encoding_requires_atomic_replacement(catalog, kind, source_
     manifest = IndexManifestFile(table)
     name = table.latest_snapshot().index_manifest
     entries = manifest.read(name)
-    path = Path(urlparse(manifest.manifest_path).path)
+    path = Path(urlparse(table.path_factory().manifest_path()).path)
     (path / manifest.write(entries + entries)).replace(path / name)
     catalog.alter_table(table.identifier, [SchemaChange.rename_column('id', 'key')])
     table = catalog.get_table(table.identifier)

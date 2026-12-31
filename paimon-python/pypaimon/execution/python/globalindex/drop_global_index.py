@@ -17,6 +17,7 @@
 
 """Python global index deletion message preparation."""
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.globalindex.index_file_utils import index_field_ids
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.write.global_index_update_checker import build_index_delete_msgs
@@ -39,5 +40,5 @@ def build_global_index_drop(self, partition_filter):
             return False
         return partition_filter is None or evaluate(partition_filter, entry.partition)
 
-    entries = self._table.metadata_reader().index_entries(snapshot, should_delete)
+    entries = IndexManifestFile(self._table).read_snapshot(snapshot, should_delete)
     return build_index_delete_msgs(entries)

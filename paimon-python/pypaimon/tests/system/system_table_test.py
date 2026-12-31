@@ -118,6 +118,13 @@ def _fake_base(database: str = "db", table: str = "t", branch=None):
 
 class SystemTableTest(unittest.TestCase):
 
+    def test_all_files_preserves_the_system_table_split(self):
+        builder = _DataSystemTable(_fake_base()).new_read_builder()
+        scan = builder.new_scan()
+        reader = builder.new_read()
+        self.assertTrue(reader.to_arrow(scan.plan(all_files=True).splits()).equals(
+            reader.to_arrow(scan.plan().splits())))
+
     def test_identifier_encodes_system_table_suffix(self):
         sys_table = _DummySystemTable(_fake_base())
         self.assertTrue(sys_table.identifier.is_system_table())

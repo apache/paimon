@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.table.table_factory import is_rust_table
@@ -53,7 +54,7 @@ def _rows(table):
 
 def _indexes(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
-    return [entry for entry in table.metadata_reader().index_entries(snapshot)
+    return [entry for entry in IndexManifestFile(table).read_snapshot(snapshot)
             if entry.index_file.index_type == 'HASH']
 
 
@@ -408,7 +409,7 @@ def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, o
             authorize.assert_not_called()
             # Only the explicit whole-table read requires an unrestricted grant.
             with pytest.raises(TableNoPermissionException):
-                table.new_read_builder().new_scan().plan_all()
+                table.new_read_builder().new_scan().plan(all_files=True)
         builder.new_commit().commit(messages)
     finally:
         writer.close()

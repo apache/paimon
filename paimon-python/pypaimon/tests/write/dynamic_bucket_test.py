@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.tests.commit_utils import python_commit, python_message
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.dynamic_bucket import (
@@ -81,7 +82,7 @@ class DynamicBucketTest(unittest.TestCase):
     def _hash_indexes(table):
         snapshot = table.snapshot_manager().get_latest_snapshot()
         return [
-            entry for entry in table.metadata_reader().index_entries(snapshot)
+            entry for entry in IndexManifestFile(table).read_snapshot(snapshot)
             if entry.index_file.index_type == 'HASH'
         ]
 
@@ -255,7 +256,7 @@ class DynamicBucketTest(unittest.TestCase):
         entry = Mock()
         entry.bucket = 32768
 
-        with patch.object(assigner.table.metadata_reader(), 'index_entries', return_value=[entry]):
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
             with patch.object(
                 assigner, '_active_data_buckets', return_value=set()
             ):

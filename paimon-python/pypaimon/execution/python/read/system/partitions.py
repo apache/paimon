@@ -19,6 +19,8 @@ from typing import List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.partition_listing import partition_entries
 from pypaimon.utils import path_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -35,38 +37,16 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=True)
+    entries = ManifestFileManager(table).read_snapshot(snapshot)
     deleted_record_counts = _deleted_record_counts(table, snapshot)
 
-    partition_map: dict = {}
     default_name = table.options.get(path_options.PARTITION_DEFAULT_NAME)
     legacy = table.options.get(path_options.PARTITION_GENERATE_LEGACY_NAME)
-    for entry in entries:
-        partition_key = bytes(GenericRowSerializer.to_bytes(entry.partition))
-        spec_key = partition_key
-        stats = partition_map.get(spec_key)
-        if stats is None:
-            partition = _normalize_partition(entry.partition, default_name, legacy)
-            stats = {
-                "partition_string": _render_partition(partition, default_name),
-                "deletion_key": bytes(GenericRowSerializer.to_bytes(partition)),
-                "record_count": 0,
-                "file_size_in_bytes": 0,
-                "file_count": 0,
-                "last_update_time": None,
-                "total_buckets": entry.total_buckets,
-            }
-            partition_map[spec_key] = stats
-
-        stats["record_count"] += int(entry.file.row_count)
-        stats["file_size_in_bytes"] += int(entry.file.file_size)
-        stats["file_count"] += 1
-        if entry.file.creation_time is not None:
-            ct_ms = metadata_epoch_millis(entry.file.creation_time.get_millisecond())
-            if (stats["last_update_time"] is None
-                    or ct_ms > stats["last_update_time"]):
-                stats["last_update_time"] = ct_ms
-        stats["total_buckets"] = entry.total_buckets
+    rows = []
+    for stats in partition_entries(entries):
+        partition = _normalize_partition(stats.partition, default_name, legacy)
+        key = bytes(GenericRowSerializer.to_bytes(partition))
+        rows.append((_render_partition(partition, default_name), stats, deleted_record_counts.get(key, 0)))
 
     partition_strings: List[Optional[str]] = []
     record_counts: List[int] = []
@@ -76,18 +56,17 @@ def build_rows(table, predicate) -> pyarrow.Table:
     total_buckets: List[int] = []
     deleted_counts: List[Optional[int]] = []
 
-    for stats in sorted(partition_map.values(), key=lambda stats: stats["partition_string"]):
-        partition_strings.append(stats["partition_string"])
-        record_counts.append(stats["record_count"])
-        file_sizes.append(stats["file_size_in_bytes"])
-        file_counts.append(stats["file_count"])
-        last_update_times.append(None if stats["last_update_time"] is None
-                                 else metadata_local_millis(stats["last_update_time"]))
-        total_buckets.append(stats["total_buckets"])
-        deleted_counts.append(
-            deleted_record_counts.get(stats["deletion_key"], 0))
+    for name, stats, deleted in sorted(rows, key=lambda row: row[0]):
+        partition_strings.append(name)
+        record_counts.append(stats.record_count)
+        file_sizes.append(stats.file_size_in_bytes)
+        file_counts.append(stats.file_count)
+        last_update_times.append(None if stats.last_file_creation_time is None
+                                 else metadata_local_millis(stats.last_file_creation_time))
+        total_buckets.append(stats.total_buckets)
+        deleted_counts.append(deleted)
 
-    n = len(partition_map)
+    n = len(rows)
     return pyarrow.table({
         "partition": pyarrow.array(
             partition_strings, type=pyarrow.string()),
@@ -113,7 +92,7 @@ def _deleted_record_counts(table, snapshot) -> dict:
     if not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
         return {}
 
-    entries = table.index_manifest_file_reader().read_snapshot(snapshot)
+    entries = IndexManifestFile(table).read_snapshot(snapshot)
     result = {}
     for entry in entries:
         if entry.kind != 0 or entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:

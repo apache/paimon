@@ -17,6 +17,7 @@
 
 from pathlib import Path
 from dataclasses import replace
+from unittest.mock import patch
 
 import pickle
 import pyarrow as pa
@@ -87,6 +88,31 @@ class TestTimeTravelSchemaEvolution:
             assert view.field_names == ['id']
             assert self._read(view) == [{'id': 1}]
 
+    def test_snapshot_view_reuses_captured_metadata_after_schema_change(self):
+        initial = self._create([DataField(0, 'id', AtomicType('INT'))])
+        self._write(initial, {'id': 1})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
+        current = self.catalog.get_table('test.t')
+        self._write(current, {'renamed': 2})
+        window = current.copy({'incremental-between': '1,2', 'read.batch-size': '7'})
+        selected = current.copy_without_time_travel({'scan.mode': 'from-snapshot', 'scan.snapshot-id': '2'})
+        _, explicit = selected.metadata_reader().snapshot_view(1)
+        assert self._read(explicit) == [{'id': 1}]
+        assert selected.options()['scan.snapshot-id'] == '2'
+        captured = window.snapshot(1)
+        window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
+
+        with patch.object(type(window), 'snapshot', return_value=captured) as lookup:
+            snapshot, view = window.metadata_reader().snapshot_view(1)
+        lookup.assert_called_once_with(1)
+        assert snapshot is captured
+        assert view.resolve_snapshot().id == captured.id
+        assert view.options()['read.batch-size'] == '7'
+        assert window.options()['incremental-between'] == '1,2'
+        assert self._read(view) == [{'id': 1}]
+        worker = pickle.loads(pickle.dumps(view))
+        assert self._read(worker.copy({'read.batch-size': '3'})) == [{'id': 1}]
+
     def test_explicit_snapshot_and_time_travel_keep_the_same_sequence_order(self):
         self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
             pa.schema([('id', pa.int64()), ('seq', pa.int64())]), primary_keys=['id'],
@@ -116,6 +142,9 @@ class TestTimeTravelSchemaEvolution:
         refreshed = old.copy_with_latest_schema()
         assert refreshed.field_names == current.field_names
         assert refreshed.options()['sequence.field'] == 'seq'
+        _, past = current.metadata_reader().snapshot_view(2)
+        assert past.options()['sequence.field'] == 'seq'
+        assert current.options()['sequence.field'] == 'rev'
         view = current.pin_read_view()
         assert view.options()['sequence.field'] == 'rev'
         assert self._read(view) == [{'id': 1, 'rev': 20, 'seq': None}]

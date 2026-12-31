@@ -215,21 +215,6 @@ class RustTable(Table):
     def uuid(self):
         return self._native_table().uuid()
 
-    def manifest_list_reader(self):
-        from pypaimon.execution.native.manifest import ManifestLists
-        self._require_file_store("manifest list reads")
-        return ManifestLists(self)
-
-    def manifest_file_reader(self):
-        from pypaimon.execution.native.manifest import Manifests
-        self._require_file_store("manifest file reads")
-        return Manifests(self)
-
-    def index_manifest_file_reader(self):
-        from pypaimon.execution.native.manifest import IndexManifests
-        self._require_file_store("index manifest reads")
-        return IndexManifests(self)
-
     def path_factory(self):
         self._require_file_store("physical metadata inspection")
         return RustTablePaths(self)
@@ -268,6 +253,14 @@ class RustTable(Table):
         # REST clients can independently assign a creation time to the same schema.
         if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
             return self
+        return self._with_schema(native, schema)
+
+    def _with_snapshot_schema(self, snapshot):
+        from pypaimon.execution.native.metadata import _native_snapshot
+        native = self._native_table()._with_snapshot_schema(_native_snapshot(snapshot))
+        return self._with_schema(native, TableSchema.from_json(native.schema_json()))
+
+    def _with_schema(self, native, schema):
         view = copy(self)
         view._native = native
         view._set_schema(schema)

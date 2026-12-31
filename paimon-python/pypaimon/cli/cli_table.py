@@ -492,6 +492,39 @@ def cmd_table_list_snapshots(args):
         sys.exit(1)
 
 
+def _check_raw_file_access(table):
+    if table.options.query_auth_enabled:
+        raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+
+
+def _check_manifest_name(name):
+    if not name or name in ('.', '..') or any(char in name for char in ('/', '\\', '\x00')):
+        raise ValueError('Expected a file name within the table manifest directory.')
+
+
+def _manifest_rows(table, snapshot, kinds, limit):
+    """Read each requested list separately to retain its kind and name."""
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.read.system.manifests import manifest_row
+
+    if snapshot is None:
+        return []
+
+    lists = ManifestListManager(table)
+    rows = []
+    for kind in kinds:
+        name = getattr(snapshot, kind + '_manifest_list')
+        if not name:
+            continue
+        _check_manifest_name(name)
+        size = getattr(snapshot, kind + '_manifest_list_size')
+        for meta in lists.read(name, size):
+            rows.append({'type': kind, 'manifest_list': name, **manifest_row(meta)})
+            if len(rows) == limit:
+                return rows
+    return rows
+
+
 def cmd_table_list_manifests(args):
     """
     Execute the 'table list-manifests' command.
@@ -501,39 +534,13 @@ def cmd_table_list_manifests(args):
     Args:
         args: Parsed command line arguments.
     """
-    from pypaimon.utils.row_to_string import cast_row_to_string
-
     table = _open_schema_table(args)
     try:
+        _check_raw_file_access(table)
         snapshot = table.latest_snapshot() if args.snapshot_id is None else table.snapshot(args.snapshot_id)
 
-        manifests = []
         kinds = ('base', 'delta', 'changelog') if args.type == 'all' else (args.type,)
-        if snapshot is not None:
-            list_manager = table.manifest_list_reader()
-            for kind in kinds:
-                list_name = getattr(snapshot, kind + '_manifest_list')
-                if not list_name:
-                    continue
-                list_size = getattr(snapshot, kind + '_manifest_list_size')
-                for meta in list_manager.read(list_name, list_size):
-                    manifests.append({
-                        'type': kind,
-                        'manifest_list': list_name,
-                        'file_name': meta.file_name,
-                        'file_size': meta.file_size,
-                        'num_added_files': meta.num_added_files,
-                        'num_deleted_files': meta.num_deleted_files,
-                        'schema_id': meta.schema_id,
-                        'min_partition_stats': cast_row_to_string(meta.partition_stats.min_values),
-                        'max_partition_stats': cast_row_to_string(meta.partition_stats.max_values),
-                        'min_row_id': meta.min_row_id,
-                        'max_row_id': meta.max_row_id,
-                    })
-                    if args.limit is not None and len(manifests) >= args.limit:
-                        break
-                if args.limit is not None and len(manifests) >= args.limit:
-                    break
+        manifests = _manifest_rows(table, snapshot, kinds, args.limit)
 
         snapshot_id = snapshot.id if snapshot is not None else None
         if args.format == 'json':
@@ -545,8 +552,8 @@ def cmd_table_list_manifests(args):
                 print(f"No manifests found for table '{args.table}'.")
                 return
             import pandas as pd
-            columns = ['file_name', 'file_size', 'num_added_files', 'num_deleted_files', 'schema_id',
-                       'min_partition_stats', 'max_partition_stats', 'min_row_id', 'max_row_id']
+            from pypaimon.table.system.manifests_table import TABLE_TYPE
+            columns = [field.name for field in TABLE_TYPE.fields]
             for kind in kinds:
                 group = [meta for meta in manifests if meta['type'] == kind]
                 if not group:
@@ -571,18 +578,19 @@ def cmd_table_manifest(args):
     """
     table = _open_schema_table(args)
     try:
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+
+        _check_raw_file_access(table)
         name = args.file
-        if not name or name in ('.', '..') or any(char in name for char in ('/', '\\', '\x00')):
-            raise ValueError('--file must be a file name within the table manifest directory.')
-        manager = table.manifest_file_reader()
-        # Reading a single file preserves DELETE entries and their original order.
-        entries = manager.read(name, drop_stats=False)
+        _check_manifest_name(name)
         metadata = table.metadata_reader()
+        # A named manifest can be unreferenced. The files system table merges away DELETE entries.
+        entries = ManifestFileManager(table).read(name, drop_stats=False)
         key_fields = {}
         result = {
             'table': args.table,
             'manifest_file': name,
-            'manifest_path': manager.manifest_path + '/' + name,
+            'manifest_path': metadata.path_factory().manifest_path() + '/' + name,
             'entries': [_manifest_entry_to_dict(table, entry, metadata, key_fields) for entry in entries],
         }
         result = _manifest_json_value(result)
@@ -598,9 +606,7 @@ def cmd_table_manifest(args):
 
 
 def _file_metadata_view(table, snapshot_id):
-    # Reject before even looking up a historical snapshot.
-    if table.options.query_auth_enabled:
-        raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+    _check_raw_file_access(table)
     return table.metadata_reader().snapshot_view(snapshot_id)
 
 
@@ -673,8 +679,7 @@ def cmd_table_file(args):
     table = _open_schema_table(args)
     try:
         base_table = table.base_table if isinstance(table, SystemTable) else table
-        if base_table.options.query_auth_enabled:
-            raise NotImplementedError('Raw file metadata is not supported on a query-auth table.')
+        _check_raw_file_access(base_table)
         status = None
         missing = None
         non_file_found = False
@@ -1357,6 +1362,7 @@ def _open_schema_table(args):
 def _manifest_entry_to_dict(table, entry, metadata, key_fields):
     """Keep all stored file metadata and add the resolved data-file path and format."""
     from dataclasses import fields
+    from pypaimon.execution.python.table_paths import manifest_data_file_path
     from pypaimon.utils.path import format_identifier
 
     meta = entry.file
@@ -1370,7 +1376,7 @@ def _manifest_entry_to_dict(table, entry, metadata, key_fields):
         # Restore the names recorded by this file's schema after a rename.
         for name in ('min_key', 'max_key', 'key_stats'):
             file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = metadata.data_file_path(entry)
+    file['file_path'] = file['logical_path'] = manifest_data_file_path(metadata.path_factory(), entry)
     file['file_format'] = format_identifier(meta.file_name)
     file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
     return {

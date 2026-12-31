@@ -27,6 +27,15 @@ from pypaimon.utils import path_options
 from pypaimon.utils.path import resolve_path, to_file_io_path
 
 
+def manifest_data_file_path(paths: TablePaths, entry) -> str:
+    """Display a manifest entry's logical path before filesystem URI conversions."""
+    if entry.file.external_path is not None:
+        return entry.file.external_path
+    relative = paths.relative_bucket_path(tuple(entry.partition.values), entry.bucket)
+    bucket = resolve_path(paths.root(), relative)
+    return bucket.rstrip('/') + '/' + entry.file.file_name
+
+
 def _escape_partition_component(value: str) -> str:
     # Java PartitionPathUtils.CHAR_TO_ESCAPE (spaces and Unicode stay as-is).
     escape_chars = "\"#%'*/:=?\\{}[]^"

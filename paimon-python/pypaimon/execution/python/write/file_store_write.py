@@ -583,7 +583,7 @@ class FileStoreWrite:
         scanner = read_builder.with_filter(partition_filter).new_scan()._execution._file_scanner()
         # Sequence restoration reads file metadata, not query results. As in
         # Java's writer scan, include L0 and do not require SELECT or apply row
-        # filters/masks to internal state. Public plan_all stays guarded.
+        # filters/masks to internal state. Public all-file scans require unrestricted access.
         scanner.skip_level0 = False
 
         max_seq_numbers = {}

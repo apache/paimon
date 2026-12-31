@@ -32,6 +32,7 @@ from unittest import mock
 
 import pytest
 
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
@@ -115,10 +116,6 @@ class _StubTable:
         self.options = CoreOptions(Options.from_none())
         self.file_io = object()
         self._entries = entries
-
-    def metadata_reader(self):
-        from pypaimon.table.metadata_reader import TableMetadataReader
-        return TableMetadataReader(self)
 
     def tag_manager(self):
         return None
@@ -313,7 +310,7 @@ def _install_raw_full_text_read_builder(table, text_column_name, row_id_to_text,
 
 
 def _patch_snapshot(testcase, entries, snapshot=None):
-    """Stub TableMetadataReader.index_entries + snapshot resolution."""
+    """Stub IndexManifestFile.read_snapshot + snapshot resolution."""
 
     if snapshot is None:
         snapshot = types.SimpleNamespace(id=1)
@@ -334,8 +331,8 @@ def _patch_snapshot(testcase, entries, snapshot=None):
             return list(entries)
         return [e for e in entries if entry_filter(e)]
 
-    testcase._scan_patch = mock.patch(
-        "pypaimon.table.metadata_reader.TableMetadataReader.index_entries",
+    testcase._scan_patch = mock.patch.object(
+        IndexManifestFile, 'read_snapshot',
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(
