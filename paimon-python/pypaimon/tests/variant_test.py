@@ -1504,14 +1504,14 @@ class TestVariantPaimonTable(unittest.TestCase):
                     plain.new_read().to_arrow(splits).column_names,
                     projection)
 
-    @pytest.fixture
-    def projection_catalog(self):
+    def _use_projection_catalog(self):
         # The SQL and streaming projection tests exercise the Rust Variant reader.
+        if not native_runtime_available():
+            self.skipTest('pypaimon-rust not installed')
         self.catalog = CatalogFactory.create({'warehouse': self.catalog.warehouse, 'native.enabled': True})
 
-    @pytest.mark.usefixtures('projection_catalog')
-    @unittest.skipUnless(native_runtime_available(), 'pypaimon-rust not installed')
     def test_named_variant_projection_sql_escaped_path(self):
+        self._use_projection_catalog()
         schema = Schema.from_pyarrow_schema(
             self._pa_schema())
         identifier = 'default.named_variant_escaped_path'
@@ -1544,9 +1544,8 @@ class TestVariantPaimonTable(unittest.TestCase):
             self.assertEqual([1.0], actual)
             self.assertEqual(sql['x'].to_pylist(), actual)
 
-    @pytest.mark.usefixtures('projection_catalog')
-    @unittest.skipUnless(native_runtime_available(), 'pypaimon-rust not installed')
     def test_named_variant_projection_batch_and_stream(self):
+        self._use_projection_catalog()
         schema = Schema.from_pyarrow_schema(
             self._pa_schema())
         identifier = 'default.named_variant_projection'
