@@ -507,6 +507,51 @@ def test_official_multi_reads_without_statistics(tmp_path, missing):
                 _ = dataset.stats
 
 
+def test_normalization_from_training_episodes(tmp_path):
+    from pypaimon.data.generic_variant import GenericVariant
+
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse")})
+    train_ids = [2, 0]
+    keys = ("observation.state", "action")
+    for group, offset in (("original", 0), ("shifted", 1000)):
+        # Change only the held-out Episode. Unequal lengths make weighting by frame count observable.
+        root = tmp_path / group
+        features = {key: {"dtype": "float32", "shape": (2,), "names": ["x", "y"]} for key in keys}
+        writer = LeRobotDataset.create("local/" + group, root=root, fps=10, features=features, use_videos=False)
+        for start, length in [(0, 2), (10 + offset, 3), (20, 4)]:
+            for x in range(start, start + length):
+                state = torch.tensor([x, -x], dtype=torch.float32)
+                writer.add_frame({"observation.state": state, "action": state * 2, "task": "pick"})
+            writer.save_episode()
+        writer.finalize()
+        conn.load_from_lerobot(group, root.as_uri(), tag_name="s1")
+        table = conn.get_table(group + "_frames")
+        with closing(pm.PaimonLeRobotDataset(table, tag_name="s1", episodes=train_ids)) as train:
+            assert train.episodes == train_ids
+            # Like LeRobot's Parquet filter, the reader returns frames in storage order.
+            batch = next(iter(DataLoader(train, batch_size=len(train))))
+            assert batch["index"].tolist() == [0, 1, 5, 6, 7, 8]
+            # Selecting Episodes still exposes the full source statistics.
+            assert train.meta.stats["observation.state"]["mean"][0] == pytest.approx((120 + 3 * offset) / 9)
+
+        scan = conn.scan_lerobot_episodes(group, tag_name="s1", episodes=train_ids)
+        summaries = []
+        for row in scan.select(["length", "stats"]).to_arrow().to_pylist():
+            raw = GenericVariant.from_arrow_struct(row["stats"]).to_python()
+            summary = {}
+            for key in keys:
+                summary[key] = {k: np.atleast_1d(raw[key][k]) for k in ("min", "max", "mean", "std", "count")}
+                assert summary[key]["count"].item() == row["length"]
+            summaries.append(summary)
+        stats = aggregate_stats(summaries)
+
+        for key in keys:
+            frames = batch[key].numpy()
+            np.testing.assert_array_equal(stats[key]["count"], [6])
+            np.testing.assert_allclose(stats[key]["mean"], frames.mean(axis=0))
+            np.testing.assert_allclose(stats[key]["std"], frames.std(axis=0), rtol=1e-6)
+
+
 def test_merged_quantiles_for_act_training(tmp_path):
     from dataclasses import replace
 
