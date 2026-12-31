@@ -14,19 +14,3 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-
-try:
-    from functools import cached_property as cached_property
-except ImportError:
-    class cached_property:
-        """Cache a writer property in the instance dictionary on Python 3.6 and 3.7."""
-
-        def __init__(self, getter):
-            self.getter = getter
-
-        def __get__(self, instance, owner=None):
-            if instance is None:
-                return self
-            value = self.getter(instance)
-            instance.__dict__[self.getter.__name__] = value
-            return value
