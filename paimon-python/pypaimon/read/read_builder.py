@@ -25,7 +25,7 @@ from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.common.read_projection import OutputProjection, output_fields
+from pypaimon.common.read_projection import OutputProjection, output_fields, table_arrow_schema
 from pypaimon.common.projection_parser import parse_projection
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
@@ -59,7 +59,11 @@ class _ReadOptions:
         LIKE`` combined with ``AND``/``OR`` and parentheses; see
         :mod:`pypaimon.common.where_parser`. An empty string clears the filter.
         """
-        self._predicate = normalize_filter(predicate, self.table.fields)
+        # A self-MERGE read can already carry the SDK filter on a Ray worker.
+        if self._update_read and isinstance(predicate, dict):
+            self._predicate = predicate
+        else:
+            self._predicate = normalize_filter(predicate, self.table.fields)
         return self
 
     def with_projection(
@@ -120,6 +124,15 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     """Configure a batch read and its scan."""
 
     _partition_filter: Optional[Union[Predicate, dict]] = None
+
+    def arrow_schema(self):
+        return table_arrow_schema(self.table, self.read_type())
+
+    def new_indexed_lookup(self, key):
+        return self.table._read.new_indexed_lookup(self.table, key)
+
+    def take_indices(self, found, requested):
+        return self.table._read.take_indices(found, requested)
 
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.

@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.native.read.plan import NativeTableScan
+from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.read_builder import ReadBuilder
@@ -48,7 +48,7 @@ def _builder():
     table = SimpleNamespace(
         is_primary_key_table=False, partition_keys=['pt'],
         options=CoreOptions.from_dict({'data-evolution.enabled': 'true'}),
-        _read_builder_type=SimpleNamespace(create_scan=NativeTableScan))
+        _read=native_builder)
     return ReadBuilder(table).with_limit(10)
 
 
@@ -75,7 +75,8 @@ def test_scan_copy_and_empty_selection_are_independent_of_input_edits():
     assert scan._request.shard is None
     assert copied._request.row_ranges == ()
     assert copied._request.shard == (1, 2)
-    assert copied._execution is not scan._execution
+    with patch('pypaimon.execution.native.read.plan.create_scan', side_effect=[object(), object()]):
+        assert copied._execution is not scan._execution
 
 
 def test_scan_keeps_arrow_chunks_until_execution():
@@ -99,10 +100,10 @@ def test_invalid_changes_do_not_replace_a_configured_request():
 
 def test_planner_receives_limit_and_selection_once_per_plan():
     scan = _builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 3)])
-    with patch('pypaimon.execution.native.read.plan.native_plan') as native:
-        assert scan.plan() is native.return_value
+    with patch('pypaimon.execution.native.read.plan.create_scan') as native:
+        assert scan.plan() is native.return_value.plan.return_value
         scan.with_row_ranges([]).with_shard(0, 2)
-        assert scan.plan() is native.return_value
+        assert scan.plan() is native.return_value.plan.return_value
     before, after = [call[0][1] for call in native.call_args_list]
     assert before.row_ranges == ((1, 3),) and before.shard == (1, 3)
     assert after.row_ranges == () and after.shard == (0, 2)
@@ -153,5 +154,5 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
 
 def test_scan_request_does_not_parse_table_options():
     table = SimpleNamespace(is_primary_key_table=False,
-                            _read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
+                            _read=SimpleNamespace(create_scan=lambda scan: None))
     assert ReadBuilder(table).new_scan()._request == ScanRequest()

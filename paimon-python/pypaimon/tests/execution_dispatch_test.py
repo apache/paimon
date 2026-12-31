@@ -172,7 +172,7 @@ sys.meta_path.insert(0, BlockExecution())
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.write.update_validation import check_update_access
 
-table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
+table = SimpleNamespace(_read=SimpleNamespace(create_scan=lambda scan: None))
 scan = ReadBuilder(table).new_scan()
 request = scan.with_shard(1, 3)._request
 assert request.shard == (1, 3)

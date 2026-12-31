@@ -27,7 +27,6 @@ import pytest
 
 import pypaimon.multimodal as pmm
 from pypaimon.tests.commit_utils import python_messages
-from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.multimodal.query import ScanQuery
@@ -182,15 +181,17 @@ class ContiguousWindowPlanTest(unittest.TestCase):
 
         raw = table.raw_table
         native_plans = []
-        original_native_plan = NativeTableScan._plan
+        original_plan = TableScan.plan
 
         def record_native_plan(scan):
-            plan = original_native_plan(scan)
-            native_plans.append(plan)
+            from pypaimon.table.source.plan import is_native_plan
+            plan = original_plan(scan)
+            if is_native_plan(plan):
+                native_plans.append(plan)
             return plan
 
         from pypaimon.multimodal import window_dataset
-        with patch.object(NativeTableScan, "_plan", record_native_plan), \
+        with patch.object(TableScan, "plan", record_native_plan), \
                 patch.object(window_dataset, "row_id_input", wraps=window_dataset.row_id_input) as prepare:
             dataset = self._windows(ScanQuery(raw))
             prepare.assert_called_once()

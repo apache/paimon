@@ -719,7 +719,7 @@ def _metadata_batches(query, on, by, batch_size):
             yield metadata
 
     try:
-        for batch in read._execution.rebatch(validated(), batch_size):
+        for batch in read.table._read.batches().rebatch(validated(), batch_size):
             yield pa.Table.from_batches([batch])
     finally:
         reader.close()
@@ -812,7 +812,7 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._read._execution.read_row_ids(self._row_id_index, row_ids)
+            arrow = self._read._read_row_ids(self._row_id_index, row_ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.

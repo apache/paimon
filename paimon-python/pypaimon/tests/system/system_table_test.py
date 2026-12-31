@@ -109,7 +109,7 @@ def _fake_base(database: str = "db", table: str = "t", branch=None):
     identifier = Identifier.create(database, table, branch=branch)
     from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
-        _read_builder_type=PythonReadBuilder,
+        _read=PythonReadBuilder,
         identifier=identifier,
         file_io=object(),
         location=lambda: "/tmp/" + database + "/" + table,
