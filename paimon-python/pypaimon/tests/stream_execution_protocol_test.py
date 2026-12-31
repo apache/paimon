@@ -212,7 +212,7 @@ def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native)
 
 
 @pytest.mark.parametrize('native', _ENGINES)
-def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path, native):
+def test_iterators_only_acknowledge_and_cancel_their_own_frames(tmp_path, native):
     table = _table(tmp_path, native)
     _write(table, 10)
     scan = table.new_stream_read_builder().with_consumer_id('owners').new_streaming_scan()
@@ -224,7 +224,8 @@ def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path
             assert plan_snapshot_id(await old.__anext__()) == 1
             _write(table, 20)
             assert plan_snapshot_id(await current.__anext__()) == 2
-            assert table.consumer_manager().consumer('owners').next_snapshot == 2
+            # The first iterator is still open and never resumed after its yield.
+            assert table.consumer_manager().consumer('owners') is None
             await old.aclose()
             _write(table, 30)
             assert plan_snapshot_id(await current.__anext__()) == 3
@@ -240,7 +241,8 @@ def test_old_iterator_close_does_not_clear_a_new_iterator_pending_frame(tmp_path
 
 
 @pytest.mark.parametrize('native', _ENGINES)
-def test_sync_iterator_close_discards_unacknowledged_frame(tmp_path, native):
+@pytest.mark.parametrize('close_first', [False, True])
+def test_sync_iterator_switch_discards_unacknowledged_frame(tmp_path, native, close_first):
     table = _table(tmp_path, native)
     _write(table, 10)
     scan = table.new_stream_read_builder().with_consumer_id('sync-close').new_streaming_scan()
@@ -248,7 +250,8 @@ def test_sync_iterator_close_discards_unacknowledged_frame(tmp_path, native):
     try:
         assert plan_snapshot_id(next(iterator)) == 1
         assert scan.checkpoint() == 2
-        iterator.close()
+        if close_first:
+            iterator.close()
         _write(table, 20)
         resumed = scan.stream_sync()
         try:

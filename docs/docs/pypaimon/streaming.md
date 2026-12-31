@@ -77,10 +77,12 @@ finally:
 
 ### Manual Position Control
 
-With `with_consumer_id()`, both polling iterators save progress when you request
-the next plan. Closing an iterator early leaves its last plan unacknowledged.
-For manual control, call `scan.plan()` once per poll. After processing a plan,
-call `scan.notify_checkpoint_complete(scan.checkpoint())` to save progress.
+With `with_consumer_id()`, requesting the next plan from the same iterator
+acknowledges the previous plan. Switching iterators leaves the last yielded
+plan unacknowledged and keeps the scan at its current position. A new iterator
+can retry a failed checkpoint write. For manual control, call `scan.plan()`
+once per poll and `scan.notify_checkpoint_complete(scan.checkpoint())` after
+processing the plan.
 
 `next_snapshot_id` reads the current checkpoint. Assigning it calls `restore()`
 and discards any pending acknowledgement.

@@ -131,25 +131,29 @@ class AsyncStreamingTableScan:
     def next_snapshot_id(self, next_snapshot_id):
         self.restore(next_snapshot_id)
 
-    def _flush_pending_consumer(self):
-        if self._pending is not None:
-            _, checkpoint = self._pending
+    def _flush_pending_consumer(self, owner):
+        if self._pending is None:
+            return
+        pending_owner, checkpoint = self._pending
+        if pending_owner is None or pending_owner is owner:
+            # Once the caller resumes, any iterator can retry a failed write.
+            self._pending = (None, checkpoint)
             self.notify_checkpoint_complete(checkpoint)
-            self._pending = None
+        self._pending = None
 
     async def stream(self) -> AsyncGenerator[Plan, None]:
         """Poll public controls and acknowledge a yielded frame on resume."""
         owner = object()
         try:
             while True:
-                self._flush_pending_consumer()
+                self._flush_pending_consumer(owner)
                 checkpoint = self.checkpoint()
                 plan = self.plan()
                 if plan is None:
                     next_snapshot = self.checkpoint()
                     if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._pending = (owner, next_snapshot)
-                        self._flush_pending_consumer()
+                        self._pending = (None, next_snapshot)
+                        self._flush_pending_consumer(owner)
                     await asyncio.sleep(self.poll_interval)
                     continue
                 self._pending = (owner, self.checkpoint())
