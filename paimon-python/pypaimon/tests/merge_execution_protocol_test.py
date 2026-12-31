@@ -59,7 +59,7 @@ def native_protocol(monkeypatch, request):
             self.compiled = compiled
             calls.append(compiled)
 
-        def execute(self, batch):
+        def __call__(self, batch):
             from pypaimon.execution.common.merge_arrow import restore_join_keys
             return execute(restore_join_keys(batch, self.on_pairs), self.compiled)
 
@@ -119,7 +119,7 @@ def test_update_passes_the_original_callable_and_preserves_result_chunks(native_
 
     def execute(rows, compiled):
         input_schema, output_schema, clauses, mode = compiled
-        assert input_schema == batch.schema
+        assert input_schema is None
         assert output_schema == _update_schema()
         assert mode == 'update'
         assert clauses[0].condition == '"t.id" > 0'
@@ -304,7 +304,7 @@ def test_insert_callback_retains_source_aliases_and_dictionary_types():
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
-def test_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, operation):
+def test_transform_returns_one_deferred_sdk_execution(native_protocol, operation):
     clauses = [_NormalizedClause({'value': SourceColumnRef('value')})]
     schema = _update_schema()
     if operation == 'update':
@@ -316,18 +316,13 @@ def test_transform_keeps_empty_schema_and_compiled_state_local(native_protocol, 
         schema = pa.schema([pa.field('value', pa.int32())])
         transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec(clauses[0].spec))], schema)
     batch = _joined_batch()
-    empty = transform(batch.slice(0, 0))
-    assert empty.schema == schema
-    assert empty.num_rows == 0
-    assert native_protocol.calls == []
+    assert isinstance(transform, native_protocol.module.MergeBatchExecution)
     native_protocol.execute.return_value = schema.empty_table()
-    transform(batch)
-    transform(batch)
+    assert transform(batch).schema == schema
+    assert transform(batch).num_rows == 0
     assert len(native_protocol.calls) == 1
     assert native_protocol.calls[0][3] == operation
-    restored = pickle.loads(pickle.dumps(transform))
-    restored(batch)
-    assert len(native_protocol.calls) == 2
+    assert native_protocol.calls[0][0] is None
 
 
 @pytest.mark.parametrize('phase', ['compile', 'execute', 'callable'])
@@ -344,8 +339,8 @@ def test_failure_preserves_exception_identity_without_python_replay(native_proto
     else:
         native_protocol.execute.side_effect = lambda rows, compiled: compiled[2][0].assignments['value'].value(rows)
     with patch('pypaimon.execution.python.write.merge_transform.for_updates') as python:
-        transform = _native_update([_NormalizedClause({'value': callback})])
         with pytest.raises(ValueError) as caught:
+            transform = _native_update([_NormalizedClause({'value': callback})])
             transform(_joined_batch())
         assert caught.value is failure
         python.assert_not_called()
@@ -512,7 +507,7 @@ if native:
             return cls(output_schema)
         def __init__(self, output_schema):
             self.output_schema = output_schema
-        def execute(self, batch):
+        def __call__(self, batch):
             return self.output_schema.empty_table()
     from pypaimon.tests.merge_sdk_test_support import merge_sdk_module
     module = merge_sdk_module()

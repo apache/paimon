@@ -4256,11 +4256,63 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                 table.newRead()
                         .withFilter(nonPrimaryKeyFilter)
                         .withLimit(limit)
+                        .executeFilter()
                         .createReader(plan.splits());
         AtomicInteger cnt = new AtomicInteger(0);
         reader.forEachRemaining(row -> cnt.incrementAndGet());
         assertThat(cnt.get()).isEqualTo(limit);
         reader.close();
+    }
+
+    @Test
+    public void testLimitKeepsRowsMatchingFilter() throws Exception {
+        FileStoreTable table = createFileStoreTable();
+        writeOverlappingL0Records(table, 100);
+
+        // The reader may return rows which do not match, so it must not count them.
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(new PredicateBuilder(ROW_TYPE).equal(2, 100L))
+                        .withLimit(1);
+        List<Split> splits = readBuilder.newScan().plan().splits();
+        List<Integer> matching = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(splits)) {
+            reader.forEachRemaining(
+                    row -> {
+                        if (row.getLong(2) == 100L) {
+                            matching.add(row.getInt(1));
+                        }
+                    });
+        }
+        assertThat(matching).containsExactly(99);
+
+        try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(splits.get(0))) {
+            matching.clear();
+            reader.forEachRemaining(
+                    row -> {
+                        if (row.getLong(2) == 100L) {
+                            matching.add(row.getInt(1));
+                        }
+                    });
+        }
+        assertThat(matching).containsExactly(99);
+    }
+
+    @Test
+    public void testLimitWithPartitionFilter() throws Exception {
+        FileStoreTable table = createFileStoreTable();
+        writeOverlappingL0Records(table, 100);
+
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(new PredicateBuilder(ROW_TYPE).equal(0, 1))
+                        .withLimit(10);
+        AtomicInteger cnt = new AtomicInteger(0);
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().createReader(readBuilder.newScan().plan())) {
+            reader.forEachRemaining(row -> cnt.incrementAndGet());
+        }
+        assertThat(cnt.get()).isEqualTo(10);
     }
 
     @Test
@@ -4321,6 +4373,7 @@ public class PrimaryKeySimpleTableTest extends SimpleTableTestBase {
                 table.newRead()
                         .withFilter(nonPrimaryKeyFilter)
                         .withLimit(limit)
+                        .executeFilter()
                         .createReader(split);
         AtomicInteger cnt = new AtomicInteger(0);
         reader.forEachRemaining(row -> cnt.incrementAndGet());

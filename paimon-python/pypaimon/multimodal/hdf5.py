@@ -39,7 +39,6 @@ from pypaimon.multimodal.source_utils import (
     _validate_source_kerberos,
 )
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.write.commit_callback import CommitCallback
 
 
 _HDF5_SUFFIXES = (".h5", ".hdf5")
@@ -87,15 +86,6 @@ class Hdf5LoadResult:
     batch_count: Optional[int]
     row_count: int
     snapshot_id: Optional[int]
-
-
-class _SnapshotRecorder(CommitCallback):
-
-    def __init__(self):
-        self.snapshot_id = None
-
-    def call(self, context):
-        self.snapshot_id = context.snapshot.id
 
 
 def load_from_hdf5(
@@ -153,6 +143,8 @@ def load_from_hdf5(
 
 
 def _load_hdf5_files(table, files, transform, source_file_io, h5py):
+    from pypaimon.execution.common.commit import SnapshotIdRecorder
+
     target_schema = _target_schema(table.raw_table)
     write_builder = table.raw_table.new_batch_write_builder()
     table_write = None
@@ -160,7 +152,7 @@ def _load_hdf5_files(table, files, transform, source_file_io, h5py):
     commit_started = False
     batch_count = 0
     row_count = 0
-    snapshot_recorder = _SnapshotRecorder()
+    snapshot_recorder = SnapshotIdRecorder()
 
     try:
         table_write = write_builder.new_write()

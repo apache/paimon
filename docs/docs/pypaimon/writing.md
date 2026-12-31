@@ -238,11 +238,11 @@ Implementations must be **idempotent** — a callback may be invoked more than o
 if a failure occurs right after the commit succeeds.
 
 ```python
-from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+from pypaimon.write.commit_callback import CommitCallback
 
 class MyCallback(CommitCallback):
-    def call(self, context: CommitCallbackContext) -> None:
-        print(f"Committed snapshot {context.snapshot.id}, "
+    def call(self, context) -> None:
+        print(f"Committed snapshot {context.snapshot_id}, "
               f"{len(context.commit_entries)} entries, "
               f"identifier {context.identifier}")
 
@@ -260,10 +260,14 @@ table_write.close()
 table_commit.close()
 ```
 
-`CommitCallbackContext` provides:
+Both engines expose the following callback fields. Native execution passes
+the Rust SDK's `CommitCallbackContext` directly. Use `context.snapshot_id`
+for a portable snapshot ID. On native entries, `entry.partition_spec` gives
+the partition values and `entry.file.file_path` gives the resolved path.
 
 | Field            | Type                | Description                              |
 |------------------|---------------------|------------------------------------------|
+| `snapshot_id`    | `int`               | Committed snapshot ID                    |
 | `snapshot`       | `Snapshot`          | The committed snapshot (id, commit_kind, time_millis, next_row_id, …) |
 | `commit_entries` | `List[ManifestEntry]` | Delta manifest entries in this commit (each carries `file.first_row_id` when row-tracking is enabled) |
 | `identifier`     | `int`               | Commit identifier                        |

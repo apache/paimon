@@ -60,17 +60,19 @@ def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]
     return None
 
 
-def _extract_row_data_fields(data_type, out_fields: List[DataField]) -> int:
-    """Match SchemaManagerUtils.extractRowDataFields. Each ARRAY or MAP
-    consumes a placeholder in the path, independent of its spelling.
-    """
+def _extract_row_data_fields(data_type, out_fields: List[DataField],
+                             field_names: List[str], depth: int) -> int:
+    """Collect nested ROW fields and return the path depth after ARRAY and MAP wrappers."""
     if isinstance(data_type, RowType):
         out_fields.extend(data_type.fields)
     elif isinstance(data_type, ArrayType):
-        return _extract_row_data_fields(data_type.element, out_fields) + 1
+        return _extract_row_data_fields(data_type.element, out_fields, field_names, depth + 1)
     elif isinstance(data_type, MapType):
-        return _extract_row_data_fields(data_type.value, out_fields) + 1
-    return 1
+        # Some clients use placeholders other than 'value' for map values.
+        if depth < len(field_names) and field_names[depth].lower() == 'key':
+            raise ValueError(f"Cannot alter a map key in column path '{'.'.join(field_names)}'.")
+        return _extract_row_data_fields(data_type.value, out_fields, field_names, depth + 1)
+    return depth
 
 
 def _wrap_new_row_type(data_type, nested_fields: List[DataField]):
@@ -134,7 +136,7 @@ def _update_intermediate_column(new_fields, previous_fields, depth, prev_depth,
         if field.name != field_names[depth]:
             continue
         nested_fields: List[DataField] = []
-        new_depth = depth + _extract_row_data_fields(field.type, nested_fields)
+        new_depth = _extract_row_data_fields(field.type, nested_fields, field_names, depth + 1)
         _update_intermediate_column(
             nested_fields, new_fields, new_depth, depth, field_names, update_last_fn)
         field = new_fields[i]

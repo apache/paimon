@@ -30,7 +30,7 @@ import pytest
 ray = pytest.importorskip("ray")
 
 from pypaimon.common.options import CoreOptions
-from pypaimon.ray.search_execution import RaySearchTaskExecutor
+from pypaimon.ray.search_execution import RaySearchTaskExecutor, _execute_task
 from pypaimon.table.source.search_execution import SearchTask
 
 
@@ -68,8 +68,8 @@ builder = SimpleNamespace(new_vector_search_read=lambda: reader,
 for execute in (_execute_vector_search, _execute_batch_vector_search,
                 _execute_full_text_search, _execute_hybrid_search):
     assert execute(builder, concurrency=2) is result
-assert _execute_task(lambda context, item, dependency: context + item + dependency,
-                     b'context', b'item', b'dependency') == b'contextitemdependency'
+task = SimpleNamespace(execute=lambda dependency: b'task-' + dependency)
+assert _execute_task(task, b'dependency') == b'task-dependency'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
@@ -77,41 +77,32 @@ assert _execute_task(lambda context, item, dependency: context + item + dependen
 
 
 def test_shared_dependencies_resolve_once_without_dependent_worker_allocation():
-    contexts, submitted, values = [], [], {}
-    context = object()
+    submitted, values = [], {}
 
-    def put(value):
-        contexts.append(value)
-        return ('context', len(contexts))
-
-    def submit(operation, context_ref, item, *dependencies):
+    def submit(task, *dependencies):
         ref = len(submitted)
-        submitted.append((operation, context_ref, item, dependencies))
+        submitted.append((task, dependencies))
         return ref
 
     def get(ref):
         if ref not in values:
-            operation, context_ref, item, dependencies = submitted[ref]
-            value = contexts[context_ref[1] - 1]
-            values[ref] = operation(value, item, *(get(dependency) for dependency in dependencies))
+            task, dependencies = submitted[ref]
+            values[ref] = _execute_task(task, *(get(dependency) for dependency in dependencies))
         return values[ref]
 
     remote = SimpleNamespace(remote=submit)
     remote.options = lambda **kwargs: remote
-    dependency = SearchTask(lambda shared, item: item, context, b'scalar-result')
-    work = [SearchTask(lambda shared, item, scalar: item + scalar, context, item, (dependency,))
+    dependency = SearchTask(lambda shared, item: item, None, b'scalar-result')
+    work = [SearchTask(lambda shared, item, scalar: item + scalar, None, item, (dependency,))
             for item in (b'first-', b'second-')]
-    with patch.object(ray, 'put', side_effect=put), \
-            patch.object(ray, 'remote', return_value=remote), \
+    with patch.object(ray, 'remote', return_value=remote), \
             patch.object(ray, 'wait', side_effect=lambda refs, **kwargs: (refs[:1], refs[1:])), \
             patch.object(ray, 'get', side_effect=get), patch.object(ray, 'cancel'):
         assert list(RaySearchTaskExecutor(2).map(work, ordered=True)) == [
             (0, b'first-scalar-result'), (1, b'second-scalar-result')]
-    assert contexts == [context]
-    assert len(submitted) == 3
-    # The dependency is a top-level argument so Ray can resolve it before
-    # allocating either dependent worker, even if each task needs all CPUs.
-    assert submitted[1][3] == submitted[2][3] == (0,)
+    # Send the original tasks and pass the shared dependency as a top-level
+    # reference so Ray can resolve it before allocating a dependent worker.
+    assert submitted == [(dependency, ()), (work[0], (0,)), (work[1], (0,))]
 
 
 def test_concurrent_callback_maps_share_global_budget_and_release_slots_on_close():
@@ -121,11 +112,11 @@ def test_concurrent_callback_maps_share_global_budget_and_release_slots_on_close
     lock = Lock()
     submitted, outstanding, peak = [], set(), 0
 
-    def submit(operation, context, item, *dependencies):
+    def submit(task, *dependencies):
         nonlocal peak
         with lock:
             ref = len(submitted)
-            submitted.append(item)
+            submitted.append(task.item)
             outstanding.add(ref)
             peak = max(peak, len(outstanding))
             return ref
@@ -153,8 +144,7 @@ def test_concurrent_callback_maps_share_global_budget_and_release_slots_on_close
 
     remote = SimpleNamespace(remote=submit)
     remote.options = lambda **kwargs: remote
-    with patch.object(ray, 'put', return_value=None), \
-            patch.object(ray, 'remote', return_value=remote), \
+    with patch.object(ray, 'remote', return_value=remote), \
             patch.object(ray, 'wait', side_effect=wait), \
             patch.object(ray, 'get', side_effect=get), patch.object(ray, 'cancel'), \
             patch.object(executor._budget, 'wait', side_effect=no_slots), \
@@ -191,8 +181,7 @@ def test_cancellation_scope_reaches_native_callbacks_on_another_thread():
     def run():
         return list(child.map([SearchTask(None, None, 'item')]))
 
-    with patch.object(ray, 'put', return_value=None), \
-            patch.object(ray, 'remote', return_value=remote), \
+    with patch.object(ray, 'remote', return_value=remote), \
             patch.object(ray, 'wait', side_effect=wait), patch.object(ray, 'cancel') as cancel, \
             executor.cancellation_scope(cancelled), ThreadPoolExecutor(max_workers=1) as pool:
         child = executor.with_concurrency(1)
@@ -216,7 +205,7 @@ def test_python_primary_key_full_text_rejects_unsupported_executor_explicitly():
 
 def test_python_primary_key_vector_read_accepts_executor():
     from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
-    from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+    from pypaimon.execution.python.read.search.search_types import PrimaryKeyVectorScanPlan
 
     table = SimpleNamespace(options=CoreOptions.from_dict({
         'global-index.ivf-flat.index-columns': 'embedding', 'vector-index.search-mode': 'fast'}))
@@ -233,10 +222,10 @@ class _CallbackDriver:
         self.peak = 0
         self.lock = Lock()
 
-    def submit(self, operation, context, item, *dependencies):
+    def submit(self, task, *dependencies):
         with self.lock:
             ref = len(self.items)
-            self.items.append(item)
+            self.items.append(task.item)
             self.outstanding.add(ref)
             self.peak = max(self.peak, len(self.outstanding))
             return ref
@@ -283,8 +272,7 @@ def test_concurrent_reader_queries_do_not_share_cancellation_but_share_budget():
         with view.cancellation_scope(events[name]):
             return list(view.map([SearchTask(None, None, name)]))
 
-    with patch.object(ray, 'put', return_value=None), \
-            patch.object(ray, 'remote', return_value=driver.remote()), \
+    with patch.object(ray, 'remote', return_value=driver.remote()), \
             patch.object(ray, 'wait', side_effect=wait), \
             patch.object(ray, 'get', side_effect=driver.get), \
             patch.object(ray, 'cancel', side_effect=driver.cancel), ThreadPoolExecutor(max_workers=2) as pool:
@@ -334,8 +322,7 @@ def test_hybrid_failure_does_not_cancel_another_query_using_same_executor():
         query = builder(2, lambda ordinal, executor: run_route(name, ordinal, executor))
         return hybrid_search.execute(query, base)
 
-    with patch.object(ray, 'put', return_value=None), \
-            patch.object(ray, 'remote', return_value=driver.remote()), \
+    with patch.object(ray, 'remote', return_value=driver.remote()), \
             patch.object(ray, 'wait', side_effect=wait), \
             patch.object(ray, 'get', side_effect=driver.get), \
             patch.object(ray, 'cancel', side_effect=driver.cancel), ThreadPoolExecutor(max_workers=2) as pool:

@@ -157,7 +157,10 @@ class RustTable(Table):
         from pypaimon.execution.native.read import native_search_plan
         return native_search_plan
 
-    _search_result = _search
+    @property
+    def _search_result(self):
+        from pypaimon.execution.native.read import search_result
+        return search_result
 
     @property
     def _temporal(self):

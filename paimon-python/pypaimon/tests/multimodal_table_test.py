@@ -4369,6 +4369,22 @@ class MultimodalTableTest(unittest.TestCase):
         users.delete(where="name IN ('Alice', NULL)")
         self.assertEqual(rows[1:], sorted(users.scan().to_list(), key=lambda row: row["id"]))
 
+    def test_invalid_in_lists_do_not_commit(self):
+        rows = [{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]
+        users = self.conn.create_table(
+            "users", data=rows, schema=_schema({"id": pa.int32(), "name": pa.string()}),
+            options=_PARQUET_OPTIONS)
+        snapshots = users.raw_table.snapshot_manager()
+        before = snapshots.get_latest_snapshot().id
+
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.update(where="id IN (1 2)", values={"name": "unexpected"})
+        with self.assertRaisesRegex(ValueError, "IN list"):
+            users.delete(where="id NOT IN (,)")
+
+        self.assertEqual(before, snapshots.get_latest_snapshot().id)
+        self.assertEqual(rows, sorted(users.scan().to_list(), key=lambda row: row["id"]))
+
     def test_delete_by_filter(self):
         users = self.conn.create_table(
             "users",

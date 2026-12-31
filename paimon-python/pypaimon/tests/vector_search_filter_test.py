@@ -94,6 +94,8 @@ pytestmark = pytest.mark.python_only
 
 
 class _StubSchema:
+    id = 0
+
     def __init__(self):
         self.options = {}
 
@@ -541,9 +543,9 @@ class VectorReaderFactoryTest(unittest.TestCase):
 
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
-            LUMINA_IDENTIFIERS,
             LuminaVectorGlobalIndexReader,
         )
+        from pypaimon.globalindex.index_types import LUMINA_IDENTIFIERS
         from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
 
         io_meta = GlobalIndexIOMeta(file_name="vec.index", file_size=1)
@@ -815,7 +817,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
         from pypaimon.table.source.full_text_search_builder import (
             FullTextSearchBuilderImpl,
         )
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
 
@@ -862,7 +864,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
         from pypaimon.table.source.full_text_search_builder import (
             FullTextSearchBuilderImpl,
         )
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
 
@@ -927,7 +929,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
 
     def test_full_text_scan_adds_raw_split_for_uncovered_ranges(self):
         from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
             RawFullTextSearchSplit,
         )
@@ -950,7 +952,7 @@ class FullTextSearchBuilderDslTest(unittest.TestCase):
 
     def test_full_text_mode_overrides_global_mode_for_uncovered_ranges(self):
         from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
-        from pypaimon.table.source.full_text_search_split import RawFullTextSearchSplit
+        from pypaimon.execution.python.read.search.full_text_search_split import RawFullTextSearchSplit
 
         text_field = _field(1, "content", "STRING")
         entry = _entry(
@@ -1029,7 +1031,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                           splits_sorted[1].row_range_end))
 
     def test_unsupported_scalar_coverage_still_plans_raw_split(self):
-        from pypaimon.table.source.vector_search_split import (
+        from pypaimon.execution.python.read.search.vector_search_split import (
             IndexVectorSearchSplit,
             RawVectorSearchSplit,
         )
@@ -1073,7 +1075,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual([], raw[0].scalar_index_files)
 
     def test_composite_btree_does_not_cover_scalar_filter(self):
-        from pypaimon.table.source.vector_search_split import (
+        from pypaimon.execution.python.read.search.vector_search_split import (
             IndexVectorSearchSplit,
             RawVectorSearchSplit,
         )
@@ -1183,7 +1185,7 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
         entry = _entry(None, field_id=1, index_type="lumina-vector-ann",
                        file_name="vec.index", row_range_start=10,
@@ -1233,7 +1235,7 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
-        from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
         entry = _entry(None, field_id=1, index_type="lumina-vector-ann",
                        file_name="vec.index", row_range_start=10,
@@ -1541,7 +1543,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                          captured_io_metas[0][0].external_path)
 
     def test_full_mode_scan_adds_raw_split_for_unindexed_vector_rows(self):
-        from pypaimon.table.source.vector_search_split import (
+        from pypaimon.execution.python.read.search.vector_search_split import (
             IndexVectorSearchSplit,
             RawVectorSearchSplit,
         )
@@ -1577,7 +1579,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual([Range(5, 9)], raw[0].row_ranges)
 
     def test_vector_mode_overrides_global_mode_for_unindexed_vector_rows(self):
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         class _Snapshots:
             def get_latest_snapshot(self_inner):
@@ -1609,7 +1611,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                              for split in splits))
 
     def test_query_search_modes_override_table_modes_without_mutating_options(self):
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         for mode in ('full', 'detail'):
             for table_mode, scalar_mode, vector_mode, vector_end, expected in [
@@ -1641,7 +1643,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                     self.assertEqual(original_options, table.options.to_map())
 
     def test_fast_vector_mode_limits_scalar_fallback_to_vector_coverage(self):
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         entries = [
             _entry(None, field_id=1, index_type="lumina-vector-ann",
@@ -1678,7 +1680,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual([Range(0, 1)], raw[0].row_ranges)
 
     def test_full_mode_scan_adds_raw_split_for_uncovered_scalar_filter(self):
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         class _Snapshots:
             def get_latest_snapshot(self_inner):
@@ -1725,7 +1727,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
     def test_raw_vector_pre_filter_uses_scalar_search_mode(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[5])
         scalar_file = self.entries[2].index_file
@@ -1762,7 +1764,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
     def test_raw_pre_filter_query_mode_overrides_table_mode(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         table = _StubTable(fields=[self.id_field, self.embedding_field], entries=[])
         table.options = CoreOptions(Options({'scalar-index.search-mode': 'fast'}))
@@ -1788,7 +1790,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
     def test_raw_vector_pre_filter_keeps_full_fallback_as_ranges(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[5])
         scalar_file = self.entries[2].index_file
@@ -1851,7 +1853,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         self.assertEqual([10], result.results().to_list())
 
     def test_scan_threads_builder_options_to_raw_split_index_type(self):
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
         from pypaimon.table.source.batch_vector_search_builder import BatchVectorSearchBuilderImpl
 
         class _Snapshots:
@@ -2871,7 +2873,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import VectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import VectorSearchSplit
 
         num_splits = 1200
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -2929,7 +2931,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import (
+        from pypaimon.execution.python.read.search.vector_search_split import (
             IndexVectorSearchSplit,
             RawVectorSearchSplit,
         )
@@ -2981,7 +2983,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
-        from pypaimon.table.source.vector_search_split import (
+        from pypaimon.execution.python.read.search.vector_search_split import (
             IndexVectorSearchSplit,
             RawVectorSearchSplit,
         )
@@ -3028,7 +3030,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
     def test_read_routes_index_ranges_to_raw_when_scalar_index_missing(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+        from pypaimon.execution.python.read.search.vector_search_split import IndexVectorSearchSplit
 
         id_field = _field(0, "id")
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -3143,8 +3145,8 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
     def test_read_plan_pins_raw_search_to_planned_snapshot(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.search_types import VectorSearchScanPlan
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import VectorSearchScanPlan
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         snapshot = types.SimpleNamespace(id=7)
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -3173,8 +3175,8 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
     def test_read_does_not_reuse_snapshot_from_previous_plan(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.search_types import VectorSearchScanPlan
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import VectorSearchScanPlan
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         snapshot = types.SimpleNamespace(id=7)
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -3202,8 +3204,8 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
     def test_read_batch_does_not_reuse_snapshot_from_previous_plan(self):
         from pypaimon.execution.python.read.search.vector_search_read import BatchVectorSearchReadImpl
-        from pypaimon.table.source.search_types import VectorSearchScanPlan
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import VectorSearchScanPlan
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         snapshot = types.SimpleNamespace(id=7)
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -3231,8 +3233,8 @@ class VectorSearchManySplitsTest(unittest.TestCase):
 
     def test_read_plan_clears_conflicting_time_travel_options(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
-        from pypaimon.table.source.search_types import VectorSearchScanPlan
-        from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
+        from pypaimon.execution.python.read.search.search_types import VectorSearchScanPlan
+        from pypaimon.execution.python.read.search.vector_search_split import RawVectorSearchSplit
 
         snapshot = types.SimpleNamespace(id=7)
         embedding_field = _field(1, "embedding", "FLOAT")
@@ -3272,7 +3274,7 @@ class FullTextSearchManySplitsTest(unittest.TestCase):
 
     def test_full_text_read_threads_external_path_to_reader(self):
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
 
@@ -3318,7 +3320,7 @@ class FullTextSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
 
@@ -3376,7 +3378,7 @@ class FullTextSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
             RawFullTextSearchSplit,
         )
@@ -3445,7 +3447,7 @@ class FullTextSearchManySplitsTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
         from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
-        from pypaimon.table.source.full_text_search_split import (
+        from pypaimon.execution.python.read.search.full_text_search_split import (
             IndexFullTextSearchSplit,
         )
 

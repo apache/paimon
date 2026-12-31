@@ -165,7 +165,8 @@ stored in the catalog.
 
 In a table-scoped key, the catalog, database, or table component can be `*`. Avoid setting
 conflicting values in overlapping table patterns. Reset session options after using them so
-they do not affect later queries.
+they do not affect later queries. In the example below, `default` is a database name.
+Quote it with backticks in SQL identifiers and leave it unquoted inside option keys.
 
 ```sql
 -- Global default for queries in this session.
@@ -173,14 +174,14 @@ SET 'scan.timestamp-millis' = '1697018249001';
 
 -- Override it for one table.
 SET 'paimon.mycatalog.default.T.scan.timestamp-millis' = '1697018249000';
-SELECT * FROM mycatalog.default.T;
+SELECT * FROM mycatalog.`default`.T;
 
 RESET 'paimon.mycatalog.default.T.scan.timestamp-millis';
 RESET 'scan.timestamp-millis';
 
 -- Match default.T in any catalog.
 SET 'paimon.*.default.T.scan.timestamp-millis' = '1697018249000';
-SELECT * FROM mycatalog.default.T;
+SELECT * FROM mycatalog.`default`.T;
 RESET 'paimon.*.default.T.scan.timestamp-millis';
 ```
 

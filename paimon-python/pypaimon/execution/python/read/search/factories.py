@@ -147,12 +147,11 @@ def new_full_text_scan(request):
 
 def new_full_text_read(request):
     request = copy(request)
-    definition = _primary_key_full_text_definition(request)
-    if definition is not None:
+    if _primary_key_full_text_definition(request) is not None:
         from pypaimon.execution.python.read.search.primary_key_full_text_read import PrimaryKeyFullTextRead
         return PrimaryKeyFullTextRead(
             request._table, request._limit, request._text_columns(), request._query,
-            definition=definition, partition_filter=request._partition_filter)
+            partition_filter=request._partition_filter)
     if request._filter is not None and not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise NotImplementedError("Full-text row filters require a data-evolution table")
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead

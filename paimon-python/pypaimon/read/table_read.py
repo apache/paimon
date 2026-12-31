@@ -73,8 +73,8 @@ class TableRead(TorchReadMixin, source.TableRead):
     def __setstate__(self, state):
         read_support.restore_state(self, state)
 
-    def _read_row_ids(self, index, row_ids, *, blob_parallelism=None):
-        return self.table._read.reader.read_row_ids(self, index, row_ids, blob_parallelism=blob_parallelism)
+    def _read_row_ids(self, plan, row_ids, *, blob_parallelism=None):
+        return self.table._read.reader.read_row_ids(self, plan, row_ids, blob_parallelism=blob_parallelism)
 
     def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.

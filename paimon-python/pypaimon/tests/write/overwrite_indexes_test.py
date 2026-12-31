@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import python_messages
+from pypaimon.tests.commit_utils import callback_snapshot, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
@@ -251,8 +251,12 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
             assert _rows(table) == [dict(id=3, pt='b', region='eu'), dict(id=4, pt='b', region='eu'),
                                     dict(id=10, pt='a', region='us')]
             callback.call.assert_called_once()
-            assert all(tuple(entry.partition.values) == ('a', 'us')
-                       for entry in callback.call.call_args[0][0].commit_entries)
+            entries = callback.call.call_args[0][0].commit_entries
+            assert entries
+            for entry in entries:
+                spec = (entry.partition_spec if isinstance(table, RustTable)
+                        else table.metadata_reader().partition_spec(entry.partition))
+                assert spec == {'pt': 'a', 'region': 'us'}
             remaining = table.metadata_reader().index_entries(latest)
             if index_change == 'delete':
                 assert remaining == []
@@ -353,7 +357,7 @@ def test_global_index_delete_recovers_lost_response_before_rechecking_current_fi
         assert {entry.partition.values[0] for entry in table.metadata_reader().index_entries(latest)} == {'b'}
         callback.call.assert_called_once()
         context = callback.call.call_args[0][0]
-        assert context.snapshot == latest
+        assert callback_snapshot(context) == latest
         assert context.commit_entries == []
         assert all(table.file_io.exists(path) for path in paths)
         assert _rows(table, before) == _rows(table) == _ROWS

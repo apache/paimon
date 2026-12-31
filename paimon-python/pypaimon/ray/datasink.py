@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from ray.data.block import BlockAccessor
 from ray.data.datasource.datasink import Datasink
 
-from pypaimon.execution.common.commit import _SnapshotIdRecorder
+from pypaimon.execution.common.commit import SnapshotIdRecorder
 from pypaimon.execution.common.commit_options import SNAPSHOT_IGNORE_EMPTY_COMMIT
 from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
@@ -179,7 +179,7 @@ def commit_results(sink, result):
         sink.on_write_start()
     commit = sink._writer_builder.new_commit()
     try:
-        recorder = _SnapshotIdRecorder()
+        recorder = SnapshotIdRecorder()
         if sink.table._table_type_name != Table.FORMAT_TABLE and hasattr(commit, "add_commit_callback"):
             commit.add_commit_callback(recorder)
         commit.commit(messages)

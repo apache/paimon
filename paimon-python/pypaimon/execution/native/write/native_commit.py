@@ -18,11 +18,8 @@
 """Publish native messages and import explicitly constructed Python messages."""
 
 from contextlib import contextmanager
-from functools import cached_property
 
-from pypaimon.write.commit_callback import CommitCallbackContext
 from pypaimon.execution.common.commit import BatchCommit, StreamCommit, conflict_baseline
-from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
@@ -78,7 +75,7 @@ class _NativeCommit:
                 create_native_commit, self.table, self.commit_user, self.overwrite_partition,
                 batch=isinstance(self, BatchCommit), context=self._context)
         if self._commit_callbacks and not self._callbacks_registered:
-            self._execution.add_commit_callback(native_commit_callback(self.table, self._commit_callbacks))
+            self._execution.add_commit_callback(native_commit_callback(self._commit_callbacks))
             self._callbacks_registered = True
         return self._execution
 
@@ -174,32 +171,8 @@ def prepare_native_row_id_conflict_check(table, messages):
     return native, converted
 
 
-class _NativeCommitContext(CommitCallbackContext):
-    """All listeners share the same lazily converted notification."""
-
-    def __init__(self, table, context):
-        self._table = table
-        self._context = context
-        self.identifier = context.identifier
-
-    @property
-    def snapshot_id(self):
-        return self._context.snapshot_id
-
-    @cached_property
-    def snapshot(self):
-        from pypaimon.snapshot.snapshot import Snapshot
-        return JSON.from_json(self._context._snapshot_json(), Snapshot)
-
-    @cached_property
-    def commit_entries(self):
-        from pypaimon.execution.native.read.file_scan import manifest_entries
-        return manifest_entries(self._table, self._context.commit_entries)
-
-
-def native_commit_callback(table, callbacks):
-    def notify(native_context):
-        context = _NativeCommitContext(table, native_context)
+def native_commit_callback(callbacks):
+    def notify(context):
         for callback in callbacks:
             callback.call(context)
 

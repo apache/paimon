@@ -200,6 +200,8 @@ def test_worker_transform_is_serializable_after_compilation():
     )
     batch = pa.table({'t._ROW_ID': [7], 't.id': pa.array([42], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
+    from pypaimon_rust.datafusion import MergeBatchExecution
+    assert type(transform) is MergeBatchExecution
     restored = cloudpickle.loads(cloudpickle.dumps(transform))
     assert restored(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
 

@@ -69,10 +69,17 @@ public class VariantShreddingReadPlanFactory implements ShreddingReadPlanFactory
 
     private final RowType logicalRowType;
     private final boolean caseSensitive;
+    private final boolean hasVariantFields;
 
     public VariantShreddingReadPlanFactory(RowType logicalRowType, boolean caseSensitive) {
+        this(logicalRowType, caseSensitive, containsVariantFields(logicalRowType));
+    }
+
+    VariantShreddingReadPlanFactory(
+            RowType logicalRowType, boolean caseSensitive, boolean hasVariantFields) {
         this.logicalRowType = logicalRowType;
         this.caseSensitive = caseSensitive;
+        this.hasVariantFields = hasVariantFields;
     }
 
     @Override
@@ -83,7 +90,7 @@ public class VariantShreddingReadPlanFactory implements ShreddingReadPlanFactory
     @Override
     public boolean shouldCreateReadPlan(
             Map<String, Map<String, String>> fieldMetadata, @Nullable Object fileSchema) {
-        return fileSchema instanceof GroupType && containsVariantFields(logicalRowType);
+        return hasVariantFields && fileSchema instanceof GroupType;
     }
 
     @Override
@@ -123,7 +130,7 @@ public class VariantShreddingReadPlanFactory implements ShreddingReadPlanFactory
         return VariantShreddingTypePruner.clip(variantRowType, parquetType);
     }
 
-    private static boolean containsVariantFields(DataType dataType) {
+    static boolean containsVariantFields(DataType dataType) {
         if (dataType instanceof VariantType || VariantMetadataUtils.isVariantRowType(dataType)) {
             return true;
         }

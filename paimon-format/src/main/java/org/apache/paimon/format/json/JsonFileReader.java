@@ -245,7 +245,12 @@ public class JsonFileReader extends AbstractTextFileReader {
     private Object convertPrimitiveStringToType(
             String str, DataType dataType, JsonOptions options) {
         try {
-            return JsonMapKeyConverter.convert(str, dataType);
+            Object value = JsonMapKeyConverter.convert(str, dataType);
+            // The decimal cast returns null on overflow. JSON nulls are handled before conversion.
+            if (value == null && dataType.is(DataTypeRoot.DECIMAL)) {
+                throw new IllegalArgumentException("Decimal overflow for " + dataType + ": " + str);
+            }
+            return value;
         } catch (Exception e) {
             return handleParseError(e);
         }

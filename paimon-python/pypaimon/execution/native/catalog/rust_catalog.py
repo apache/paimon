@@ -405,7 +405,7 @@ def _option_value_to_string(value, key='') -> str:
     if isinstance(value, bool):
         return 'true' if value else 'false'
     if isinstance(value, list) and key.startswith('full-text.'):
-        from pypaimon.globalindex.full_text_options import _option_value as full_text_option_value
+        from pypaimon.execution.common.full_text_options import full_text_option_value
         return full_text_option_value(value)
     if isinstance(value, (list, tuple, dict)):
         return json.dumps(value)

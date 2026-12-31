@@ -109,10 +109,10 @@ class IndexManifestFile(IndexManifestFileReader):
         self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read(self, index_manifest_name: str) -> List[IndexManifestEntry]:
-        index_manifest_path = f"{self.manifest_path}/{index_manifest_name}"
+        return _unique_index_entries(self._read_entries(index_manifest_name), {})
 
-        if not self.file_io.exists(index_manifest_path):
-            return []
+    def _read_entries(self, index_manifest_name):
+        index_manifest_path = f"{self.manifest_path}/{index_manifest_name}"
 
         with self.file_io.new_input_stream(index_manifest_path) as input_stream:
             file_bytes = input_stream.read()
@@ -261,11 +261,19 @@ class IndexManifestFile(IndexManifestFileReader):
     ) -> Optional[str]:
         if not adds and not deletes:
             return previous_name
-        previous = self.read(previous_name) if previous_name else []
-        _validate_global_index_deletes(previous, deletes)
-        delete_files = {(e.index_file.index_type, e.index_file.file_name) for e in deletes}
-        survivors = [e for e in previous
-                     if (e.index_file.index_type, e.index_file.file_name) not in delete_files]
+        current = {}
+        previous = _unique_index_entries(self._read_entries(previous_name), current) if previous_name else []
+        for entry in deletes:
+            meta = entry.index_file
+            original = current.pop(_file_key(entry), None)
+            if _is_global_index(meta.index_type):
+                if original is None:
+                    raise RuntimeError(
+                        'Trying to delete global index file %s which does not exist.' % meta.file_name)
+                _check_same_index_entry(original, entry, deleting=True)
+
+        survivors = [entry for entry in previous if _file_key(entry) in current]
+        adds = _unique_index_entries(adds, current)
         check_centroid_deletes(survivors, deletes)
         routers = centroid_routers(adds, survivors)
         if routers:
@@ -335,24 +343,30 @@ class IndexManifestFile(IndexManifestFileReader):
         }
 
 
-def _validate_global_index_deletes(previous_entries, deleted_entries) -> None:
-    # Java combines global indexes by index type and file name. Verify each
-    # removal against the current entry, including metadata-only reassignment.
-    # HASH and DV keep their existing bucket/index-specific deletion rules.
-    current = {(entry.index_file.index_type, entry.index_file.file_name): entry
-               for entry in previous_entries if _is_global_index(entry.index_file.index_type)}
-    for deleted in deleted_entries:
-        meta = deleted.index_file
-        if not _is_global_index(meta.index_type):
+def _file_key(entry):
+    return entry.index_file.index_type, entry.index_file.file_name
+
+
+def _unique_index_entries(entries, current):
+    # Older manifests may repeat identical ADDs. Normalize them before planning
+    # deletes, while preserving distinct files belonging to the same sorted run.
+    result = []
+    for entry in entries:
+        key = _file_key(entry)
+        if _is_global_index(entry.index_file.index_type) and key in current:
+            _check_same_index_entry(current[key], entry)
             continue
-        previous = current.pop((meta.index_type, meta.file_name), None)
-        if previous is None:
-            raise RuntimeError(
-                'Trying to delete global index file %s which does not exist.' % meta.file_name)
-        if (previous.partition != deleted.partition or previous.bucket != deleted.bucket
-                or not _same_file_metadata(previous.index_file, meta)):
-            raise RuntimeError(
-                'Index file %s metadata does not match the current entry.' % meta.file_name)
+        current[key] = entry
+        result.append(entry)
+    return result
+
+
+def _check_same_index_entry(previous, entry, *, deleting=False):
+    if ((not deleting and previous.kind != entry.kind)
+            or previous.partition != entry.partition or previous.bucket != entry.bucket
+            or not _same_file_metadata(previous.index_file, entry.index_file)):
+        raise RuntimeError(
+            'Index file %s metadata does not match the current entry.' % entry.index_file.file_name)
 
 
 def _same_file_metadata(current: IndexFileMeta, deleted: IndexFileMeta) -> bool:

@@ -130,7 +130,7 @@ def _make_read(table, read_type, nested_name_paths=None):
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
     read._execution = PythonTableRead.__new__(PythonTableRead)
     vars(read._execution).update(
-        request=read,
+        limit=None, include_row_kind=False,
         table=table, read_type=read.read_type, predicate=None, output_projection=read.output_projection,
         _adapter_read_type=adapter, _adapter_paths=paths)
     return read

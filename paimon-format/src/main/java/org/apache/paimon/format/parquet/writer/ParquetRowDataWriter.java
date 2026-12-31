@@ -702,9 +702,10 @@ public class ParquetRowDataWriter {
         int julianDay;
         long nanosOfDay;
         long mills = timestamp.getMillisecond();
-        julianDay = (int) ((mills / MILLIS_IN_DAY) + JULIAN_EPOCH_OFFSET_DAYS);
+        julianDay = (int) (Math.floorDiv(mills, MILLIS_IN_DAY) + JULIAN_EPOCH_OFFSET_DAYS);
         nanosOfDay =
-                (mills % MILLIS_IN_DAY) * NANOS_PER_MILLISECOND + timestamp.getNanoOfMillisecond();
+                Math.floorMod(mills, MILLIS_IN_DAY) * NANOS_PER_MILLISECOND
+                        + timestamp.getNanoOfMillisecond();
 
         ByteBuffer buf = ByteBuffer.allocate(12);
         buf.order(ByteOrder.LITTLE_ENDIAN);

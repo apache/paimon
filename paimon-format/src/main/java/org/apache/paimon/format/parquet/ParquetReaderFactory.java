@@ -22,6 +22,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.columnar.VectorizedColumnBatch;
 import org.apache.paimon.data.columnar.writable.WritableColumnVector;
+import org.apache.paimon.data.shredding.MapSelectedKeysMetadataUtils;
 import org.apache.paimon.data.shredding.MapSharedShreddingReadPlanFactory;
 import org.apache.paimon.data.shredding.ShreddingReadPlan;
 import org.apache.paimon.format.FormatMetadataUtils;
@@ -48,6 +49,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.Pair;
@@ -109,8 +111,13 @@ public class ParquetReaderFactory implements FormatReaderFactory {
     private static final Logger LOG = LoggerFactory.getLogger(ParquetReaderFactory.class);
     private final Options conf;
     private final RowType readType;
+    private final DataField[] readFields;
     private final int batchSize;
     private final boolean caseSensitive;
+    private final boolean mayNeedMapShredding;
+    private final boolean hasVariantFields;
+    private final ShreddingReadPlan identityReadPlan;
+    private final List<ShreddingReadPlanFactory> shreddingReadPlanFactories;
     @Nullable private final List<Predicate> predicates;
 
     /**
@@ -130,8 +137,15 @@ public class ParquetReaderFactory implements FormatReaderFactory {
             Options conf, RowType readType, int batchSize, @Nullable List<Predicate> predicates) {
         this.conf = conf;
         this.readType = readType;
+        this.readFields = readFields(readType);
         this.batchSize = batchSize;
         this.caseSensitive = conf.getOptional(CatalogOptions.CASE_SENSITIVE).orElse(true);
+        this.mayNeedMapShredding = mayNeedMapShredding(readType);
+        this.hasVariantFields = VariantShreddingReadPlanFactory.containsVariantFields(readType);
+        this.identityReadPlan = ShreddingReadPlanFactories.identity(readType);
+        this.shreddingReadPlanFactories =
+                createShreddingReadPlanFactories(
+                        readType, caseSensitive, mayNeedMapShredding, hasVariantFields);
         this.predicates = predicates == null ? null : new ArrayList<>();
         if (predicates != null) {
             Set<String> projectedFields =
@@ -192,6 +206,16 @@ public class ParquetReaderFactory implements FormatReaderFactory {
     @VisibleForTesting
     Map<MessageType, RequestedSchema> requestedSchemaCache() {
         return requestedSchemaCache;
+    }
+
+    @VisibleForTesting
+    boolean mayNeedMapShredding() {
+        return mayNeedMapShredding;
+    }
+
+    @VisibleForTesting
+    boolean hasVariantFields() {
+        return hasVariantFields;
     }
 
     @Nullable
@@ -332,13 +356,9 @@ public class ParquetReaderFactory implements FormatReaderFactory {
 
         // The reader owns the open stream from here, so close it if the setup below fails.
         try {
-            ShreddingReadPlan readPlan =
-                    ShreddingReadPlanFactories.createReadPlan(
-                            readType,
-                            readFieldMetadata(reader),
-                            fileSchema,
-                            shreddingReadPlanFactories(readType));
-            DataField[] physicalReadFields = readFields(readPlan.physicalRowType());
+            ShreddingReadPlan readPlan = createShreddingReadPlan(reader, fileSchema);
+            DataField[] physicalReadFields =
+                    readPlan.isIdentity() ? readFields : readFields(readPlan.physicalRowType());
             RequestedSchema requestedSchema =
                     readPlan.isIdentity()
                             ? getOrCreateRequestedSchema(fileSchema)
@@ -405,14 +425,64 @@ public class ParquetReaderFactory implements FormatReaderFactory {
         return requestedSchemaCache.computeIfAbsent(fileSchema, this::createRequestedSchema);
     }
 
-    private List<ShreddingReadPlanFactory> shreddingReadPlanFactories(RowType readType) {
-        return Arrays.<ShreddingReadPlanFactory>asList(
-                new MapSharedShreddingReadPlanFactory(readType),
-                new VariantShreddingReadPlanFactory(readType, caseSensitive));
+    private ShreddingReadPlan createShreddingReadPlan(
+            ParquetFileReader reader, MessageType fileSchema) {
+        if (!mayNeedMapShredding && !hasVariantFields) {
+            return identityReadPlan;
+        }
+        Map<String, Map<String, String>> fieldMetadata =
+                mayNeedMapShredding
+                        ? readFieldMetadataForShredding(reader)
+                        : Collections.emptyMap();
+        return ShreddingReadPlanFactories.createReadPlan(
+                readType, fieldMetadata, fileSchema, shreddingReadPlanFactories);
+    }
+
+    private static List<ShreddingReadPlanFactory> createShreddingReadPlanFactories(
+            RowType readType,
+            boolean caseSensitive,
+            boolean mayNeedMapShredding,
+            boolean hasVariantFields) {
+        if (!mayNeedMapShredding && !hasVariantFields) {
+            return Collections.emptyList();
+        }
+        List<ShreddingReadPlanFactory> factories = new ArrayList<>(2);
+        if (mayNeedMapShredding) {
+            factories.add(new MapSharedShreddingReadPlanFactory(readType));
+        }
+        if (hasVariantFields) {
+            factories.add(new VariantShreddingReadPlanFactory(readType, caseSensitive, true));
+        }
+        return Collections.unmodifiableList(factories);
+    }
+
+    private static boolean mayNeedMapShredding(DataType dataType) {
+        if (dataType instanceof MapType) {
+            return true;
+        }
+        if (dataType instanceof RowType) {
+            for (DataField field : ((RowType) dataType).getFields()) {
+                if (MapSelectedKeysMetadataUtils.isMapSelectedKeysField(field)
+                        || mayNeedMapShredding(field.type())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (dataType instanceof ArrayType) {
+            return mayNeedMapShredding(((ArrayType) dataType).getElementType());
+        }
+        if (dataType instanceof VectorType) {
+            return mayNeedMapShredding(((VectorType) dataType).getElementType());
+        }
+        if (dataType instanceof MultisetType) {
+            return mayNeedMapShredding(((MultisetType) dataType).getElementType());
+        }
+        return false;
     }
 
     private RequestedSchema createRequestedSchema(MessageType fileSchema) {
-        return createRequestedSchema(fileSchema, readFields(readType));
+        return createRequestedSchema(fileSchema, readFields);
     }
 
     private static DataField[] readFields(RowType readType) {
@@ -664,6 +734,11 @@ public class ParquetReaderFactory implements FormatReaderFactory {
             columns[i] = createParquetWritableColumnVector(batchSize, readFields[i].type());
         }
         return columns;
+    }
+
+    @VisibleForTesting
+    Map<String, Map<String, String>> readFieldMetadataForShredding(ParquetFileReader reader) {
+        return readFieldMetadata(reader);
     }
 
     public static Map<String, Map<String, String>> readFieldMetadata(ParquetFileReader reader) {

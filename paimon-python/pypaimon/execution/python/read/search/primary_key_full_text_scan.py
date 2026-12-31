@@ -19,7 +19,8 @@
 from copy import copy
 
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
+from pypaimon.execution.python.read.search.search_types import (
+    PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
 
 from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import (

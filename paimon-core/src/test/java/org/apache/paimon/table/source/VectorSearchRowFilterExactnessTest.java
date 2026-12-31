@@ -27,15 +27,22 @@ import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.geo.WkbTestUtils;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.GlobalIndexerFactory;
+import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
+import org.apache.paimon.globalindex.testfulltext.TestFullTextGlobalIndexerFactory;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
+import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
@@ -44,6 +51,7 @@ import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
@@ -56,27 +64,43 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Vector search with a row filter must rank an exact match set: candidate-only scalar index answers
@@ -501,6 +525,155 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @CsvSource({
+        "fast,false",
+        "fast,true",
+        "full,false",
+        "full,true",
+        "detail,false",
+        "detail,true"
+    })
+    void testVectorMixedOrWithActiveEsRange(String mode, boolean refine) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "mixed_or_" + mode + refine,
+                        schemaBuilder(refine)
+                                .column("category", DataTypes.STRING())
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        mode));
+        String[] names = {"lake", "other"};
+        float[][] vectors = linearVectors(2);
+        writeCategorizedRows(table, names, new String[] {"left", "right"}, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitIdBTreeIndex(table, 2);
+        buildAndCommitStringIndex(table, "name", names, new Range(0, 1), "bitmap");
+
+        // Row 1 is nearest, but only row 0 satisfies the filter.
+        withMixedOrFilter(
+                table, 3, filter -> assertThat(search(table, filter, 1)).containsExactly(0L));
+    }
+
+    static void withMixedOrFilter(FileStoreTable table, int category, Consumer<Predicate> search)
+            throws Exception {
+        commitIndex(
+                table,
+                Arrays.asList(
+                        scalarFile(TextMatch.INDEX_TYPE, 1, 1, 1),
+                        scalarFile("es-index", category, 0, 1)));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.or(
+                        PredicateBuilder.and(
+                                builder.equal(0, 0),
+                                builder.contains(1, BinaryString.fromString("lake"))),
+                        builder.greaterThan(category, BinaryString.fromString("zzz")));
+
+        // The ES string range returns the entire shard as candidates.
+        GlobalIndexReader reader = mock(GlobalIndexReader.class);
+        when(reader.visitGreaterThan(any(), any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(0, 1)))));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), any(), eq(2L), any(), any(), any())).thenReturn(reader);
+        GlobalIndexerFactory es = mock(GlobalIndexerFactory.class);
+        when(es.supportsFullTextSearch()).thenReturn(true);
+        when(es.createForRead(any(), any())).thenReturn(indexer);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class, CALLS_REAL_METHODS)) {
+            factories.when(() -> GlobalIndexerFactoryUtils.load("es-index")).thenReturn(es);
+            factories
+                    .when(() -> GlobalIndexerFactoryUtils.load(TextMatch.INDEX_TYPE))
+                    .thenReturn(new TestFullTextGlobalIndexerFactory());
+            search.accept(filter);
+            verify(reader, atLeastOnce())
+                    .visitGreaterThan(any(), eq(BinaryString.fromString("zzz")));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"bitmap,true", "btree,true", "bitmap,false"})
+    void testVectorOrWithDisjointEsShard(String type, boolean deleted) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "disjoint_es_or_" + type + deleted,
+                        schemaBuilder(false)
+                                .column("category", DataTypes.STRING())
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        "fast")
+                                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true"));
+        String[] names = {"lake", "brook", "other"};
+        String[] categories = {"left", "right", "right"};
+        float[][] vectors = linearVectors(3);
+        writeCategorizedRows(table, names, categories, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitStringIndex(table, "name", names, new Range(0, 0), type);
+        buildAndCommitStringIndex(table, "category", categories, new Range(1, 1), "btree");
+        commitIndex(table, Collections.singletonList(scalarFile("es-index", 3, 2, 2)));
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.or(
+                        builder.contains(1, BinaryString.fromString("lake")),
+                        builder.equal(3, BinaryString.fromString("right")));
+        if (deleted) {
+            DeletionVectorTestUtils.commitDeletionVectors(table, 2L);
+            assertThat(search(table, filter, 1)).containsExactly(1L);
+            assertThat(search(table, filter, 2))
+                    .containsExactly("bitmap".equals(type) ? new Long[] {0L, 1L} : new Long[] {1L});
+            return;
+        }
+
+        // Recover from a lossy contains arm. The live ES shard has no backing file or provider.
+        buildAndCommitNameBTreeIndex(table, names, new Range(1, 1));
+        VectorSearchBuilder search =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .withVector(vectors[1])
+                        .withFilter(filter)
+                        .withLimit(1);
+        VectorScan.Plan plan = search.newVectorScan().scan();
+        IndexVectorSearchSplit split = (IndexVectorSearchSplit) plan.splits().get(0);
+        Set<IndexFileMeta> files = new HashSet<>(split.scalarIndexFiles());
+        assertThat(files).anyMatch(file -> "es-index".equals(file.indexType()));
+        RoaringNavigableMap64 eligible = RoaringNavigableMap64.bitmapOf(0L, 1L, 2L);
+        RoaringNavigableMap64 proven;
+        try (DataEvolutionGlobalIndexScanner scanner =
+                DataEvolutionGlobalIndexScanner.createForScalarFilters(
+                                table, plan.snapshot(), null, files)
+                        .get()) {
+            proven =
+                    FilteredRowIdReader.exactOrMatches(
+                            scanner,
+                            table.rowType(),
+                            filter,
+                            files,
+                            eligible,
+                            new DataEvolutionIndexSchema(table));
+        }
+        assertThat(eligible).containsExactly(0L, 1L, 2L);
+        assertThat(proven).containsExactly(0L, 1L);
+        DataEvolutionVectorRead read = (DataEvolutionVectorRead) search.newVectorRead();
+        ScoredGlobalIndexResult top =
+                read.eval(
+                                read.createGlobalIndexer(Collections.singletonList(split)),
+                                table.store().pathFactory().globalIndexFileFactory(),
+                                split.rowRangeStart(),
+                                split.rowRangeEnd(),
+                                split.vectorIndexFiles(),
+                                vectors[1],
+                                1,
+                                proven,
+                                null,
+                                ForkJoinPool.commonPool())
+                        .join()
+                        .get();
+        assertThat(top.results()).containsExactly(1L);
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"fast", "full", "detail"})
     void testOrBranchOutsideRankingRange(String mode) throws Exception {
         FileStoreTable table =
@@ -637,7 +810,7 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                     @Override
                     protected ScoredGlobalIndexResult readRawSearch(
                             List<Range> ranges,
-                            org.apache.paimon.utils.RoaringNavigableMap64 include,
+                            RoaringNavigableMap64 include,
                             GlobalIndexer indexer,
                             float[] query) {
                         throw new AssertionError(
@@ -805,6 +978,46 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         VectorScan.Plan plan = builder.newVectorScan().scan();
         assertThat(rawRanges(plan)).containsExactly(new Range(4, 7));
         assertThat(builder.newVectorRead().read(plan).results()).containsExactly(6L);
+    }
+
+    @Test
+    void testRawPreFilterRetainsRowsOutsideEvaluatedCoverage() throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "raw_partial_term",
+                        schemaBuilder(false)
+                                .option(
+                                        CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key(),
+                                        "full"));
+        float[][] vectors = linearVectors(4);
+        write(table, new String[] {"other", "other", "lake", "other"}, vectors);
+        Predicate term = new PredicateBuilder(table.rowType()).matchAny(1, "lake");
+        DataEvolutionVectorRead read =
+                (DataEvolutionVectorRead)
+                        table.newVectorSearchBuilder()
+                                .withVectorColumn("vec")
+                                .withVector(vectors[0])
+                                .withFilter(term)
+                                .withLimit(1)
+                                .newVectorRead();
+        RawVectorSearchSplit raw =
+                new RawVectorSearchSplit(
+                        Collections.singletonList(new Range(0, 3)),
+                        Arrays.asList(
+                                scalarFile(TextMatch.INDEX_TYPE, 1, 0, 1),
+                                scalarFile("btree", 1, 0, 3)),
+                        null);
+        // Metadata rules out the term on [0, 1]. The BTree cannot decide the remaining rows.
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            factories
+                    .when(
+                            () ->
+                                    GlobalIndexerFactoryUtils.selectFiles(
+                                            eq(TextMatch.INDEX_TYPE), any(), eq(term), any()))
+                    .thenReturn(Collections.emptyList());
+            assertThat(read.rawPreFilter(Collections.singletonList(raw))).containsExactly(2L, 3L);
+        }
     }
 
     @Test
@@ -990,8 +1203,7 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         return getTable(identifier);
     }
 
-    private static org.apache.paimon.utils.RoaringNavigableMap64 search(
-            FileStoreTable table, Predicate filter, int limit) {
+    private static RoaringNavigableMap64 search(FileStoreTable table, Predicate filter, int limit) {
         return table.newVectorSearchBuilder()
                 .withVector(new float[] {1.0f, 0.0f})
                 .withVectorColumn("vec")
@@ -1230,6 +1442,302 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
     }
 
     @Test
+    void testCompressedExactMatches() {
+        int rows = 10_000_000;
+        RoaringNavigableMap64 matches = alternatingRows(rows);
+        RowType type = RowType.of(DataTypes.STRING());
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate term = builder.matchAny(0, "lake");
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        Set<IndexFileMeta> textFiles =
+                Collections.singleton(scalarFile(TextMatch.INDEX_TYPE, 0, 0, rows - 1));
+        GlobalIndexEvaluator.Evaluation text = evaluation(term, matches);
+        assertThat(FilteredRowIdReader.isExact(type, term, text, textFiles, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, term, text, textFiles, schema))
+                .isSameAs(matches);
+
+        Predicate contains = builder.contains(0, BinaryString.fromString("ake"));
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, 0, rows - 1));
+        GlobalIndexEvaluator.Evaluation bitmap = evaluation(contains, matches);
+        assertThat(FilteredRowIdReader.isExact(type, contains, bitmap, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, contains, bitmap, files, schema))
+                .isSameAs(matches);
+
+        files.add(scalarFile("btree", 0, 0, 1000));
+        assertThat(FilteredRowIdReader.isExact(type, contains, bitmap, files, schema)).isFalse();
+        RoaringNavigableMap64 exact =
+                FilteredRowIdReader.exactResultRows(type, contains, bitmap, files, schema);
+        assertThat(exact.getLongCardinality()).isEqualTo(rows / 2 - 501);
+        assertThat(exact.intersects(0, 1001)).isFalse();
+        assertThat(RoaringNavigableMap64.and(exact, matches)).isEqualTo(exact);
+        assertThat(matches.getLongCardinality()).isEqualTo(rows / 2);
+        assertThat(matches.contains(1000)).isTrue();
+    }
+
+    @Test
+    void testExactMatchesAtLongMax() {
+        long end = Long.MAX_VALUE;
+        RoaringNavigableMap64 matches = RoaringNavigableMap64.bitmapOf(end - 4, end - 2, end);
+        RowType type = RowType.of(DataTypes.STRING());
+        Predicate filter = new PredicateBuilder(type).contains(0, BinaryString.fromString("ake"));
+        GlobalIndexEvaluator.Evaluation evaluation = evaluation(filter, matches);
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, end - 4, end - 4));
+        files.add(scalarFile("bitmap", 0, end - 2, end));
+        // The gap between files contains no hit.
+        assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
+                .isSameAs(matches);
+
+        files.add(scalarFile("btree", 0, end - 1, end));
+        assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema)).isFalse();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
+                .containsExactly(end - 4, end - 2);
+        assertThat(matches.contains(end)).isTrue();
+    }
+
+    @Test
+    void testExactMatchesWithSparseWideGap() {
+        long far = 1L << 38;
+        RowType type = RowType.of(DataTypes.STRING());
+        Predicate filter = new PredicateBuilder(type).contains(0, BinaryString.fromString("iver"));
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("btree", 0, 0, 1));
+        files.add(scalarFile("bitmap", 0, far, far + 1));
+        RoaringNavigableMap64 sparse = RoaringNavigableMap64.bitmapOf(0L, far + 1);
+        GlobalIndexEvaluator.Evaluation sparseEval = evaluation(filter, sparse);
+        assertThat(FilteredRowIdReader.isExact(type, filter, sparseEval, files, schema)).isFalse();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, sparseEval, files, schema))
+                .containsExactly(far + 1);
+        assertThat(sparse.contains(0L)).isTrue();
+
+        // The exclusion spans both a dense cluster and a distant hit outside exact coverage.
+        int rows = 10_000_000;
+        RoaringNavigableMap64 dense = alternatingRows(rows);
+        dense.add(far - 2);
+        dense.add(far + 1);
+        files.add(scalarFile("btree", 0, 2, rows - 1));
+        GlobalIndexEvaluator.Evaluation denseEval = evaluation(filter, dense);
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, denseEval, files, schema))
+                .containsExactly(far + 1);
+        assertThat(dense.getLongCardinality()).isEqualTo(rows / 2 + 2);
+
+        long end = Long.MAX_VALUE;
+        RoaringNavigableMap64 maxSpan = RoaringNavigableMap64.bitmapOf(0L, end - 2, end);
+        GlobalIndexEvaluator.Evaluation maxEval = evaluation(filter, maxSpan);
+        Set<IndexFileMeta> maxFiles = new HashSet<>();
+        maxFiles.add(scalarFile("btree", 0, 0, 1));
+        maxFiles.add(scalarFile("bitmap", 0, end - 2, end));
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, maxEval, maxFiles, schema))
+                .containsExactly(end - 2, end);
+        maxFiles.add(scalarFile("btree", 0, end, end));
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, maxEval, maxFiles, schema))
+                .containsExactly(end - 2);
+    }
+
+    @Test
+    void testExactMatchesExcludesEsIndexFields() {
+        RowType type =
+                RowType.of(
+                        new DataField(0, "content", DataTypes.STRING()),
+                        new DataField(1, "title", DataTypes.STRING()));
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate contains = builder.contains(0, BinaryString.fromString("iver"));
+        Predicate range = builder.greaterThan(1, BinaryString.fromString("zzz"));
+        Predicate filter = PredicateBuilder.and(contains, range);
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, 0, 3));
+        files.add(scalarFile("btree", 0, 0, 1));
+        files.add(scalarFile("es-index", 1, 0, 3));
+        files.add(scalarFile(TextMatch.INDEX_TYPE, 1, 0, 3));
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        DataEvolutionGlobalIndexScanner scanner = mock(DataEvolutionGlobalIndexScanner.class);
+        RoaringNavigableMap64 matches = RoaringNavigableMap64.bitmapOf(0L, 1L, 2L, 3L);
+        RoaringNavigableMap64 eligible = RoaringNavigableMap64.bitmapOf(0L, 1L, 3L);
+        GlobalIndexEvaluator.Evaluation combined = evaluation(filter, matches);
+        assertThat(FilteredRowIdReader.isExact(type, filter, combined, files, schema)).isFalse();
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                scanner, type, filter, combined, files, eligible, schema))
+                .isEmpty();
+
+        // Without the title predicate, keep eligible rows proven by the bitmap.
+        GlobalIndexEvaluator.Evaluation content = evaluation(contains, matches);
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                scanner, type, contains, content, files, eligible, schema))
+                .containsExactly(3L);
+
+        // Native text matches imply non-nullness and do not depend on the ES reader.
+        Predicate term = builder.matchAny(1, "brook");
+        Predicate guarded = PredicateBuilder.and(builder.isNotNull(1), term);
+        GlobalIndexEvaluator.Evaluation text = evaluation(term, RoaringNavigableMap64.bitmapOf(1L));
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                scanner, type, guarded, text, files, eligible, schema))
+                .containsExactly(1L);
+        when(scanner.scanWithCoverage(eq(term), same(eligible))).thenReturn(Optional.of(text));
+        assertThat(
+                        FilteredRowIdReader.exactOrMatches(
+                                scanner,
+                                type,
+                                PredicateBuilder.or(term, range),
+                                files,
+                                eligible,
+                                schema))
+                .containsExactly(1L);
+        verify(scanner, never()).scanWithCoverage(eq(range), any());
+    }
+
+    @Test
+    void testExactMatchesOutsideEsRanges() {
+        RowType type = RowType.of(DataTypes.STRING(), DataTypes.STRING());
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate contains = builder.contains(0, BinaryString.fromString("lake"));
+        DataEvolutionGlobalIndexScanner scanner = mock(DataEvolutionGlobalIndexScanner.class);
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, 0, 1));
+        files.add(scalarFile("btree", 0, 0, 0));
+        files.add(scalarFile("es-index", 0, 2, 2));
+        for (RoaringNavigableMap64 rows :
+                Arrays.asList(
+                        RoaringNavigableMap64.bitmapOf(0L, 1L),
+                        RoaringNavigableMap64.bitmapOf(0L, 1L, 2L))) {
+            GlobalIndexEvaluator.Evaluation result = evaluation(contains, rows);
+            assertThat(
+                            FilteredRowIdReader.exactMatches(
+                                    scanner, type, contains, result, files, rows, schema))
+                    .containsExactly(1L);
+        }
+
+        // Overlapping ES shards on the second field must not remove hits outside their union.
+        Predicate filter =
+                PredicateBuilder.and(
+                        contains, builder.greaterThan(1, BinaryString.fromString("z")));
+        files.add(scalarFile("bitmap", 0, 3, 6));
+        files.add(scalarFile("btree", 1, 0, 6));
+        files.add(scalarFile("es-index", 1, 3, 4));
+        files.add(scalarFile("es-index", 1, 4, 5));
+        RoaringNavigableMap64 rows = RoaringNavigableMap64.bitmapOf(0L, 1L, 3L, 4L, 5L, 6L);
+        GlobalIndexEvaluator.Evaluation combined = evaluation(filter, rows);
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                scanner, type, filter, combined, files, rows, schema))
+                .containsExactly(1L, 6L);
+        assertThat(rows).containsExactly(0L, 1L, 3L, 4L, 5L, 6L);
+    }
+
+    @Test
+    void testRedundantNotNullKeepsProvenOrMatches() {
+        RowType type = RowType.of(new DataField(0, "name", DataTypes.STRING()));
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate river = builder.equal(0, BinaryString.fromString("river"));
+        Predicate lake = builder.contains(0, BinaryString.fromString("lake"));
+        Predicate guard = builder.isNotNull(0);
+        Predicate filter = PredicateBuilder.and(guard, PredicateBuilder.or(river, lake));
+        Set<IndexFileMeta> files = new HashSet<>();
+        files.add(scalarFile("bitmap", 0, 0, 4));
+        files.add(scalarFile("btree", 0, 0, 1));
+        RoaringNavigableMap64 eligible = RoaringNavigableMap64.bitmapOf(0L, 1L, 2L, 3L);
+        DataEvolutionGlobalIndexScanner scanner = mock(DataEvolutionGlobalIndexScanner.class);
+        GlobalIndexEvaluator.Evaluation equality =
+                evaluation(river, RoaringNavigableMap64.bitmapOf(1L));
+        GlobalIndexEvaluator.Evaluation contains =
+                evaluation(lake, RoaringNavigableMap64.bitmapOf(0L, 1L, 3L, 4L));
+        when(scanner.scanWithCoverage(river, eligible)).thenReturn(Optional.of(equality));
+        when(scanner.scanWithCoverage(lake, eligible)).thenReturn(Optional.of(contains));
+
+        // Both arms reject null. Equality independently proves row 1 inside the lossy range.
+        assertThat(
+                        FilteredRowIdReader.exactOrMatches(
+                                scanner, type, filter, files, eligible, compatibleSchema()))
+                .containsExactly(1L, 3L);
+        verify(scanner, never()).scanWithCoverage(guard, eligible);
+    }
+
+    @Test
+    void testRTreeExcludesOnlyUnsupportedCandidateRanges() {
+        RowType type = RowType.of(DataTypes.GEOMETRY("EPSG:3857"));
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate bbox = builder.bboxIntersects(0, -1, -1, 2, 2);
+        Predicate filter = PredicateBuilder.and(bbox, builder.equal(0, WkbTestUtils.point(1, 1)));
+        DataEvolutionIndexSchema schema = compatibleSchema();
+        Set<IndexFileMeta> files = Collections.singleton(scalarFile("rtree", 0, 0, 1));
+        RoaringNavigableMap64 matches = RoaringNavigableMap64.bitmapOf(0L, 2L);
+        GlobalIndexEvaluator.Evaluation supported = evaluation(bbox, matches);
+        assertThat(FilteredRowIdReader.isExact(type, bbox, supported, files, schema)).isTrue();
+        assertThat(FilteredRowIdReader.exactResultRows(type, bbox, supported, files, schema))
+                .isSameAs(matches);
+
+        GlobalIndexEvaluator.Evaluation combined = evaluation(filter, matches);
+        assertThat(FilteredRowIdReader.isExact(type, filter, combined, files, schema)).isFalse();
+        assertThat(FilteredRowIdReader.exactResultRows(type, filter, combined, files, schema))
+                .containsExactly(2L);
+        assertThat(matches).containsExactly(0L, 2L);
+    }
+
+    private static RoaringNavigableMap64 alternatingRows(int rows) {
+        RoaringNavigableMap64 matches = new RoaringNavigableMap64();
+        for (int i = 0; i < rows; i += 2) {
+            matches.add(i);
+        }
+        return matches;
+    }
+
+    private static GlobalIndexEvaluator.Evaluation evaluation(
+            Predicate predicate, RoaringNavigableMap64 matches) {
+        GlobalIndexEvaluator.Evaluation evaluation = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+        when(evaluation.result()).thenReturn(GlobalIndexResult.create(matches));
+        when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(predicate));
+        return evaluation;
+    }
+
+    private static DataEvolutionIndexSchema compatibleSchema() {
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        return schema;
+    }
+
+    private static IndexFileMeta scalarFile(String type, int fieldId, long from, long to) {
+        return new IndexFileMeta(
+                type,
+                type + "_" + fieldId + "_" + from,
+                1,
+                to - from + 1,
+                new GlobalIndexMeta(from, to, fieldId, null, null),
+                null);
+    }
+
+    @Test
+    void testExactBitmapHitsOutsideCandidateRanges() throws Exception {
+        FileStoreTable table = createTable("bitmap_exact_ranges", schemaBuilder(false));
+        String[] names = {"a lake", "brook", "lake", "river"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        buildAndCommitStringIndex(table, "name", names, new Range(0, 3), "bitmap");
+        buildAndCommitNameBTreeIndex(table, names, new Range(0, 1));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (Predicate filter :
+                Arrays.asList(
+                        builder.contains(1, BinaryString.fromString("iver")),
+                        builder.endsWith(1, BinaryString.fromString("iver")),
+                        builder.like(1, BinaryString.fromString("%i_er")))) {
+            assertThat(search(table, filter, 4)).as("%s", filter).containsExactly(3L);
+        }
+        Predicate and =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("ake")),
+                        builder.greaterOrEqual(1, BinaryString.fromString("a")));
+        assertThat(search(table, and, 4)).containsExactly(2L);
+    }
+
+    @Test
     public void testRefineDisabledExcludesEveryCandidateOnlyAnswer() throws Exception {
         FileStoreTable table = createTable("vector_refine_off", schemaBuilder(false));
         String[] names = {"alpha", "beta zeta", "gamma"};
@@ -1375,6 +1883,21 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         }
     }
 
+    private void writeCategorizedRows(
+            FileStoreTable table, String[] names, String[] categories, float[][] vectors)
+            throws Exception {
+        GenericRow[] rows = new GenericRow[names.length];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] =
+                    GenericRow.of(
+                            i,
+                            BinaryString.fromString(names[i]),
+                            new GenericArray(vectors[i]),
+                            BinaryString.fromString(categories[i]));
+        }
+        write(table, rows);
+    }
+
     private void write(FileStoreTable table, String[] names, float[][] vectors) throws Exception {
         BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
         try (BatchTableWrite write = writeBuilder.newWrite();
@@ -1428,23 +1951,27 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
 
     private void buildAndCommitNameBTreeIndex(FileStoreTable table, String[] names, Range rowRange)
             throws Exception {
+        buildAndCommitStringIndex(
+                table, "name", names, rowRange, BTreeGlobalIndexerFactory.IDENTIFIER);
+    }
+
+    private void buildAndCommitStringIndex(
+            FileStoreTable table, String column, String[] values, Range rowRange, String type)
+            throws Exception {
         Options options = table.coreOptions().toConfiguration();
-        DataField nameField = table.rowType().getField("name");
+        DataField field = table.rowType().getField(column);
         GlobalIndexSingleColumnWriter writer =
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
-                                table,
-                                BTreeGlobalIndexerFactory.IDENTIFIER,
-                                Collections.singletonList(nameField),
-                                options);
-        // The btree writer needs sorted keys.
+                                table, type, Collections.singletonList(field), options);
+        // Both writers need sorted keys.
         Integer[] order = new Integer[(int) rowRange.count()];
         for (int i = 0; i < order.length; i++) {
             order[i] = (int) rowRange.from + i;
         }
-        Arrays.sort(order, (a, b) -> names[a].compareTo(names[b]));
+        Arrays.sort(order, (a, b) -> values[a].compareTo(values[b]));
         for (int rowId : order) {
-            writer.write(BinaryString.fromString(names[rowId]), rowId - rowRange.from);
+            writer.write(BinaryString.fromString(values[rowId]), rowId - rowRange.from);
         }
         commitIndex(
                 table,
@@ -1452,8 +1979,8 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
                         table.fileIO(),
                         table.coreOptions(),
                         rowRange,
-                        nameField.id(),
-                        BTreeGlobalIndexerFactory.IDENTIFIER,
+                        field.id(),
+                        type,
                         writer.finish()));
     }
 

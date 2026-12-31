@@ -40,7 +40,11 @@ def _table(tmp_path, options=None, *, native=False, partition_keys=None):
 @pytest.mark.parametrize('stream', [False, True])
 def test_documented_update_and_commit_api(tmp_path, native, stream):
     from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
-    from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
+    from pypaimon.write.commit_callback import CommitCallback
+    if native:
+        from pypaimon_rust import CommitCallbackContext
+    else:
+        from pypaimon.write.commit_callback import CommitCallbackContext
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=native)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -53,7 +57,7 @@ def test_documented_update_and_commit_api(tmp_path, native, stream):
             assert context.commit_entries
             if stream:
                 assert context.identifier == len(snapshots) + 1
-            snapshots.append(context.snapshot.id)
+            snapshots.append(context.snapshot_id)
 
     keys = pa.array([1], pa.int32())
     update = builder.new_update().with_update_type(update_cols=['value'])

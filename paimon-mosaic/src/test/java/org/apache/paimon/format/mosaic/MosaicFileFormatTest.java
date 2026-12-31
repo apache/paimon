@@ -54,7 +54,7 @@ class MosaicFileFormatTest {
         MosaicFileFormat format = createFormat();
         RowType rowType = DataTypes.ROW(DataTypes.INT(), DataTypes.STRING());
         FormatReaderFactory readerFactory =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>());
         assertThat(readerFactory).isInstanceOf(MosaicReaderFactory.class);
     }
 

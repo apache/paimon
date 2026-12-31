@@ -31,7 +31,6 @@ from packaging.version import Version
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
-from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.aggregate import (
     _DATASETS_SCHEMA,
     _next_dataset_uuid,
@@ -745,6 +744,8 @@ class PaimonLeRobotWriter:
         return bool(self._episode_frames)
 
     def flush(self):
+        from pypaimon.execution.common.commit import SnapshotIdRecorder
+
         self._require_open("flush")
         if self.pending_episodes == 0:
             return None
@@ -758,7 +759,7 @@ class PaimonLeRobotWriter:
             episode_builder = self._metadata_tables["episodes"].new_batch_write_builder()
             episode_commit = episode_builder.new_commit()
             resources.callback(episode_commit.close)
-            episode_recorder = _SnapshotRecorder()
+            episode_recorder = SnapshotIdRecorder()
             episode_commit.add_commit_callback(episode_recorder)
             episode_write = episode_builder.new_write()
             resources.callback(episode_write.close)
@@ -893,12 +894,14 @@ class PaimonLeRobotWriter:
         )
 
     def _ensure_batch(self):
+        from pypaimon.execution.common.commit import SnapshotIdRecorder
+
         if self._table_write is not None:
             return
         builder = self._table.raw_table.new_batch_write_builder()
         self._table_write = builder.new_write()
         self._table_commit = builder.new_commit()
-        self._snapshot_recorder = _SnapshotRecorder()
+        self._snapshot_recorder = SnapshotIdRecorder()
         self._table_commit.add_commit_callback(self._snapshot_recorder)
 
     def _fail_batch(self, abort):

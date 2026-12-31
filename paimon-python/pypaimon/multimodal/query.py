@@ -934,14 +934,10 @@ class BatchVectorQuery(_PreFilterQuery):
                 for result in results]
 
     def _read_batch_results(self, results):
-        from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-
         projection = self._effective_projection()
         if (len(results) <= 1 or self._metadata_only_result()
                 or (projection and not self._configured_read_builder()._output_fields())):
             return [self._read_global_index_result(result) for result in results]
-        if any(isinstance(result, GlobalIndexSplitResult) for result in results):
-            return self._table._search_result.read_split_batch(self, results)
         return self._table._search_result.read_batch(self, results)
 
     def _read_shared_rows(self, selection):
