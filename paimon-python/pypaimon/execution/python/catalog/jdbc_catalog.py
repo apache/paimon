@@ -542,7 +542,7 @@ class JdbcCatalog(PythonCatalog):
         renamed_path = True
         try:
             with self.connection.transaction():
-                self.connection.execute(
+                updated = self.connection.execute(
                     "UPDATE paimon_tables SET database_name = ?, table_name = ? "
                     "WHERE catalog_key = ? AND database_name = ? AND table_name = ?",
                     (
@@ -553,6 +553,9 @@ class JdbcCatalog(PythonCatalog):
                         source_identifier.get_table_name()
                     )
                 )
+                if updated != 1:
+                    raise RuntimeError(
+                        f"Table does not exist: {source_identifier.get_full_name()}")
                 self.connection.execute(
                     "UPDATE paimon_table_properties SET database_name = ?, table_name = ? "
                     "WHERE catalog_key = ? AND database_name = ? AND table_name = ?",
@@ -583,6 +586,9 @@ class JdbcCatalog(PythonCatalog):
                     )
                 elif self.file_io.exists(target_path):
                     self.file_io.rename(target_path, source_path)
+            elif commit_state == "neither" and renamed_path:
+                self._remove_moved_directory_after_drop(
+                    source_identifier, target_path, source_schema_ids)
             raise
 
     def _verify_moved_directory(self, source_path, target_path, source_schema_ids,
@@ -622,6 +628,34 @@ class JdbcCatalog(PythonCatalog):
             f"Failed to rename table '{source_identifier.get_full_name()}' "
             f"to '{target_identifier.get_full_name()}': "
             f"moved directory does not contain the source schema files")
+
+    def _remove_moved_directory_after_drop(self, source_identifier, target_path,
+                                           source_schema_ids):
+        try:
+            if not source_schema_ids or not self.file_io.exists(target_path):
+                logger.warning(
+                    "Not removing moved table directory at %s: directory is not available",
+                    target_path
+                )
+                return
+            target_ids = [
+                schema.id for schema in SchemaManager(self.file_io, target_path).list_all()
+            ]
+            if not all(schema_id in target_ids for schema_id in source_schema_ids):
+                logger.warning(
+                    "Not removing moved table directory at %s: directory does not contain the "
+                    "moved source schema files",
+                    target_path
+                )
+                return
+            self.file_io.delete_directory_quietly(target_path)
+        except Exception:
+            logger.warning(
+                "Removal of moved table directory %s for dropped table %s failed",
+                target_path,
+                source_identifier.get_full_name(),
+                exc_info=True
+            )
 
     def _recover_moved_directory(self, source_identifier, target_identifier,
                                  source_path, target_path, source_schema_ids):
@@ -731,6 +765,8 @@ class JdbcCatalog(PythonCatalog):
             return "committed"
         if source_exists and not target_exists:
             return "not_committed"
+        if not source_exists and not target_exists:
+            return "neither"
         return "unknown"
 
     def _rename_commit_state(self, source_identifier, target_identifier) -> str:

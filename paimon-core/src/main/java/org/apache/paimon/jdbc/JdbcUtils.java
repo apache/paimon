@@ -613,9 +613,10 @@ public class JdbcUtils {
         } else if (updatedRecords == 0) {
             throw new RuntimeException(String.format("Table does not exist: %s", fromTable));
         } else {
-            LOG.warn(
-                    "Rename operation affected {} rows: the catalog table's primary key assumption has been violated",
-                    updatedRecords);
+            throw new RuntimeException(
+                    String.format(
+                            "Rename of table %s affected %d rows instead of exactly one",
+                            fromTable, updatedRecords));
         }
     }
 
@@ -641,7 +642,9 @@ public class JdbcUtils {
         COMMITTED,
         /** Only the source table exists: the rename transaction is not committed. */
         NOT_COMMITTED,
-        /** Both or neither table exists, or the state could not be determined. */
+        /** Neither table exists: the source table was dropped. */
+        NEITHER,
+        /** Both tables exist, or the state could not be determined. */
         UNKNOWN
     }
 
@@ -684,6 +687,9 @@ public class JdbcUtils {
                         }
                         if (sourceExists && !targetExists) {
                             return RenameCommitState.NOT_COMMITTED;
+                        }
+                        if (!sourceExists && !targetExists) {
+                            return RenameCommitState.NEITHER;
                         }
                         return RenameCommitState.UNKNOWN;
                     });

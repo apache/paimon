@@ -336,6 +336,40 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertTrue(os.path.exists(target_path))
         self.assertFalse(os.path.exists(source_path))
 
+    def test_rename_table_dropped_during_move_does_not_restore_directory(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        other = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        original_rename = catalog.file_io.rename
+
+        def rename_after_drop(src, dst):
+            moved = original_rename(src, dst)
+            if moved:
+                # The competing client drops the table after the directory has been moved away
+                # but before the catalog metadata is updated.
+                other.drop_table("test_db.test_table", False)
+            return moved
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_after_drop):
+            with self.assertRaisesRegex(RuntimeError, "Table does not exist"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), [])
+        self.assertFalse(os.path.exists(source_path))
+        self.assertFalse(os.path.exists(target_path))
+        reloaded = CatalogFactory.create(self.options)
+        with self.assertRaises(TableNotExistException):
+            reloaded.get_table("test_db.test_table")
+        with self.assertRaises(TableNotExistException):
+            reloaded.get_table("test_db.renamed_table")
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        self.assertTrue(os.path.exists(source_path))
+
     def test_rename_table_rejects_missing_source_directory(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)

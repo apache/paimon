@@ -505,6 +505,33 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     @Override
+    public void dropTable(Identifier identifier, boolean ignoreIfNotExists)
+            throws TableNotExistException {
+        // Serialize drops with renames, which hold the same identifier locks from the directory
+        // move through the metadata update. Holding the lock across the whole drop keeps the
+        // existence check, external path collection and directory deletion consistent with that
+        // move.
+        try {
+            runWithLock(
+                    identifier,
+                    () -> {
+                        super.dropTable(identifier, ignoreIfNotExists);
+                        return null;
+                    });
+        } catch (TableNotExistException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(
+                    "Interrupted while dropping table " + identifier.getFullName(), e);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to drop table " + identifier.getFullName(), e);
+        }
+    }
+
+    @Override
     protected void dropTableImpl(Identifier identifier, List<Path> externalPaths) {
         try {
             int deletedRecords =
@@ -680,6 +707,7 @@ public class JdbcCatalog extends AbstractCatalog {
     protected void renameTableImpl(Identifier fromTable, Identifier toTable) {
         Path fromPath = getTableLocation(fromTable);
         Path toPath = getTableLocation(toTable);
+        List<Long> sourceSchemaIds = Collections.emptyList();
         boolean renamedPath = false;
         AtomicBoolean commitAttempted = new AtomicBoolean(false);
         AtomicBoolean committed = new AtomicBoolean(false);
@@ -687,7 +715,7 @@ public class JdbcCatalog extends AbstractCatalog {
             // Invariant: rename metadata only while we still own the source directory. An empty
             // schema list means the source disappeared (for example a concurrent rename) or the
             // directory is corrupt; updating the catalog alone would point at nothing.
-            List<Long> sourceSchemaIds = new FileSystemSchemaManager(fileIO, fromPath).listAllIds();
+            sourceSchemaIds = new FileSystemSchemaManager(fileIO, fromPath).listAllIds();
             if (sourceSchemaIds.isEmpty()) {
                 throw new RuntimeException(
                         "Failed to rename table "
@@ -810,36 +838,39 @@ public class JdbcCatalog extends AbstractCatalog {
                 throw new RuntimeException("Interrupted in table rename", e);
             }
         } catch (Exception e) {
-            JdbcUtils.RenameCommitState state;
-            if (committed.get()) {
-                state = JdbcUtils.RenameCommitState.COMMITTED;
-            } else if (!commitAttempted.get()) {
-                state = JdbcUtils.RenameCommitState.NOT_COMMITTED;
-            } else {
-                // commit() threw: rollback success proves nothing (it may roll back an empty
-                // transaction after a committed operation), so resolve the committed catalog
-                // state on a fresh connection.
-                try {
-                    state = JdbcUtils.queryRenameState(connections, catalogKey, fromTable, toTable);
-                } catch (Exception reconcileError) {
-                    e.addSuppressed(reconcileError);
-                    state = JdbcUtils.RenameCommitState.UNKNOWN;
+            if (renamedPath) {
+                JdbcUtils.RenameCommitState state;
+                if (committed.get()) {
+                    state = JdbcUtils.RenameCommitState.COMMITTED;
+                } else {
+                    // Resolve the committed catalog state on a fresh connection. Rollback success
+                    // proves nothing after a commit attempt, and a missing source row may mean
+                    // another client dropped the table while its directory was being moved.
+                    try {
+                        state =
+                                JdbcUtils.queryRenameState(
+                                        connections, catalogKey, fromTable, toTable);
+                    } catch (Exception reconcileError) {
+                        e.addSuppressed(reconcileError);
+                        state = JdbcUtils.RenameCommitState.UNKNOWN;
+                    }
                 }
-            }
 
-            if (state == JdbcUtils.RenameCommitState.COMMITTED) {
-                // The metadata change is durable (possibly despite a lost acknowledgement). Keep
-                // the directory at its new location.
-                LOG.warn(
-                        "Rename of table {} committed despite an error; skipping directory compensation.",
-                        fromTable.getFullName(),
-                        e);
-                return;
-            }
+                if (state == JdbcUtils.RenameCommitState.COMMITTED) {
+                    // The metadata change is durable (possibly despite a lost acknowledgement).
+                    // Keep the directory at its new location.
+                    LOG.warn(
+                            "Rename of table {} committed despite an error; skipping directory compensation.",
+                            fromTable.getFullName(),
+                            e);
+                    return;
+                }
 
-            if (shouldCompensateDirectory(
-                    renamedPath, commitAttempted.get(), committed.get(), state)) {
-                compensateDirectory(e, fromPath, toPath);
+                if (shouldCompensateDirectory(renamedPath, committed.get(), state)) {
+                    compensateDirectory(e, fromPath, toPath);
+                } else if (state == JdbcUtils.RenameCommitState.NEITHER) {
+                    cleanupMovedDirectoryAfterDrop(e, toPath, sourceSchemaIds);
+                }
             }
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
         }
@@ -1035,24 +1066,41 @@ public class JdbcCatalog extends AbstractCatalog {
     }
 
     /**
+     * Best-effort cleanup of the moved directory after the source table was dropped while it was
+     * being renamed. Only the directory that passed move verification is deleted, and only while it
+     * still contains the source schema files.
+     */
+    private void cleanupMovedDirectoryAfterDrop(
+            Exception cause, Path toPath, List<Long> sourceSchemaIds) {
+        try {
+            if (!sourceSchemaIds.isEmpty()
+                    && fileIO.exists(toPath)
+                    && new FileSystemSchemaManager(fileIO, toPath)
+                            .listAllIds()
+                            .containsAll(sourceSchemaIds)) {
+                fileIO.deleteDirectoryQuietly(toPath);
+            } else {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not removing moved table directory at "
+                                        + toPath
+                                        + ": directory does not contain the moved source schema"
+                                        + " files."));
+            }
+        } catch (Exception cleanupError) {
+            cause.addSuppressed(cleanupError);
+        }
+    }
+
+    /**
      * Decide whether a failed rename should move the directory back. Compensation is only safe when
-     * the transaction is known not to have committed: either commit was never attempted, or the
-     * committed catalog state was resolved as not renamed. An unknown state must not be
-     * compensated.
+     * the committed catalog state was resolved as not renamed. A dropped source ({@code NEITHER})
+     * or an unknown state must not be compensated.
      */
     @VisibleForTesting
     static boolean shouldCompensateDirectory(
-            boolean renamedPath,
-            boolean commitAttempted,
-            boolean committed,
-            JdbcUtils.RenameCommitState state) {
-        if (!renamedPath || committed) {
-            return false;
-        }
-        if (!commitAttempted) {
-            return true;
-        }
-        return state == JdbcUtils.RenameCommitState.NOT_COMMITTED;
+            boolean renamedPath, boolean committed, JdbcUtils.RenameCommitState state) {
+        return renamedPath && !committed && state == JdbcUtils.RenameCommitState.NOT_COMMITTED;
     }
 
     private static boolean rollback(Connection conn, Exception cause) {

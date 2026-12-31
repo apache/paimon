@@ -79,10 +79,12 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1212,32 +1214,32 @@ public class JdbcCatalogTest extends CatalogTestBase {
         // committed: never compensate
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                true, true, true, JdbcUtils.RenameCommitState.COMMITTED))
+                                true, true, JdbcUtils.RenameCommitState.COMMITTED))
                 .isFalse();
         // commit threw, reconciled as committed: never compensate
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                true, true, false, JdbcUtils.RenameCommitState.COMMITTED))
+                                true, false, JdbcUtils.RenameCommitState.COMMITTED))
                 .isFalse();
-        // commit threw, reconciled as not committed: compensate
+        // reconciled as not committed: compensate
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                true, true, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
+                                true, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
                 .isTrue();
-        // commit threw, state unknown: fail closed, no compensation
+        // state unknown: fail closed, no compensation
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                true, true, false, JdbcUtils.RenameCommitState.UNKNOWN))
+                                true, false, JdbcUtils.RenameCommitState.UNKNOWN))
                 .isFalse();
-        // commit never attempted: compensate
+        // source dropped during rename: no compensation
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                true, false, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
-                .isTrue();
+                                true, false, JdbcUtils.RenameCommitState.NEITHER))
+                .isFalse();
         // directory was not moved: never compensate
         assertThat(
                         JdbcCatalog.shouldCompensateDirectory(
-                                false, false, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
+                                false, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
                 .isFalse();
     }
 
@@ -1460,7 +1462,7 @@ public class JdbcCatalogTest extends CatalogTestBase {
                                 stateCatalog.getCatalogKey(),
                                 Identifier.create(database, "missing_source"),
                                 Identifier.create(database, "missing_target")))
-                .isEqualTo(JdbcUtils.RenameCommitState.UNKNOWN);
+                .isEqualTo(JdbcUtils.RenameCommitState.NEITHER);
     }
 
     @Test
@@ -1559,6 +1561,145 @@ public class JdbcCatalogTest extends CatalogTestBase {
                 .isInstanceOf(Catalog.TableNotExistException.class);
         assertThat(fileIO.exists(targetPath)).isTrue();
         assertThat(fileIO.exists(sourcePath)).isFalse();
+    }
+
+    @Test
+    public void testRenameTableDropDuringMoveDoesNotRestoreDroppedSource() throws Exception {
+        String database = "rename_drop_during_move_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog other = initCatalog(props, uri);
+        other.createDatabase(database, false);
+        other.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path sourcePath = other.getTableLocation(source);
+        Path targetPath = other.getTableLocation(target);
+        AtomicBoolean raced = new AtomicBoolean();
+        FileIO racingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean moved = super.rename(src, dst);
+                        if (moved && raced.compareAndSet(false, true)) {
+                            try {
+                                // The competing client drops the table after the directory has
+                                // been moved away but before the catalog metadata is updated.
+                                other.dropTable(source, false);
+                            } catch (Exception e) {
+                                throw new IOException("Competing drop failed", e);
+                            }
+                        }
+                        return moved;
+                    }
+                };
+        JdbcCatalog losing = initCatalog(props, uri, racingFileIO);
+
+        assertThatThrownBy(() -> losing.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table");
+
+        assertThat(losing.listTables(database)).isEmpty();
+        assertThatThrownBy(() -> losing.getTable(source))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThatThrownBy(() -> losing.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(sourcePath)).isFalse();
+        assertThat(fileIO.exists(targetPath)).isFalse();
+        assertDoesNotThrow(() -> losing.createTable(source, DEFAULT_TABLE_SCHEMA, false));
+        assertThat(fileIO.exists(sourcePath)).isTrue();
+    }
+
+    @Test
+    public void testDropTableIsSerializedWithRename() throws Exception {
+        String database = "drop_rename_serialized_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog owner = initCatalog(props, uri);
+        owner.createDatabase(database, false);
+        owner.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path sourcePath = owner.getTableLocation(source);
+        Path targetPath = owner.getTableLocation(target);
+        CountDownLatch moveStarted = new CountDownLatch(1);
+        CountDownLatch releaseMove = new CountDownLatch(1);
+        FileIO blockingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean moved = super.rename(src, dst);
+                        if (moved) {
+                            moveStarted.countDown();
+                            try {
+                                if (!releaseMove.await(5, TimeUnit.SECONDS)) {
+                                    throw new IOException("Timed out waiting to release rename");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IOException("Interrupted while holding rename", e);
+                            }
+                        }
+                        return moved;
+                    }
+                };
+        JdbcCatalog renamer = initCatalog(props, uri, blockingFileIO);
+        JdbcCatalog dropper = initCatalog(props, uri);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Throwable> renameResult =
+                    executor.submit(
+                            () -> {
+                                try {
+                                    renamer.renameTable(source, target, false);
+                                    return null;
+                                } catch (Throwable t) {
+                                    return t;
+                                }
+                            });
+            assertThat(moveStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            AtomicReference<Thread> dropThread = new AtomicReference<>();
+            Future<Throwable> dropResult =
+                    executor.submit(
+                            () -> {
+                                dropThread.set(Thread.currentThread());
+                                try {
+                                    dropper.dropTable(source, true);
+                                    return null;
+                                } catch (Throwable t) {
+                                    return t;
+                                }
+                            });
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline && !dropResult.isDone()) {
+                Thread thread = dropThread.get();
+                if (thread != null
+                        && (thread.getState() == Thread.State.WAITING
+                                || thread.getState() == Thread.State.TIMED_WAITING)) {
+                    break;
+                }
+                Thread.sleep(10);
+            }
+            assertThat(dropResult.isDone()).isFalse();
+
+            releaseMove.countDown();
+            assertThat(renameResult.get(5, TimeUnit.SECONDS)).isNull();
+            assertThat(dropResult.get(5, TimeUnit.SECONDS)).isNull();
+        } finally {
+            releaseMove.countDown();
+            executor.shutdownNow();
+        }
+
+        assertThat(dropper.listTables(database)).containsExactly("target_table");
+        assertDoesNotThrow(() -> dropper.getTable(target));
+        assertThat(fileIO.exists(sourcePath)).isFalse();
+        assertThat(fileIO.exists(targetPath)).isTrue();
     }
 
     @Test
