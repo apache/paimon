@@ -142,8 +142,10 @@ and you will never submit those messages.
 
 :::
 
-For concurrent writes to OSS, check the
-[conditional creation requirements](./filesystems#conditional-creation).
+For concurrent writes to OSS with a filesystem catalog, use a bucket that
+has never had versioning enabled. If versioning is enabled or suspended,
+use a catalog that manages concurrent snapshot commits.
+
 On REST tables with `rest.commit.lock-enabled=true`, set
 `rest.commit.retry-acquire-lock=true` on the writer's table copy to acquire
 a lock on retries. The usual commit retry and timeout limits apply.

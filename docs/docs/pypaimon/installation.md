@@ -85,7 +85,7 @@ dependency availability can also depend on the operating system.
 | Vortex files | `python -m pip install 'pypaimon[vortex]'` | 3.11+ |
 | IVF-PQ vector indexes | `python -m pip install 'pypaimon[vindex]'` | 3.9+ |
 | Full-text indexes | `python -m pip install 'pypaimon[full-text]'` | 3.8+ |
-| Native HDFS access | `python -m pip install 'pypaimon[hdfs]'` | 3.10+, non-Windows |
+| HDFS client for the Python backend | `python -m pip install 'pypaimon[hdfs]'` | 3.10+, non-Windows |
 
 Extras can be combined, for example:
 
@@ -93,10 +93,9 @@ Extras can be combined, for example:
 python -m pip install 'pypaimon[daft,ray]'
 ```
 
-For Python storage clients, see [Catalogs and Tables](./catalogs),
-[HDFS and OSS](./filesystems) and [PyJindoSDK](./pyjindosdk-support).
-Parquet and the multimodal API's default file formats do not require a
-file-format extra.
+The Rust backend includes HDFS and ViewFS support. For OSS access options,
+see [Catalogs and Tables](./catalogs) and [PyJindoSDK](./pyjindosdk-support).
+Parquet and the multimodal API's default file formats do not require a file-format extra.
 
 ## Install from source
 

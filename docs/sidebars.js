@@ -466,7 +466,6 @@ const sidebars = {
             ]
           },
           "pypaimon/system-tables",
-          "pypaimon/filesystems",
           "pypaimon/fuse-support",
           "pypaimon/pyjindosdk-support"
         ]

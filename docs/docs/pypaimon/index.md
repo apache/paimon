@@ -62,7 +62,7 @@ with other table types or control scan and commit steps directly.
 | Backfill derived features | [Ray row IDs and backfills](./ray-row-ids) |
 | Retrieve candidates | [Vector and full-text search](./multimodal-search), [row IDs](./multimodal-reading#row-ids) |
 | Import robot data | [HDF5 and ROSBag](./dataset-ingestion), [LeRobot](./lerobot) |
-| Configure storage access | [HDFS and OSS](./filesystems), [FUSE](./fuse-support), [PyJindoSDK](./pyjindosdk-support) |
+| Configure storage access | [FUSE](./fuse-support), [PyJindoSDK](./pyjindosdk-support) |
 | Inspect metadata | [System tables](./system-tables), [CLI query and inspect](./cli-query) |
 
 ## Environment Settings
