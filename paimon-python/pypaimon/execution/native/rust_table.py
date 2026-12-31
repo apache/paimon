@@ -142,6 +142,9 @@ class RustTable(Table):
         from pypaimon.execution.native.read import builder
         return builder
 
+    def _new_indexed_lookup(self, key):
+        return self._read._native_read_builder(self).new_indexed_lookup(key)
+
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
         return RowIdReadIndex(read_splits(self, splits))
@@ -212,21 +215,6 @@ class RustTable(Table):
     def uuid(self):
         return self._native_table().uuid()
 
-    def manifest_list_reader(self):
-        from pypaimon.execution.native.manifest import ManifestLists
-        self._require_file_store("manifest list reads")
-        return ManifestLists(self)
-
-    def manifest_file_reader(self):
-        from pypaimon.execution.native.manifest import Manifests
-        self._require_file_store("manifest file reads")
-        return Manifests(self)
-
-    def index_manifest_file_reader(self):
-        from pypaimon.execution.native.manifest import IndexManifests
-        self._require_file_store("index manifest reads")
-        return IndexManifests(self)
-
     def path_factory(self):
         self._require_file_store("physical metadata inspection")
         return RustTablePaths(self)
@@ -265,6 +253,14 @@ class RustTable(Table):
         # REST clients can independently assign a creation time to the same schema.
         if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
             return self
+        return self._with_schema(native, schema)
+
+    def _with_snapshot_schema(self, snapshot):
+        from pypaimon.execution.native.metadata import _native_snapshot
+        native = self._native_table()._with_snapshot_schema(_native_snapshot(snapshot))
+        return self._with_schema(native, TableSchema.from_json(native.schema_json()))
+
+    def _with_schema(self, native, schema):
         view = copy(self)
         view._native = native
         view._set_schema(schema)
@@ -321,7 +317,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        return _RustBranchManager(self._native_table())
+        return _RustBranchManager(self)
 
     def rollback_to(self, target):
         self._require_file_store("rollback")
@@ -338,9 +334,12 @@ class RustTable(Table):
 
 class _RustBranchManager(BranchManager):
     def __init__(self, table):
-        self._table = table
+        super().__init__(historical=table.is_snapshot_pinned())
+        self._table = table._native_table()
 
     def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
+        if tag_name is None:
+            self._require_branch_head()
         return self._table.create_branch(branch_name, tag_name, ignore_if_exists=ignore_if_exists)
 
     def drop_branch(self, branch_name):
@@ -356,4 +355,5 @@ class _RustBranchManager(BranchManager):
         return self._table.branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
+        self._require_branch_head()
         return self._table.fast_forward(branch_name)

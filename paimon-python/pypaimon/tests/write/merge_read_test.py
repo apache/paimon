@@ -142,7 +142,8 @@ def test_invalid_sequence_configuration_is_rejected_before_reading_rows(tmp_path
 
 
 @pytest.mark.python_only
-def test_python_only_reader_retains_eager_merge_validation(tmp_path):
-    table = _table(tmp_path, _ADVANCED)
+def test_python_reader_rejects_unsupported_merge_before_reading_rows(tmp_path):
+    reader = _table(tmp_path, _ADVANCED).new_read_builder().new_read()
+    # TableRead prepares its execution lazily, even when there are no splits.
     with pytest.raises(NotImplementedError, match='sequence-group'):
-        table.new_read_builder().new_read()
+        reader.to_arrow([])

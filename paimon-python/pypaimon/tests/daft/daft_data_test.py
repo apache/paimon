@@ -443,6 +443,22 @@ def test_read_paimon_remote_ray_task_is_serializable(pk_table, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_time_partition_is_promoted_even_when_not_projected(local_paimon_catalog):
+    catalog, _ = local_paimon_catalog
+    data = pa.table({"id": [1, 2], "pt": pa.array([5123, 7234], pa.time32("ms"))})
+    schema = pypaimon.Schema.from_pyarrow_schema(
+        data.schema, partition_keys=["pt"],
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
+    )
+    catalog.create_table("test_db.ticks", schema, ignore_if_exists=False)
+    table = catalog.get_table("test_db.ticks")
+    _write_to_paimon(table, data)
+
+    assert _read_table(table).select("id").sort("id").to_arrow().to_pydict() == {"id": [1, 2]}
+    result = _read_table(table).sort("id").to_arrow()
+    assert result.column("pt").to_pylist() == data.column("pt").to_pylist()
+
+
 def test_read_paimon_multiple_partitions(append_only_table):
     """Data spread across multiple partitions should all be read back."""
     table, _ = append_only_table
@@ -872,6 +888,14 @@ def test_partition_filter_prunes_at_plan_level(append_only_table):
     # pruning reduced the planned splits, and only the matching partition remains
     assert 0 < len(pruned) < len(all_splits)
     assert all(split_partition(s).to_dict().get("dt") == "2024-01-02" for s in pruned)
+
+    async def tasks():
+        return [task async for task in source.get_tasks(pushdowns)]
+
+    from unittest.mock import patch
+    from pypaimon.execution.native import file_metadata
+    with patch.object(file_metadata, "partition_row", side_effect=AssertionError("decoded split in Python")):
+        assert len(asyncio.run(tasks())) == 1
 
 
 def test_row_and_partition_filters_both_reach_planning_predicate(append_only_table):

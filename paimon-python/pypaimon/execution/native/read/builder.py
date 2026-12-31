@@ -46,7 +46,7 @@ def _predicate_to_native(predicate: Predicate) -> dict:
         return {'method': predicate.method, 'children': children}
     if predicate.has_null_literal():
         # Java binary and ternary comparisons with NULL never match, even under negation.
-        return {'method': 'alwaysFalse'}
+        return {'method': 'alwaysFalse', 'field': predicate.field}
     result = {
         'method': predicate.method,
         'field': predicate.field,
@@ -74,10 +74,8 @@ def configure_search_filters(native, builder):
     return native
 
 
-def _with_snapshot(table, builder, *, search=None):
+def _with_snapshot(table, builder):
     """Attach a captured head to this read only. None captures an empty table."""
-    if search is not None and '_native_snapshot' in vars(search):
-        return builder.with_snapshot(search._native_snapshot)
     if '_read_snapshot' in vars(table):
         from pypaimon.execution.native.metadata import _native_snapshot
         return builder.with_snapshot(_native_snapshot(table._read_snapshot))
@@ -136,10 +134,6 @@ def prepare_blob_read(query, names, parallelism):
     return builder, materialize, parallelism
 
 
-def new_indexed_lookup(table, key):
-    return _native_read_builder(table).new_indexed_lookup(key)
-
-
 def system_table_type(table):
     from pypaimon.execution.native.read.system_table import system_table_type
     return system_table_type(table)
@@ -161,10 +155,6 @@ def episode_reader():
 
 def create_scan(scan):
     return planner.create_scan(scan.table, scan._request)
-
-
-def metadata_scan(scan):
-    return planner._scan_builder(scan.table, scan._request).new_scan()
 
 
 def stream_scan(table, *, predicate=None, read_type=None, poll_interval_ms=1000,

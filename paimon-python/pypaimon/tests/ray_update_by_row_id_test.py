@@ -695,8 +695,7 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         with mock.patch(
                 "pypaimon.catalog.catalog_factory.CatalogFactory.create",
                 return_value=FakeCatalog()), \
-                mock.patch.object(m, "_normalize_source",
-                                  side_effect=lambda source, catalog_options: source), \
+                mock.patch.object(m, "_normalize_source", side_effect=lambda source: source), \
                 mock.patch.object(m, "build_update_schema",
                                   return_value=pa.schema([
                                       ("_ROW_ID", pa.int64()),

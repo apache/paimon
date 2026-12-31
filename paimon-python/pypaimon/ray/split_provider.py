@@ -35,8 +35,8 @@ from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
-from pypaimon.table.source.plan import ScanPlan, is_native_plan, resolve_read_input
-from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.table.source.plan import ScanPlan, plan_splits, resolve_read_input
+from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split, split_metadata
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
 
@@ -89,10 +89,7 @@ def _chunk_metadata(splits, table=None):
     else:
         paths = []
         for split in splits:
-            if is_native_split(split):
-                paths.extend(to_file_io_path(file.path) for file in split.files())
-            else:
-                paths.extend(getattr(split, "file_paths", None) or [])
+            paths.extend(getattr(split_metadata(split), "file_paths", None) or [])
     return _chunk_row_count(splits, table), _estimated_size(splits), paths
 
 
@@ -302,8 +299,7 @@ class CatalogSplitProvider(SplitProvider):
 
     def splits(self) -> List[PlannedSplit]:
         self._ensure_planned()
-        splits = self._splits_cached
-        return splits.splits() if is_native_plan(splits) else splits
+        return plan_splits(self._splits_cached)
 
     def read_input(self):
         self._ensure_planned()
@@ -367,8 +363,7 @@ class PreResolvedSplitProvider(SplitProvider):
         return self._table
 
     def splits(self) -> List[PlannedSplit]:
-        splits = self._splits
-        return splits.splits() if is_native_plan(splits) else splits
+        return plan_splits(self._splits)
 
     def read_input(self):
         # Explicit lists belong to the caller and can change before task creation.

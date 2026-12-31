@@ -225,9 +225,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
 
     # -- unsupported-option guards --------------------------------------
     #
-    # Tables that opt into behaviour AggregateMergeFunction doesn't
-    # implement must surface a NotImplementedError at TableRead
-    # construction, not silently produce wrong results.
+    # Lazy readers must reject unsupported options even with no input splits.
 
     def _create_and_expect_unsupported(self, table_name, extra_options,
                                        expected_substring,
@@ -247,7 +245,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             os.path.join(table.table_path, '**', '*.parquet'), recursive=True), [])
         rb = table.new_read_builder()
         with self.assertRaises(error_type) as cm:
-            rb.new_read()
+            rb.new_read().to_arrow([])
         msg = str(cm.exception)
         if error_type is NotImplementedError:
             self.assertIn('aggregation', msg)
@@ -372,9 +370,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             field_aggs={'total': 'sum'},
         )
         self._write(table, [{'id': 1, 'total': 1, 'max_score': 1, 'label': 'a'}])
-        # If the guard wrongly flagged 'sum', new_read() would raise.
-        # Touch it explicitly so the test fails loudly otherwise.
-        table.new_read_builder().new_read()
+        table.new_read_builder().new_read().to_arrow([])
 
     # -- partition column that is also part of the primary key ----------
 

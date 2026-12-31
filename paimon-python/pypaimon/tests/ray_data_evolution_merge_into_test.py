@@ -33,6 +33,7 @@ import pytest
 import ray
 
 from pypaimon.execution.common import commit_options
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -149,7 +150,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         read_builder = table.new_read_builder().with_projection(
             list(table.field_names) + [SpecialFields.ROW_ID.name]
         )
-        plan = read_builder.new_scan().plan_all()
+        plan = read_builder.new_scan().plan(all_files=True)
         old_files = [
             file for split in plan.splits() for file in split.files
         ]
@@ -249,31 +250,25 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         target = self._create_table()
         source = self._create_table()
         self._write(source, self._source(ids=(1,)))
-        expected_snapshot_id = self._snapshot_id(source)
+        from pypaimon.schema.schema_change import SchemaChange
+        for name in (source, target):
+            self.catalog.alter_table(name, [SchemaChange.rename_column('name', 'renamed')])
 
-        fake_ds = Mock()
-        fake_ds.schema.return_value = pa.schema([
-            ('id', pa.int32()),
-            ('name', pa.string()),
-            ('age', pa.int32()),
-        ])
+        with patch('pypaimon.ray.datasource.create_ray_dataset') as create:
+            m._prepare(target, source, self.catalog_options, [WhenMatched.update('*')], [], ['id'])
+        provider = create.call_args.args[0]
+        rows = provider.reader_factory(None)().to_arrow(provider.read_input())
+        self.assertEqual(rows.to_pylist(), [{'id': 1, 'renamed': 'x', 'age': 10}])
 
-        with patch(
-                'pypaimon.ray.ray_paimon.read_paimon',
-                return_value=fake_ds,
-        ) as mock_read_paimon:
-            m._prepare(
-                target, source, self.catalog_options,
-                [WhenMatched.update('*')], [], ['id'],
-            )
-
-        mock_read_paimon.assert_called_once_with(
-            source,
-            self.catalog_options,
-            _for_merge=True,
-            snapshot_id=expected_snapshot_id,
-            projection=['id', 'name', 'age'],
-        )
+    def test_paimon_source_captures_empty_snapshot(self):
+        from pypaimon.ray import data_evolution_merge_into as m
+        target, source = self._create_table(), self._create_table()
+        with patch('pypaimon.ray.datasource.create_ray_dataset') as create:
+            m._prepare(target, source, self.catalog_options, [WhenMatched.update('*')], [], ['id'])
+        self._write(source, self._source())
+        provider = create.call_args.args[0]
+        self.assertIsNone(provider.table().resolve_snapshot())
+        self.assertEqual(provider.splits(), [])
 
     def test_paimon_source_does_not_use_compressed_size(self):
         from pypaimon.ray import data_evolution_merge_into as m
@@ -2580,7 +2575,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self._write(target, self._source(ids=(1, 2)))
         self._write(target, self._source(ids=(3, 4)))
         table = self.catalog.get_table(target)
-        packed_splits = table.new_read_builder().new_scan().plan_all().splits()
+        packed_splits = table.new_read_builder().new_scan().plan(all_files=True).splits()
         self.assertEqual(len(packed_splits), 1)
 
         with patch.object(
@@ -3444,6 +3439,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [field.name for field in plan.context.read_type],
             ['_ROW_ID', 'id', 'age'],
         )
+        self.assertTrue(callable(plan.context.transform))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_callable_updates_variant_path(self):
@@ -3534,6 +3530,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [], ['_ROW_ID'],
         )
         self.assertEqual(ctx.plan.updates.target_columns, ['_ROW_ID', 'id', 'name', 'age'])
+        self.assertTrue(callable(ctx.plan.self_merge_execution))
 
         with self.assertRaisesRegex(
                 ValueError, 'read_columns requires a callable SET value'):
@@ -3756,7 +3753,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in table.metadata_reader().index_entries(snapshot)
+            for entry in IndexManifestFile(table).read_snapshot(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 
@@ -4464,8 +4461,6 @@ def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, p
 
 @pytest.mark.parametrize('policy', ['filter', 'mask'])
 def test_merge_authorizes_named_source_separately(rest_catalog, policy):
-    from pypaimon.ray import data_evolution_merge_into as m
-
     catalog, server = rest_catalog
     table = auth_test._table(catalog)
     options = {key: value for key, value in table.table_schema.options.items()
@@ -4478,7 +4473,7 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     auth_test._append(source, auth_test._ROWS[1:])
     before = auth_test._files(table)
     with auth_test._restricted(server, source, policy) as authorize, patch.object(
-            m, '_normalize_source', side_effect=AssertionError('Source read before source authorization')
+            type(source), 'pin_read_view', side_effect=AssertionError('Source pinned before source authorization')
     ) as read_source, patch.object(
             server, '_table_snapshot_handle', wraps=server._table_snapshot_handle
     ) as snapshot:
@@ -4773,7 +4768,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         )
 
     def test_restore_coalesced_keys_without_rewriting_sql(self):
-        from pypaimon.execution.common.merge_arrow import restore_join_keys
+        from pypaimon.execution.python.write.merge_assignment import restore_join_keys
 
         rows = pa.table({'t.id': [2, 3], 's.note': ['"s.uid"', 's.id']})
         restored = restore_join_keys(rows, [('uid', 'id')])

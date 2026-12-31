@@ -113,6 +113,17 @@ def test_video_reads_frame_descriptors(
             assert frames[2].payload_descriptor == frames[3].payload_descriptor
 
 
+def test_iterator_keeps_frame_descriptors_in_payload_mode(tmp_path):
+    table = _table(tmp_path, False)
+    for source in (table, python_table(table)):
+        builder = source.copy({'blob-as-descriptor': 'false'}).new_read_builder()
+        builder.with_projection(['left', 'id', 'left'])
+        rows = builder.new_read().to_iterator(builder.new_scan().plan())
+        frames = {row.get_field(1): [row.get_blob(i).to_descriptor().frame_index for i in (0, 2)]
+                  for row in rows if row.get_field(0) is not None}
+        assert frames == {0: [2, 2], 1: [3, 3], 3: [7, 7], 4: [8, 8], 5: [10, 10]}
+
+
 @pytest.mark.parametrize('projection', [[], ['id'], {'frame': 'left'}, ['left', 'left', 'id']])
 @pytest.mark.parametrize('limit', [None, 3])
 def test_video_projection_filter_and_limit_preserve_logical_rows(tmp_path, projection, limit):

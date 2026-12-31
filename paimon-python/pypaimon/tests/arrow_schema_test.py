@@ -31,6 +31,26 @@ from pypaimon.schema.arrow_schema import arrow_schemas_compatible, cast_arrow_re
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 
 
+def test_native_declared_fields_keep_nested_comments(tmp_path):
+    import pytest
+    pytest.importorskip("pypaimon_rust.datafusion")
+    leaf = pa.field("name", pa.string(), nullable=False, metadata={b"description": b"person name"})
+    person = pa.struct([leaf])
+    schema = pa.schema([pa.field("person", person, metadata={b"description": b"parent"}),
+                        ("people", pa.list_(person)), ("by_id", pa.map_(pa.int32(), person))])
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.create_database("db", True)
+    catalog.create_table("db.people", Schema.from_pyarrow_schema(schema), False)
+    table = catalog.get_table("db.people")
+    declared = table.new_read_builder().arrow_schema()
+    assert declared[0].metadata == schema[0].metadata
+    for child in (declared[0].type[0], declared[1].type.value_type[0], declared[2].type.item_type[0]):
+        assert child.equals(leaf, check_metadata=True)
+    from pypaimon.common.read_projection import output_schema
+    read = table.new_read_builder().with_projection(["person.name"]).new_read()
+    assert output_schema(declared, read.output_projection)[0].metadata == leaf.metadata
+
+
 class ArrowSchemaTest(unittest.TestCase):
     def test_cast_read_table_applies_declared_metadata(self):
         physical = pa.field("ts", pa.int64(), metadata={b"PARQUET:field_id": b"1"})

@@ -70,6 +70,55 @@ def _read(table):
         return sorted(read.to_arrow(plan.splits()).to_pylist(), key=lambda row: row['id'])
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_payload_with_blob_view_prefix_is_opaque(tmp_path, native):
+    if native:
+        pytest.importorskip('pypaimon_rust.datafusion')
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.table.row.blob import BlobViewStruct
+
+    _table(tmp_path, {'blob-as-descriptor': 'false'})
+    table = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'),
+                                   'native.enabled': native}).get_table('db.t')
+    view = BlobViewStruct(Identifier.from_string('db.source'), 7, 15).serialize()
+    data = pa.table({'id': [1, 2], 'large': [view, view[:9]], 'small': [None, b'']}, schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    read = table.new_read_builder().with_projection(['large', 'id', 'large'])
+    result = {row.get_field(1): (row.get_blob(0).to_data(), row.get_blob(2).to_data())
+              for row in read.new_read().to_iterator(read.new_scan().plan())}
+    assert result == {1: (view, view), 2: (view[:9], view[:9])}
+
+
+def test_native_view_without_catalog_preserves_unresolved_references(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    from contextlib import closing
+    from pypaimon.common.identifier import Identifier
+    from pypaimon.table.row.blob import BlobViewStruct
+    from pypaimon.table.table import Table
+
+    table = _table(tmp_path, {'blob-view-field': 'large'})
+    view = BlobViewStruct(Identifier.from_string('db.source'), 7, 15)
+    data = pa.table({'id': [1], 'large': [view.serialize()], 'small': [None]}, schema=_SCHEMA)
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    standalone = Table.from_path(table.location(), {'native.enabled': True})
+    for descriptor in ('true', 'false'):
+        read = standalone.copy({'blob-as-descriptor': descriptor}).new_read_builder()
+        read.with_projection(['large', 'id', 'large'])
+        with closing(read.new_read().to_iterator(read.new_scan().plan())) as rows:
+            row = next(rows)
+            assert row.get_blob(0).view_struct == row.get_blob(2).view_struct == view
+
+
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
 @pytest.mark.parametrize('split_count, blob_parallelism', [
     (1, None), (16, None), (128, None), (1, 1), (16, 8),

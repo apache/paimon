@@ -123,7 +123,7 @@ def build_self_merge_update_plan(
     read_builder = scan_table.new_read_builder().for_update().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
-    scan_plan = read_builder.new_scan().plan_all()
+    scan_plan = read_builder.new_scan().plan(all_files=True)
     # A packed scan split may contain multiple logical row-id groups. Keep
     # each group intact, but do not materialize unrelated groups together.
     row_id_plan = capture_row_id_plan(scan_table, scan_plan)

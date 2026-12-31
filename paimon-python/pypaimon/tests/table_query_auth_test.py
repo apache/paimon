@@ -354,7 +354,7 @@ class TestPlanAllFiles(unittest.TestCase):
     def test_no_restriction_returns_plan_unchanged(self):
         plain_plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plain_plan, auth_result=None)
-        result = scan.plan_all()
+        result = scan.plan(all_files=True)
         self.assertIs(result, plain_plan)
 
     def test_row_filter_restriction_raises(self):
@@ -362,26 +362,26 @@ class TestPlanAllFiles(unittest.TestCase):
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            scan.plan_all()
+            scan.plan(all_files=True)
 
     def test_column_masking_restriction_raises(self):
         auth = TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            scan.plan_all()
+            scan.plan(all_files=True)
 
     def test_empty_table_with_auth_still_raises(self):
         auth = TableQueryAuthResult([_simple_filter_json()], None)
         empty_plan = Plan([], snapshot_id=5)
         scan = _FakeScan(empty_plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            scan.plan_all()
+            scan.plan(all_files=True)
 
     def test_no_restrictions_allows_write(self):
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=None)
-        result = scan.plan_all()
+        result = scan.plan(all_files=True)
         self.assertIs(result, plan)
 
 

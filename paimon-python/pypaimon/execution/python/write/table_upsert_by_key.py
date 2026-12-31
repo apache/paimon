@@ -329,7 +329,7 @@ class PythonTableUpsert:
         read_builder.with_filter(predicate_builder.and_predicates(sub_predicates))
 
         scan = read_builder.new_scan()
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         if not splits:
             return {}
 

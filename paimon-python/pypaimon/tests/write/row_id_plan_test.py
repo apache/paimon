@@ -173,7 +173,7 @@ def test_single_group_uses_the_captured_index(table):
     group = captured.groups()[1]
     with patch.object(table._write, 'create_row_id_plan',
                       side_effect=AssertionError('rebuilt the captured plan')), \
-            patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+            patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         for worker in (captured.for_group(1), captured.for_groups(1, 2), captured.for_split(group[2])):
             assert worker.snapshot_id() == captured.snapshot_id()
             assert worker.first_row_ids() == [2]
@@ -193,6 +193,11 @@ def test_scans_keep_their_projections_after_column_update(table):
     reader = builder.new_read()
     scan = builder.with_projection(['v']).new_scan()
     assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
+    projected, = source.plan().splits()
+    complete, = source.plan(all_files=True).splits()
+    assert len(projected.data_files()) == 1
+    assert len(complete.data_files()) == 2
+    assert any(file.write_cols == ['v'] for file in complete.data_files())
     assert reader.to_arrow(source.plan())['id'].to_pylist() == [1, 2]
 
 
@@ -202,14 +207,13 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [3])
     with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError('unexpected split materialization')):
-        plan = table.new_read_builder().new_scan().plan_all()
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
         assert plan.snapshot_id() == 2
         assert plan.stats() is not None
-        with patch('pypaimon_rust.TableScan.plan_all',
-                   side_effect=AssertionError('built a split plan for file metadata')):
-            ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
-        assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
-        routing = capture_row_id_plan(table, plan)
+        with patch('pypaimon_rust.TableScan.plan',
+                   side_effect=AssertionError('unexpected replan')):
+            routing = capture_row_id_plan(table, plan)
+        assert [(start, end) for start, end, _ in routing.groups()] == [(0, 1), (2, 2)]
         assert routing.first_row_ids() == [0, 2]
         shard = pickle.loads(pickle.dumps(routing.group_plan(1, 2)))
         assert shard.snapshot_id() == 2
@@ -270,7 +274,7 @@ def test_native_plan_keeps_incremental_head_without_promoting_changes_to_mutatio
     for value in (1, 2, 3):
         _append(table, [value])
     incremental = table.copy({'incremental-between': '1,2'})
-    plan = incremental.new_read_builder().new_scan().plan_all()
+    plan = incremental.new_read_builder().new_scan().plan(all_files=True)
     assert plan.snapshot_id() == 2
     assert plan.snapshot().id() == 3
     with pytest.raises(ValueError, match='full snapshot file groups'):
@@ -285,7 +289,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     assert captured.first_row_ids() == [0]
     assert [(start, end) for start, end, _ in captured.groups()] == [(0, 1)]
 
-    with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+    with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
         updater = table._write.create_row_id_update(table, 'planned', 1, captured)
         updates = updater.update_columns(pa.table({'_ROW_ID': [1], 'v': [9]}), ['v'])
         deletes = table._write.delete_planned_rows(table, captured, [0])
@@ -350,7 +354,7 @@ def test_unchanged_plan_retains_native_splits(table):
     from pypaimon_rust import Plan, RowIdPlan
 
     _append(table, [1, 2])
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('re-encoded a native split')):
         captured = capture_row_id_plan(table, plan)
@@ -370,7 +374,7 @@ def test_unchanged_plan_retains_native_splits(table):
 @pytest.mark.execution_defaults
 def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     split = plan.splits()[0]
     with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Unexpected split conversion')), \
@@ -476,7 +480,7 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     from pypaimon.utils.range import Range
 
     _append(table, [1, 2])
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     original = plan.splits()[0]
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     indexed = Plan([QueryAuthSplit(IndexedSplit(original, [Range(1, 1)]), grant)], plan.snapshot_id)
@@ -510,7 +514,7 @@ def test_mutation_plan_retains_bucket_and_external_layout(table, layout, authori
     from pypaimon.tests.split_utils import python_split
 
     _append(table, [1, 2])
-    read_plan = table.new_read_builder().new_scan().plan_all()
+    read_plan = table.new_read_builder().new_scan().plan(all_files=True)
     source = python_split(read_plan[0])
     files = list(source.files)
     if layout == 'external':

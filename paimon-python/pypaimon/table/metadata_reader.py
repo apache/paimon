@@ -18,18 +18,14 @@
 
 """Access to versioned and physical metadata without exposing storage managers."""
 
-from typing import Callable, List, Optional, TYPE_CHECKING, cast
+from typing import List, Optional, TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
     from pypaimon.table.paths import TablePaths
-
-
-_SNAPSHOT_UNSET = cast(Optional["Snapshot"], object())
 
 
 class TableMetadataReader:
@@ -65,17 +61,6 @@ class TableMetadataReader:
     def list_snapshots(self, limit: Optional[int] = None) -> List["Snapshot"]:
         return self.snapshot_manager().list_snapshots(limit)
 
-    def index_entries(
-            self, snapshot: Optional["Snapshot"] = _SNAPSHOT_UNSET,
-            entry_filter: Optional[Callable[["IndexManifestEntry"], bool]] = None) -> List["IndexManifestEntry"]:
-        """Omit snapshot for the branch head. An explicit None selects an empty view."""
-        if snapshot is _SNAPSHOT_UNSET:
-            snapshot = self._table.latest_snapshot()
-        if snapshot is None:
-            return []
-        entries = self._table.index_manifest_file_reader().read_snapshot(snapshot)
-        return entries if entry_filter is None else [entry for entry in entries if entry_filter(entry)]
-
     def consumers(self):
         return self.consumer_manager().consumers()
 
@@ -86,10 +71,7 @@ class TableMetadataReader:
         if snapshot_id is not None and snapshot.schema_id != table.schema().id:
             if snapshot.schema_id is None:
                 raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-            from pypaimon.snapshot.time_travel_util import full_snapshot_options
-            table = table.copy(full_snapshot_options(table.schema().options, snapshot))
-            if table.schema().id != snapshot.schema_id:
-                raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot_id}.")
+            table = table._with_snapshot_schema(snapshot)
         return snapshot, table._copy_with_snapshot(snapshot)
 
     def load_system_table(self, name):
@@ -107,7 +89,4 @@ class TableMetadataReader:
         self._table.file_io.get_file_status(f"{self.path_factory().manifest_path()}/{name}")
 
     def partition_spec(self, partition) -> dict:
-        raise NotImplementedError
-
-    def data_file_path(self, entry) -> str:
         raise NotImplementedError

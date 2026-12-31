@@ -299,7 +299,13 @@ class PythonTableRead:
         return self._rows(splits, self._split_reader(splits, self.include_row_kind))
 
     def _rows(self, splits, create_reader):
+        from pypaimon.common.read_projection import blob_field_indices, blob_output_indices
+        from pypaimon.execution.python.read.blob_decoder import BlobDecoder
+
         fields = output_fields(self.read_type, self.output_projection)
+        blobs = blob_field_indices(fields)
+        if blobs:
+            descriptors, views = blob_output_indices(self.table, fields)
         limit = self.limit
         count = 0
         for split in splits:
@@ -322,9 +328,18 @@ class PythonTableRead:
                         descriptor_field_indices=getattr(reader, 'descriptor_field_indices', None),
                         vector_field_indices=getattr(reader, 'vector_field_indices', None))
                 for batch in iter(reader.read_batch, None):
+                    # A view lookup becomes available only after the first batch.
+                    if blobs:
+                        lookup = getattr(reader, 'blob_view_lookup', None)
+                        decoder = BlobDecoder(
+                            getattr(reader, 'file_io', None), descriptors, lookup,
+                            views if self._blob_as_descriptor or lookup is None else (),
+                            as_descriptor=self._blob_as_descriptor)
                     for row in iter(batch.next, None):
                         if isinstance(row, OffsetRow):
                             row.fields = fields
+                            if blobs:
+                                row._decode_blob_at = decoder
                         yield row
                         count += 1
                         if limit is not None and count >= limit:

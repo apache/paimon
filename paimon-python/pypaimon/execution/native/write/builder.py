@@ -18,10 +18,10 @@
 """Construct writers and mutation operations for RustTable."""
 
 from functools import cached_property
-from typing import List
+from typing import Dict, List
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
-from pypaimon.execution.common.write import BatchWriteBuilder, DistributedWrite, WriteBuilder
+from pypaimon.execution.common.write import BatchWriteBuilder, DistributedWrite, WriteBuilder, validate_bucket_plan
 from pypaimon.execution.native.write.native_commit import commit_errors
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.table import sink
@@ -127,8 +127,19 @@ class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, BatchWriteBuild
         super().__init__(table)
         self._bucket_plan = bucket_plan
 
-    def with_bucket_plan(self, bucket_plan):
-        self._bucket_plan = bucket_plan.to_arrow(self.table)
+    def with_bucket_plan(self, bucket_plan: Dict[tuple, int]):
+        """Set the bucket count for each partition tuple in partition key order."""
+        import pyarrow as pa
+        from pypaimon.common.read_projection import table_arrow_schema
+
+        validate_bucket_plan(self.table, bucket_plan)
+        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
+        schema = table_arrow_schema(self.table, fields)
+        # The count is positional because a partition may also be named total_buckets.
+        columns = [pa.array([key[i] for key in bucket_plan], type=field.type) for i, field in enumerate(schema)]
+        columns.append(pa.array(list(bucket_plan.values()), type=pa.int32()))
+        self._bucket_plan = pa.RecordBatch.from_arrays(
+            columns, schema=schema.append(pa.field('total_buckets', pa.int32(), nullable=False)))
         return self
 
 
@@ -160,6 +171,29 @@ def validate_restore_snapshot(owner, snapshot_id):
     else:
         from pypaimon.execution.native.table import _native_table
         _native_table(owner.table).new_stream_write_builder().with_restore_snapshot(snapshot_id)
+
+
+def normalize_column(array, field):
+    import pyarrow as pa
+    from pypaimon_rust.data import normalize_array_for_write
+    from pypaimon.schema.arrow_schema import _check_write_nullability, arrow_schemas_compatible
+
+    # Column updates may restore child nullability, but never coerce physical types.
+    if not arrow_schemas_compatible(pa.schema([field.with_type(array.type)]), pa.schema([field]),
+                                    check_nested_nullability=False):
+        return array
+
+    def normalize(chunk):
+        try:
+            return normalize_array_for_write(chunk, field.type)
+        except ValueError:
+            # Recover the public error's full field path only on invalid input.
+            _check_write_nullability(chunk, field.with_nullable(True), field.name)
+            raise
+
+    if isinstance(array, pa.ChunkedArray):
+        return pa.chunked_array([normalize(chunk) for chunk in array.chunks], type=field.type)
+    return normalize(array)
 
 
 def update_columns_by_row_id(operation, table, source, columns):
@@ -230,9 +264,9 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 def create_row_id_plan(table, plan):
     from pypaimon_rust import RowIdPlan
     if plan is None:
-        from pypaimon.execution.native.read.plan import native_plan
+        from pypaimon.execution.native.read.plan import create_scan
         table._require_file_store("snapshots")
-        plan = native_plan(table, all_files=True)
+        plan = create_scan(table).plan(all_files=True)
     return RowIdPlan(plan)
 
 

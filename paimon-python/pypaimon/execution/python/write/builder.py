@@ -102,6 +102,14 @@ def create_shard_update(table, projection, columns, commit_user, shard, count, p
                              splits=None if plan is None else plan.plan().splits())
 
 
+def normalize_column(array, field):
+    import pyarrow as pa
+    from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
+
+    source = pa.Table.from_arrays([array], names=[field.name])
+    return normalize_arrow_write_nullability(source, pa.schema([field]))[field.name]
+
+
 def update_columns_by_row_id(operation, table, source, columns):
     import pyarrow.compute as pc
     from pypaimon.multimodal.columns import _validate_row_ids
@@ -111,7 +119,7 @@ def update_columns_by_row_id(operation, table, source, columns):
     row_ids = source[row_id]
     _validate_row_ids(row_ids)
     read = table.new_read_builder().with_projection([row_id])
-    plan = read.new_scan().with_row_ranges(row_ids).plan_all()
+    plan = read.new_scan().with_row_ranges(row_ids).plan(all_files=True)
     visible = read.new_read().to_arrow(plan)[row_id]
     missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
     if pc.any(missing).as_py():

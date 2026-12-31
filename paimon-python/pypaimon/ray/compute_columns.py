@@ -105,7 +105,7 @@ def _prepare_shard(context, plan):
         table, inputs, schema.names, commit_user, 0, 1, plan=plan)
     progress = SimpleNamespace(phase="compute")
     try:
-        result = _prepare_column_shard(shard, schema, fn, batch_size, progress)
+        result = _prepare_column_shard(shard, schema, fn, batch_size, progress, table._write.normalize_column)
     except BaseException as error:
         close_read_source(shard, error)
         if isinstance(error, Exception):

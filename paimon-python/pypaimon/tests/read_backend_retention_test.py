@@ -151,7 +151,7 @@ def test_python_primary_key_search_dependency_reads_keep_python(search_table, pa
     if captured:
         table = table._copy_with_snapshot(table.snapshot_manager().get_latest_snapshot())
     scan = table.copy_without_time_travel({}).new_read_builder().new_scan()
-    splits = scan.plan_all().splits()
+    splits = scan.plan(all_files=True).splits()
     plan = PrimaryKeyVectorScanPlan(1, [PrimaryKeyVectorSearchSplit(
         split, (), tuple(file.file_name for file in split.files), {}) for split in splits])
     column = table.field_dict['embedding']

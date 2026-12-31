@@ -19,7 +19,7 @@
 
 from contextlib import contextmanager
 
-from pypaimon.execution.common.commit import BatchCommit, StreamCommit, conflict_baseline
+from pypaimon.execution.common.commit import BatchCommit, StreamCommit
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import to_file_io_path
@@ -116,7 +116,7 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return context.builder.new_commit()
 
 
-def to_native_commit_messages(table, messages, *, conflict_check=False, publication=False):
+def to_native_commit_messages(table, messages, *, publication=False):
     from pypaimon_rust import CommitMessage as NativeCommitMessage, TableType
 
     if table.table_type is TableType.FORMAT_TABLE:
@@ -136,8 +136,6 @@ def to_native_commit_messages(table, messages, *, conflict_check=False, publicat
     def convert(message):
         if isinstance(message, NativeCommitMessage):
             return message
-        if conflict_check:
-            conflict_baseline(message)
         validate_file_store_messages(table, [message])
         from pypaimon.execution.common.commit_message import VERSION
         from pypaimon.execution.common.commit_rows import serialize_commit_message
@@ -166,7 +164,7 @@ def native_commit_error(error):
 
 def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
-    converted = to_native_commit_messages(table, messages, conflict_check=True)
+    converted = to_native_commit_messages(table, messages)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
     return native, converted
 

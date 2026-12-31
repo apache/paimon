@@ -34,7 +34,7 @@ pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason="Requires the Rust backend")]
 
 
-def _write_table(tmp_path, data, **schema_options):
+def _write_table(tmp_path, data, callback=None, **schema_options):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.create_database("db", True)
     catalog.create_table("db.t", Schema.from_pyarrow_schema(data.schema, **schema_options), False)
@@ -42,6 +42,8 @@ def _write_table(tmp_path, data, **schema_options):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
+        if callback is not None:
+            commit.add_commit_callback(callback)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
@@ -55,15 +57,16 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
-def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp_path):
-    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}), partition_keys=["pt"])
-    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
-    metadata = table.metadata_reader()
-    with patch.object(metadata, "path_factory", side_effect=AssertionError("Path already resolved")):
-        logical = metadata.data_file_path(entry)
-    assert logical.startswith("file:")
-    assert "/pt=a%2Fb/bucket-0/" in logical
-    assert entry.file.physical_path().startswith(str(tmp_path))
+def test_callback_preserves_escaped_file_path_after_commit_close(tmp_path):
+    callback = Mock()
+    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}),
+                         callback=callback, partition_keys=["pt"])
+    context, = callback.call.call_args.args
+    with patch.object(table, "_native_table", side_effect=AssertionError("callback reopened the table")):
+        entry, = context.commit_entries
+    assert entry.partition_spec == {"pt": "a/b"}
+    assert entry.file.file_path.startswith(str(tmp_path))
+    assert "/pt=a%2Fb/bucket-0/" in entry.file.file_path
     assert table.file_io.exists(entry.file.file_path)
     with table.file_io.new_input_stream(entry.file.file_path) as stream:
         assert stream.read(4) == b"PAR1"
@@ -75,14 +78,19 @@ def test_native_partition_spec_and_bucket_paths_use_the_captured_schema(tmp_path
 
     data = pa.table({'id': [1], 'created': [datetime(2024, 1, 2, 3, 4, 5, 123456)],
                      'amount': [Decimal('2.30')], 'pt': ['a/b']})
-    table = _write_table(tmp_path, data, partition_keys=['pt', 'amount', 'created'],
+    callback = Mock()
+    table = _write_table(tmp_path, data, callback=callback, partition_keys=['pt', 'amount', 'created'],
                          options={'data-file.path-directory': 'data', 'partition.legacy-name': 'false'})
-    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+    entry, = callback.call.call_args.args[0].commit_entries
     metadata = table.metadata_reader()
-    assert list(metadata.partition_spec(entry.partition).items()) == [
+    split, = table.new_read_builder().new_scan().plan().splits()
+    row = split_partition(split)
+    assert split.partition_bytes() == entry.partition
+    assert metadata.partition_spec(row) == entry.partition_spec
+    assert list(metadata.partition_spec(row).items()) == [
         ('pt', 'a/b'), ('amount', '2.30'), ('created', '2024-01-02 03:04:05.123456')]
     paths = metadata.path_factory()
-    partition = tuple(entry.partition.values)
+    partition = tuple(row.values)
     assert paths.relative_bucket_path(partition, entry.bucket) == (
         'data/pt=a%2Fb/amount=2.30/created=2024-01-02 03%3A04%3A05.123456/bucket-0')
     assert paths.bucket_path(partition, entry.bucket) == entry.file.file_path.rsplit('/', 1)[0]
@@ -115,19 +123,16 @@ def test_default_reader_does_not_serialize_a_full_projection(table):
         convert.assert_not_called()
 
 
-def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
+def test_split_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
-    snapshot = table.latest_snapshot()
-    manifest = table.manifest_list_reader().read_all(snapshot)[0]
-    reader = table.manifest_file_reader()
-    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
-        for drop_stats in (True, False):
-            stats = read(source, drop_stats=drop_stats)[0].file.key_stats
-            assert [field.name for field in stats.min_values.fields] == ["id"]
-            assert stats.min_values.get_field(0) == 10
-            assert stats.max_values.get_field(0) == 20
-            assert stats.null_counts == [0]
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split_files(split)
+    stats = file.key_stats
+    assert [field.name for field in stats.min_values.fields] == ["id"]
+    assert stats.min_values.get_field(0) == 10
+    assert stats.max_values.get_field(0) == 20
+    assert stats.null_counts == [0]
 
 
 def test_native_implicit_value_fields_use_file_schema(tmp_path):
@@ -135,15 +140,12 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     table = _write_table(tmp_path, data, options={
         "row-tracking.enabled": "true", "data-evolution.enabled": "true",
         "data-evolution.write-cols-optimization.enabled": "true"})
-    files = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
-    values = next(entry.file for entry in files if entry.file.write_cols is None)
-    assert values.physical_columns == ["id"]
     split, = table.new_read_builder().new_scan().plan().splits()
+    values = next(file for file in split_files(split) if file.write_cols is None)
+    assert values.physical_columns == ["id"]
     base = next(file for file in split.data_files() if file.write_cols is None)
     assert base.physical_columns == ["id"]
-    raw = next(entry.file for entry in table._native_table().read_snapshot_entries(
-        table._native_table().latest_snapshot()) if entry.file.write_cols is None)
-    assert values.value_stats_cols == raw.value_stats_cols
+    assert values.value_stats_cols == base.value_stats_cols
     assert [field.name for field in values.value_stats.min_values.fields] == ["id"]
     assert values.value_stats.min_values.get_field(0) == 1
 
@@ -175,7 +177,7 @@ def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_pa
     data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})
     table = _write_table(tmp_path, data, partition_keys=["dt", "pt"],
                          options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     split, = plan.splits()
     with pytest.raises(AttributeError):
         split.total_buckets = 17
@@ -196,11 +198,11 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     current = catalog.get_table("db.t")
     assert current.schema().id != original.schema().id
     with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
-        entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
         split, = current.new_read_builder().new_scan().plan().splits()
+        planned, = split_files(split)
         restored = pickle.loads(pickle.dumps(split))
         file, = split_files(restored)
-    for metadata in (entry.file, file):
+    for metadata in (planned, file):
         assert metadata.physical_columns == ["id"]
         assert [f.name for f in metadata.value_stats.min_values.fields] == ["id"]
         assert metadata.value_stats.min_values.get_field(0) == 1
@@ -212,40 +214,22 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
                          options={"bucket": "1", "merge-engine": "sparse-update"})
     assert table.field_names == ["id", "v"]
-    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
-    assert entry.file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
-    assert entry.file.write_cols is None
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split_files(split)
+    assert file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
+    assert file.write_cols is None
 
 
-def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
+def test_callback_resolves_all_partition_paths(tmp_path):
     data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
-    table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
-    snapshot = table.latest_snapshot()
-    native = Mock(wraps=table._native_table())
-    with patch.object(table, "_native_table", return_value=native):
-        entries = table.manifest_file_reader().read_snapshot(snapshot)
-    native.data_file_paths.assert_called_once()
-    assert len(native.data_file_paths.call_args.args[0]) == len(entries) == 2
+    callback = Mock()
+    _write_table(tmp_path, data, callback=callback, partition_keys=["pt"], options={"bucket": "-1"})
+    context, = callback.call.call_args.args
+    entries = context.commit_entries
+    assert len(entries) == 2
     for entry in entries:
-        partition = entry.partition.values[0].replace("/", "%2F")
+        partition = entry.partition_spec["pt"].replace("/", "%2F")
         assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
-
-
-def test_manifest_stats_are_optional_on_both_entry_paths(table):
-    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    from pypaimon.manifest.schema.simple_stats import SimpleStats
-
-    snapshot = table.snapshot_manager().get_latest_snapshot()
-    manifest = table.manifest_list_reader().read_all(snapshot)[0]
-    reader = table.manifest_file_reader()
-    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
-        with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):
-            stripped = read(source)[0].file
-        assert stripped.value_stats is SimpleStats.empty_stats()
-        assert stripped.value_stats_cols == []
-        full = read(source, drop_stats=False)[0].file
-        assert full.file_name == stripped.file_name
-        assert [field.name for field in full.value_stats.min_values.fields] == ['id']
 
 
 def test_managers_share_native_storage(table):

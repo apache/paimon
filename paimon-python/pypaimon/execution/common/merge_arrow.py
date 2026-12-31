@@ -51,22 +51,3 @@ def build_update_schema(
 
 def build_delete_schema(row_id_name: str) -> pa.Schema:
     return pa.schema([pa.field(row_id_name, pa.int64(), nullable=False)])
-
-
-def restore_join_keys(batch: pa.Table, on_pairs):
-    # Arrow joins coalesce ON keys; callbacks still expose both SQL aliases.
-    for source, target in on_pairs:
-        source_name, target_name = "s." + source, "t." + target
-        if target_name in batch.column_names:
-            if source_name in batch.column_names:
-                batch = batch.set_column(batch.schema.get_field_index(source_name),
-                                         source_name, batch.column(target_name))
-            else:
-                batch = batch.append_column(source_name, batch.column(target_name))
-    return batch
-
-
-def _merge_callable_input(batch: pa.Table, on_pairs):
-    batch = restore_join_keys(batch, on_pairs)
-    return batch.select(sorted(name for name in batch.column_names
-                               if name.startswith(("t.", "s."))))

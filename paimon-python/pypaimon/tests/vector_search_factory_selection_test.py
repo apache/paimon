@@ -144,3 +144,28 @@ def test_public_builders_preserve_the_selected_snapshot(table):
         assert scan.scan().snapshot().id == snapshot.id
         assert reader._table is historical
         assert reader._table.options.to_map()["scan.snapshot-id"] == str(snapshot.id)
+
+
+def test_native_search_forwards_partition_and_data_conjuncts_together(tmp_path):
+    from unittest.mock import Mock
+
+    pytest.importorskip("pypaimon_rust.datafusion")
+    from pypaimon.common.predicate_builder import PredicateBuilder
+    from pypaimon.execution.native.read.builder import configure_search_filters
+
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"})
+    catalog.create_database("db", True)
+    catalog.create_table("db.vectors", Schema.from_pyarrow_schema(
+        ARROW_SCHEMA, partition_keys=["pt"],
+        options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"}), False)
+    table = catalog.get_table("db.vectors")
+    pb = PredicateBuilder(table.fields)
+    mixed = pb.and_predicates([pb.equal("pt", 3), pb.equal("id", 5)])
+    for builder in _builders(table):
+        native = configure_search_filters(Mock(), builder.with_filter(mixed))
+        native.with_partition_filter.assert_not_called()
+        predicate = native.with_filter.call_args[0][0]
+        assert predicate["method"] == "and"
+        assert [child["field"] for child in predicate["children"]] == ["pt", "id"]
+        explicit = configure_search_filters(Mock(), builder.with_partition_filter(pb.equal("pt", 7)))
+        assert explicit.with_partition_filter.call_args[0][0]["field"] == "pt"

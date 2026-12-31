@@ -53,7 +53,7 @@ class SystemTableScan(TableScan):
     def __init__(self, base_table=None):
         self._base = base_table
 
-    def plan(self) -> SystemPlan:
+    def plan(self, *, all_files: bool = False) -> SystemPlan:
         if self._base is None:
             return SystemPlan([SystemSplit()])
         snapshot = self._base.resolve_snapshot()

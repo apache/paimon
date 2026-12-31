@@ -402,6 +402,7 @@ without opening manifest or data files or modifying the table.
 
 List the manifests referenced by the latest or a specific retained snapshot. By default, the
 command includes base, delta, and changelog manifest lists, in that order.
+Tables with `query-auth.enabled=true` reject this command because it exposes raw partition statistics.
 
 ```shell
 paimon table list-manifests mydb.orders
@@ -453,7 +454,8 @@ paimon table manifest mydb.orders --file manifest-example --format table
 
 Output contains `table`, `manifest_file`, `manifest_path`, and `entries`. Table output displays
 the complete `entries` array as JSON in a single field. Historical manifests can be inspected
-while their files remain available.
+while their files remain available. Tables with `query-auth.enabled=true` reject this command
+because it exposes raw file statistics.
 
 Output:
 ```json

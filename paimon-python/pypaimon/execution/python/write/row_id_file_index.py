@@ -55,7 +55,7 @@ class RowIdFileIndex:
     def from_table(cls, table) -> "RowIdFileIndex":
         """Plan the table's write snapshot and index its splits."""
         scan = table.new_read_builder().new_scan()
-        plan = scan.plan_all()
+        plan = scan.plan(all_files=True)
         snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
         return cls.from_splits(snapshot_id, plan.splits())
 

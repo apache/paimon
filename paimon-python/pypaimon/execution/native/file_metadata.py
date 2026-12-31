@@ -23,12 +23,12 @@ from pypaimon.utils.path import to_file_io_path
 
 def partition_row(data, fields):
     from pypaimon.schema.data_types import DataField
-    from pypaimon.table.row.generic_row import GenericRowDeserializer
+    from pypaimon.execution.common.generic_row_codec import GenericRowDeserializer
 
     return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
 
 
-def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
+def data_file(value, *, bucket_path=None):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -43,7 +43,7 @@ def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
 
     key_stats = stats(value.key_stats)
     key_fields = key_stats.min_values.fields
-    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats)
+    value_stats = stats(value.value_stats)
     created = value.creation_time
     file = DataFileMeta(
         value.file_name, value.file_size, value.row_count,
@@ -57,10 +57,7 @@ def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
         external_path=value.external_path, first_row_id=value.first_row_id,
         write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers,
         physical_columns=value.physical_columns)
-    if file_path is not None:
-        file.logical_path = file_path
-        file.file_path = to_file_io_path(file_path)
-    elif file.external_path:
+    if file.external_path:
         file.file_path = file.physical_path()
     elif bucket_path is not None:
         file.file_path = to_file_io_path(bucket_path.rstrip('/') + '/' + file.file_name)
@@ -82,3 +79,58 @@ def index_file(value):
                                meta.extra_field_ids, meta.index_meta, meta.source_meta)
     return IndexFileMeta(value.index_type(), value.file_name(), value.file_size(), value.row_count(),
                          ranges, value.external_path(), meta)
+
+
+class SplitMetadata:
+    """Lazy property access for split diagnostics and explicit Python selections."""
+
+    __slots__ = ('_split',)
+
+    def __init__(self, split):
+        self._split = split
+
+    @property
+    def partition(self):
+        return partition_row(self._split.partition_bytes(), self._split.partition_fields())
+
+    @property
+    def files(self):
+        bucket = self._split.bucket_path()
+        return [data_file(file, bucket_path=bucket) for file in self._split.data_files()]
+
+    @property
+    def file_paths(self):
+        return [to_file_io_path(file.path) for file in self._split.files()]
+
+    @property
+    def data_deletion_files(self):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        files = self._split.deletion_files()
+        return files and [DeletionFile(*file) if file else None for file in files]
+
+    @property
+    def file_size(self):
+        return self._split.total_size()
+
+    @property
+    def row_count(self):
+        return self._split.row_count()
+
+    @property
+    def bucket(self):
+        return self._split.bucket()
+
+    @property
+    def is_streaming(self):
+        return self._split.is_streaming()
+
+    @property
+    def snapshot_id(self):
+        return self._split.snapshot_id()
+
+    @property
+    def raw_convertible(self):
+        return self._split.raw_convertible()
+
+    def merged_row_count(self):
+        return self._split.merged_row_count()

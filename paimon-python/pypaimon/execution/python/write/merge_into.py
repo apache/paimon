@@ -230,7 +230,7 @@ def _read_table(table, projection: Optional[List[str]] = None) -> pa.Table:
     if projection is not None:
         read_builder.with_projection(projection)
     scan = read_builder.new_scan()
-    return read_builder.new_read().to_arrow(scan.plan_all().splits())
+    return read_builder.new_read().to_arrow(scan.plan(all_files=True).splits())
 
 
 def _validate_unique_action_row_ids(

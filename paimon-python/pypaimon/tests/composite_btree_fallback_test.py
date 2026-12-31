@@ -48,7 +48,7 @@ from pypaimon.execution.python.globalindex.btree.composite_key import (
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
-from pypaimon.table.metadata_reader import TableMetadataReader
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
@@ -124,7 +124,7 @@ class CompositeBTreeFallbackTest(
     def test_explicit_files_and_constructor_share_usable_coverage(self):
         table = self._table_with_partial_index().copy({'scalar-index.search-mode': 'full'})
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        files = [e.index_file for e in table.metadata_reader().index_entries(snapshot)]
+        files = [e.index_file for e in IndexManifestFile(table).read_snapshot(snapshot)]
         composite = _composite_file()
         predicate = table.new_read_builder().new_predicate_builder().equal('a', 2)
         self.assertIsNone(DataEvolutionGlobalIndexScanner.create(
@@ -151,7 +151,7 @@ class CompositeBTreeFallbackTest(
     def test_queries_preserve_fallback_and_fast_mode(self):
         table = self._table_with_partial_index()
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        scalar_entries = table.metadata_reader().index_entries(snapshot)
+        scalar_entries = IndexManifestFile(table).read_snapshot(snapshot)
         unsupported = _composite_file()
         unsupported = replace(unsupported, global_index_meta=replace(
             unsupported.global_index_meta, extra_field_ids=[99]))
@@ -196,7 +196,7 @@ class CompositeBTreeFallbackTest(
                                 return plan
 
                             view = table.copy({'scalar-index.search-mode': mode})
-                            with patch.object(TableMetadataReader, 'index_entries', scan_indexes), patch.object(
+                            with patch.object(IndexManifestFile, 'read_snapshot', scan_indexes), patch.object(
                                     FileScanner, '_eval_global_index', observe):
                                 actual = self._query(view, predicate)
                             indexed = coexist and uses_scalar
@@ -234,8 +234,7 @@ class CompositeBTreeFallbackTest(
             _java_composite_file('java-v2-composite-reversed.btree', (1, 0)),
         )]
         table.create_global_index('a')
-        entries.extend(table.metadata_reader().index_entries(
-            table.snapshot_manager().get_latest_snapshot()))
+        entries.extend(IndexManifestFile(table).read_snapshot(table.latest_snapshot()))
         builder = table.new_read_builder().new_predicate_builder()
         cases = [
             PredicateBuilder.and_predicates([
@@ -284,7 +283,7 @@ class CompositeBTreeFallbackTest(
             return [entry for entry in entries
                     if entry_filter is None or entry_filter(entry)]
 
-        with patch.object(TableMetadataReader, 'index_entries', scan_indexes), patch.object(
+        with patch.object(IndexManifestFile, 'read_snapshot', scan_indexes), patch.object(
                 CompositeBTreeIndexReader, 'query', observed):
             for predicate in cases:
                 baseline = self._rows(
@@ -345,7 +344,7 @@ class CompositeBTreeFallbackTest(
 
         table.create_global_index('c')
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        scalar_files = [entry.index_file for entry in table.metadata_reader().index_entries(snapshot)]
+        scalar_files = [entry.index_file for entry in IndexManifestFile(table).read_snapshot(snapshot)]
         predicate = PredicateBuilder.and_predicates([
             builder.equal('a', 1), builder.equal('b', 2), builder.equal('c', 1),
         ])
@@ -378,7 +377,7 @@ class CompositeBTreeFallbackTest(
             'a': [1, 1, 2], 'b': [2, 2, 1], 'c': [0, 1, 0],
         }, schema=schema))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        scalar_entries = table.metadata_reader().index_entries(snapshot)
+        scalar_entries = IndexManifestFile(table).read_snapshot(snapshot)
         composite = _java_composite_file()
         predicate = PredicateBuilder.and_predicates([
             table.new_read_builder().new_predicate_builder().equal('a', 1),
@@ -396,7 +395,7 @@ class CompositeBTreeFallbackTest(
                 search_mode=GlobalIndexSearchMode.FULL))
 
         entries = [IndexManifestEntry(0, GenericRow([], []), 0, composite)] + scalar_entries
-        with patch.object(TableMetadataReader, 'index_entries', return_value=entries):
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=entries):
             actual = self._rows(table.copy({'scalar-index.search-mode': 'full'}), predicate)
         expected = self._rows(table.copy({'global-index.enabled': 'false'}), predicate)
         self.assertEqual(expected, actual)
@@ -412,7 +411,7 @@ class CompositeBTreeFallbackTest(
             'a': [1, 1, 2], 'b': [2, 2, 1],
         }, schema=self.pa_schema))
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        scalar_entries = table.metadata_reader().index_entries(snapshot)
+        scalar_entries = IndexManifestFile(table).read_snapshot(snapshot)
         composite = _java_composite_file()
         entries = [IndexManifestEntry(0, GenericRow([], []), 0, composite)] + scalar_entries
         builder = table.new_read_builder().new_predicate_builder()
@@ -429,7 +428,7 @@ class CompositeBTreeFallbackTest(
             self.assertEqual([2, 3, 4, 5], evaluation.result.results().to_list())
             self.assertEqual((Range(0, 6),), evaluation.indexed_ranges)
 
-        with patch.object(TableMetadataReader, 'index_entries', return_value=entries):
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=entries):
             for mode in ('full', 'fast'):
                 with self.subTest(mode=mode):
                     actual = self._rows(
@@ -527,7 +526,7 @@ class CompositeBTreeFallbackTest(
         ])
         expected = self._rows(table.copy({'global-index.enabled': 'false'}), predicate)
         self.assertEqual([{'a': 1, 't': time(0, 0, 0, 123000)}], expected)
-        with patch.object(TableMetadataReader, 'index_entries', return_value=[entry]):
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
             actual = self._rows(table.copy({'scalar-index.search-mode': 'full'}), predicate)
         self.assertEqual(expected, actual)
 
@@ -546,7 +545,7 @@ class CompositeBTreeFallbackTest(
             table.new_read_builder().new_predicate_builder().equal('b', 2),
         ])
 
-        with patch.object(TableMetadataReader, 'index_entries', return_value=[entry]):
+        with patch.object(IndexManifestFile, 'read_snapshot', return_value=[entry]):
             with self.assertRaises(CompositeIndexReadError):
                 self._rows(table, predicate)
 

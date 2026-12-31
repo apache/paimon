@@ -20,11 +20,13 @@
 import struct
 from typing import List
 
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.common.binary_io import BinaryWriter, binary_array_header, round_to_word
 from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
+from pypaimon.execution.common.generic_row_codec import GenericRowSerializer
+from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.common.commit_message import CommitMessage
 
 
@@ -99,6 +101,7 @@ def serialize_commit_message(message: CommitMessage,
                              partition_fields: List[DataField]) -> bytes:
     """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
     writer = BinaryWriter()
+    check = conflict_baseline(message)
     if len(message.partition) != len(partition_fields):
         raise ValueError('partition arity does not match partition fields')
     partition = GenericRowSerializer.to_bytes(GenericRow(list(message.partition), partition_fields))
@@ -118,7 +121,6 @@ def serialize_commit_message(message: CommitMessage,
         _write_list(writer, values, serialize_data_file_meta)
     for values in (message.compact_index_adds, message.compact_index_deletes):
         _write_list(writer, values, lambda entry: _index_row(entry.index_file))
-    check = message.check_from_snapshot
     writer.u8(0 if check is None else 1)
     if check is not None:
         writer.i64(check)

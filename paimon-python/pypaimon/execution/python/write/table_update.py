@@ -274,7 +274,7 @@ class PythonTableUpdate:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
         scan = read_builder.new_scan()
-        splits = scan.plan_all().splits()
+        splits = scan.plan(all_files=True).splits()
         matched = read_builder.new_read().to_arrow(splits)
         if matched.num_rows == 0:
             return []
@@ -435,7 +435,9 @@ class PythonTableUpdate:
             )
             message.deleted_files.append(entry.file)
 
-        for entry in self._partition_index_entries(snapshot, partition_filter):
+        for entry in IndexManifestFile(context.table).read_snapshot(snapshot):
+            if not evaluate(partition_filter, entry.partition):
+                continue
             message = self._partition_delete_message(
                 messages,
                 tuple(entry.partition.values),
@@ -462,16 +464,6 @@ class PythonTableUpdate:
                 check_from_snapshot=snapshot_id,
             )
         return messages[key]
-
-    def _partition_index_entries(self, snapshot, partition_filter: Predicate):
-        context = self._context
-        if snapshot.index_manifest is None:
-            return []
-        return [
-            entry for entry in IndexManifestFile(context.table).read(
-                snapshot.index_manifest)
-            if evaluate(partition_filter, entry.partition)
-        ]
 
     def _partition_only_delete_filter(
             self, predicate: Optional[Predicate]) -> Optional[Predicate]:
@@ -527,7 +519,7 @@ class PythonTableUpdate:
         else:
             read_builder.with_projection([SpecialFields.ROW_ID.name])
 
-        plan = read_builder.new_scan().plan_all()
+        plan = read_builder.new_scan().plan(all_files=True)
         splits = plan.splits()
         snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
         files_info = RowIdFileIndex.from_splits(
@@ -626,7 +618,7 @@ class ShardTableUpdator:
         self.total_shard_count = total_shard_count
         self.shard_num = shard_num
         if splits is None:
-            plan = self.table.new_read_builder().new_scan().plan_all()
+            plan = self.table.new_read_builder().new_scan().plan(all_files=True)
             self.snapshot_id = plan.snapshot_id if plan.snapshot_id is not None else -1
             splits = _filter_by_whole_file_shard(plan.splits(), shard_num, total_shard_count)
         else:
