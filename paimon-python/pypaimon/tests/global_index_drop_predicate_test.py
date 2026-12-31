@@ -196,6 +196,19 @@ def test_empty_index_selection_never_expands_to_the_whole_table(tmp_path):
     assert table.latest_snapshot().id == before
 
 
+@pytest.mark.parametrize('kind', ['fm', 'multivalue', 'rtree'])
+def test_single_column_indexes_reject_composite_keys_before_partition_selection(tmp_path, kind):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    table = _table(catalog)
+    before = table.latest_snapshot().id
+    for operation in (table.create_global_index, table.drop_global_index):
+        for partitions in ([], None):
+            with pytest.raises(ValueError, match='exactly one index column'):
+                operation(['id', 'first'], kind, partitions=partitions)
+    assert table.latest_snapshot().id == before
+
+
 def test_malformed_index_columns_never_target_a_different_index(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

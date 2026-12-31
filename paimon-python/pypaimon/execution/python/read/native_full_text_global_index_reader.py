@@ -21,6 +21,7 @@ import os
 import threading
 from typing import List
 
+from pypaimon.common.read_support import close_read_source, close_read_sources
 from pypaimon.globalindex.global_index_reader import (
     GlobalIndexReader,
     _completed_future,
@@ -62,7 +63,6 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
         self._index_path = index_path
         self._io_meta = io_metas[0]
         self._max_candidates = max_candidates
-        self._searcher = None
         self._native_reader = None
         self._stream = None
         self._load_lock = threading.Lock()
@@ -82,11 +82,11 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
             self._native_reader, full_text_search.query, limit, filter_bytes, self._max_candidates))
 
     def _ensure_loaded(self):
-        if self._searcher is not None:
+        if self._native_reader is not None:
             return
 
         with self._load_lock:
-            if self._searcher is not None:
+            if self._native_reader is not None:
                 return
 
             file_path = (
@@ -105,21 +105,17 @@ class NativeFullTextGlobalIndexReader(GlobalIndexReader):
                         "pypaimon[full-text]."
                     ) from e
 
-                self._native_reader = FullTextIndexReader(PaimonFullTextInput(stream))
-                self._searcher = self._native_reader
-                self._stream = stream
-            except Exception:
-                stream.close()
+                reader = FullTextIndexReader(PaimonFullTextInput(stream))
+            except BaseException as error:
+                close_read_source(stream, error)
                 raise
+            self._stream = stream
+            self._native_reader = reader
 
     def close(self) -> None:
-        if self._native_reader is not None:
-            self._native_reader.close()
-            self._native_reader = None
-        self._searcher = None
-        if self._stream is not None:
-            self._stream.close()
-            self._stream = None
+        reader, stream = self._native_reader, self._stream
+        self._native_reader = self._stream = None
+        close_read_sources(reader, stream)
 
 
 def _search_top_k(reader, query, limit, filter_bytes=None, max_candidates=None):

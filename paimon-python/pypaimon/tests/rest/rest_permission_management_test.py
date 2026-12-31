@@ -170,6 +170,23 @@ class RESTPermissionManagementTest(unittest.TestCase):
                          (original.get_resource_type(), original.get_database(), original.get_table(),
                           original.get_function(), original.get_view()))
 
+    def test_list_query_keys_are_independent_of_resource_json_fields(self):
+        class Resource(PermissionResource):
+            FIELD_TYPE = "kind"
+            FIELD_DATABASE = "dbName"
+            FIELD_TABLE = "tableName"
+
+        class Request(ListPermissionsRequest):
+            def resource(self):
+                return Resource(ResourceType.TABLE, "sales", table="orders")
+
+        request = Request(ResourceType.TABLE, "sales", table="orders", access="select")
+        self.assertEqual({"kind": "TABLE", "dbName": "sales", "tableName": "orders"},
+                         request.resource().to_dict())
+        self.management.list_permissions(request)
+        self.assertEqual({"resourceType": "TABLE", "database": "sales", "table": "orders", "access": "SELECT"},
+                         self.recorded["list_query"])
+
     def test_list_sends_a_whitespace_page_token_verbatim(self):
         request = ListPermissionsRequest(ResourceType.CATALOG, page_token=" \t")
         self.management.list_permissions(request)

@@ -27,6 +27,43 @@ from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFu
 from pypaimon.tests.vector_search_filter_test import _StubTable, _entry, _field
 
 
+def test_full_text_reader_opens_once_and_can_reopen_after_close():
+    io = Mock()
+    first, second = Mock(), Mock()
+    module = Mock()
+    module.FullTextIndexReader.side_effect = [first, second]
+    reader = NativeFullTextGlobalIndexReader(io, 'indexes', [GlobalIndexIOMeta('text', 1)])
+    with patch.dict('sys.modules', paimon_ftindex=module):
+        reader._ensure_loaded()
+        reader._ensure_loaded()
+        assert reader._native_reader is first
+        reader.close()
+        reader.close()
+        reader._ensure_loaded()
+        assert reader._native_reader is second
+        reader.close()
+    assert module.FullTextIndexReader.call_count == 2
+    first.close.assert_called_once_with()
+    second.close.assert_called_once_with()
+    assert io.new_input_stream.return_value.close.call_count == 2
+
+
+def test_full_text_close_releases_stream_and_reports_the_first_error():
+    io, module = Mock(), Mock()
+    native = module.FullTextIndexReader.return_value
+    native.close.side_effect = OSError('reader close failed')
+    stream = io.new_input_stream.return_value
+    stream.close.side_effect = OSError('stream close failed')
+    reader = NativeFullTextGlobalIndexReader(io, 'indexes', [GlobalIndexIOMeta('text', 1)])
+    with patch.dict('sys.modules', paimon_ftindex=module):
+        reader._ensure_loaded()
+    with pytest.raises(OSError, match='reader close failed'):
+        reader.close()
+    reader.close()
+    native.close.assert_called_once_with()
+    stream.close.assert_called_once_with()
+
+
 def test_unsupported_scalar_predicates_complete_without_opening_the_index():
     io = Mock()
     reader = NativeFullTextGlobalIndexReader(io, 'indexes', [GlobalIndexIOMeta('text', 1)])

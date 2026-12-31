@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.parse import urlparse
 
 from pypaimon.common.file_io import pread, supports_pread
-from pypaimon.common.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source, close_read_sources
 from pypaimon.globalindex.global_index_meta import range_vector_index_file
 from pypaimon.globalindex.vindex_options import READ_PARALLELISM_PARAMETER
 
@@ -133,8 +133,7 @@ class VindexReaderResources:
                 self._initialize_reader(reader)
                 self._reader = reader
             except BaseException as error:
-                close_read_source(reader, error)
-                close_read_source(self, error)
+                self._release(reader, error)
                 raise
 
     def _in_read_callback(self):
@@ -154,16 +153,12 @@ class VindexReaderResources:
         close_read_source(self, exc_val)
 
     def close(self):
-        resources = self._reader, self._index_input, self._stream
+        self._release(self._reader)
+
+    def _release(self, reader, primary_error=None):
+        index_input, stream = self._index_input, self._stream
         self._reader = self._index_input = self._stream = None
-        failure = None
-        for resource in resources:
-            try:
-                close_read_source(resource, failure)
-            except BaseException as error:
-                failure = error
-        if failure is not None:
-            raise failure
+        close_read_sources(reader, index_input, stream, primary_error=primary_error)
 
 
 def _read_parallelism(options, file_path):

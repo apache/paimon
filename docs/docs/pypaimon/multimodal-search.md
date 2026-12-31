@@ -58,7 +58,9 @@ An exact column name takes precedence over comma-separated shorthand.
 If your schema contains a column named `a,b`, use `"a,b"` for that column
 and `["a", "b"]` for the composite BTree index on `a` and `b` in native
 execution. A list contains literal names in index order. Empty, duplicate
-and non-string entries raise `ValueError`.
+and non-string entries raise `ValueError`. For `fm`, `multivalue` and `rtree`,
+pass exactly one column. Multiple columns raise `ValueError` even when
+`partitions=[]` or `dry_run=True` would skip the commit.
 
 | Selection | Effect on create and drop |
 | --- | --- |

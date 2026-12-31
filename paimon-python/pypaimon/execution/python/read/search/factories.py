@@ -62,12 +62,11 @@ class _VectorSearchTypes(NamedTuple):
 
 
 def _vector_search_types(request):
-    if getattr(request, '_multi_vector', None) is not None and (
-            not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
-            or not is_multi_vector_type(getattr(request._vector_column, 'type', None))):
+    matrix = getattr(request, '_multi_vector', None) is not None
+    multi_vector = is_multi_vector_type(getattr(request._vector_column, 'type', None))
+    if matrix and (not multi_vector or not request._table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)):
         raise ValueError("A query matrix requires a MultiVector column on a Data Evolution table.")
-    if (getattr(request, '_multi_vector', None) is not None
-            or is_multi_vector_type(getattr(request._vector_column, 'type', None))):
+    if multi_vector:
         raise NotImplementedError(
             'MultiVector search requires native.enabled and a supported pypaimon-rust runtime and table.')
     if _is_primary_key_vector_search(request):

@@ -23,8 +23,8 @@ from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.row_filter import RowFilter
 
 
-def permission_resource_to_dict(value, *, type_key=None):
-    result = {type_key or value.FIELD_TYPE: value.get_type().name}
+def permission_resource_to_dict(value):
+    result = {value.FIELD_TYPE: value.get_type().name}
     for name, field in ((value.FIELD_DATABASE, value.get_database()),
                         (value.FIELD_TABLE, value.get_table()),
                         (value.FIELD_FUNCTION, value.get_function()),

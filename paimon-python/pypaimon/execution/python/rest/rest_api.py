@@ -37,7 +37,6 @@ from pypaimon.execution.python.rest.api_response import (
 )
 from pypaimon.execution.python.rest.auth import AuthProviderFactory, RESTAuthFunction
 from pypaimon.execution.python.rest.client import HttpClient
-from pypaimon.execution.python.rest.management import permission_resource_to_dict
 from pypaimon.execution.python.rest.model import CreateModelRequest, GetModelResponse, ListModelsResponse
 from pypaimon.execution.python.rest.resource_paths import ResourcePaths
 from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException, RESTException
@@ -857,8 +856,11 @@ class RESTApi:
         )
 
     def list_permissions(self, request: ListPermissionsRequest) -> ListPermissionsResponse:
-        resource = permission_resource_to_dict(request.resource(), type_key="resourceType")
-        query_params = self._management_query(request, access=request.get_access(), **resource)
+        resource = request.resource()
+        query_params = self._management_query(
+            request, resourceType=resource.get_type().name, database=resource.get_database(),
+            table=resource.get_table(), function=resource.get_function(), view=resource.get_view(),
+            access=request.get_access())
         return self.client.get_with_params(
             self.resource_paths.permissions(),
             query_params,

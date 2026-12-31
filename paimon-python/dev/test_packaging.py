@@ -154,6 +154,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/rest/management.py",
             "pypaimon/management/list_request.py",
             "pypaimon/common/java_string.py",
+            "pypaimon/common/metadata.py",
             "pypaimon/execution/python/write/merge_assignment.py",
             "pypaimon/execution/python/write/merge_condition.py",
             "pypaimon/execution/python/write/merge_transform.py",

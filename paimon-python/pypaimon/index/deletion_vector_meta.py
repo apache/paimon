@@ -18,6 +18,8 @@
 from dataclasses import dataclass
 from typing import Optional
 
+from pypaimon.common.metadata import same_fields
+
 
 @dataclass(unsafe_hash=True)
 class DeletionVectorMeta:
@@ -27,3 +29,6 @@ class DeletionVectorMeta:
     offset: int
     length: int
     cardinality: Optional[int] = None
+
+    def __eq__(self, other: object) -> bool:
+        return same_fields(DeletionVectorMeta, self, other)

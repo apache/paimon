@@ -17,17 +17,13 @@
 
 """Global index metadata."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import List, Optional
+
+from pypaimon.common.metadata import same_fields
 
 
 CENTROID_INDEX_MAGIC = b"PAIMCENT"
-
-
-def _same_fields(cls, left, right):
-    # Dataclass equality requires identical types. Subclasses share the base fields here.
-    return isinstance(right, cls) and all(
-        getattr(left, field.name) == getattr(right, field.name) for field in fields(cls))
 
 
 @dataclass
@@ -51,7 +47,7 @@ class GlobalIndexMeta:
         return self.index_meta is not None and self.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
 
     def __eq__(self, other: object) -> bool:
-        return _same_fields(GlobalIndexMeta, self, other)
+        return same_fields(GlobalIndexMeta, self, other)
 
     def __hash__(self) -> int:
         extra_ids_tuple = tuple(self.extra_field_ids) if self.extra_field_ids else None
@@ -81,7 +77,7 @@ class GlobalIndexIOMeta:
     row_count: int = -1
 
     def __eq__(self, other: object) -> bool:
-        return _same_fields(GlobalIndexIOMeta, self, other)
+        return same_fields(GlobalIndexIOMeta, self, other)
 
     def __hash__(self) -> int:
         return hash((self.file_name, self.file_size, self.external_path, self.row_count))

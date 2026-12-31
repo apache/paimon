@@ -20,13 +20,7 @@
 from typing import List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
-from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, LUMINA_IDENTIFIERS
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-
-
-# Other engines can publish multi-column indexes, e.g. es-index, for metadata-only drops.
-_SINGLE_COLUMN_TYPES = VINDEX_IDENTIFIERS + LUMINA_IDENTIFIERS + (BITMAP_IDENTIFIER, FULL_TEXT_IDENTIFIER)
+from pypaimon.globalindex.index_types import SINGLE_COLUMN_INDEX_TYPES
 
 
 class _IndexRequest:
@@ -39,7 +33,7 @@ class _IndexRequest:
         self._partition_filter = partition_filter
         self._partitions = partitions
 
-        if len(self._index_columns) > 1 and self._index_type in _SINGLE_COLUMN_TYPES:
+        if len(self._index_columns) > 1 and self._index_type in SINGLE_COLUMN_INDEX_TYPES:
             raise ValueError("Index type '%s' requires exactly one index column." % self._index_type)
         for column in self._index_columns:
             if column not in self._table.field_dict:

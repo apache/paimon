@@ -22,6 +22,7 @@ Index file metadata.
 from dataclasses import dataclass
 from typing import Dict, Optional
 
+from pypaimon.common.metadata import same_fields
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 
@@ -41,6 +42,9 @@ class IndexFileMeta:
     external_path: Optional[str] = None
     # For global index
     global_index_meta: Optional[GlobalIndexMeta] = None
+
+    def __eq__(self, other: object) -> bool:
+        return same_fields(IndexFileMeta, self, other)
 
     def __hash__(self):
         ranges = None if self.dv_ranges is None else frozenset(self.dv_ranges.items())

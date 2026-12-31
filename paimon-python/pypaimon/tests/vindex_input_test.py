@@ -180,6 +180,9 @@ class VindexInputTest(unittest.TestCase):
             with self.subTest(phase=phase):
                 self._check_reader_cleanup(phase, stream_close_fails=True)
 
+    def test_cancelled_initialization_releases_input_even_when_both_closes_fail(self):
+        self._check_reader_cleanup("cancel", stream_close_fails=True)
+
     def test_reader_releases_workers_and_stream_on_open_failure(self):
         self._check_reader_cleanup("initialize")
 
@@ -219,7 +222,9 @@ class VindexInputTest(unittest.TestCase):
         error = error_type("native reader failed")
         if phase == "initialize":
             native.optimize_for_search.side_effect = error
-        if phase == "close":
+        if phase == "cancel":
+            native.optimize_for_search.side_effect = GeneratorExit()
+        if phase in ("close", "cancel"):
             native.close.side_effect = error
         module = mock.Mock()
         module.VectorIndexReader.side_effect = open_reader
@@ -228,7 +233,7 @@ class VindexInputTest(unittest.TestCase):
             reader = VindexVectorGlobalIndexReader(
                 io_, "s3://bucket", [GlobalIndexIOMeta(file_name="index", file_size=2)],
                 options={"native.enabled": False})
-            if phase in ("constructor", "initialize"):
+            if phase in ("constructor", "initialize", "cancel"):
                 with self.assertRaises(error_type) as raised:
                     reader._ensure_loaded()
                 self.assertIs(error, raised.exception)

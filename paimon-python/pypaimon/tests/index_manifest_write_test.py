@@ -91,9 +91,17 @@ class IndexManifestWriteTest(unittest.TestCase):
         class ExtendedIO(GlobalIndexIOMeta):
             pass
 
+        class ExtendedFile(IndexFileMeta):
+            pass
+
+        class ExtendedRange(DeletionVectorMeta):
+            pass
+
         meta = GlobalIndexMeta(1, 3, 2, [4], b'index', b'source')
         io = GlobalIndexIOMeta('index', 42, b'meta', '/index', 3)
-        for base, subclass in ((meta, ExtendedMeta), (io, ExtendedIO)):
+        index = self._entry('index', 3).index_file
+        dv = DeletionVectorMeta('data', 1, 2, 3)
+        for base, subclass in ((meta, ExtendedMeta), (io, ExtendedIO), (index, ExtendedFile), (dv, ExtendedRange)):
             extended = subclass(**vars(base))
             extended.description = 'client annotation'
             self.assertEqual(base, extended)
@@ -102,6 +110,21 @@ class IndexManifestWriteTest(unittest.TestCase):
         self.assertNotEqual(io, replace(io, metadata=b'changed'))
         self.assertNotEqual(meta, replace(meta, extra_field_ids=[5]))
         self.assertNotEqual(replace(meta, extra_field_ids=None), replace(meta, extra_field_ids=[]))
+
+    def test_delete_accepts_annotated_metadata_but_checks_persisted_fields(self):
+        class AnnotatedFile(IndexFileMeta):
+            pass
+
+        original = self._entry('index', 3)
+        manifest = IndexManifestFile(self._table())
+        previous = manifest.write([original])
+        annotated = AnnotatedFile(**vars(original.index_file))
+        annotated.note = 'client annotation'
+        delete = replace(original, kind=1, index_file=annotated)
+        self.assertIsNone(manifest.combine_deletes(previous, [delete]))
+        annotated.external_path = '/other/index'
+        with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+            manifest.combine_deletes(previous, [delete])
 
     def test_file_equality_includes_path_ranges_and_source(self):
         original = self._entry('index', 3)

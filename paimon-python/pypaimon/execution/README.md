@@ -50,12 +50,13 @@ pypaimon/
     data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
     split_serializer.py         Cross-language SplitSerializer frames
     file_io.py                  Storage contract and filesystem factory entry point
+    metadata.py                 Field comparisons for index metadata and subclasses
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
     predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
     read_projection.py          Reader fields, projected names and Arrow result schemas
-    read_support.py             Reader ownership and output helpers
+    read_support.py             Reader cleanup, state restoration and read options
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
@@ -89,7 +90,7 @@ pypaimon/
     write.py                    Write planning, group tasks and partition statistics
     write_schema.py             Conversion from Ray blocks to the target Arrow schema
     write_task.py               Worker writes, coordinator commits and snapshot reporting
-    vector_index_build.py       Ray index tasks, shard workers and failure draining
+    global_index_build.py       Native Ray index tasks, shard workers and failure draining
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
@@ -437,9 +438,18 @@ to it through the Native adapters.
   A multi-column `es-index` uses all its columns in key order. A centroid
   vector index uses the vector field alone. Update conflict checks still
   include auxiliary scalar fields.
-* `GlobalIndexMeta` and `GlobalIndexIOMeta` compare their declared fields
-  even for subclasses. Extra instance attributes do not affect equality
-  or hashing.
+* For `fm`, `multivalue` and `rtree`, pass a single index column to create
+  or drop. Both backends validate the key before applying the partition
+  selection, including an empty selection.
+* `IndexFileMeta`, `DeletionVectorMeta`, `GlobalIndexMeta` and `GlobalIndexIOMeta`
+  compare their declared fields across subclasses. A client can annotate a
+  staged delete without changing its identity. Changing a persisted field,
+  such as the external path, still invalidates the delete.
+* Internal readers that prepend a row-kind column should import
+  `_add_row_kind_to_schema` from `pypaimon.common.read_projection`.
+  `pypaimon.common.read_support` now handles cleanup without loading Arrow.
+  When closing multiple resources, `close_read_sources` attempts every
+  close and preserves the original read error or the first cleanup failure.
 
 ## Migrating management code
 
@@ -447,6 +457,9 @@ REST and Native list permissions against `request.resource()`. If a
 `ListPermissionsRequest` subclass overrides this method, it must return the
 same target during access validation in `__init__` and when listing. The five
 getters for resource type, database, table, function and view still work.
+Custom JSON field names on a `PermissionResource` subclass affect its JSON
+representation only. The REST query uses `resourceType`, `database`, `table`,
+`function` and `view` for the target.
 
 The nested values below no longer have standalone `to_dict()` or `from_dict()`
 methods. Use the enclosing record for REST JSON. Each example assumes the

@@ -70,6 +70,7 @@ assert not {'_load_lock', '_loading', '_generation'} & vars(reader).keys()
 with reader as entered:
     assert entered is reader
 reader.close()
+assert 'pyarrow' not in sys.modules
 assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution.python')) for name in sys.modules)
 """
     result = subprocess.run(

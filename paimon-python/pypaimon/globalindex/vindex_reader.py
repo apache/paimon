@@ -19,6 +19,7 @@
 
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
+from pypaimon.common.read_support import close_read_source
 from pypaimon.globalindex.global_index_reader import _BatchVectorReader
 from pypaimon.globalindex.global_index_meta import range_vector_index_file
 
@@ -69,7 +70,6 @@ class VindexVectorGlobalIndexReader(_BatchVectorReader):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        from pypaimon.common.read_support import close_read_source
         close_read_source(self, exc_val)
 
     def close(self):
