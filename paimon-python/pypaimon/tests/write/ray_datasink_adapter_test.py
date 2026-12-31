@@ -30,6 +30,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.table.source import ReadBuilder
 
 
 def test_ray_datasink_configuration_and_pickle_do_not_load_execution():
@@ -251,7 +252,7 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
             self.overwrite_checks += 1
             return True
 
-    table = Mock()
+    table = Mock(_read=ReadBuilder)
     table.identifier.get_full_name.return_value = 'default.data'
     table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
     builder = table.new_batch_write_builder.return_value
@@ -364,8 +365,9 @@ sys.meta_path.insert(0, BlockBackends())
 import pyarrow as pa
 from pypaimon import Schema
 from pypaimon.ray.datasink import PaimonDatasink, PaimonWriteResult
+from pypaimon.table.source import ReadBuilder
 
-table = Mock()
+table = Mock(_read=ReadBuilder)
 table.identifier.get_full_name.return_value = 'default.data'
 table.fields = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])).fields
 builder = table.new_batch_write_builder.return_value

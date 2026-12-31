@@ -573,26 +573,25 @@ class RaySinkTest(unittest.TestCase):
         mock_commit.commit.assert_called_once_with([])
         mock_commit.close.assert_called_once()
 
-        # Test with messages and filtering empty messages
+        # The selected committer filters empty messages before publishing.
         datasink = PaimonDatasink(self.table, overwrite=False)
         datasink.on_write_start()
-        commit_msg1 = Mock(spec=CommitMessage)
-        commit_msg1.is_empty.return_value = False
-        commit_msg2 = Mock(spec=CommitMessage)
-        commit_msg2.is_empty.return_value = False
-        empty_msg = Mock(spec=CommitMessage)
-        empty_msg.is_empty.return_value = True
-
-        write_result = _write_result([[commit_msg1], [commit_msg2], [empty_msg]])
-
-        mock_commit = Mock()
-        datasink._writer_builder.new_commit = Mock(return_value=mock_commit)
-        datasink.on_write_complete(write_result)
-
-        mock_commit.commit.assert_called_once()
-        commit_args = mock_commit.commit.call_args[0][0]
-        self.assertEqual(len(commit_args), 2)  # Empty message filtered out
-        mock_commit.close.assert_called_once()
+        tasks = []
+        for i in (1, 2):
+            batch = pa.table({'id': [i], 'name': ['a'], 'value': [1.0]}, schema=self.pk_pa_schema)
+            tasks.append(datasink.write([batch], Mock(spec=TaskContext)))
+        empty = CommitMessage(partition=(), bucket=0, new_files=[])
+        commit = datasink._writer_builder.new_commit()
+        with patch.object(datasink._writer_builder, 'new_commit', return_value=commit), \
+                patch.object(commit, 'publisher') as publisher, \
+                patch.object(commit, 'close', wraps=commit.close) as close:
+            datasink.on_write_complete(_write_result(tasks + [[empty]]))
+            published = publisher.return_value.commit
+            published.assert_called_once()
+            messages = published.call_args[0][0]
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages, tasks[0] + tasks[1])
+            close.assert_called_once_with()
 
         # Test commit failure: abort should not be called
         datasink = PaimonDatasink(self.table, overwrite=False)
