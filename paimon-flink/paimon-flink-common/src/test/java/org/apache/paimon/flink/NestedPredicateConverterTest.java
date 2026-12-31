@@ -231,14 +231,21 @@ public class NestedPredicateConverterTest {
     }
 
     @Test
-    public void testNestedLikePrefixBecomesStartsWith() {
-        ResolvedExpression like =
-                call(
-                        BuiltInFunctionDefinitions.LIKE,
-                        ref(org.apache.flink.table.api.DataTypes.STRING(), "s", "b"),
-                        new ValueLiteralExpression("ab%"));
+    public void testNestedLike() {
+        NestedFieldReferenceExpression field =
+                ref(org.apache.flink.table.api.DataTypes.STRING(), "s", "b");
+        BinaryString ab = BinaryString.fromString("ab");
+        ResolvedExpression prefix =
+                call(BuiltInFunctionDefinitions.LIKE, field, new ValueLiteralExpression("ab%"));
+        ResolvedExpression suffix =
+                call(BuiltInFunctionDefinitions.LIKE, field, new ValueLiteralExpression("%ab"));
+        ResolvedExpression contains =
+                call(BuiltInFunctionDefinitions.LIKE, field, new ValueLiteralExpression("%ab%"));
 
-        assertThat(convert(like)).isEqualTo(BUILDER.startsWith(S_B, BinaryString.fromString("ab")));
+        assertThat(convert(prefix)).isEqualTo(BUILDER.startsWith(S_B, ab));
+        assertThat(convert(not(prefix))).isEqualTo(BUILDER.startsWith(S_B, ab).negate().get());
+        assertThat(convert(suffix)).isEqualTo(BUILDER.endsWith(S_B, ab));
+        assertThat(convert(contains)).isEqualTo(BUILDER.contains(S_B, ab));
     }
 
     @Test

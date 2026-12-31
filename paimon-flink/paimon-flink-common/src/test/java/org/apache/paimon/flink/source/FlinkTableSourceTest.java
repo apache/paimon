@@ -18,6 +18,8 @@
 
 package org.apache.paimon.flink.source;
 
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -44,6 +46,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /** Test for {@link FlinkTableSource}. */
@@ -91,10 +94,22 @@ public class FlinkTableSourceTest extends TableTestBase {
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(ImmutableList.of(filters.get(0)));
 
-        // col1 = 1 && p2 like '%a' => None
+        // col1 = 1 && p2 like '%a' => [p2 like '%a']
         filters = ImmutableList.of(col1Equal1(), p2Like("%a"));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
+                .isEqualTo(ImmutableList.of(filters.get(0)));
+
+        filters = ImmutableList.of(p2Like("%a%"));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters()).isEmpty();
+        Assertions.assertThat(tableSource.predicate)
+                .isEqualTo(builder.contains(3, BinaryString.fromString("a")));
+
+        FlinkTableSource streamingSource =
+                new DataTableSource(ObjectIdentifier.of("catalog1", "db1", "T"), table, true, null);
+        Assertions.assertThat(streamingSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(filters);
+        Assertions.assertThat(streamingSource.predicate).isEqualTo(tableSource.predicate);
 
         // col1 = 1 && p2 like 'a%' => [p2 like 'a%']
         filters = ImmutableList.of(col1Equal1(), p2Like("a%"));
@@ -116,20 +131,22 @@ public class FlinkTableSourceTest extends TableTestBase {
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(ImmutableList.of(filters.get(0)));
 
-        // col1 = 1 && (p2 like '%a' or p1 = 1) => None
+        // col1 = 1 && (p2 like '%a' or p1 = 1) => [p2 like '%a' or p1 = 1]
         filters = ImmutableList.of(col1Equal1(), or(p2Like("%a"), p1Equal1()));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
-                .containsExactlyInAnyOrder(filters.toArray(new ResolvedExpression[0]));
+                .isEqualTo(ImmutableList.of(filters.get(0)));
+        assertResidual(table, or(p2Like("%a_b"), p1Equal1()));
 
         // col1 = 1 && (p2 like 'a%' && p1 = 1) => [p2 like 'a%' && p1 = 1]
         filters = ImmutableList.of(col1Equal1(), and(p2Like("a%"), p1Equal1()));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(ImmutableList.of(filters.get(0)));
 
-        // col1 = 1 && (p2 like '%a' && p1 = 1) => None
+        // col1 = 1 && (p2 like '%a' && p1 = 1) => [p2 like '%a' && p1 = 1]
         filters = ImmutableList.of(col1Equal1(), and(p2Like("%a"), p1Equal1()));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
-                .containsExactlyInAnyOrder(filters.toArray(new ResolvedExpression[0]));
+                .isEqualTo(ImmutableList.of(filters.get(0)));
+        assertResidual(table, and(p2Like("%a_b"), p1Equal1()));
 
         // p2 like 'a%' && (col1 = 1 or p1 = 1) => [col1 = 1 or p1 = 1]
         filters = ImmutableList.of(p2Like("a%"), or(col1Equal1(), p1Equal1()));
@@ -140,6 +157,21 @@ public class FlinkTableSourceTest extends TableTestBase {
         filters = ImmutableList.of(p2Like("a%"), and(col1Equal1(), p1Equal1()));
         Assertions.assertThat(tableSource.applyFilters(filters).getRemainingFilters())
                 .isEqualTo(ImmutableList.of(filters.get(1)));
+
+        // Only (1, east) matches both scan.partitions and the SQL partition filter.
+        write(
+                table,
+                GenericRow.of(1, 1, 1, BinaryString.fromString("east")),
+                GenericRow.of(2, 2, 1, BinaryString.fromString("west")),
+                GenericRow.of(3, 3, 2, BinaryString.fromString("east")));
+        DataTableSource source =
+                dataTableSource(
+                        table.copy(
+                                Collections.singletonMap(
+                                        "scan.partitions", "p1=1,p2=east;p1=1,p2=west")));
+        filters = ImmutableList.of(p2Like("%ast"));
+        Assertions.assertThat(source.applyFilters(filters).getRemainingFilters()).isEmpty();
+        Assertions.assertThat(source.copy().reportStatistics().getRowCount()).isEqualTo(1L);
     }
 
     @Test
@@ -186,14 +218,15 @@ public class FlinkTableSourceTest extends TableTestBase {
                 .containsExactly(unsupportedLike);
         Assertions.assertThat(tableSource.predicate).isNull();
 
-        ResolvedExpression unsupportedPrefixLike = not(p2Like("prefix%"));
+        ResolvedExpression notPrefixLike = not(p2Like("prefix%"));
         tableSource = dataTableSource(table);
         Assertions.assertThat(
                         tableSource
-                                .applyFilters(ImmutableList.of(unsupportedPrefixLike))
+                                .applyFilters(ImmutableList.of(notPrefixLike))
                                 .getRemainingFilters())
-                .containsExactly(unsupportedPrefixLike);
-        Assertions.assertThat(tableSource.predicate).isNull();
+                .isEmpty();
+        Assertions.assertThat(tableSource.predicate)
+                .isEqualTo(builder.startsWith(3, BinaryString.fromString("prefix")).negate().get());
 
         ResolvedExpression unsupportedSimilar = not(p2Similar("a.*"));
         tableSource = dataTableSource(table);

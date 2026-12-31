@@ -19,12 +19,18 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.predicate.Contains;
+import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.LeafBinaryFunction;
+import org.apache.paimon.predicate.LikeOptimization;
 import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.StartsWith;
 import org.apache.paimon.predicate.Transform;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.TypeUtils;
 
 import org.apache.flink.table.data.conversion.DataStructureConverters;
@@ -211,75 +217,7 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
             }
             return between;
         } else if (func == BuiltInFunctionDefinitions.LIKE) {
-            if (children.size() != 2 && children.size() != 3) {
-                throw new UnsupportedExpression();
-            }
-            ResolvedField field = resolveField(children.get(0));
-            if (field.type()
-                    .getLogicalType()
-                    .getTypeRoot()
-                    .getFamilies()
-                    .contains(LogicalTypeFamily.CHARACTER_STRING)) {
-                String sqlPattern = extractNonNullLiteral(field.type(), children.get(1)).toString();
-                String escape =
-                        children.size() <= 2
-                                ? null
-                                : extractNonNullLiteral(field.type(), children.get(2)).toString();
-                String escapedSqlPattern = sqlPattern;
-                boolean allowQuick = false;
-                if (escape == null && !sqlPattern.contains("_")) {
-                    allowQuick = true;
-                } else if (escape != null) {
-                    if (escape.length() != 1) {
-                        throw new UnsupportedExpression();
-                    }
-                    char escapeChar = escape.charAt(0);
-                    boolean matched = true;
-                    int i = 0;
-                    StringBuilder sb = new StringBuilder();
-                    while (i < sqlPattern.length() && matched) {
-                        char c = sqlPattern.charAt(i);
-                        if (c == escapeChar) {
-                            if (i == (sqlPattern.length() - 1)) {
-                                throw new UnsupportedExpression();
-                            }
-                            char nextChar = sqlPattern.charAt(i + 1);
-                            if (nextChar == '%') {
-                                matched = false;
-                            } else if ((nextChar == '_') || (nextChar == escapeChar)) {
-                                sb.append(nextChar);
-                                i += 1;
-                            } else {
-                                throw new UnsupportedExpression();
-                            }
-                        } else if (c == '_') {
-                            matched = false;
-                        } else {
-                            sb.append(c);
-                        }
-                        i = i + 1;
-                    }
-                    if (matched) {
-                        allowQuick = true;
-                        escapedSqlPattern = sb.toString();
-                    }
-                }
-                if (allowQuick) {
-                    Matcher beginMatcher = BEGIN_PATTERN.matcher(escapedSqlPattern);
-                    if (beginMatcher.matches()) {
-                        if (negated) {
-                            // StartsWith has no negated predicate, so NOT LIKE must remain a
-                            // residual filter evaluated by Flink.
-                            throw new UnsupportedExpression();
-                        }
-                        return build(
-                                field,
-                                builder::startsWith,
-                                builder::startsWith,
-                                BinaryString.fromString(beginMatcher.group(1)));
-                    }
-                }
-            }
+            return visitLike(children, negated);
         } else if (func == BuiltInFunctionDefinitions.IS_TRUE) {
             requireArity(children, 1);
             return booleanTest(resolveField(children.get(0)), true, negated);
@@ -302,6 +240,73 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
             return visit((CallExpression) expression, negated);
         }
         throw new UnsupportedExpression();
+    }
+
+    private Predicate visitLike(List<Expression> children, boolean negated) {
+        if (children.size() != 2 && children.size() != 3) {
+            throw new UnsupportedExpression();
+        }
+        ResolvedField field = resolveField(children.get(0));
+        if (!field.type().getLogicalType().is(LogicalTypeFamily.CHARACTER_STRING)) {
+            throw new UnsupportedExpression();
+        }
+
+        String pattern = extractNonNullLiteral(field.type(), children.get(1)).toString();
+        // Preserve Flink's existing prefix handling for ESCAPE and literal backslashes.
+        if (children.size() == 3 || pattern.contains("\\")) {
+            if (negated) {
+                throw new UnsupportedExpression();
+            }
+            String escape =
+                    children.size() == 3
+                            ? extractNonNullLiteral(field.type(), children.get(2)).toString()
+                            : null;
+            return build(
+                    field, builder::startsWith, builder::startsWith, likePrefix(pattern, escape));
+        }
+
+        Pair<LeafBinaryFunction, Object> optimized =
+                LikeOptimization.tryOptimize(pattern).orElseThrow(UnsupportedExpression::new);
+        LeafBinaryFunction function = optimized.getKey();
+        Object literal = optimized.getValue();
+        if (function == StartsWith.INSTANCE) {
+            Predicate prefix = build(field, builder::startsWith, builder::startsWith, literal);
+            return negated ? negate(prefix) : prefix;
+        }
+        if (!negated && function == EndsWith.INSTANCE) {
+            return build(field, builder::endsWith, builder::endsWith, literal);
+        }
+        if (!negated && function == Contains.INSTANCE) {
+            return build(field, builder::contains, builder::contains, literal);
+        }
+        throw new UnsupportedExpression();
+    }
+
+    private BinaryString likePrefix(String pattern, @Nullable String escape) {
+        if (escape != null && escape.length() != 1) {
+            throw new UnsupportedExpression();
+        }
+        StringBuilder unescaped = new StringBuilder();
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (escape != null && c == escape.charAt(0)) {
+                if (i + 1 == pattern.length()) {
+                    throw new UnsupportedExpression();
+                }
+                c = pattern.charAt(++i);
+                if (c == '%' || (c != '_' && c != escape.charAt(0))) {
+                    throw new UnsupportedExpression();
+                }
+            } else if (c == '_') {
+                throw new UnsupportedExpression();
+            }
+            unescaped.append(c);
+        }
+        Matcher matcher = BEGIN_PATTERN.matcher(unescaped);
+        if (!matcher.matches()) {
+            throw new UnsupportedExpression();
+        }
+        return BinaryString.fromString(matcher.group(1));
     }
 
     private Predicate booleanTest(ResolvedField field, boolean expected, boolean complement) {

@@ -721,31 +721,74 @@ public class PredicateConverterTest {
                 false);
     }
 
+    @ParameterizedTest
+    @MethodSource("simpleLikeExpressions")
+    public void testSimpleLike(
+            CallExpression expression, Predicate expected, String match, String mismatch) {
+        Predicate predicate =
+                expression.accept(new PredicateConverter(RowType.of(new VarCharType())));
+        assertThat(predicate).isEqualTo(expected);
+        assertThat(predicate.test(GenericRow.of(BinaryString.fromString(match)))).isTrue();
+        assertThat(predicate.test(GenericRow.of(BinaryString.fromString(mismatch)))).isFalse();
+        assertThat(predicate.test(GenericRow.of((Object) null))).isFalse();
+    }
+
+    private static Stream<Arguments> simpleLikeExpressions() {
+        PredicateBuilder builder = predicateBuilder(RowType.of(new VarCharType()));
+        return Stream.of(
+                Arguments.of(
+                        like("%456"),
+                        builder.endsWith(0, BinaryString.fromString("456")),
+                        "123456",
+                        "4567"),
+                Arguments.of(
+                        like("%345%"),
+                        builder.contains(0, BinaryString.fromString("345")),
+                        "123456",
+                        "354"),
+                Arguments.of(
+                        call(BuiltInFunctionDefinitions.NOT, like("prefix%")),
+                        builder.startsWith(0, BinaryString.fromString("prefix")).negate().get(),
+                        "other",
+                        "prefix123"),
+                Arguments.of(
+                        like("a\\b%"),
+                        builder.startsWith(0, BinaryString.fromString("a\\b")),
+                        "a\\bc",
+                        "abc"),
+                Arguments.of(
+                        like("%[h-m]"),
+                        builder.endsWith(0, BinaryString.fromString("[h-m]")),
+                        "a[h-m]",
+                        "ah"),
+                Arguments.of(
+                        like("%[^h-m]"),
+                        builder.endsWith(0, BinaryString.fromString("[^h-m]")),
+                        "a[^h-m]",
+                        "az"));
+    }
+
     @Test
-    public void testUnsupportedNotLike() {
+    public void testUnsupportedLike() {
         RowType rowType = RowType.of(new VarCharType());
-        PredicateConverter converter = new PredicateConverter(RowType.of(new VarCharType()));
-        CallExpression unsupportedLike =
-                call(
-                        BuiltInFunctionDefinitions.LIKE,
-                        field(0, STRING()),
-                        literal("%middle%", STRING()));
+        for (String pattern : Arrays.asList("%", "%%", "a%b%", "%a_b%", "%a\\b")) {
+            assertThat(PredicateConverter.convert(rowType, like(pattern))).isEmpty();
+        }
+        for (String pattern : Arrays.asList("%end", "%middle%", "a_b%", "a%b%", "a\\b%")) {
+            CallExpression notLike = call(BuiltInFunctionDefinitions.NOT, like(pattern));
+            assertThat(PredicateConverter.convert(rowType, notLike)).isEmpty();
+        }
+        for (ResolvedExpression pattern :
+                Arrays.asList(field(0, STRING()), new ValueLiteralExpression(null, STRING()))) {
+            CallExpression like =
+                    call(BuiltInFunctionDefinitions.LIKE, field(0, STRING()), pattern);
+            assertThat(PredicateConverter.convert(rowType, like)).isEmpty();
+        }
+    }
 
-        assertThatThrownBy(
-                        () ->
-                                call(BuiltInFunctionDefinitions.NOT, unsupportedLike)
-                                        .accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-
-        CallExpression prefixLike =
-                call(
-                        BuiltInFunctionDefinitions.LIKE,
-                        field(0, STRING()),
-                        literal("prefix%", STRING()));
-        CallExpression notPrefixLike = call(BuiltInFunctionDefinitions.NOT, prefixLike);
-        assertThatThrownBy(() -> notPrefixLike.accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-        assertThat(PredicateConverter.convert(rowType, notPrefixLike)).isEmpty();
+    private static CallExpression like(String pattern) {
+        return call(
+                BuiltInFunctionDefinitions.LIKE, field(0, STRING()), literal(pattern, STRING()));
     }
 
     private static void assertBooleanResults(
@@ -1053,16 +1096,6 @@ public class PredicateConverterTest {
     @Test
     public void testUnsupportedEndsPatternForLike() {
         PredicateConverter converter = new PredicateConverter(RowType.of(new VarCharType()));
-        // ends pattern with '%' as wildcard
-        assertThatThrownBy(
-                        () ->
-                                call(
-                                                BuiltInFunctionDefinitions.LIKE,
-                                                field(0, STRING()),
-                                                literal("%456", STRING())) // matches "(?s:.*)456"
-                                        .accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-
         // ends pattern with '_' as wildcard
         assertThatThrownBy(
                         () ->
@@ -1082,29 +1115,8 @@ public class PredicateConverterTest {
                                                 literal("_[456]", STRING())) // matches ".[456]"
                                         .accept(converter))
                 .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-        assertThatThrownBy(
-                        () ->
-                                call(
-                                                BuiltInFunctionDefinitions.LIKE,
-                                                field(0, STRING()),
-                                                literal(
-                                                        "%[h-m]",
-                                                        STRING())) // matches "(?s:.*)[h-m]"
-                                        .accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
 
         // ends pattern with '[^]' as wildcard
-        assertThatThrownBy(
-                        () ->
-                                call(
-                                                BuiltInFunctionDefinitions.LIKE,
-                                                field(0, STRING()),
-                                                literal(
-                                                        "%[^h-m]",
-                                                        STRING())) // matches "(?s:.*)[^h-m]"
-                                        .accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-
         assertThatThrownBy(
                         () ->
                                 call(
@@ -1189,16 +1201,6 @@ public class PredicateConverterTest {
     @Test
     public void testUnsupportedMiddlePatternForLike() {
         PredicateConverter converter = new PredicateConverter(RowType.of(new VarCharType()));
-        // middle pattern with '%' as wildcard
-        assertThatThrownBy(
-                        () ->
-                                call(
-                                                BuiltInFunctionDefinitions.LIKE,
-                                                field(0, STRING()),
-                                                literal("%345%", STRING()))
-                                        .accept(converter))
-                .isInstanceOf(PredicateConverter.UnsupportedExpression.class);
-
         // middle pattern with '_' as wildcard
         assertThatThrownBy(
                         () ->
