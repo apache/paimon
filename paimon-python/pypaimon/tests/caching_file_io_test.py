@@ -1068,6 +1068,33 @@ class CachingFileIOTest(unittest.TestCase):
             msg="Disk cache without explicit max-size should default to "
                 "10 GB, not unlimited (disk-full risk).")
 
+    def test_shared_disk_cache_requires_dir_and_max_size(self):
+        from pypaimon.common.options.options import Options
+        from pypaimon.execution.python.filesystem.caching_file_io import SharedLocalDiskCacheManager
+
+        with self.assertRaises(ValueError):
+            CachingFileIO.create_cache_manager(Options({
+                'local-cache.enabled': 'true',
+                'local-cache.shared': 'true',
+                'local-cache.max-size': '1mb',
+            }))
+
+        with self.assertRaises(ValueError):
+            CachingFileIO.create_cache_manager(Options({
+                'local-cache.enabled': 'true',
+                'local-cache.shared': 'true',
+                'local-cache.dir': self.cache_dir,
+            }))
+
+        cache = CachingFileIO.create_cache_manager(Options({
+            'local-cache.enabled': 'true',
+            'local-cache.shared': 'true',
+            'local-cache.dir': self.cache_dir,
+            'local-cache.max-size': '1mb',
+        }))
+        self.assertIsInstance(cache, SharedLocalDiskCacheManager)
+        self.assertEqual(1 * 1024 * 1024, cache._max_size_bytes)
+
 
 class ConfigOptionsTest(unittest.TestCase):
 
@@ -1081,6 +1108,7 @@ class ConfigOptionsTest(unittest.TestCase):
         self.assertIsNone(opts.get(py_options.LOCAL_CACHE_MAX_SIZE))
         self.assertEqual(1 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
         self.assertEqual("meta,global-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
+        self.assertFalse(opts.get(py_options.LOCAL_CACHE_SHARED))
 
     def test_local_cache_options_custom(self):
         from pypaimon.common.options import Options
@@ -1092,12 +1120,14 @@ class ConfigOptionsTest(unittest.TestCase):
             "local-cache.max-size": "2gb",
             "local-cache.block-size": "4mb",
             "local-cache.whitelist": "meta,global-index,bucket-index",
+            "local-cache.shared": "true",
         }))
         self.assertTrue(opts.get(py_options.LOCAL_CACHE_ENABLED))
         self.assertEqual("/custom/cache", opts.get(py_options.LOCAL_CACHE_DIR))
         self.assertEqual(2 * 1024 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_MAX_SIZE).get_bytes())
         self.assertEqual(4 * 1024 * 1024, opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes())
         self.assertEqual("meta,global-index,bucket-index", opts.get(py_options.LOCAL_CACHE_WHITELIST))
+        self.assertTrue(opts.get(py_options.LOCAL_CACHE_SHARED))
 
 
 if __name__ == '__main__':
