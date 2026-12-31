@@ -19,11 +19,11 @@
 
 import pyarrow as pa
 
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.common.read_projection import table_arrow_schema
 
 
 def _partition_schema(table):
-    return PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
+    return table_arrow_schema(table, [table.field_dict[name] for name in table.partition_keys])
 
 
 def _partition_columns(values, schema, label):

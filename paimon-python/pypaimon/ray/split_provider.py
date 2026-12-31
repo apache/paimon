@@ -127,8 +127,8 @@ class SplitProvider(ABC):
     _worker_options = {}
 
     def _read_schema(self):
-        from pypaimon.schema.data_types import PyarrowFieldParser
-        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+        from pypaimon.common.read_projection import table_arrow_schema
+        return table_arrow_schema(self.table(), self.read_type())
 
     def arrow_schema(self):
         from pypaimon.common.read_projection import output_schema

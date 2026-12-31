@@ -17,11 +17,9 @@
 
 """Native row-ID updates for data-evolution tables."""
 
-import json
-
 from pypaimon.execution.native.read.builder import _with_snapshot
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import AtomicType, RowType
+from pypaimon.execution.native.schema import read_type_json
+from pypaimon.schema.data_types import AtomicType
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 
@@ -75,9 +73,8 @@ def create_native_shard_updator(table, commit_user, projection, columns, shard, 
         read_builder.with_projection(projection)
     from pypaimon.execution.native.read.table_read import output_projection
     output = output_projection(read_builder.new_read())
-    read_type = runtime_read_type(RowType(True, read_builder.read_type()))
     return update.new_shard_updator(
-        shard, shard_count, read_type=json.dumps(read_type.to_dict())).with_pyarrow_reader(output)
+        shard, shard_count, read_type=read_type_json(read_builder.read_type())).with_pyarrow_reader(output)
 
 
 def upsert_by_key(table, commit_user, data, keys, columns, *, owner=None, stream=False):

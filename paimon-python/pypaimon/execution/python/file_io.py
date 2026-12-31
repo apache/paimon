@@ -526,8 +526,8 @@ class PythonFileIO(FileIO):
                    compression: str = 'zstd', zstd_level: int = 1, **kwargs):
         import fastavro
         if avro_schema is None:
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
+            from pypaimon.execution.python.schema.avro import to_avro_schema
+            avro_schema = to_avro_schema(data.schema)
 
         codec = compression.lower()
         codecs = ('bzip2', 'deflate', 'null', 'snappy', 'xz', 'zstandard', 'zstd')

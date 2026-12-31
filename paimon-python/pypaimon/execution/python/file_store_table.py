@@ -27,7 +27,7 @@ from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManage
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
@@ -137,7 +137,12 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        # Directory names are literal, including any '$branch_' suffix.
+        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
+        return cls(file_io, identifier, table_path, table_schema)
 
     def location(self) -> str:
         return self.table_path

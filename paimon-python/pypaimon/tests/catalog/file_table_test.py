@@ -33,6 +33,14 @@ from pypaimon.table.table import Table
 pytestmark = pytest.mark.execution_defaults
 
 
+def test_python_simple_table_import_and_serialized_options():
+    from pypaimon.table.simple_table import SimpleTable, _SimpleTableOptions
+    assert issubclass(FormatTable, SimpleTable)
+    assert _SimpleTableOptions.__module__ == 'pypaimon.table.simple_table'
+    options = _SimpleTableOptions({'file.format': 'parquet'})
+    assert pickle.loads(pickle.dumps(options))() == options()
+
+
 def _format_table(tmp_path, schema, partition_keys=None, **options):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

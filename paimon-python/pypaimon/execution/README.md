@@ -60,6 +60,8 @@ pypaimon/
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
+    data_types.py               Logical types, field IDs and standalone Arrow conversion
+    arrow_schema.py             Read nullability and shared Arrow input compatibility
     variant_read_type.py        Typed Variant projection metadata
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
@@ -79,7 +81,7 @@ pypaimon/
     sliced_split.py             Per-file slices
     query_auth_split.py         Split and captured authorization result
   utils/sharding.py             Row bounds shared by scans and datasets
-  table/system/                 System table schemas, SystemSplit and Arrow output
+  table/system/                 System table definitions, SystemSplit and read builders
   torch/
     factory.py                  TableRead.to_torch options and dataset selection
     dataset.py                  Map-style and streaming PyTorch datasets
@@ -113,8 +115,11 @@ pypaimon/
         options.py              Python catalog, storage and per-field options
         table_options.py        Python scan, writer, cache and index settings
       schema/                   Type casts, field defaults, column directives and physical schemas
+        avro.py                 Arrow schema conversion for fastavro
+        nested_types.py         Nested type checks for Python readers, writers and schema validation
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
+        simple_table.py         Fixed-schema base for Python file tables
       utils/                    Typed paths, numeric and calendar conversions, batches and 32-bit bitmaps
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
@@ -129,6 +134,7 @@ pypaimon/
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
+          primary_key_splits.py File positions and ranges for Python primary-key search
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
@@ -146,6 +152,7 @@ pypaimon/
     native/
       catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
+      schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
       manifest.py               Rust manifest readers
       read/                     Rust scan/read/search, temporal and system metadata adapters
@@ -277,13 +284,16 @@ SDK metadata codec. Built-in scored results support pickle after selection,
 offsets and bitmap access. Custom score getters must themselves support pickle.
 The public query types share one conversion from global to shard-local row IDs.
 
-Arrow read schemas and logical type-change rules stay in `schema`. Shared
-metadata text and local time conversions stay in `utils`. Python execution
-owns numeric formatting, calendar arithmetic, array value conversion and
-batch construction for its readers. The schema manager validates local
-type changes using the shared static executable-cast rules. Python commit
-partition-spec parsing also belongs to its
-executor; Native commits pass the spec to Rust.
+Shared logical types and read nullability rules stay in `schema`. Native
+builders, readers and writers use Rust to map logical fields to Arrow.
+Ray and Daft use the table's backend when preparing Arrow schemas for workers.
+Declared schemas preserve column comments and write constraints. Read
+results allow nulls from missing columns and schema evolution casts.
+Python execution owns schema file I/O, Avro conversion and local type
+change validation. It also handles numeric formatting, calendar arithmetic,
+array value conversion and batch construction for its readers. Shared
+metadata text and local time conversions stay in `utils`. Python commits
+parse partition specs locally. Native commits pass the spec to Rust.
 
 Public MAP projections and VARIANT values remain in `data`. The Python
 executor owns Parquet shredding schemas, physical field IDs, offset handling

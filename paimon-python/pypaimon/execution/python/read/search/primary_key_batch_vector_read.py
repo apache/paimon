@@ -31,9 +31,8 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_batch_scores, _iter_arrow_scores,
 )
 from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key,
-)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes, _position_key
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.table.source.search_types import (
     BatchVectorSearchRead, PrimaryKeyVectorScanPlan,
 )

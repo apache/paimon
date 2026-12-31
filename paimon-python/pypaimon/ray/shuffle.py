@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, List
 
 import pyarrow as pa
 
-from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.bucket_mode import BucketMode
 
 if TYPE_CHECKING:
@@ -143,7 +143,7 @@ def _group_by_partition_bucket(
         router = create_input_router(table)
     col_names = set(f.name for f in table.fields)
     bucket_col = _pick_bucket_col_name(col_names)
-    bucket_udf = _make_bucket_udf(router, bucket_col, read_arrow_schema(table.fields))
+    bucket_udf = _make_bucket_udf(router, bucket_col, table_arrow_schema(table, runtime=True))
 
     ds_with_bucket = dataset.map_batches(
         bucket_udf, batch_format="pyarrow", zero_copy_batch=True,

@@ -20,6 +20,7 @@ from unittest.mock import Mock
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.common.read_projection import OutputProjection
 from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.variant_read_type import has_variant_extractions
 
 
 class NamedVariantProjectionTest(unittest.TestCase):
@@ -39,6 +40,7 @@ class NamedVariantProjectionTest(unittest.TestCase):
         })
 
         self.assertEqual([f.name for f in builder.read_type()], ['id', 'payload'])
+        self.assertTrue(has_variant_extractions(builder.read_type()))
         self.assertEqual(
             [field.description for field in builder.read_type()[1].type.fields],
             ['__VARIANT_METADATA$.x;false;UTC',
