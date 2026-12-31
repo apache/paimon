@@ -54,13 +54,13 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.table.source.split import Split
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
-from pypaimon.common.read_support import _add_row_kind_to_schema, _resolve_blob_parallelism, close_read_source
+from pypaimon.common.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
-from pypaimon.common.read_projection import ROW_KIND_COLUMN, output_fields
+from pypaimon.common.read_projection import ROW_KIND_COLUMN, _add_row_kind_to_schema, output_fields
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 logger = logging.getLogger(__name__)

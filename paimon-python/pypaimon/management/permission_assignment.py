@@ -61,6 +61,19 @@ class PermissionAssignment:
         self._columns = columns
         self._expire_time = expire_time
 
+    @classmethod
+    def _from_response_fields(cls, resource, access, principal, columns, expire_time):
+        """Preserve listed grants, including expiry precision beyond new-grant limits."""
+        if expire_time is not None and not isinstance(expire_time, str):
+            raise TypeError("expireTime must be a string, got {!r}.".format(expire_time))
+        assignment = cls.__new__(cls)
+        assignment._resource = resource
+        assignment._access = access
+        assignment._principal = principal
+        assignment._columns = columns
+        assignment._expire_time = expire_time
+        return assignment
+
     @staticmethod
     def validate_principal(principal: str) -> str:
         if is_blank(principal):

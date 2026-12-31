@@ -52,7 +52,7 @@ modules = [
     'pypaimon.write.write_builder',
     'pypaimon.write.table_update', 'pypaimon.write.input_adapter',
     'pypaimon.write.merge_transform',
-    'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_input',
+    'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_options',
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',

@@ -17,12 +17,14 @@
 
 import json
 import unittest
+from enum import Enum
 
 from pypaimon.execution.python.rest.api_request import (
     GrantPermissionRequest, RevokePermissionRequest
 )
 from pypaimon.execution.python.rest.api_response import ListPermissionsResponse
 from pypaimon.common.json_util import JSON
+from pypaimon.management.list_policies_request import ListPoliciesRequest
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_access import PermissionAccess
@@ -81,6 +83,27 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual("SELECT", assignment.get_access())
         self.assertEqual("analyst", assignment.get_principal())
         self.assertEqual("2027-01-01T00:00:00Z", assignment.get_expire_time())
+
+    def test_resource_subclass_keeps_its_json_type_key(self):
+        class Resource(PermissionResource):
+            FIELD_TYPE = "kind"
+
+        value = Resource(ResourceType.CATALOG)
+        self.assertEqual({"kind": "CATALOG"}, value.to_dict())
+        self.assertEqual(value, Resource.from_dict(value.to_dict()))
+
+    def test_listing_subclass_can_initialize_resource_after_super(self):
+        class Request(ListPermissionsRequest):
+            def __init__(self):
+                super().__init__(ResourceType.TABLE, "sales", "orders", access="select")
+                self.target = super().resource()
+
+            def resource(self):
+                return self.target
+
+        request = Request().with_page_token("next")
+        self.assertEqual("orders", request.resource().get_table())
+        self.assertEqual("SELECT", request.get_access())
 
     def test_assignment_deserializes(self):
         self.assert_assignment(JSON.from_json(ASSIGNMENT_JSON, PermissionAssignment))
@@ -217,6 +240,15 @@ class PermissionManagementJsonTest(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "not a string"):
             PermissionColumns(None, "email")
 
+    def test_assignment_json_owns_nested_column_ranges(self):
+        for key in ("columnNames", "excludedColumnNames"):
+            data = json.loads(COLUMN_ASSIGNMENT_JSON)
+            data["columns"] = {key: ["region", "id"]}
+            assignment = PermissionAssignment.from_dict(data)
+            self.assertFalse(hasattr(assignment.get_columns(), "to_dict"))
+            self.assertFalse(hasattr(PermissionColumns, "from_dict"))
+            self.assertEqual(data, assignment.to_dict())
+
     def test_permission_columns_defensively_copies_its_range(self):
         source = ["id", "region"]
         columns = PermissionColumns(source, None)
@@ -225,6 +257,19 @@ class PermissionManagementJsonTest(unittest.TestCase):
         self.assertEqual(("id", "region"), columns.get_column_names())
         with self.assertRaises(AttributeError):
             columns.get_column_names().append("email")
+
+    def test_management_lists_require_integer_page_sizes(self):
+        class PageSize(int, Enum):
+            SMALL = 25
+
+        for request, resource in ((ListPermissionsRequest, ResourceType.CATALOG),
+                                  (ListPoliciesRequest, table_resource())):
+            for invalid in (True, False, 1.5, "25"):
+                with self.assertRaisesRegex(ValueError, "maxResults must be an integer"):
+                    request(resource, max_results=invalid)
+            page = request(resource, max_results=PageSize.SMALL).with_page_token("next")
+            self.assertIs(type(page.get_max_results()), int)
+            self.assertEqual(25, page.get_max_results())
 
     def test_permission_list_requires_exact_resource_and_bounds_page_size(self):
         with self.assertRaisesRegex(ValueError, "exact target"):

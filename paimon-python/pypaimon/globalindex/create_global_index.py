@@ -21,8 +21,9 @@ from collections.abc import Mapping
 from typing import Dict, List, Optional, Sequence, Union
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.globalindex.index_request import IndexRequest
+from pypaimon.globalindex.index_request import _IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
+from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.table.sink import BatchCommitMessage
 
 
@@ -58,7 +59,7 @@ def create_global_index(
     return builder._build(execution, concurrency, ray_remote_args, execute=True)
 
 
-class GlobalIndexBuilder(IndexRequest):
+class GlobalIndexBuilder(_IndexRequest):
     """Build global index files with the configured execution backend."""
 
     def __init__(
@@ -72,8 +73,6 @@ class GlobalIndexBuilder(IndexRequest):
         *,
         extra_fields=None,
     ):
-        from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
-
         super().__init__(table, index_column, index_type, partition_filter, partitions)
         self._user_options = dict(options or {})
         if self._index_type in VINDEX_IDENTIFIERS:

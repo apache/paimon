@@ -19,10 +19,6 @@
 
 from typing import Optional
 
-import pyarrow
-
-from pypaimon.common.read_projection import ROW_KIND_COLUMN
-
 
 MAX_TOTAL_BLOB_WORKERS = 64
 
@@ -33,12 +29,6 @@ def restore_state(obj, state):
     vars(obj).update(attributes)
     for name, value in slots.items():
         setattr(obj, name, value)
-
-
-def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
-    """Prepend the row-kind transport column, normally named _row_kind."""
-    row_kind_field = pyarrow.field(column_name, pyarrow.string())
-    return pyarrow.schema([row_kind_field] + list(schema))
 
 
 def close_read_source(source, primary_error=None):
@@ -52,6 +42,19 @@ def close_read_source(source, primary_error=None):
         # failure: an explicit close must still surface its own cleanup error.
         if primary_error is None or isinstance(primary_error, GeneratorExit):
             raise
+
+
+def close_read_sources(*sources, primary_error=None):
+    """Release all resources in order, keeping the first reportable failure."""
+    failure = None
+    for source in sources:
+        try:
+            close_read_source(source, primary_error)
+        except BaseException as error:
+            if failure is None:
+                failure = error
+    if failure is not None:
+        raise failure
 
 
 def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
