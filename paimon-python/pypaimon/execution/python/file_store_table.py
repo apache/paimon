@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional, Set
+from typing import List, Optional
 
 from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
@@ -548,9 +548,6 @@ class FileStoreTable(Table):
 
         new_table_schema = self.table_schema.copy(new_options=new_options)
 
-        # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
-        applied_options = {**self._applied_dynamic_options, **options}
-
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
             key in options for key in SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS + [
@@ -573,52 +570,29 @@ class FileStoreTable(Table):
 
         new_table = type(self)(self.file_io, new_identifier, self.table_path,
                                new_table_schema, catalog_env)
-        if resolve_time_travel and not preserve_snapshot and any(key in new_options for key in SCAN_KEYS):
-            # Resolve snapshots, tags and schemas in the target branch.
-            time_travel_schema = new_table._try_time_travel(Options(new_options), set(applied_options))
-            if time_travel_schema is not None:
-                new_table = type(self)(self.file_io, new_identifier, self.table_path,
-                                       time_travel_schema, catalog_env)
-
-        new_table._applied_dynamic_options = applied_options
+        # Cumulative copy() overrides include explicit removals.
+        new_table._applied_dynamic_options = {**self._applied_dynamic_options, **options}
         if preserve_snapshot:
             self._copy_read_state(new_table)
+        elif resolve_time_travel and any(key in new_options for key in SCAN_KEYS):
+            schema = new_table._try_time_travel()
+            if schema is not None:
+                new_table._set_schema(schema)
         return new_table
 
-    def _travel_to_snapshot(self, options: Options):
+    def _try_time_travel(self) -> Optional[TableSchema]:
+        """Resolve on the target branch, leaving unresolved selectors for scan planning."""
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
-        return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
-
-    def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:
-        """
-        Try to resolve time travel options and return the corresponding schema.
-
-        Supports the following time travel options:
-        - scan.tag-name: Travel to a specific tag
-        - scan.snapshot-id: Travel to a specific snapshot id
-
-        Returns:
-            The TableSchema at the time travel point, or None if no time travel option is set.
-        """
 
         try:
-            snapshot = self._travel_to_snapshot(options)
-            if snapshot is None:
-                return None
-            return self._snapshot_schema(snapshot, options, dynamic_option_keys)
+            snapshot = TimeTravelUtil.try_travel_to_snapshot(
+                self.options, self.tag_manager(), self.snapshot_manager())
+            return None if snapshot is None else self._snapshot_schema(snapshot)
         except Exception:
             return None
 
-    def _snapshot_schema(self, snapshot, options, dynamic_option_keys):
-        schema = self.metadata_reader().schema(snapshot.schema_id)
-        if schema is None:
-            raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
-        return schema.copy(new_options=self._exclude_current_schema_field_options(
-            schema, options, dynamic_option_keys))
-
-    def _copy_as_of(self, snapshot):
-        schema = self._snapshot_schema(snapshot, self.options, set(self._applied_dynamic_options))
-        return self._with_schema(schema)._copy_with_snapshot(snapshot)
+    def _with_snapshot_schema(self, snapshot):
+        return self._with_schema(self._snapshot_schema(snapshot))
 
     def _with_schema(self, schema: "TableSchema") -> "Table":
         view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
@@ -638,10 +612,11 @@ class FileStoreTable(Table):
             self._copy_read_state(view)
         return view
 
-    @staticmethod
-    def _exclude_current_schema_field_options(
-            historical_schema: TableSchema, options: Options, dynamic_option_keys: Set[str]) -> dict:
-        historical_options = options.to_map()
+    def _snapshot_schema(self, snapshot) -> TableSchema:
+        historical_schema = self.metadata_reader().schema(snapshot.schema_id)
+        if historical_schema is None:
+            raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
+        historical_options = self.options()
         # Sequence column names follow renames. Runtime options such as sort order stay current.
         for keys in (
                 (py_options.SEQUENCE_FIELD.key(),),
@@ -650,14 +625,14 @@ class FileStoreTable(Table):
                 (CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), 'blob.stored-descriptor-fields'),
                 (CoreOptions.BLOB_VIEW_FIELD.key(),),
                 (CoreOptions.VIDEO_FRAME_FIELD.key(),)):
-            if dynamic_option_keys.intersection(keys):
+            if any(key in self._applied_dynamic_options for key in keys):
                 continue
             for key in keys:
                 if key in historical_schema.options:
                     historical_options[key] = historical_schema.options[key]
                 else:
                     historical_options.pop(key, None)
-        return historical_options
+        return historical_schema.copy(new_options=historical_options)
 
 
 class FileStoreTableMetadata(TableMetadataReader):

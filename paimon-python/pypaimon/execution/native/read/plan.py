@@ -56,7 +56,10 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
             # Keep the public argument error while Core checks the scan configuration.
             raise ValueError(str(error)) from error
     if request.shard is not None:
-        scan = scan.with_balanced_shard(*request.shard)
+        if table.is_primary_key_table or request.chunk_shuffle is not None:
+            scan = scan.with_shard(*request.shard)
+        else:
+            scan = scan.with_row_position_shard(*request.shard)
     elif request.row_slice is not None:
         scan = scan.with_row_position_slice(*request.row_slice)
     return scan.plan_all() if all_files else scan.plan()

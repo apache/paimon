@@ -361,11 +361,10 @@ class RustTable(Table):
             return self
         return self._with_schema(native, schema)
 
-    def _copy_as_of(self, snapshot):
+    def _with_snapshot_schema(self, snapshot):
         from pypaimon.execution.native.metadata import _native_snapshot
-        native = self._native_table().copy_as_of(_native_snapshot(snapshot))
-        view = self._with_schema(native, TableSchema.from_json(native.schema_json()))
-        return view._copy_with_snapshot(snapshot)
+        native = self._native_table()._with_snapshot_schema(_native_snapshot(snapshot))
+        return self._with_schema(native, TableSchema.from_json(native.schema_json()))
 
     def _with_schema(self, native, schema):
         view = copy(self)

@@ -86,7 +86,7 @@ class TableMetadataReader:
         if snapshot_id is not None and snapshot.schema_id != table.schema().id:
             if snapshot.schema_id is None:
                 raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-            return snapshot, table._copy_as_of(snapshot)
+            table = table._with_snapshot_schema(snapshot)
         return snapshot, table._copy_with_snapshot(snapshot)
 
     def load_system_table(self, name):
