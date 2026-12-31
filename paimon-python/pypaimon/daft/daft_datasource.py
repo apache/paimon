@@ -40,6 +40,7 @@ from pypaimon.daft.daft_explain import (
     READER_MODE_PYPAIMON_FALLBACK,
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
+from pypaimon.table.source.plan import is_native_plan
 from pypaimon.table.source.split import DataSplit, is_native_split, split_partition
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.schema.data_types import (
@@ -406,7 +407,10 @@ class PaimonDataSource(DataSource):
     def _init_table(self, table: Table) -> None:
         self._table = table
 
-        pa_schema = _promote_time32_schema_for_daft(table.new_read_builder().arrow_schema())
+        table_schema = table.new_read_builder().arrow_schema()
+        pa_schema = _promote_time32_schema_for_daft(table_schema)
+        # Daft decodes the Parquet schema before applying the projection.
+        self._needs_time_promotion = pa_schema != table_schema
 
         self._scalar_blob_column_names = {
             field.name for field in table.fields if is_blob_type(field.type)
@@ -513,17 +517,24 @@ class PaimonDataSource(DataSource):
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
         raw_files = read_table._read.raw_file_reader(read_table, read_pushdowns.task_columns)
 
-        for split in plan.splits():
-            if self._partition_filter_skips_split(split, pushdowns, pv_cache):
+        partitions = plan.partition_values() if self._table.partition_keys and is_native_plan(plan) else None
+        if partitions is not None:
+            partitions = _promote_time32_batch_for_daft(partitions)
+            partitions = RecordBatch.from_arrow_record_batches([partitions], partitions.schema)
+
+        for position, split in enumerate(plan.splits()):
+            pv = None
+            if partitions is not None:
+                pv = partitions.slice(position, position + 1)
+            elif self._table.partition_keys:
+                pv = self._partition_values(split, pv_cache)
+            if pushdowns.partition_filters is not None and self._partition_filter_skips_values(pv, pushdowns):
                 continue
 
             native_files = self._parquet_files(raw_files(split), split)
             if native_files is not None:
                 task_schema = (self._project_schema(read_pushdowns.task_columns)
                                if self._has_blob_columns else self._schema)
-                pv = None
-                if self._table.partition_keys:
-                    pv = self._partition_values(split, pv_cache)
 
                 for data_file in native_files:
                     path = (to_file_io_path(data_file.path) if is_native_split(split)
@@ -648,15 +659,16 @@ class PaimonDataSource(DataSource):
             splits=explained_splits,
         )
 
-    @staticmethod
-    def _parquet_files(files, split):
-        if not files:
+    def _parquet_files(self, files, split):
+        if self._needs_time_promotion or not files:
             return None
         if is_native_split(split):
             return files if all(f.file_format == PAIMON_FILE_FORMAT_PARQUET for f in files) else None
         return files if all(f.file_name.endswith(".parquet") for f in files) else None
 
     def _fallback_reason(self, split, has_auth, candidates, columns):
+        if self._needs_time_promotion:
+            return "Daft requires time32 promotion"
         if candidates:
             return "non-parquet format"
         if has_auth:
@@ -671,17 +683,6 @@ class PaimonDataSource(DataSource):
         if not split.raw_convertible:
             return "LSM merge required" if self._table.is_primary_key_table else "data-evolution merge required"
         return "schema evolution requires PyPaimon normalization"
-
-    def _partition_filter_skips_split(
-        self,
-        split: Split,
-        pushdowns: Pushdowns,
-        pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None],
-    ) -> bool:
-        if not self._table.partition_keys or pushdowns.partition_filters is None:
-            return False
-        pv = self._partition_values(split, pv_cache)
-        return self._partition_filter_skips_values(pv, pushdowns)
 
     def _partition_filter_skips_explain_split(
         self,
@@ -919,7 +920,7 @@ class PaimonDataSource(DataSource):
         py_expr = getattr(partition_filters, "_expr", partition_filters)
         _, remaining, paimon_predicate = convert_filters_to_paimon(self._table, [py_expr])
         if remaining:
-            # Unconverted parts still apply via _partition_filter_skips_split.
+            # Unconverted parts still apply via _partition_filter_skips_values.
             logger.debug("Partition filter not pushed to plan: %s", remaining)
         if paimon_predicate is None or self._predicate_contains_is_null(paimon_predicate):
             return None  # isNull -> post-filter only (see docstring)

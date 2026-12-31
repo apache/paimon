@@ -25,7 +25,7 @@ from pypaimon.common.read_projection import table_arrow_schema
 
 
 def _prepare_lookup(table, key):
-    lookup = table.new_read_builder().new_indexed_lookup(key)
+    lookup = table._new_indexed_lookup(key)
     return table._copy_with_snapshot(lookup.snapshot()), lookup
 
 

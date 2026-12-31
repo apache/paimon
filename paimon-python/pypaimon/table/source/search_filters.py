@@ -17,43 +17,16 @@
 
 """Search builder filters shared by vector, full-text and hybrid queries."""
 
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.predicate_utils import predicate_field_names
-
-
-def _append(previous, parts):
-    if not parts:
-        return previous
-    predicate = PredicateBuilder.and_predicates(parts)
-    return predicate if previous is None else PredicateBuilder.and_predicates([previous, predicate])
-
 
 class SearchFilters:
-    """Keep partition predicates separate from data predicates as in Java search builders."""
+    """Let the execution backend classify filters against its table schema."""
 
     def with_filter(self, predicate):
-        if predicate is None:
-            return self
-        keys = self._table.partition_keys or []
-        if not keys:
-            self._filter = _append(self._filter, [predicate])
-            return self
-        partitions, data = self._table._search.split_filter(predicate, keys)
-        self._partition_filter = _append(self._partition_filter, partitions)
-        self._filter = _append(self._filter, data)
+        if predicate is not None:
+            self._table._search.with_filter(self, predicate)
         return self
 
     def with_partition_filter(self, partition_filter):
-        if partition_filter is None:
-            return self
-        keys = list(self._table.partition_keys or [])
-        if not keys:
-            raise ValueError("with_partition_filter called on a non-partitioned table")
-        extras = predicate_field_names(partition_filter) - set(keys)
-        if extras:
-            raise ValueError(
-                "Partition filter must reference only partition keys "
-                "(%s); got non-partition field(s): %s" % (keys, sorted(extras)))
-        bound = self._table._search.partition_filter(partition_filter, keys)
-        self._partition_filter = _append(self._partition_filter, [bound])
+        if partition_filter is not None:
+            self._table._search.with_partition_filter(self, partition_filter)
         return self

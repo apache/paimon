@@ -19,7 +19,7 @@
 
 from pypaimon.execution.native.read.search_result import to_native_scored_result
 from pypaimon.execution.native.table import _native_table, _options_to_native
-from pypaimon.execution.native.read.builder import _with_snapshot, configure_search_filters
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot, configure_search_filters
 
 
 def _native_builder(builder):
@@ -45,15 +45,50 @@ def native_hybrid_search(builder, executor=None):
 def native_hybrid_routes(builder):
     from pypaimon.table.source.hybrid_search_builder import HybridSearchRouteBuilder
 
-    native = _native_builder(builder)
-    routes = []
-    for route, native_route in zip(builder._routes, native.route_builders()):
-        search = (builder._new_vector_search_builder(route) if route.is_vector() else
-                  builder._new_full_text_search_builder(route))
-        # Keep the Rust snapshot on the route, including an explicitly empty read.
-        search._native_snapshot = native_route.snapshot()
-        routes.append(HybridSearchRouteBuilder(route, search))
-    return routes
+    captured = _native_builder(builder).route_builders()
+    return [HybridSearchRouteBuilder(route, _RouteSearch(handle.search_builder()))
+            for route, handle in zip(builder._routes, captured)]
+
+
+class _RouteSearch:
+    """Keep the captured Rust builder live across mutations, reads and worker transport."""
+
+    def __init__(self, builder):
+        self._builder = builder
+
+    def execute_local(self):
+        return self._builder.execute()
+
+    def with_filter(self, predicate):
+        if predicate is not None:
+            self._builder.with_filter(_predicate_to_native(predicate))
+        return self
+
+    def with_partition_filter(self, predicate):
+        if predicate is not None:
+            self._builder.with_partition_filter(_predicate_to_native(predicate))
+        return self
+
+    def with_options(self, options):
+        if options is not None:
+            self._builder.with_options(_options_to_native(options, overrides=True))
+        return self
+
+    def with_option(self, key, value):
+        return self.with_options({key: value})
+
+    def __getattr__(self, name):
+        if name.startswith("new_"):
+            return getattr(self._builder, name)
+        if name in ('with_limit', 'with_query', 'with_vector_column', 'with_query_vector', 'with_multi_vector'):
+            configure = getattr(self._builder, name)
+
+            def apply(*args, **kwargs):
+                configure(*args, **kwargs)
+                return self
+
+            return apply
+        raise AttributeError(name)
 
 
 def rank_hybrid_results(builder, route_results):

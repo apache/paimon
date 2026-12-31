@@ -176,6 +176,17 @@ class FileSystemCatalogBranchCRUDTest(unittest.TestCase):
                 self.identifier, "b1", tag_name="absent_tag")
         self.assertIn("absent_tag", str(cm.value))
 
+    def test_pinned_view_only_creates_branch_from_explicit_tag(self):
+        table = self.catalog.get_table(self.identifier)
+        table.create_tag('saved')
+        for view in (table.pin_read_view(), table.copy({'scan.tag-name': 'saved'})):
+            with self.assertRaisesRegex(ValueError, 'branch head'):
+                view.create_branch('invalid')
+            with self.assertRaisesRegex(ValueError, 'branch head'):
+                view.branch_manager().fast_forward('invalid')
+        table.pin_read_view().create_branch('from_tag', tag_name='saved')
+        self.assertIn('from_tag', table.branch_manager().branches())
+
     def test_create_branch_from_existing_tag(self):
         # The from-tag happy path: create_tag then create_branch(tag_name=...)
         # must land the branch files under ``branch/branch-<name>/`` and not

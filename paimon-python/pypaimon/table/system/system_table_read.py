@@ -54,7 +54,8 @@ class SystemTableRead(TableRead):
         return self._materialise(splits)
 
     def to_iterator(self, splits: List[Split]) -> Iterator[dict]:
-        yield from self.system_table.base_table._read.system_rows(self.to_arrow(splits))
+        for batch in self.to_arrow(splits).to_batches(max_chunksize=512):
+            yield from batch.to_pylist()
 
     def to_record_batch_iterator(
         self, splits: List[Split]

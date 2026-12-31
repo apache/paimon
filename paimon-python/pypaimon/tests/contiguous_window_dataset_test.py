@@ -237,6 +237,19 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
                 columns=["value"], group_key="episode", order_key="step",
                 frame_offsets={"value": [-1, 0]}, boundary="error")
 
+    def test_shared_window_index_preserves_each_anchor_selection_after_pickle(self):
+        table = self._table()
+        ids = {row["step"]: row["_ROW_ID"] for row in
+               table.scan().where("episode = 'episode-b'").select(["step"]).with_row_id().to_list()}
+        selections = [pa.chunked_array([[ids[i] for i in steps]], type=pa.int64())
+                      for steps in ([0, 3], [1], [])]
+        datasets = ContiguousWindowDataset._from_anchor_selections(
+            table.scan(), selections, columns=["value"], group_key="episode", order_key="step",
+            frame_offsets={"value": [0]})
+        restored = pickle.loads(pickle.dumps(datasets))
+        self.assertEqual([[0, 3], [1], []],
+                         [[ds[i]["step"] for i in range(len(ds))] for ds in restored])
+
     def test_window_index_reused_across_groups_batches_and_pickle(self):
         dataset = self._table().scan().to_contiguous_window_dataset(
             columns=["value", "payload"], group_key="episode", order_key="step",
@@ -252,6 +265,8 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             self.assertEqual([True, False], samples[0]["payload_is_pad"].tolist())
             self.assertEqual([102, 103], dataset[-1]["value"])
 
+            self.assertNotIn("_anchor_groups", dataset.__getstate__())
+            self.assertNotIn("_anchor_starts", dataset.__getstate__())
             restored = pickle.loads(pickle.dumps(dataset))
             self.assertEqual([-7, 100], restored[2]["value"])
             self.assertEqual([0, 1], restored[1]["value"])

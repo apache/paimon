@@ -18,10 +18,10 @@
 """Construct writers and mutation operations for RustTable."""
 
 from functools import cached_property
-from typing import List
+from typing import Dict, List
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
-from pypaimon.execution.common.write import BatchWriteBuilder, DistributedWrite, WriteBuilder
+from pypaimon.execution.common.write import BatchWriteBuilder, DistributedWrite, WriteBuilder, validate_bucket_plan
 from pypaimon.execution.native.write.native_commit import commit_errors
 from pypaimon.snapshot.snapshot import validate_commit_identifier
 from pypaimon.table import sink
@@ -127,8 +127,19 @@ class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, BatchWriteBuild
         super().__init__(table)
         self._bucket_plan = bucket_plan
 
-    def with_bucket_plan(self, bucket_plan):
-        self._bucket_plan = bucket_plan.to_arrow(self.table)
+    def with_bucket_plan(self, bucket_plan: Dict[tuple, int]):
+        """Set the bucket count for each partition tuple in partition key order."""
+        import pyarrow as pa
+        from pypaimon.common.read_projection import table_arrow_schema
+
+        validate_bucket_plan(self.table, bucket_plan)
+        fields = [self.table.field_dict[name] for name in self.table.partition_keys]
+        schema = table_arrow_schema(self.table, fields)
+        # The count is positional because a partition may also be named total_buckets.
+        columns = [pa.array([key[i] for key in bucket_plan], type=field.type) for i, field in enumerate(schema)]
+        columns.append(pa.array(list(bucket_plan.values()), type=pa.int32()))
+        self._bucket_plan = pa.RecordBatch.from_arrays(
+            columns, schema=schema.append(pa.field('total_buckets', pa.int32(), nullable=False)))
         return self
 
 

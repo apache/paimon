@@ -142,7 +142,7 @@ def _scalar_rows(dataset, read, splits, files, key):
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.
         whole_files = all(type(s) is DataSplit and all(f.row_count <= 8192 for f in s.files)
-                          for s in dataset.splits)
+                          for s in dataset._row_id_index.splits)
         with range_read_session.SESSION_INIT_LOCK:
             if dataset._scalar_cache is None:
                 dataset._scalar_cache = (_FileFormatDatasetCache(size) if whole_files
@@ -255,7 +255,7 @@ def preload_torch_descriptors(dataset, max_bytes):
                              | options.video_frame_fields())
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or any(type(split) is not DataSplit or split.is_streaming
-                   or any(f.external_path is not None for f in split.files) for split in dataset.splits)):
+                   or any(f.external_path is not None for f in split.files) for split in dataset._row_id_index.splits)):
         raise ValueError("cache_blob_descriptors requires unrestricted splits and one managed BLOB")
     name = names[blobs.pop()]
     key = SpecialFields.ROW_ID.name
@@ -266,7 +266,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     pieces = []
     start = size = 0
     # Keep scan order and check the physical row IDs before trusting Dataset positions.
-    with descriptors._to_managed_arrow_batch_reader(dataset.splits, parallelism=1) as stream:
+    with descriptors._to_managed_arrow_batch_reader(dataset._row_id_index.splits, parallelism=1) as stream:
         for batch in stream:
             end = start + batch.num_rows
             if end > len(dataset) or batch[key].to_pylist() != dataset._row_id_index.row_ids_at(range(start, end)):

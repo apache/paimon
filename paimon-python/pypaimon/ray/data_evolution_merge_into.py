@@ -20,7 +20,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import pyarrow as pa
 
@@ -185,25 +185,25 @@ def _prepare(
         source_ds = None
     elif source_table is None:
         # Discovering a Dataset schema can run the pipeline. Resolve the target first.
-        source_ds = _normalize_source(source, catalog_options)
+        source_ds = _normalize_source(source)
         plan = actions.plan(list(_source_schema_or_raise(source_ds).names))
     else:
         from pypaimon.table.special_fields import SpecialFields
 
+        # Update reads require a full snapshot. Check for a source window before
+        # pinning, since pinning itself marks the table as a selected view.
+        source_windowed = _has_selected_read_view(source_table)
+        source_table = source_table.pin_read_view()
         source_names = list(source_table.field_names)
         if SpecialFields.ROW_ID.name in actions.source_keys:
             source_names.append(SpecialFields.ROW_ID.name)
         plan = actions.plan(source_names)
-        if _has_selected_read_view(source_table):
-            # Passing a snapshot ID to read_paimon would replace the source window.
-            reader = source_table.pin_read_view().new_read_builder().with_projection(plan.source_projection)
-            source_ds = reader.new_read().to_ray(reader.new_scan().plan())
-        else:
-            snapshot = source_table.latest_snapshot()
-            source_ds = _normalize_source(
-                source, catalog_options, source_snapshot_id=snapshot.id if snapshot is not None else None,
-                projection=plan.source_projection,
-            )
+        reader = source_table.new_read_builder()
+        if not source_windowed:
+            reader.for_update()
+        if plan.source_projection is not None:
+            reader.with_projection(plan.source_projection)
+        source_ds = reader.new_read().to_ray(reader.new_scan().plan())
 
     # Mutations always route against the complete target, even when the catalog
     # table also served as a windowed source.
@@ -457,24 +457,11 @@ def _reraise_inner(err: BaseException) -> None:
     raise inner from err
 
 
-def _normalize_source(
-    source: Any,
-    catalog_options: Dict[str, str],
-    source_snapshot_id: Optional[int] = None,
-    projection: Optional[List[str]] = None,
-):
+def _normalize_source(source: Any):
     import ray.data
 
     if isinstance(source, ray.data.Dataset):
         return source
-    if isinstance(source, str):
-        from pypaimon.ray.ray_paimon import read_paimon
-        read_kwargs = {}
-        if source_snapshot_id is not None:
-            read_kwargs["snapshot_id"] = source_snapshot_id
-        if projection is not None:
-            read_kwargs["projection"] = projection
-        return read_paimon(source, catalog_options, _for_merge=True, **read_kwargs)
     if isinstance(source, pa.Table):
         return ray.data.from_arrow(source)
     try:

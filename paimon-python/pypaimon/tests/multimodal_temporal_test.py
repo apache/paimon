@@ -184,9 +184,9 @@ class MultimodalTemporalTest(unittest.TestCase):
         barrier = threading.Barrier(3)
         original = temporal._AsOfJoinRight.plan
 
-        def plan(source):
+        def plan(source, metadata_plan):
             barrier.wait(timeout=10)
-            return original(source)
+            return original(source, metadata_plan)
 
         with mock.patch.object(temporal._AsOfJoinRight, "plan", plan):
             reader = aligned.to_arrow_batch_reader(parallelism=4)
@@ -237,12 +237,12 @@ class MultimodalTemporalTest(unittest.TestCase):
         finished = []
         original = temporal._AsOfJoinRight.plan
 
-        def plan(source):
+        def plan(source, metadata_plan):
             try:
                 barrier.wait(timeout=10)
                 if "b" in source.payload_schema.names:
                     raise RuntimeError("planning failed")
-                return original(source)
+                return original(source, metadata_plan)
             finally:
                 finished.append(source.label)
 
@@ -340,7 +340,7 @@ class MultimodalTemporalTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(pa, "uuid"), "requires Arrow UUID support")
     def test_asof_preserves_extension_payload(self):
         self._require_temporal_binding()
-        source = mock.Mock(_row_ids=pa.array([4]), payload_schema=pa.schema([("value", pa.uuid())]))
+        source = mock.Mock(_index=mock.Mock(row_ids=pa.array([4])), payload_schema=pa.schema([("value", pa.uuid())]))
         fetcher = mock.Mock()
         values = pa.array([b"x" * 16], type=pa.uuid())
         fetcher.fetch.return_value = pa.table({"value": values})
@@ -353,11 +353,11 @@ class MultimodalTemporalTest(unittest.TestCase):
         self._require_temporal_binding()
         source = temporal._LinearInterpolationRight.__new__(temporal._LinearInterpolationRight)
         source.by = ("group",)
-        source._time_keys = pa.array([2 ** 60, 2 ** 60 + 2], type=pa.int64())
-        source._row_ids = pa.array([4, 10])
+        source.on, source.time_type = "t", pa.int64()
         source.allow_exact_matches = True
         source._tolerance_key = None
-        source._index = native_temporal.build_index(source, pa.table({"group": [1, 1]}))
+        source._index = native_temporal.build_index(source, pa.table({
+            "group": [1, 1], "t": [2 ** 60, 2 ** 60 + 2], temporal._ROW_ID: [4, 10]}))
         source.payload_schema = pa.schema([("value", pa.int64())])
         fetcher = mock.Mock()
         fetcher.fetch.return_value = pa.table({"value": [10, 20]})
@@ -394,9 +394,9 @@ class MultimodalTemporalTest(unittest.TestCase):
                     source = object.__new__(temporal._AsOfJoinRight)
                     source.by = ("episode_id",)
                     times = pa.array(np.sort(rng.integers(-20, 20, size=40)))
-                    source._time_keys = native_temporal.time_keys(times, times.type)
-                    source._row_ids = pa.array(range(40), type=pa.int64())
-                    source._index = native_temporal.build_index(source, pa.table({"episode_id": [1] * 40}))
+                    source.on, source.time_type = "t", times.type
+                    source._index = native_temporal.build_index(source, pa.table({
+                        "episode_id": [1] * 40, "t": times, temporal._ROW_ID: range(40)}))
                     source.direction = direction
                     source.allow_exact_matches = exact
                     source._tolerance_key = tolerance
@@ -406,6 +406,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                         metadata, "event_time", ("episode_id",), pa.int64())
                     first, _ = native_temporal.native_matches(source, native_keys, direction)
                     first = first.to_pylist()
+                    source._row_ids = pa.array(range(40))
                     source._time_keys = python_temporal.time_keys(times, times.type)
                     source._index = {(1,): (0, 40)}
                     expected = [python_temporal.match_asof(source, row) for row in
@@ -2758,7 +2759,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             reader = aligned.to_arrow_batch_reader(batch_size=1)
             self.assertEqual(8, sum(batch.num_rows for batch in reader))
 
-        self.assertEqual(4, plan.call_count)
+        self.assertEqual(2 if anchors.scan()._table._temporal is native_temporal else 4, plan.call_count)
 
     def test_empty_source_stays_pinned_after_first_append(self):
         anchors = self._table("pinned_empty_anchors", {

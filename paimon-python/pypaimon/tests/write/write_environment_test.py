@@ -315,7 +315,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.execution.common.merge_arrow import _merge_callable_input
+    from pypaimon.execution.python.write.merge_assignment import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -351,8 +351,9 @@ def test_postpone_write_arrow_keyword_and_partition_plan(tmp_path, use_native, e
     table = catalog.get_table('default.t')
     builder = table.new_postpone_fixed_bucket_write_builder()
     if explicit:
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
-        builder = builder.with_bucket_plan(PostponeBucketPlan({('a',): 3, ('b',): 5}))
+        counts = {('a',): 3, ('b',): 5}
+        builder = builder.with_bucket_plan(counts)
+        counts.clear()  # The builder must retain the layout it was given.
     rows = [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
     writer, commit = builder.new_write(), builder.new_commit()
     try:

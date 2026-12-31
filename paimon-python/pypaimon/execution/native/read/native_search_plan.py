@@ -18,13 +18,20 @@
 """Search factories. SDK scans, plans, splits, readers and hits stay in Rust."""
 
 
-def split_filter(predicate, keys):
-    # Rust plans partition pruning and residual filters from the original tree.
-    return (), [predicate]
+from pypaimon.common.predicate import Predicate
 
 
-def partition_filter(predicate, keys):
-    return predicate
+def _and(previous, predicate):
+    # Rust validates each original field before folding constants.
+    return predicate if previous is None else Predicate('and', None, None, [previous, predicate])
+
+
+def with_filter(request, predicate):
+    request._filter = _and(request._filter, predicate)
+
+
+def with_partition_filter(request, predicate):
+    request._partition_filter = _and(request._partition_filter, predicate)
 
 
 def new_vector_scan(request):
@@ -93,4 +100,4 @@ def _standard_hybrid_builder(builder):
     # Instance and subclass hooks own their execution protocol. Native cannot
     # replace them, and copying their owner would change observable side effects.
     return type(builder) is HybridSearchBuilderImpl and not any(name in vars(builder) for name in (
-        'route_builders', 'to_route_result', 'rank', '_new_vector_search_builder', '_new_full_text_search_builder'))
+        'route_builders', 'to_route_result', 'rank'))

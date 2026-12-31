@@ -167,5 +167,5 @@ def test_native_search_forwards_partition_and_data_conjuncts_together(tmp_path):
         predicate = native.with_filter.call_args[0][0]
         assert predicate["method"] == "and"
         assert [child["field"] for child in predicate["children"]] == ["pt", "id"]
-        with pytest.raises(ValueError, match="non-partition"):
-            builder.with_partition_filter(pb.equal("id", 7))
+        explicit = configure_search_filters(Mock(), builder.with_partition_filter(pb.equal("pt", 7)))
+        assert explicit.with_partition_filter.call_args[0][0]["field"] == "pt"

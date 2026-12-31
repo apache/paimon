@@ -113,7 +113,7 @@ def update_by_row_id(
         raise ValueError(
             "update_by_row_id does not accept a table-name source; pass a ray.data."
             f"Dataset / pyarrow.Table / pandas.DataFrame carrying the target {rid}.")
-    source_ds = _normalize_source(source, catalog_options)
+    source_ds = _normalize_source(source)
     estimated_size_bytes = None
     estimated_num_rows = None
     data_context = None

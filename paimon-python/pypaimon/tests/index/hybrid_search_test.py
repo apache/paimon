@@ -17,6 +17,7 @@
 
 """Whole-operation native hybrid execution against REST, vector and text indexes."""
 
+import pickle
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
@@ -210,6 +211,20 @@ def test_string_exactness_uses_only_shards_with_surviving_hits(rest_catalog):
             assert _scores(distributed) == pytest.approx(scores)
 
 
+def test_deep_conjunction_is_classified_by_core(rest_catalog):
+    catalog, _ = rest_catalog
+    table = _table(catalog)
+    pb = table.new_read_builder().new_predicate_builder()
+    predicate = pb.equal('pt', 1)
+    for _ in range(1500):
+        predicate = pb.and_predicates([predicate, pb.equal('id', 5)])
+    classic = _builder(python_table(table), route_limit=1).with_filter(predicate)
+    assert set(_scores(classic.execute_local())) == {5}
+    with _core_only():
+        builder = _builder(table, route_limit=1).with_filter(predicate)
+        assert set(_scores(builder.execute_local())) == {5}
+
+
 def test_accumulated_data_and_partition_filters_precede_route_top_k(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
@@ -383,9 +398,6 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
                   side_effect=AssertionError('Python route capture')):
         routes = builder.route_builders()
     assert latest.call_count == 1
-    assert all(route.search_builder._table is table for route in routes)
-    snapshots = [route.search_builder._native_snapshot for route in routes]
-    assert snapshots[0].id() == snapshots[1].id()
     indexes._append(table, _rows(8, 4), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved captured view')):
         vector = routes[0].search_builder
@@ -405,8 +417,6 @@ def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     table = indexes._create(catalog, schema=SCHEMA)
     builder = _builder(table)
     routes = builder.route_builders()
-    assert all(route.search_builder._table is table and route.search_builder._native_snapshot is None
-               for route in routes)
     indexes._append(table, _rows(), schema=SCHEMA)
     with patch.object(server, '_table_snapshot_handle', side_effect=AssertionError('Re-resolved empty view')):
         results = [builder.to_route_result(route, route.execute_local()) for route in routes]
@@ -465,6 +475,30 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
                           native.to_route_result(text_route, text_result)])
     batches = ranked.new_read_builder().with_projection(['id']).read()
     assert sorted(pa.Table.from_batches(batches)['id'].to_pylist()) == [5, 6]
+
+
+def test_captured_route_clears_search_mode_override(rest_catalog):
+    table = _table(rest_catalog[0], indexed=False)
+    option = 'vector-index.search-mode'
+    search = table.new_hybrid_search_builder().with_limit(2).add_vector_route(
+        'embedding', [1., 0.], 2, options={option: 'fast'})
+    route, = search.route_builders()
+    vector = route.search_builder
+    assert vector.with_options(None) is vector
+    assert not route.execute_local().row_ids()
+    assert vector.with_option(option, None).with_limit(1) is vector
+    for current in (route, pickle.loads(pickle.dumps(route))):
+        assert list(current.execute_local().row_ids()) == [1]
+
+
+def test_partition_filters_validate_all_fields_before_folding(rest_catalog):
+    table = _table(rest_catalog[0], indexed=False)
+    pb = table.new_read_builder().new_predicate_builder()
+    vector = (table.new_vector_search_builder().with_vector_column('embedding')
+              .with_query_vector([1., 0.]).with_limit(1))
+    for builder in (vector, _builder(table, routes='vector')):
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            builder.with_partition_filter(pb.equal('id', 1)).with_partition_filter(pb.always_false()).execute_local()
 
 
 def test_public_route_uses_mutated_search_builder(rest_catalog):

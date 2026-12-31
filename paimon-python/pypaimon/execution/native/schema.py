@@ -35,7 +35,8 @@ def read_type_json(fields):
 
 def arrow_schema(fields, *, runtime=False):
     """Use Core's Arrow layout for the declared fields or the nullable read view."""
-    from pypaimon_rust.data import read_arrow_schema
+    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
     if runtime:
         fields = runtime_read_type(RowType(True, fields)).fields
-    return read_arrow_schema(json.dumps([field.to_dict() for field in fields]), declared=not runtime)
+    convert = read_arrow_schema if runtime else to_arrow_schema
+    return convert(json.dumps([field.to_dict() for field in fields]))

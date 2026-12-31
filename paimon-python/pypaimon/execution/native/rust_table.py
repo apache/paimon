@@ -142,6 +142,9 @@ class RustTable(Table):
         from pypaimon.execution.native.read import builder
         return builder
 
+    def _new_indexed_lookup(self, key):
+        return self._read._native_read_builder(self).new_indexed_lookup(key)
+
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
         return RowIdReadIndex(read_splits(self, splits))
@@ -321,7 +324,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        return _RustBranchManager(self._native_table())
+        return _RustBranchManager(self)
 
     def rollback_to(self, target):
         self._require_file_store("rollback")
@@ -338,9 +341,12 @@ class RustTable(Table):
 
 class _RustBranchManager(BranchManager):
     def __init__(self, table):
-        self._table = table
+        super().__init__(historical=table.is_snapshot_pinned())
+        self._table = table._native_table()
 
     def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
+        if tag_name is None:
+            self._require_branch_head()
         return self._table.create_branch(branch_name, tag_name, ignore_if_exists=ignore_if_exists)
 
     def drop_branch(self, branch_name):
@@ -356,4 +362,5 @@ class _RustBranchManager(BranchManager):
         return self._table.branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
+        self._require_branch_head()
         return self._table.fast_forward(branch_name)

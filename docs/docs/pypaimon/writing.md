@@ -183,13 +183,21 @@ write_builder = fixed.new_postpone_fixed_bucket_write_builder()
 Assign each partition and bucket pair to a single writer. Native writes
 with this builder do not support BLOB columns or deletion vectors.
 
-Jobs that already have a complete partition layout can use
-`with_bucket_plan(PostponeBucketPlan(counts))`. Import `PostponeBucketPlan`
-from `pypaimon.write.postpone_bucket`. Each key is a tuple in partition key
-order, or `()` for an unpartitioned table. For example, a table partitioned
-by a string column can use `{("2026-10-01",): 3, ("2026-10-02",): 5}`.
-On append, keep the existing count for each partition. Local and Ray writes
-reject input partitions missing from the plan.
+If you know the bucket count for every input partition, pass a dictionary
+to `with_bucket_plan()`. Each key is a tuple of partition values in partition
+key order. Each value is a positive 32-bit integer. For example, a table
+partitioned by a single string column can use different counts for two days.
+
+```python
+counts = {("2026-10-01",): 3, ("2026-10-02",): 5}
+write_builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(counts)
+```
+
+For an unpartitioned table, use `{(): 3}` to assign three buckets.
+On append, keep the existing count for each partition. The builder copies
+the counts when you call `with_bucket_plan()`. Local and Ray writes reject
+input partitions missing from the dictionary. Omit `with_bucket_plan()`
+to let the writer determine the counts.
 
 ### Sparse Updates on Primary-key Tables
 

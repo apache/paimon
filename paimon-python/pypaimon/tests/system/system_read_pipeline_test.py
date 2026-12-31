@@ -76,21 +76,11 @@ class SystemReadPipelineTest(unittest.TestCase):
         return rb.new_read(), rb.new_scan().plan().splits()
 
     def test_system_iterator_preserves_map_pairs_and_nulls_across_chunks(self):
-        from pypaimon.execution.native.read import builder as native
-        from pypaimon.execution.python.file_store_table import PythonReadBuilder
-
-        data = pa.table({"pairs": pa.array(
-            [[("a", 1), ("a", 2)], None] * 300, type=pa.map_(pa.string(), pa.int64()))})
+        pairs = [("a", 1), ("a", 2)]
+        data = pa.table({"pairs": pa.array([pairs, None] * 300, type=pa.map_(pa.string(), pa.int64()))})
         read, splits = self._splits_and_read(self.table.new_read_builder())
-        backends = [PythonReadBuilder]
-        if sys.version_info >= (3, 10):
-            import importlib.util
-            if importlib.util.find_spec("pypaimon_rust") is not None:
-                backends.append(native)
-        for backend in backends:
-            with self.subTest(backend=backend), patch.object(self.table.base_table, "_read", backend), \
-                    patch.object(read, "to_arrow", return_value=data):
-                self.assertEqual(data.to_pylist(), list(read.to_iterator(splits)))
+        with patch.object(read, "to_arrow", return_value=data):
+            self.assertEqual([{"pairs": pairs}, {"pairs": None}] * 300, list(read.to_iterator(splits)))
 
     def test_new_read_builder_returns_system_read_builder(self):
         self.assertIsInstance(self.table.new_read_builder(), SystemReadBuilder)
