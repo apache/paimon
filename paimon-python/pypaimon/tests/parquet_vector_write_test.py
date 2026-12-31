@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.execution.python.write.writer.single_file_writer import SingleFileWriter
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 

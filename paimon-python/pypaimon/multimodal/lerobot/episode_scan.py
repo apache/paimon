@@ -31,8 +31,8 @@ from pypaimon.multimodal.lerobot.episode_clips import (
     _CLIP, append_video_columns, plan_episode_spans,
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
-from pypaimon.read.query_auth_split import column_masking
-from pypaimon.read.read_type import output_schema
+from pypaimon.table.source.query_auth_split import column_masking
+from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.arrow_utils import reader_from_generator
@@ -129,8 +129,10 @@ class _EpisodePlan:
             predicate = _predicate(table, self.dataset_id, episodes)
             if predicate is not None:
                 builder.with_filter(predicate)
-        self.splits = [] if episodes == [] else builder.new_scan().plan().splits()
-        if episodes and not self.splits:
+        self.metadata_plan = None if episodes == [] else builder.new_scan().plan()
+        from pypaimon.table.source.plan import policy_splits, resolve_read_input
+        self.split_count = 0 if self.metadata_plan is None else len(resolve_read_input(self.metadata_plan))
+        if episodes and not self.split_count:
             raise ValueError(f"Missing Episode indices: {episodes[:20]}")
         if distributed and episodes:
             # Different blocks cannot check for missing keys independently. Only fetch
@@ -144,12 +146,13 @@ class _EpisodePlan:
         self.read = builder.new_read()
         # Keep declared nullability except where query authorization can produce nulls.
         schema = PyarrowFieldParser.from_paimon_schema(self.read.read_type)
-        masks = {name for split in self.splits for name in column_masking(split)}
-        if not self.splits and table.options.query_auth_enabled:
+        policies = policy_splits(self.metadata_plan, table) if self.split_count else ()
+        masks = {name for split in policies for name in column_masking(split)}
+        if not self.split_count and table.options.query_auth_enabled:
             masks.update(schema.names)
-        self.schema = output_schema(pa.schema([
-            field.with_nullable(True) if field.name in masks else field for field in schema
-        ]), self.read.output_projection)
+        if masks:
+            schema = pa.schema([field.with_nullable(True) if field.name in masks else field for field in schema])
+        self.schema = output_schema(schema, self.read.output_projection)
         self.output_schema = pa.schema([self.schema.field(name) for name in self.columns] +
                                        [pa.field(name, _CLIP) for name in video_columns])
         if video_columns:
@@ -160,7 +163,7 @@ class _EpisodePlan:
             self.frames = frames.copy_without_time_travel(options)
 
     def batches(self, batch_size):
-        if not self.splits:
+        if not self.split_count:
             return
         remaining = set(self.episodes) if self.episodes else None
         # Episode keys are source-local and usually dense. Retain only a compressed
@@ -168,7 +171,7 @@ class _EpisodePlan:
         seen = RoaringBitmap64() if remaining is None else None
         if self.video_columns:
             videos = _episode_videos(self.frames, self.dataset_id, self.video_columns, self.columns, self.schema)
-        with self.read._to_managed_arrow_batch_reader(self.splits, parallelism=1) as reader:
+        with self.read._to_managed_arrow_batch_reader(self.metadata_plan, parallelism=1) as reader:
             # Group small metadata batches only when looking up the corresponding frames.
             windows = (_metadata_windows(reader) if self.video_columns else
                        (pa.Table.from_batches([batch]) for batch in reader))

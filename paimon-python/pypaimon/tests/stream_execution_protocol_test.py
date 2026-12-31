@@ -28,7 +28,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.plan import Plan
@@ -171,6 +171,25 @@ def test_empty_follow_up_is_not_emitted_and_retains_retryable_progress(tmp_path,
 
 
 @pytest.mark.parametrize('native', _ENGINES)
+def test_restore_discards_pending_frame_before_resuming_stream(tmp_path, native):
+    table = _table(tmp_path, native)
+    _write(table, 10)
+    _write(table, 20)
+    scan = table.new_stream_read_builder().with_consumer_id('job').new_streaming_scan()
+    iterator = scan.stream_sync()
+    try:
+        assert plan_snapshot_id(next(iterator)) == 2
+        scan.restore(1)
+        assert plan_snapshot_id(next(iterator)) == 1
+        assert table.consumer_manager().consumer('job') is None
+        assert plan_snapshot_id(next(iterator)) == 2
+        assert table.consumer_manager().consumer('job').next_snapshot == 2
+    finally:
+        iterator.close()
+        scan.close()
+
+
+@pytest.mark.parametrize('native', _ENGINES)
 def test_cancelled_yield_is_not_acknowledged_by_a_new_iterator(tmp_path, native):
     table = _table(tmp_path, native)
     _write(table, 10)
@@ -283,7 +302,7 @@ def test_prefetch_failure_is_not_hidden_or_advanced(tmp_path):
     future = Future()
     failure = OSError('prefetch manifest unavailable')
     future.set_exception(failure)
-    scan._execution._prefetch_future = future
+    scan._prefetch_future = future
     try:
         with pytest.raises(OSError) as caught:
             scan.plan()
@@ -308,7 +327,7 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
         return original_result(timeout=5)
 
     future.result = result
-    scan._execution._prefetch_future = future
+    scan._prefetch_future = future
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             planning = executor.submit(scan.plan)
@@ -319,9 +338,41 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
                 planning.result(timeout=5)
         assert scan.checkpoint() == 7
         assert scan.watermark() is None
-        assert scan._execution._prefetch_future is None
+        assert scan._prefetch_future is None
     finally:
         scan.close()
+
+
+def test_close_remains_terminal_when_a_restore_finishes_late():
+    from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+
+    entered, release = threading.Event(), threading.Event()
+
+    class CoreScan:
+        def restore(self, checkpoint):
+            entered.set()
+            assert release.wait(5)
+
+        def plan(self):
+            pytest.fail("planned after close")
+
+        def notify_checkpoint_complete(self, checkpoint):
+            pytest.fail("acknowledged after close")
+
+    with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=CoreScan()):
+        scan = StreamTableScan(object())
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        restoring = executor.submit(scan.restore, 3)
+        try:
+            assert entered.wait(5)
+            scan.close()
+        finally:
+            release.set()
+        restoring.result(timeout=5)
+    with pytest.raises(RuntimeError, match='closed'):
+        scan.plan()
+    with pytest.raises(RuntimeError, match='closed'):
+        scan.notify_checkpoint_complete(3)
 
 
 def test_native_stream_returns_core_plan_without_copying_or_decoding():

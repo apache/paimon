@@ -27,7 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
@@ -650,6 +650,7 @@ def _pin_scan_to_snapshot(query):
         table = table.copy_with_snapshot(snapshot)
     pinned = ScanQuery(table)
     pinned._predicate = query._predicate
+    pinned._row_ids = query._row_ids
     pinned._projection = query._projection
     pinned._limit = query._limit
     pinned._include_row_id = query._include_row_id
@@ -708,25 +709,18 @@ def _metadata_batches(query, on, by, batch_size):
         _metadata_builders(query, on, by))
     if getattr(query, "_temporal_empty", False):
         return
-    reader = read_builder.new_read()._to_managed_arrow_batch_reader(splits)
-    try:
-        pending = []
-        pending_rows = 0
+    read = read_builder.new_read()
+    reader = read._to_managed_arrow_batch_reader(splits)
+
+    def validated():
         for batch in reader:
-            metadata = pa.Table.from_batches([batch]).select(output_columns)
-            _validate_metadata(query, metadata, key_columns)
-            start = 0
-            while start < len(metadata):
-                size = min(batch_size - pending_rows, len(metadata) - start)
-                pending.append(metadata.slice(start, size))
-                pending_rows += size
-                start += size
-                if pending_rows == batch_size:
-                    yield pa.concat_tables(pending)
-                    pending = []
-                    pending_rows = 0
-        if pending:
-            yield pa.concat_tables(pending)
+            metadata = batch.select(output_columns)
+            _validate_metadata(query, pa.Table.from_batches([metadata]), key_columns)
+            yield metadata
+
+    try:
+        for batch in read._execution.rebatch(validated(), batch_size):
+            yield pa.Table.from_batches([batch])
     finally:
         reader.close()
 
@@ -738,8 +732,7 @@ def _metadata_builders(query, on, by):
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true",
     })
     plan_builder = table.new_read_builder()
-    if query._predicate is not None:
-        plan_builder = plan_builder.with_filter(query._predicate)
+    query._apply_filters(plan_builder)
     plan_builder = plan_builder.with_projection(key_columns)
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
@@ -801,8 +794,7 @@ class _RowIdFetcher:
                 plan_projection = list(dict.fromkeys(
                     path[0] for path in projected_paths))
             plan_builder = plan_builder.with_projection(plan_projection)
-        if query._predicate is not None:
-            plan_builder = plan_builder.with_filter(query._predicate)
+        query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
         self._read, splits, self._schema = table._temporal.payload_read(
             query, plan_builder, projection, new_read, self._schema, visible_paths)
@@ -820,7 +812,7 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._row_id_index.read(self._read, row_ids)
+            arrow = self._read._execution.read_row_ids(self._row_id_index, row_ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.

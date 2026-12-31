@@ -24,13 +24,11 @@ Ray task with no global shuffle -- the no-shuffle alternative to ``ray.data.join
 from typing import Any, Dict, List, Optional
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.split import is_native_split
 from pypaimon.ray.join_common import (
     OnSpec,
     get_table as _shared_get_table,
     key_type as _key_type,
     norm_on as _norm,
-    pin_latest_snapshot,
     read_splits,
 )
 # The table cache now lives in join_common; keep the old name for callers/tests.
@@ -51,25 +49,17 @@ def _get_table(table_id, catalog_options, schema_id=None):
     return _shared_get_table(table_id, catalog_options, schema_id, "bucket_join")
 
 
-def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total_buckets):
-    """Plan the manifest and group splits by bucket (driver-side).
-
-    Returns ``(by_bucket, schema_id)``: the schema id of the table instance that
-    built this plan, so workers validate against the schema the plan was made with
-    (not a possibly-newer one loaded earlier by the caller).
-    """
-    table = _get_table(table_id, catalog_options)  # fresh, latest schema
+def _plan_splits_by_bucket(table, projection, expected_total_buckets):
+    """Validate and plan from the same table loaded by the driver."""
     schema_id = table.schema().id
-    table = pin_latest_snapshot(table)
+    if table.options.get(CoreOptions.BUCKET) != expected_total_buckets:
+        raise ValueError("Bucket count changed before planning (rescale in progress)")
+    table = table._pin_latest_snapshot()
     if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
     scan = (rb.with_projection(projection) if projection is not None else rb).new_scan()
-    plan = scan._execution.plan_for_bucket_join(expected_total_buckets)
-    by_bucket = {}
-    for s in plan.splits():
-        by_bucket.setdefault(s.bucket() if is_native_split(s) else s.bucket, []).append(s)
-    return by_bucket, schema_id
+    return scan._execution.group_by_bucket(), schema_id
 
 
 def _read_splits(table_id, catalog_options, projection, splits, schema_id):
@@ -167,9 +157,9 @@ def bucket_join(
     # Plan each side's manifest once (driver-side, split metadata only -- the join
     # results stay distributed below), then dispatch per-bucket splits to the tasks.
     left_by_bucket, l_schema_id = _plan_splits_by_bucket(
-        left, catalog_options, left_projection, lcount)
+        ltable, left_projection, lcount)
     right_by_bucket, r_schema_id = _plan_splits_by_bucket(
-        right, catalog_options, right_projection, rcount)
+        rtable, right_projection, rcount)
 
     def _join_bucket(left_splits, right_splits):
         left_t = _read_splits(left, catalog_options, left_projection, left_splits, l_schema_id)

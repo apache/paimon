@@ -357,11 +357,8 @@ quantities, and checks that positive quantities have ASCII resource names.
 Ray checks placement group compatibility at task submission, and runtime
 environment setup and the function can fail during execution. If submission or
 execution fails before the data commit, the new columns remain visible as NULL.
-The driver plans one source snapshot and assigns complete
-Data Evolution file groups to workers. Each worker reads the requested inputs
-and uses the Python shard updater to prepare the output files. The driver
-publishes them in one commit after all shards succeed. A worker failure leaves
-the prepared files unpublished. The following call adds `image_size` to a table
+All workers read the same snapshot. The driver commits the updates only
+after every shard succeeds. The following call adds `image_size` to a table
 that does not already have that column.
 
 ```python
@@ -412,15 +409,9 @@ IDs. Discard pending annotations from the rolled-back history before writing
 them back. A matching numeric snapshot ID alone does not establish that those
 annotations are still valid.
 
-`merge_columns` delegates matching and updates to the standard MERGE executor.
-With a compatible `pypaimon_rust` runtime and `native.enabled=true`,
-supported tables use native MERGE without a separate Python target-key scan.
-Local `add_columns` and `compute_columns` can use the native shard reader and writer
-with the same option; the supplied `fn` still runs in Python. Unsupported native
-routes select Python before execution.
-`update_columns_by_row_id` uses the standard row-ID update backend with the same
-native selection rules. ID visibility checks and writing use the same captured
-snapshot, and all prepared updates are committed together.
+For `add_columns` and `compute_columns`, the supplied `fn` runs in Python.
+`update_columns_by_row_id` checks row visibility and writes against the same
+snapshot, then commits the updates together.
 
 All four methods retain files for untouched columns. Computing an image embedding
 still reads the image, but does not rewrite it. Normal partial updates write the
@@ -532,9 +523,7 @@ docs.merge("id") \
 ```
 
 Clause predicates use `where` for update and delete clauses. Refer to source
-rows with `source.<column>` and target rows with `target.<column>`. Merge clause
-predicates require Python 3.10 or newer and
-`pip install 'pypaimon[datafusion]'`.
+rows with `source.<column>` and target rows with `target.<column>`.
 
 When source and target key names differ, pass a mapping from target column to
 source column:

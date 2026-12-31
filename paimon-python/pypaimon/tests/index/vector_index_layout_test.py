@@ -125,8 +125,14 @@ def test_centroid_shards_and_bitmap_filter(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap', 'tenant': 'bitmap'}) == 5
     files = indexes._files(table)
+    for view in (table, python_table(table)):
+        with pytest.raises(ValueError, match='column'):
+            view.drop_global_index(['embedding', 'status', 'tenant'], 'ivf-flat')
+        assert view.drop_global_index('embedding', 'ivf-flat', dry_run=True) == len(files)
     roles = Counter(file.global_index_meta.index_meta[:10] for file in files)
     assert roles == {b'PAIMCENT\x01R': 1, b'PAIMCENT\x01S': 2, b'PAIMCENT\x01B': 2}
+    assert sum(file.global_index_meta.is_centroid_router() for file in files) == 1
+    assert all(file.global_index_meta.has_centroid_scalar_fields() for file in files)
     fields = {table.field_dict[name].id for name in ('status', 'tenant')}
     assert all(set(file.global_index_meta.extra_field_ids) == fields for file in files)
     bitmaps = [file for file in files if file.global_index_meta.index_meta[9:10] == b'B']
@@ -413,14 +419,13 @@ def test_bitmap_column_update_drops_only_its_partition_index(catalog):
     indexes._append(table, ROWS + [dict(row, id=10 + row['id'], pt=1) for row in ROWS], SCHEMA)
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap'}) == 8
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
-    handler = IndexFileHandler(table)
-    retained = {entry.index_file.file_name for entry in handler.scan(None) if entry.partition.values == [1]}
+    metadata = table.metadata_reader()
+    retained = {entry.index_file.file_name for entry in metadata.index_entries() if entry.partition.values == [1]}
     updater = table.new_batch_write_builder().new_update()
     indexes._commit(table, updater.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'status': ['keep']})))
     assert len(retained) == 4
-    assert {entry.index_file.file_name for entry in handler.scan(None)} == retained
+    assert {entry.index_file.file_name for entry in metadata.index_entries()} == retained
 
 
 @pytest.mark.parametrize('extra_fields', [None, {'status': 'bitmap'}], ids=['vector', 'bitmap'])
@@ -537,6 +542,14 @@ def test_invalid_multi_vector_queries_and_index_layout(tmp_path):
         table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     with pytest.raises(Exception, match='cosine'):
         table.create_global_index('embedding', 'ivf-flat', options=RANGE)
+
+
+def test_python_multi_vector_column_requires_native_for_single_and_matrix_queries(filesystem_catalog):
+    schema = pa.schema([('embedding', pa.list_(pa.list_(pa.float32())))])
+    table = python_table(_table(filesystem_catalog, schema))
+    for builder in (_single(table), _single(table).with_multi_vector([[1, 0], [0, 1]])):
+        with pytest.raises(NotImplementedError, match='MultiVector search requires native.enabled'):
+            builder.new_vector_search_read()
 
 
 def test_matrix_search_requires_an_embedding_list_column(filesystem_catalog):

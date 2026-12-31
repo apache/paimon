@@ -237,6 +237,27 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
                 columns=["value"], group_key="episode", order_key="step",
                 frame_offsets={"value": [-1, 0]}, boundary="error")
 
+    def test_window_index_reused_across_groups_batches_and_rebuilt_after_pickle(self):
+        dataset = self._table().scan().to_contiguous_window_dataset(
+            columns=["value", "payload"], group_key="episode", order_key="step",
+            frame_offsets={"value": [-1, 0], "payload": [-1, 0]},
+            boundary="pad", pad_values={"value": -7})
+
+        builder = dataset._table._read_builder_type
+        with patch.object(builder, "window_index", wraps=builder.window_index) as build:
+            samples = dataset.__getitems__([2, 1, 0, 2])
+            self.assertEqual([[-7, 100], [0, 1], [-7, 0], [-7, 100]],
+                             [sample["value"] for sample in samples])
+            self.assertEqual([b"episode-b-0", b"episode-b-0"], samples[0]["payload"])
+            self.assertEqual([True, False], samples[0]["payload_is_pad"].tolist())
+            self.assertEqual([102, 103], dataset[-1]["value"])
+            build.assert_called_once()
+
+            restored = pickle.loads(pickle.dumps(dataset))
+            self.assertEqual([-7, 100], restored[2]["value"])
+            self.assertEqual([0, 1], restored[1]["value"])
+            self.assertEqual(2, build.call_count)
+
     def test_sparse_repeated_offsets_preserve_batch_and_slice_order(self):
         dataset = self._table().scan().to_contiguous_window_dataset(
             columns=["value"], group_key="episode", order_key="step",

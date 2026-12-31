@@ -21,13 +21,13 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, Optional
 import uuid
 
-from pypaimon.read.plan import resolve_read_input
+from pypaimon.table.source.plan import resolve_read_input
 from pypaimon.table.special_fields import SpecialFields
 
 if TYPE_CHECKING:
     from ray.data import Dataset
 
-    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.read.table_read import TableRead
 
 
@@ -118,7 +118,7 @@ def _read_lookup_splits(
 ) -> "Dataset":
     from ray.data import DataContext
 
-    from pypaimon.read.datasource.split_provider import _estimated_size
+    from pypaimon.ray.split_provider import _estimated_size
 
     splits = resolve_read_input(plan)
     if override_num_blocks is None and splits:

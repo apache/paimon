@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.write.table_update import ShardTableUpdator
+from pypaimon.execution.common.row_id import create_shard_update_execution
 
 
 @pytest.mark.parametrize('fails', [False, True])
@@ -40,7 +40,7 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Native shard loaded Python execution: ' + fullname)
 
 sys.meta_path.insert(0, BlockPythonExecution())
-from pypaimon.write.table_update import ShardTableUpdator
+from pypaimon.execution.common.row_id import create_shard_update_execution
 
 failure = OSError('A staged mutation may already have succeeded')
 core = Mock()
@@ -50,9 +50,9 @@ with patch('pypaimon.execution.native.write.native_update.create_native_shard_up
     from pypaimon.execution.native.write import builder
     table = SimpleNamespace(_write=builder, identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
-    shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
+    shard = create_shard_update_execution(table, ['value'], ['value'], 'writer', 0, 2)
     prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2,
-                                    stream=False, plan=None, configured=None)
+                                    stream=False, plan=None, owner=None)
     assert shard.arrow_reader() is core.arrow_reader.return_value
     data = object()
     try:
@@ -77,7 +77,7 @@ core.close.assert_called_once_with()
 def test_direct_shard_constructor_validates_before_backend_preparation(shard, count, columns):
     with patch('pypaimon.execution.native.write.native_update.create_native_shard_updator') as prepare:
         with pytest.raises(ValueError):
-            ShardTableUpdator(Mock(), None, columns, 'writer', shard, count)
+            create_shard_update_execution(Mock(), None, columns, 'writer', shard, count)
     prepare.assert_not_called()
 
 

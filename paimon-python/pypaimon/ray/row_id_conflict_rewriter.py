@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from pypaimon.read.plan import is_native_plan, plan_snapshot_id
+from pypaimon.table.source.plan import is_native_plan, plan_snapshot_id
 from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
@@ -231,12 +231,8 @@ def _rewrite_group(
         distributed_update_apply,
     )
     from pypaimon.ray.partitioning import _resolve_num_partitions
-    from pypaimon.read.datasource.ray_datasource import RayDatasource
-    from pypaimon.read.datasource.split_provider import (
-        PreResolvedSplitProvider,
-    )
-
-    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.ray.datasource import RayDatasource
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
 
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
     provider = PreResolvedSplitProvider(table, group.staged, read_type)
@@ -259,7 +255,7 @@ def _rewrite_group(
     messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        PyarrowFieldParser.from_paimon_schema(read_type),
+        provider.arrow_schema(),
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
         base_snapshot_id=plan_snapshot_id(group.current),

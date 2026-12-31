@@ -21,19 +21,17 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_commit, is_native_writer, message_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.common.table_options import MergeEngine
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('p', pa.string())])
@@ -52,11 +50,11 @@ def _table(tmp_path, rest_catalog, rest, options=None, primary_keys=None):
 
 def _prepare(builder, rows, checkpoint=None):
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(rows if isinstance(rows, pa.Table)
                            else pa.Table.from_pylist(rows, schema=_SCHEMA))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         return writer.prepare_commit() if checkpoint is None else writer.prepare_commit(checkpoint)
     finally:
         writer.close()
@@ -72,7 +70,7 @@ def _commit(builder, messages, checkpoint=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, checkpoint)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert is_native_commit(commit._execution)
     finally:
         commit.close()
 
@@ -330,7 +328,7 @@ def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     ids = {row['id']: row['_ROW_ID'] for row in read.new_read().to_arrow(
         read.new_scan().plan().splits()).to_pylist()}
     builder = branch.new_batch_write_builder()
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python grouped update fallback')):
         messages = builder.new_update().with_update_type(['value']).update_by_arrow_batches_with_row_id([
             pa.table({'_ROW_ID': [ids[1]], 'value': [13]}),

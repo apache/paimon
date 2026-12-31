@@ -1378,7 +1378,7 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         if snapshot_ids is not None:
             table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
         table = _component_table(catalog, table, tag_name)
-        return table.copy_with_snapshot(table.resolve_snapshot())
+        return table.pin_read_view()
 
     frames = pin(frames, "frames")
     if tag_name is not None or snapshot_ids is not None:

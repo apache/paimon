@@ -21,11 +21,13 @@ from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.execution.python.read.window_index import PythonWindowIndex
+from pypaimon.execution.python.read.split_adapter import read_split, read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
-from pypaimon.common.identifier import Identifier
+from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
@@ -38,13 +40,25 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
-    row_id_index = PythonRowIdReadIndex
+    def _with_row_ids(self, ids):
+        if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            return super()._with_row_ids(ids)
+        # Ordinary Python append readers evaluate row IDs as a residual filter.
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.table.special_fields import SpecialFields
+        fields = self.table.fields + [SpecialFields.ROW_ID]
+        selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
+        return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
+                                if self._predicate is not None else selection)
+
+    window_index = PythonWindowIndex
+    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
 
     @staticmethod
     def selected_row_count(table, split):
         use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                    or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        return normalize_file_slices(split, use_ids).merged_row_count()
+        return normalize_file_slices(read_split(table, split), use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -62,15 +76,9 @@ class PythonReadBuilder(ReadBuilder):
 
         return builder, materialize, None
 
-    def plan_for_merge(self):
-        return self.new_scan().plan()
-
-    new_merge_read = ReadBuilder.new_read
-
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.python.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
+        return new_indexed_lookup(self.table, key)
 
     @staticmethod
     def system_table_type(table):
@@ -82,9 +90,9 @@ class PythonReadBuilder(ReadBuilder):
         return read_system_table(read, splits)
 
     @staticmethod
-    def frame_locator(table, snapshot, splits):
-        from pypaimon.execution.python.read.lerobot import _FrameLocator
-        return _FrameLocator(table, snapshot, splits)
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.python.read.lerobot import frame_reader
+        return frame_reader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -93,15 +101,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonReadState
-        return PythonReadState(read)
-
-    @staticmethod
-    def _partition_selector(table, selector):
-        if isinstance(selector, dict):
-            from pypaimon.execution.python.partition_spec import partition_spec_filter
-            return partition_spec_filter(table, selector)
-        return ReadBuilder._partition_selector(table, selector)
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        return PythonTableRead(read)
 
     @staticmethod
     def create_scan(scan):
@@ -109,27 +110,12 @@ class PythonReadBuilder(ReadBuilder):
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         validate_scan_options(scan.table)
-        # A shared ReadBuilder or a direct TableScan can supply a raw spec.
-        if isinstance(scan.partition_predicate, dict):
-            scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
         return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        if scan.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
-        execution = AsyncStreamingTableScan(
-            table=scan.table,
-            predicate=scan.predicate,
-            poll_interval_ms=poll_interval_ms,
-            bucket_filter=scan._bucket_filter,
-            prefetch_enabled=prefetch_enabled,
-            diff_threshold=diff_threshold,
-            consumer_id=scan._consumer_id
-        )
-        execution._read_type = scan._read_type
-        return execution
+        return AsyncStreamingTableScan(table, **options)
 
 
 class FileStoreTable(Table):
@@ -161,7 +147,12 @@ class FileStoreTable(Table):
         if table_schema is None:
             raise ValueError(f"No schema found at path: {table_path}")
 
-        return cls(file_io, cls._path_identifier(table_path), table_path, table_schema)
+        parent, _, name = table_path.rpartition("/")
+        directory = parent.rsplit("/", 1)[-1]
+        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
+        # Directory names are literal, including any '$branch_' suffix.
+        identifier = Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
+        return cls(file_io, identifier, table_path, table_schema)
 
     def location(self) -> str:
         return self.table_path
@@ -192,6 +183,10 @@ class FileStoreTable(Table):
     def resolve_snapshot(self):
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.resolve_snapshot(self)
+
+    def path_factory(self):
+        from pypaimon.execution.python.table_paths import PythonTablePaths
+        return PythonTablePaths(self)
 
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
@@ -414,7 +409,7 @@ class FileStoreTable(Table):
     _read_builder_type = PythonReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(splits)
+        return PythonRowIdReadIndex(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)
@@ -520,6 +515,10 @@ class FileStoreTable(Table):
             table._read_snapshot = snapshot
             return table
         return self._copy_with_snapshot(snapshot)
+
+    def _pin_latest_snapshot(self):
+        snapshot = self.latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
@@ -669,13 +668,8 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
-    def _new_path_factory(self):
-        from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
-        return FileStorePathFactory.from_table(self._table)
-
     def partition_spec(self, partition) -> dict:
-        values = self.path_factory()._canonical_partition(tuple(partition.values))
-        return dict(zip(self._table.partition_keys, values))
+        return self.path_factory().partition_spec(tuple(partition.values))
 
     def data_file_path(self, entry) -> str:
         if entry.file.external_path is not None:
@@ -683,23 +677,12 @@ class FileStoreTableMetadata(TableMetadataReader):
         # Display the logical bucket path before filesystem URI conversions.
         from pypaimon.utils.path import resolve_path
         relative = self.path_factory().relative_bucket_path(
-            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+            tuple(entry.partition.values), int(entry.bucket))
         bucket = resolve_path(self._table.location(), relative)
         return bucket.rstrip('/') + '/' + entry.file.file_name
 
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
-
-    def bind_split_stats(self, splits, snapshot_id):
-        """Return additional file statistics from the same snapshot as the scan."""
-        import logging
-        try:
-            snapshot = self._table.snapshot(snapshot_id)
-            entries = self._table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
-        except Exception as error:
-            logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
-            return ()
-        return (entry.file for entry in entries)
 
     def consumer_manager(self):
         from pypaimon.execution.python.consumer_manager import PythonConsumerManager

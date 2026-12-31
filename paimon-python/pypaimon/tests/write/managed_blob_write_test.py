@@ -24,10 +24,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -91,7 +90,7 @@ def test_managed_blob_roundtrip_nested_nulls_duplicates_and_payload_filters(tmp_
     for rows in batches:
         builder = _builder(table, mode)
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow(_input(table, rows))
             messages = writer.prepare_commit()
@@ -122,14 +121,14 @@ def test_managed_blob_arrow_inputs_copy_referenced_payloads(tmp_path, mode):
     reference = Blob.from_file(table.file_io, str(source), 0, 9)
     builder = _builder(table, mode)
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(_input(table, [dict(
             id=1, payload=b'row', items=[reference.to_descriptor().serialize(), None],
             mapping=[('a', b'')], op='+I')]))
         writer.write_arrow(_input(table, [dict(id=2, payload=b'arrow', items=[], mapping=[], op='+I')]))
         messages = writer.prepare_commit()
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         rows = []
         for message in messages:
             for file in message_files(message):

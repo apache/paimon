@@ -17,13 +17,12 @@
 
 """The catalog selects one execution backend for each table and its copies."""
 
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.write.row_id_plan import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
 
 @pytest.mark.execution_defaults
@@ -60,13 +59,13 @@ def test_python_write_preference_keeps_row_id_routing_in_python():
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
     from pypaimon.execution.python.write import builder
-    table = SimpleNamespace(_write=builder, resolve_snapshot=lambda: SimpleNamespace(id=7))
-    table.copy_with_snapshot = lambda snapshot: table
+    table = Mock(_write=builder)
+    table.resolve_snapshot.return_value.id = 7
     with patch('pypaimon.execution.native.write.builder.create_row_id_plan',
                side_effect=AssertionError('Python write preference selected Native row-ID routing')):
         captured = capture_row_id_plan(table, Plan([], 7))
-    assert isinstance(captured._execution, PythonRowIdPlan)
-    assert not captured.groups
+    assert isinstance(captured, PythonRowIdPlan)
+    assert not captured.groups()
 
 
 @pytest.mark.execution_defaults

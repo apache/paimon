@@ -251,9 +251,8 @@ selection may require decoding most of the payload.
 ### Create a temporary URL for a video clip
 
 Use `table.videos()` when each key identifies one complete MP4 BLOB.
-It uses the same key lookup as `table.blobs()`. Native execution signs
-OSS URLs through the table's Rust FileIO. For Python execution, install
-`pypaimon[oss]`.
+It uses the same key lookup as `table.blobs()`. The Rust backend signs
+OSS URLs with the table's storage credentials.
 
 ```python
 from datetime import timedelta
@@ -324,13 +323,6 @@ header, which must come first. The planner initially requests up to 64 bytes
 per inspected sample. It parses the available bytes before requesting any
 missing header fields and skips intervening metadata payloads.
 
-Both codecs group nearby headers in batches of 128. The planner honors the
-FileIO gap, block size and concurrency limits. To limit extra reads, it spends
-at most 2 KiB per header on average and one coalescing block in total on gaps.
-Large or sparse samples can still require separate range reads. Local cache
-reads run serially within a plan to avoid fetching the same cold block
-concurrently. Direct OSS reads can run in parallel.
-
 A cut that would add or omit frames raises `VideoClipError`. No re-encoding
 or automatic resizing occurs.
 
@@ -388,8 +380,6 @@ physical video range, so different frame descriptors reuse one decoder session
 in each DataLoader worker. `decoder_factory(stream)` opens any codec library;
 `decode_fn(decoder, frame_index, row)` receives the embedded frame ordinal.
 
-Set `read.video.max-cached-files` on the table to reuse Arrow S3/OSS input
-handles across MP4 payloads in a `.video` file (per collator, default: 0).
 Collators in one process can share parsed MP4 indexes when they use the same
 FileIO and `metadata_cache` instance with a cache-aware decoder. The sequential
 decoder below opens its own MP4 container.

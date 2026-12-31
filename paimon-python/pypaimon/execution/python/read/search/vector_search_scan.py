@@ -55,8 +55,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
         self._options = dict(options or {})
 
     def scan(self, *, partition_entries=None):
-        from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.read.push_down_utils import predicate_field_names
+        from pypaimon.common.predicate_utils import predicate_field_names
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         vector_column = self._vector_column
@@ -103,7 +102,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
             return False
 
         if partition_entries is None:
-            entries = IndexFileHandler(self._table).scan(snapshot, index_file_filter)
+            entries = self._table.metadata_reader().index_entries(snapshot, index_file_filter)
         else:
             entries = [entry for entry in partition_entries if index_file_filter(entry)]
         all_index_files = [entry.index_file for entry in entries]

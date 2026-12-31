@@ -25,7 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
@@ -107,6 +107,19 @@ def group(tmp_path):
     builder = datasets.new_read_builder().with_projection(["id"])
     ids = builder.new_read().to_arrow(builder.new_scan().plan().splits())["id"].to_pylist()
     return identifier, opts, frames, episodes, datasets, sorted(ids)[-1]
+
+
+def test_episode_and_frame_planning_keep_captured_splits(group):
+    from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
+
+    _, opts, frames, _, _, dataset_id = group
+    conn = connect(options=opts)
+    with patch("pypaimon_rust.Plan.splits",
+               side_effect=AssertionError("materialized episode splits")):
+        query = conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
+        assert sorted(query.select(["episode_index"]).to_arrow()["episode_index"].to_pylist()) == [0, 1]
+        reader = _PaimonTableFrameReader(frames, columns=["index"])
+        reader.close()
 
 
 def test_source_selection_and_projection(group):
@@ -247,7 +260,7 @@ def test_video_index_matches_regular_read(group, monkeypatch):
     assert DataEvolutionSplitRead.video_indexes(table, splits[0], ["action"]) is None
     # Existing column versions or query authorization must use the standard
     # reader. A descriptor lookup based solely on the file name is unsafe.
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
     assert DataEvolutionSplitRead.video_indexes(table, QueryAuthSplit(splits[0], None), names) is None
     files = splits[0].files
     video = next(f for f in files if f.file_name.endswith(".video"))
@@ -478,7 +491,7 @@ def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
     monkeypatch.setattr(EpisodeReader, "read_episode_spans", Mock(side_effect=AssertionError("frame scan")))
     assert scan.to_arrow().sort_by("episode_index").equals(expected)
     plan = scan._plan(distributed=True)
-    metadata = plan.read.to_arrow(plan.splits).sort_by("episode_index")
+    metadata = plan.read.to_arrow(plan.metadata_plan).sort_by("episode_index")
     for positions in ([1, 0], [1]):
         blocks = _resolve_block(metadata.take(positions), frames=plan.frames, dataset_id=dataset_id,
                                 names=plan.video_columns, columns=plan.columns, schema=plan.schema)

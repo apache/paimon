@@ -17,6 +17,9 @@
 
 """Real SDK coverage of the joined-batch MERGE boundary used by Ray workers."""
 
+import pickle
+from types import SimpleNamespace
+
 import pyarrow as pa
 import pytest
 
@@ -24,6 +27,42 @@ from pypaimon.execution.native.write import merge_transform as transforms
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
 pytestmark = pytest.mark.execution_defaults
+
+
+def _project_value(rows):
+    assert rows.column_names == ['value', '_ROW_ID']
+    return rows.column('value')
+
+
+def test_prepared_self_merge_callback_preserves_read_columns_after_pickle():
+    from pypaimon.write.merge_types import WhenMatched
+
+    schema = pa.schema([('value', pa.int64())])
+    table = SimpleNamespace(field_names=schema.names, partition_keys=[])
+    matched, inserts, _ = transforms.prepare_clauses(
+        table, [WhenMatched.update({'value': _project_value})], [],
+        ['_ROW_ID'], ['_ROW_ID'], True, ['value'])
+    plan = transforms.plan_merge(schema, None, {}, matched, inserts, ['value'])
+    transform = transforms.for_updates(matched, [('_ROW_ID', '_ROW_ID')], plan.updates.output_schema)
+    worker = pickle.loads(pickle.dumps(transform))
+    batch = pa.table({'t._ROW_ID': [7], 't.value': [88]})
+    assert worker(batch).to_pydict() == {'_ROW_ID': [7], 'value': [88]}
+
+
+def test_worker_uses_prepared_projection_for_identity_assignment():
+    from pypaimon.write.merge_types import WhenMatched, target_col
+
+    schema = pa.schema([('id', pa.int64()), ('value', pa.int64()), ('name', pa.string())])
+    table = SimpleNamespace(field_names=schema.names, partition_keys=[])
+    matched, inserts, _ = transforms.prepare_clauses(
+        table, [WhenMatched.update({'value': 's.value', 'name': target_col('name')})],
+        [], ['id'], ['id'], False)
+    plan = transforms.plan_merge(schema, ['id', 'value'], {'id': 'id'}, matched, inserts)
+    assert 'name' not in plan.updates.target_columns
+    transform = transforms.for_updates(matched, [('id', 'id')], plan.updates.output_schema)
+    worker = pickle.loads(pickle.dumps(transform))
+    batch = pa.table({'t._ROW_ID': [7], 't.id': [1], 's.value': [88]})
+    assert worker(batch).to_pydict() == {'_ROW_ID': [7], 'value': [88]}
 
 
 def test_matched_actions_preserve_clause_order_and_callable_view():
@@ -171,7 +210,7 @@ def test_coalesced_key_preserves_subquery_scope(backend, condition, expected):
 
 @pytest.mark.parametrize('backend', ['native', 'python'])
 def test_identity_update_consumes_rows_without_planning_column_files(backend):
-    from pypaimon.write.merge_inputs import _normalize_set_spec
+    from pypaimon.execution.python.write.merge_inputs import _normalize_set_spec
 
     if backend == 'python':
         pytest.importorskip('datafusion')

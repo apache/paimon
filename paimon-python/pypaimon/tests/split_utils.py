@@ -17,7 +17,7 @@
 
 """Compare split metadata across execution backends in parity tests."""
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.utils.range import Range
@@ -68,7 +68,7 @@ def python_split(split):
     """Build an editable fixture only when a test constructs its own reader input."""
     if not is_native_split(split):
         return split
-    from pypaimon.read.split_serializer import deserialize_split_v1
+    from pypaimon.common.split_serializer import deserialize_split_v1
     from pypaimon.schema.data_types import DataField
     files = split.data_files()
     keys = files[0].key_stats.fields if files else None

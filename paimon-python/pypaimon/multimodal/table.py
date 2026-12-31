@@ -682,16 +682,8 @@ class MultimodalTable:
         Missing or deleted IDs are omitted. Use ``take_batch`` for ordered
         sampling with replacement.
         """
-        row_ids = _coerce_row_ids(row_ids)
-        read_table = self._row_id_table(snapshot_id, tag_name)
-        read_builder = read_table.new_read_builder().with_projection(
-            [field.name for field in read_table.fields]
-            + [SpecialFields.ROW_ID.name]
-        )
-        predicate = read_builder.new_predicate_builder().is_in(
-            SpecialFields.ROW_ID.name, row_ids)
-        query = ScanQuery(read_table)
-        query._predicate = predicate
+        query = ScanQuery(self._row_id_table(snapshot_id, tag_name))
+        query._row_ids = _row_id_array(row_ids)
         return query
 
     def take_batch(
@@ -714,11 +706,7 @@ class MultimodalTable:
         indices. Pass the source snapshot or tag when sampling a saved manifest.
         BLOB columns follow the table's read options, as in ``scan()``.
         """
-        if (isinstance(row_ids, (pa.Array, pa.ChunkedArray))
-                and pa.types.is_integer(row_ids.type) and not row_ids.null_count):
-            requested = row_ids.cast(pa.int64())
-        else:
-            requested = pa.array(_coerce_row_ids(row_ids), type=pa.int64())
+        requested = _row_id_array(row_ids)
         table = self._row_id_table(snapshot_id, tag_name)
         if columns is None:
             columns = [field.name for field in table.fields]
@@ -731,12 +719,7 @@ class MultimodalTable:
         # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
         read_columns = list(dict.fromkeys([row_id_name, *columns]))
         builder = table.new_read_builder().with_projection(read_columns)
-        if table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
-            plan = builder.new_scan().with_row_ranges(requested).plan()
-        else:
-            # A row-tracked append table supports _ROW_ID predicates but not range scans.
-            predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
-            plan = builder.with_filter(predicate).new_scan().plan()
+        plan = builder._with_row_ids(requested).new_scan().plan()
         batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
@@ -745,7 +728,7 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-        positions = builder.row_id_index.take_indices(batch.column(0), requested)
+        positions = builder.take_indices(batch.column(0), requested)
         return batch.take(positions).select(columns)
 
     def video_clip(self, frames):
@@ -1075,6 +1058,14 @@ def _serialize_blob_value(value, arrow_type):
             for key, element in entries
         ]
     return value
+
+
+def _row_id_array(row_ids):
+    if (isinstance(row_ids, (pa.Array, pa.ChunkedArray))
+            and pa.types.is_integer(row_ids.type) and not row_ids.null_count):
+        from pypaimon.utils.arrow_utils import as_array
+        return as_array(row_ids.cast(pa.int64()))
+    return pa.array(_coerce_row_ids(row_ids), type=pa.int64())
 
 
 def _coerce_row_ids(row_ids):

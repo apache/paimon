@@ -25,10 +25,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket, split_streaming
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.execution.native.rust_table import RustTable
 
 
@@ -260,9 +260,6 @@ def test_zero_column_projection_keeps_frame_row_count(tmp_path, mode):
 
 @pytest.mark.parametrize('initial', [False, True])
 def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, initial):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
-    from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan
-
     table = _table(tmp_path)
     _write(table, [{'id': 1, 'value': 10}])
     failure = LookupError('retry selected snapshot')
@@ -275,10 +272,8 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
         return True
 
     scan = (table.new_stream_read_builder().with_bucket_filter(callback)
-            .with_consumer_id('failed-frame').new_streaming_scan() if isinstance(table, RustTable) else
-            AsyncStreamingTableScan(table, bucket_filter=callback, prefetch_enabled=False,
-                                    consumer_id='failed-frame'))
-    consumers = ConsumerManager(table.file_io, table.table_path)
+            .with_consumer_id('failed-frame').new_streaming_scan())
+    consumers = table.consumer_manager()
     if not initial:
         scan.next_snapshot_id = 1
 
@@ -315,7 +310,6 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
 
 @pytest.mark.parametrize('producer', ['none', 'input'])
 def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
     table = _table(tmp_path, producer=producer)
     for value in range(3):
         _write(table, [{'id': 1, 'value': value}])
@@ -329,14 +323,14 @@ def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
             await iterator.aclose()
     asyncio.run(scenario())
     assert scan.checkpoint() == 4
-    consumers = ConsumerManager(table.file_io, table.table_path)
+    consumers = table.consumer_manager()
     assert consumers.consumer('filtered').next_snapshot == 4
 
 
@@ -358,7 +352,6 @@ def test_large_gap_keeps_all_native_changelog_frames(tmp_path):
 
 
 def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
     table = _table(tmp_path)
     _write(table, [{'id': 1, 'value': 10}])
     scan = (table.new_stream_read_builder()
@@ -381,11 +374,11 @@ def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
             await iterator.aclose()
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
             await iterator.aclose()
     asyncio.run(scenario())
     assert scan._pending_consumer_snapshot is None
-    assert ConsumerManager(table.file_io, table.table_path).consumer('retry-empty').next_snapshot == 2
+    assert table.consumer_manager().consumer('retry-empty').next_snapshot == 2

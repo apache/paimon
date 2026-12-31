@@ -25,15 +25,14 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
-from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 
 guarded_table = query_auth_test.guarded_table
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -68,7 +67,7 @@ def _append(table, rows, schema, overwrite=False):
 def _native_explain(builder, verbose=False):
     with patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan_with_stats',
                side_effect=AssertionError('explain fell back to Python')), \
-            patch('pypaimon.read.scan_stats.ScanStats.from_native',
+            patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
                   side_effect=AssertionError('explain converted SDK counters to Python ScanStats')):
         result = builder.explain(verbose)
     assert result.native_planned
@@ -161,7 +160,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
         scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
     with patch('pypaimon.execution.python.read.scanner.file_scanner.apply_push_down_limit',
                side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
-            patch('pypaimon.read.scan_stats.ScanStats.from_native',
+            patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
                   side_effect=AssertionError('planning eagerly converted Native statistics')):
         plan = scan.plan()
     counters = plan.stats().to_dict()
@@ -267,8 +266,8 @@ def test_explain_does_not_open_data_files(rest_catalog):
     with ExitStack() as cleanup:
         for message in python_messages(messages):
             for file in message.new_files:
-                path = LocalFileIO()._to_file(canonical_data_file_path(
-                    table, message.partition, message.bucket, file.file_name))
+                bucket = table.path_factory().bucket_path(message.partition, message.bucket)
+                path = LocalFileIO()._to_file(bucket) / file.file_name
                 hidden = path.with_suffix('.unavailable')
                 path.rename(hidden)
                 cleanup.callback(hidden.rename, path)
@@ -288,7 +287,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     assert plan.snapshot_id() == 1
     with pytest.raises(AttributeError):
         stats.manifest_entries_read = 100
-    with patch('pypaimon.read.scan_stats.ScanStats.from_native',
+    with patch('pypaimon.diagnostics.scan_stats.ScanStats.from_native',
                side_effect=AssertionError('ordinary plan requested statistics')):
         ordinary = table.new_read_builder().new_scan().plan()
         assert ordinary.snapshot_id() == 1

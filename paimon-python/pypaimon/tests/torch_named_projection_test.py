@@ -34,8 +34,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.datasource.torch_dataset import TorchDataset
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.torch.dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
 
@@ -144,7 +144,7 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
     assert dataset._data is None
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
-    if read._reader_type is PythonTableRead:
+    if isinstance(read._execution, PythonTableRead):
         fetch.assert_called_once()
         selected = fetch.call_args[0][1]
         assert all(isinstance(split, IndexedSplit) for split in selected)
@@ -250,6 +250,8 @@ def test_lazy_named_columns_respect_deletion_vectors(projected_table):
     dataset = read.to_torch(splits, streaming=False)
 
     assert dataset._data is None
+    assert dataset._row_id_index.supports_lookup()
+    assert dataset._row_id_index.position_count() is None
     assert isinstance(dataset._row_ids, pa.Array)
     assert len(dataset) == 5
     assert dataset[::-1] == expected[::-1]
@@ -268,7 +270,8 @@ def test_named_columns_respect_masking(projected_table, masked_column):
 
     dataset = read.to_torch(splits, streaming=False)
 
-    assert (dataset._data is None) == (masked_column != '_ROW_ID')
+    assert not table._row_id_index(splits).supports_lookup()
+    assert isinstance(dataset._data, pa.Table)
     assert dataset[:] == expected
     if masked_column == 'id':
         assert expected == [{'_ROW_ID': None, 'id_copy': None}] * 6
@@ -331,7 +334,7 @@ def test_lazy_named_columns_after_column_update(tmp_path, filtered, limit):
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
 @pytest.mark.parametrize('plan_before_limit', [False, True])
 @pytest.mark.parametrize('user_filter', [False, True])
-@pytest.mark.parametrize('mode', ['append', pytest.param('data_evolution', marks=pytest.mark.python_only)])
+@pytest.mark.parametrize('mode', ['append', 'data_evolution'])
 def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_before_limit, user_filter):
     catalog, server = rest_catalog
     schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
@@ -374,9 +377,11 @@ def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_bef
 
         dataset = read.to_torch(splits, streaming=False)
 
-        assert (dataset._data is None) == (mode == 'data_evolution')
-        if mode == 'data_evolution' and splits:
-            assert isinstance(dataset._row_ids, pa.Array)
+        if splits:
+            assert isinstance(dataset._data, pa.Table)
+            assert dataset._row_ids is None
+        if mode == 'data_evolution':
+            assert table._row_id_index(splits).supports_lookup() == (not splits)
         assert len(dataset) == len(expected)
         assert dataset.__getitems__(range(len(dataset))) == read.to_arrow(splits).to_pylist() == expected
         if expected:

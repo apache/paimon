@@ -40,7 +40,7 @@ from pypaimon.daft.daft_explain import (
     READER_MODE_PYPAIMON_FALLBACK,
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
-from pypaimon.read.split import DataSplit, is_native_split, split_files, split_partition
+from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -61,8 +61,8 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-    from pypaimon.read.explain import ExplainSplitInfo
-    from pypaimon.read.split import Split
+    from pypaimon.diagnostics.explain import ExplainSplitInfo
+    from pypaimon.table.source.split import Split
     from pypaimon.table.table import Table
 
     from daft.daft import PyExpr, StorageConfig
@@ -681,7 +681,8 @@ class PaimonDataSource(DataSource):
             native_files = None
             native = is_native_split(split)
             physical = isinstance(split, DataSplit) or (
-                native and split.row_ranges() is None and split.auth_result() is None)
+                native and read_table._table_type_name not in (read_table.FORMAT_TABLE, read_table.OBJECT_TABLE)
+                and split.row_ranges() is None and split.auth_result() is None)
             if physical:
                 deletions = split.deletion_files() if native else split.data_deletion_files
                 has_deletion_vectors = any(d is not None for d in deletions or ())
@@ -1149,7 +1150,7 @@ class PaimonDataSource(DataSource):
 
         read_columns = list(task_columns)
         if paimon_predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
 
             return self._append_existing_columns(table, read_columns, predicate_field_names(paimon_predicate))
 

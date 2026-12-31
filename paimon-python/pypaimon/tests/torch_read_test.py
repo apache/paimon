@@ -39,7 +39,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
 
-from pypaimon.read.datasource.torch_dataset import (
+from pypaimon.torch.dataset import (
     TorchDataset,
     TorchIterDataset,
     TorchBatchIterDataset,
@@ -63,7 +63,7 @@ class _LabeledDataset(TorchDataset):
 
 
 class _EmptyTableRead:
-    _reader_type = PythonTableRead
+    _execution = PythonTableRead
     read_type = []
 
     def __init__(self, limit=None):
@@ -103,7 +103,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
             dataset = self._dataset(splits)
             for worker_id in range(num_workers):
                 with patch(
-                    "pypaimon.read.datasource.torch_dataset."
+                    "pypaimon.torch.dataset."
                     "_resolve_distributed_context",
                     return_value=(rank, world_size),
                 ):
@@ -144,7 +144,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
         splits = [SimpleNamespace(row_count=10) for _ in range(4)]
         dataset = self._dataset(splits, limit=5)
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(0, 2),
         ), self.assertRaisesRegex(ValueError, "limit is not supported"):
@@ -153,7 +153,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
     def test_zero_limit_returns_no_splits(self):
         dataset = self._dataset([SimpleNamespace(row_count=10)], limit=0)
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(1, 2),
         ):
@@ -215,7 +215,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
 
     def test_constructor_context_is_preserved_in_spawned_worker(self):
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(0, 1),
         ):
@@ -230,7 +230,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
             args=(dataset, output),
         )
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(1, 2),
         ):
@@ -245,7 +245,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
 
     def test_same_process_uses_latest_context(self):
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(1, 2),
         ):
@@ -254,7 +254,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
             )
 
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(0, 1),
         ):
@@ -298,7 +298,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
         local_splits = []
         for rank, dataset in enumerate(datasets):
             with patch(
-                "pypaimon.read.datasource.torch_dataset."
+                "pypaimon.torch.dataset."
                 "_resolve_distributed_context",
                 return_value=(rank, 2),
             ):
@@ -310,7 +310,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
 
         rows = [{"id": value} for value in range(20)]
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(0, 2),
         ):
@@ -320,7 +320,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
                 datasets[0]._iter_buffer_shuffled_rows(iter(rows), 1)
             )
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(1, 2),
         ):
@@ -333,7 +333,7 @@ class TorchDistributedShardingTest(unittest.TestCase):
 
         datasets[0].set_epoch(1)
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(0, 2),
         ):
@@ -732,7 +732,7 @@ class TorchReadTest(unittest.TestCase):
         from threading import Barrier, Event
 
         from pypaimon.common.options import Options
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
@@ -829,7 +829,7 @@ class TorchReadTest(unittest.TestCase):
         expected = read.to_arrow(splits).to_pylist()
         self.assertEqual(b'', expected[3]['image'])
         self.assertIsNone(expected[7]['image'])
-        reader = read._reader_type
+        reader = read._execution
         with patch.object(reader, 'read_cached_blobs', wraps=reader.read_cached_blobs) as fetch:
             dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
             self.addCleanup(dataset.close)
@@ -874,8 +874,8 @@ class TorchReadTest(unittest.TestCase):
                          bounded.__getitems__([2, 8, 3, 2]))
 
     def test_map_descriptor_cache_restrictions(self):
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_restrictions')
         builder = table.new_read_builder().with_projection(['image', 'id'])
@@ -922,8 +922,8 @@ class TorchReadTest(unittest.TestCase):
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table, info, append = self._map_blob_source('default.test_map_demand_blobs')
@@ -1089,6 +1089,7 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
+            self.assertIsInstance(alt._data, pa.Table)
             self.assertIsNone(alt._scalar_cache)
             self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
         with self.assertRaises(ValueError):
@@ -1195,7 +1196,7 @@ class TorchReadTest(unittest.TestCase):
                     arrow.assert_not_called()
                     self.assertEqual(workers, dataset._blob_parallelism)
                     if not lazy:
-                        self.assertIn(read._row_kind_column, result[0])
+                        self.assertIn('_row_kind', result[0])
                 else:
                     arrow.assert_called_once()
                     self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
@@ -1254,10 +1255,18 @@ class TorchReadTest(unittest.TestCase):
 
         read_builder = table.new_read_builder().with_projection(
             ['user_id', 'behavior'])
-        splits = read_builder.new_scan().plan().splits()
+        plan = read_builder.new_scan().plan()
+        splits = plan.splits()
         self.assertGreater(len(splits), 1)
         table_read = read_builder.new_read()
         expected = table_read.to_arrow(splits).to_pylist()
+        from pypaimon.table.source.plan import is_native_plan
+        if is_native_plan(plan):
+            with patch.object(type(plan), 'splits', side_effect=AssertionError('expanded captured splits')):
+                lazy = table_read.to_torch(plan, streaming=False)
+                self.assertEqual(len(lazy), len(expected))
+                self.assertEqual(lazy[0], expected[0])
+            lazy.close()
 
         with patch.object(
                 TableRead, 'to_arrow', side_effect=AssertionError(
@@ -1744,7 +1753,7 @@ class TorchReadTest(unittest.TestCase):
             )
 
     def test_non_binding_limit_uses_merged_row_counts(self):
-        from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+        from pypaimon.torch.dataset import TorchIterDataset
 
         table_read = _EmptyTableRead(limit=8)
         splits = [
@@ -1783,7 +1792,7 @@ class TorchReadTest(unittest.TestCase):
         )
 
     def test_default_tensor_converter_supports_fixed_size_list(self):
-        from pypaimon.read.datasource.torch_dataset import _default_to_tensor
+        from pypaimon.torch.dataset import _default_to_tensor
 
         values = pa.array([1, 2, 3, 4, 5, 6], type=pa.int32())
         features = pa.FixedSizeListArray.from_arrays(values, 3)
@@ -1911,7 +1920,7 @@ class TorchReadTest(unittest.TestCase):
         table_read = read_builder.new_read()
 
         with patch(
-            "pypaimon.read.datasource.torch_dataset."
+            "pypaimon.torch.dataset."
             "_resolve_distributed_context",
             return_value=(1, 2),
         ):

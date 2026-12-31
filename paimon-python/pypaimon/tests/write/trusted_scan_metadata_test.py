@@ -30,14 +30,18 @@ from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucket
 
 
 @pytest.mark.parametrize('operation', ['sequence', 'dynamic', 'postpone'])
-def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
+@patch.object(PythonTableScan, '_authorize')
+@patch.object(PythonTableScan, '_file_scanner')
+def test_trusted_metadata_lookup_uses_private_python_scanner(private_scanner, authorize, operation):
     class Scan:
         @property
         def file_scanner(self):
             raise AssertionError('Writer metadata entered public scanner dispatch')
 
     scan = Scan()
-    scan._execution = Mock(spec=PythonTableScan)
+    # Dynamic assignment constructs its own Python planner even for a native table.
+    if operation != 'dynamic':
+        scan._execution = PythonTableScan(scan)
     builder = Mock()
     builder.new_scan.return_value = scan
     builder.with_filter.return_value = builder
@@ -49,7 +53,8 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
         bucket=bucket, total_buckets=8, partition=SimpleNamespace(values=['a']),
         file=SimpleNamespace(max_sequence_number=sequence))
         for bucket, sequence in [(3, 9), (4, 7)]]
-    scanner = Mock(skip_level0=True)
+    scanner = private_scanner.return_value
+    scanner.skip_level0 = True
 
     def plan_files():
         assert scanner.skip_level0 is False
@@ -58,7 +63,6 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
     scanner.plan_files.side_effect = plan_files
     scanner.manifest_scanner.return_value = (['manifest'], None)
     scanner.manifest_file_manager.read_entries_parallel.return_value = entries
-    scan._execution._file_scanner.return_value = scanner
     if operation == 'sequence':
         writer = object.__new__(FileStoreWrite)
         writer.table = table
@@ -69,11 +73,11 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
         writer._sequence_read_table = lambda: table
         assert writer._load_seq_number_stats(()) == {3: 9, 4: 7}
     elif operation == 'dynamic':
-        with patch('pypaimon.index.dynamic_bucket.bucket_read_builder', return_value=builder):
+        with patch('pypaimon.execution.python.write.bucket_metadata.bucket_read_builder', return_value=builder):
             assert dynamic_bucket_data_buckets(table, (), object()) == {3, 4}
     else:
         assert PythonPostponeBucketPlanner._load_bucket_metadata(table) == {('a',): 8}
         scanner.manifest_file_manager.read_entries_parallel.assert_called_once_with(
             ['manifest'], max_workers=4)
-    scan._execution._file_scanner.assert_called_once_with()
-    scan._execution._authorize.assert_not_called()
+    private_scanner.assert_called_once_with()
+    authorize.assert_not_called()

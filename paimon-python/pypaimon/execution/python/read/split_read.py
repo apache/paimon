@@ -49,7 +49,7 @@ from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
 from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
@@ -66,7 +66,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import \
 from pypaimon.execution.python.read.reader.drop_delete_reader import DropDeleteRecordReader
 from pypaimon.execution.python.read.reader.empty_record_reader import EmptyFileRecordReader
 from pypaimon.execution.python.read.reader.field_bunch import BlobBunch, DataBunch, FieldBunch, VectorBunch
-from pypaimon.read.read_type import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices_for_table,
     descriptor_field_names_for_table, vector_field_indices)
 from pypaimon.execution.python.read.reader.filter_record_reader import FilterRecordReader
@@ -96,11 +96,12 @@ from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import
     ReducerMergeFunctionWrapper
 from pypaimon.execution.python.read.reader.sort_merge_reader import (
     SortMergeReaderWithMinHeap, builtin_seq_comparator)
-from pypaimon.read.split import DataSplit, Split
-from pypaimon.read.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit, Split
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.execution.python.read.scan_distribution import slice_row_ranges
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
@@ -112,10 +113,6 @@ NULL_FIELD_INDEX = -1
 ROW_SIDECAR_FORMAT = py_options.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
-
-
-class _RerankSplit(IndexedSplit):
-    """Single-file physical positions already checked for deletions by vector search."""
 
 
 class _PreloadedDeletionVectorSplit(DataSplit):
@@ -1162,14 +1159,13 @@ class MergeFileSplitRead(SplitRead):
             outer_flat_read_type: Optional[List[DataField]] = None,
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
-        self._rerank = isinstance(split, _RerankSplit)
         self.row_ranges = None
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
             split = split.data_split()
         elif isinstance(split, SlicedSplit):
             if split.shard_file_idx_map():
-                self.row_ranges = split.to_row_ranges(False)
+                self.row_ranges = slice_row_ranges(split, False)
             split = split.data_split()
         if self.row_ranges and len(split.files) > 1:
             raise NotImplementedError("Split-wide row ranges are unsupported for a multi-file primary-key merge")
@@ -1200,29 +1196,23 @@ class MergeFileSplitRead(SplitRead):
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
         physical_ranges = None
-        if (self._rerank and self.row_ranges and dv_factory is None
+        if (self.row_ranges and dv_factory is None
                 and format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_PARQUET):
             physical_ranges = self.row_ranges
         file_batch_reader = self.file_reader_supplier(
             file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
-        selected_positions = None
-        # A Parquet range read already returns just the selected rows, even without page indexes.
+        # A Parquet range read already returns just the selected physical rows.
         if self.row_ranges is not None and physical_ranges is None:
-            selected_positions = [
-                position
-                for row_range in self.row_ranges
-                for position in range(row_range.from_, row_range.to + 1)
-            ]
-            file_batch_reader = RowIdFilterRecordBatchReader(
-                file_batch_reader, 0, self.row_ranges)
+            file_batch_reader = RowIdFilterRecordBatchReader(file_batch_reader, 0, self.row_ranges)
         dv = dv_factory() if dv_factory else None
         key_arity = len(self.trimmed_primary_key)
         file_value_arity = len(self.read_fields) - key_arity - 2
         kv_reader = KeyValueWrapReader(file_batch_reader, key_arity, file_value_arity)
         if dv:
-            if selected_positions is not None:
+            if self.row_ranges is not None:
                 dv = PositionMappedDeletionVector(
-                    dv, row_positions=selected_positions)
+                    dv, row_positions=[position for r in Range.sort_and_merge_overlap(self.row_ranges)
+                                       for position in range(r.from_, r.to + 1)])
             return ApplyDeletionVectorReader(kv_reader, dv)
         return kv_reader
 

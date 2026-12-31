@@ -19,38 +19,72 @@
 
 
 def capture_row_id_plan(table, plan=None):
-    """Use the selected planner unless the caller already supplied a scan."""
-    if plan is None:
-        return table._write.capture_row_id_plan(table)
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    snapshot = table.resolve_snapshot()
-    from pypaimon.read.plan import plan_snapshot_id
-    if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
-        raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    view = table.copy_with_snapshot(snapshot)
-    return CapturedRowIdPlan(view, view._write.create_row_id_plan(plan))
-
-
-def validate_captured_row_id_plan(table, captured):
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if not isinstance(captured, CapturedRowIdPlan):
-        return
-    from pypaimon.table.table_factory import is_rust_table
-    if is_rust_table(table) != is_rust_table(captured.table):
-        raise ValueError('Captured row-ID plan and table must use the same execution backend')
-    if (table.location() != captured.table.location()
-            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
-            or table.schema().id != captured.table.schema().id
-            or table.fields != captured.table.fields):
-        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
+    """Reuse a matching scan or capture complete file groups in the selected backend."""
+    if plan is not None:
+        from pypaimon.table.source.plan import plan_snapshot_id
+        snapshot = table.resolve_snapshot()
+        if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
+            raise ValueError('Row-ID plan does not belong to the captured snapshot')
+    return table._write.create_row_id_plan(table, plan)
 
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, configured=None):
+                                  stream=False, plan=None, owner=None):
     """Validate builder, direct and worker requests before capturing files."""
     if not 0 <= shard < shard_count:
         raise ValueError('Shard index must be smaller than a positive shard count')
     if columns == []:
         raise ValueError('Shard update columns must not be empty')
     return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan, configured=configured)
+                                     stream=stream, plan=plan, owner=owner)
+
+
+def create_row_id_delete_execution(table, precomputed=None):
+    """Select one deleter, reusing captured metadata when supplied."""
+    return table._write.create_row_id_delete(table, precomputed)
+
+
+def conflict_message(file_name, first_row_id, row_count, bucket, current_first_row_id, current_row_count):
+    first_id_text = 'null' if first_row_id is None else first_row_id
+    if current_row_count is None:
+        return (
+            "Row ID existence conflict: file '{}' references "
+            "firstRowId={}, rowCount={} in bucket {}, "
+            "but no matching file exists in the current snapshot. "
+            "The referenced file may have been rewritten by a "
+            "concurrent compaction or removed by an overwrite.".format(
+                file_name, first_id_text, row_count, bucket))
+    else:
+        return (
+            "Row ID existence conflict: DELETE for file '{}' references "
+            "firstRowId={}, rowCount={} in bucket {}, but the current file "
+            "has firstRowId={}, rowCount={}. The file may have been "
+            "reassigned by a concurrent commit.".format(
+                file_name, first_id_text, row_count, bucket,
+                'null' if current_first_row_id is None else current_first_row_id, current_row_count))
+
+
+def _restore_row_id_conflict(entry, file_name, first_row_id, row_count, bucket,
+                             current_first_row_id, current_row_count):
+    from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+    error = RowIdExistenceConflict._from_fields(
+        file_name, first_row_id, row_count, bucket,
+        current_first_row_id, current_row_count)
+    error.entry = entry
+    return error
+
+
+def message_snapshot(message):
+    """Rust messages expose a method, Python messages a mutable field."""
+    snapshot = message.check_from_snapshot
+    return snapshot() if callable(snapshot) else snapshot
+
+
+def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
+    """Check logical writes before a rebase, without opening a publisher."""
+    if (any(not isinstance(value, int) or isinstance(value, bool)
+            or value <= 0 or value > (1 << 63) - 1
+            for value in (latest_snapshot_id, check_from_snapshot))
+            or check_from_snapshot > latest_snapshot_id):
+        raise ValueError('Row-ID conflict checks require 0 < check-from snapshot <= latest snapshot')
+    return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)

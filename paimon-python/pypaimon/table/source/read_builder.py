@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.schema.data_types import DataField
 
 
@@ -52,7 +52,7 @@ class TableRead(ABC):
     def to_arrow_batch_reader(self, splits) -> "pyarrow.RecordBatchReader":
         """Return a batch reader. Implementations can override this to stream the splits."""
         import pyarrow
-        from pypaimon.read.plan import resolve_read_input
+        from pypaimon.table.source.plan import resolve_read_input
         table = self.to_arrow(resolve_read_input(splits))
         return pyarrow.ipc.RecordBatchReader.from_batches(table.schema, table.to_batches())
 
@@ -81,7 +81,7 @@ class ReadBuilder(ABC):
     def with_projection(self, projection: Union[List[str], Dict[str, str]]) -> "ReadBuilder":
         """Select columns by name, optionally mapping output names to source columns."""
         if isinstance(projection, dict):
-            from pypaimon.read.read_type import OutputProjection
+            from pypaimon.common.read_projection import OutputProjection
             if not projection or not all(isinstance(k, str) and k and isinstance(v, str) and v
                                          for k, v in projection.items()):
                 raise ValueError("Expected a non-empty mapping of output names to column names")
@@ -106,8 +106,15 @@ class ReadBuilder(ABC):
 
     def arrow_schema(self):
         """Arrow types of the columns before output aliases are applied."""
+        return self.schema_for_fields(self.read_type())
+
+    @staticmethod
+    def schema_for_fields(fields, *, runtime=False):
+        if runtime:
+            from pypaimon.schema.arrow_schema import read_arrow_schema
+            return read_arrow_schema(fields)
         from pypaimon.schema.data_types import PyarrowFieldParser
-        return PyarrowFieldParser.from_paimon_schema(self.read_type())
+        return PyarrowFieldParser.from_paimon_schema(fields)
 
     @abstractmethod
     def with_limit(self, limit: int) -> "ReadBuilder":

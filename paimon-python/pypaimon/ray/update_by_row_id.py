@@ -35,7 +35,7 @@ from pypaimon.ray.data_evolution_merge_into import (
     _require_ray_join,
 )
 from pypaimon.ray.data_evolution_merge_join import distributed_update_apply
-from pypaimon.write.merge_transform import build_update_schema
+from pypaimon.execution.common.merge_arrow import build_update_schema
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
@@ -76,7 +76,7 @@ def update_by_row_id(
     Returns ``{"num_updated": <rows>}``.
     """
     from pypaimon.catalog.catalog_factory import CatalogFactory
-    from pypaimon.schema.data_types import PyarrowFieldParser
+    from pypaimon.common.read_projection import table_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
     _require_ray_join()
@@ -129,7 +129,7 @@ def update_by_row_id(
 
     # Cast to the on-disk schema (int64 _ROW_ID + target column types) so the writer
     # gets exactly the target types regardless of the source's arrow types.
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
+    target_pa = table_arrow_schema(table)
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:

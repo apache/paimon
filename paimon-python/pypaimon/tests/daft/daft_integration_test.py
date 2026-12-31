@@ -33,7 +33,7 @@ daft = pytest.importorskip("daft")
 from daft import col
 
 from pypaimon.tests.split_utils import split_raw
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.daft import explain_paimon_scan, read_paimon, write_paimon
 from pypaimon.daft.daft_paimon import _timestamp_scan_option

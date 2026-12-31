@@ -70,7 +70,9 @@ from pypaimon.execution.python.schema.variant_shredding import (
     parse_shredding_schema_option,
     shredding_schema_to_arrow_type,
 )
-from pypaimon.data.variant_shredding import _build_array_value, _build_object_value, _encode_scalar_to_value_bytes
+from pypaimon.execution.python.variant_shredding import (
+    _build_array_value, _build_object_value, _encode_scalar_to_value_bytes,
+)
 from pypaimon.execution.python.read.variant_shredding import (
     _decompose_field_bytes,
     _NULL_VALUE_BYTES,
@@ -1648,7 +1650,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
             self.assertEqual(type(writer).__name__,
-                             'NativeBatchTableWrite' if isinstance(table, RustTable) else 'BatchTableWrite')
+                             'BatchTableWrite')
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):

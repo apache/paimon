@@ -24,9 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _PARTITIONS = [
@@ -71,7 +70,7 @@ def _write(table, schema, rows, stream=False):
     writer = builder.new_write()
     try:
         if is_rust_table(table):
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit(71) if stream else writer.prepare_commit()
         commit = builder.new_commit()
@@ -209,7 +208,7 @@ def test_cow_merge_uses_java_partition_path(tmp_path, action):
 def test_binary_partition_string_conversion_matches_java(tmp_path, value, expected, legacy):
     table, _ = _table(tmp_path, pa.binary(), native=False,
                       extra_options={'partition.legacy-name': str(legacy).lower()})
-    assert table.path_factory().relative_bucket_path((value,), 0, canonical_partition=True) == (
+    assert table.path_factory().relative_bucket_path((value,), 0) == (
         'p=' + expected + '/bucket-0')
 
 
@@ -282,9 +281,8 @@ def test_python_binary_partition_write_commit_and_reopen(tmp_path, legacy, mode)
             assert table.file_io.exists(file.file_path)
             # Resolve independently from the typed partition bytes, as a
             # reopened reader does; no Python bytes repr or object identity.
-            from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
-            assert file.file_path == canonical_data_file_path(
-                table, message.partition, message.bucket, file.file_name)
+            assert file.file_path == table.path_factory().physical_data_file_path(
+                message.partition, message.bucket, file.file_name)
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     reopened = catalog.get_table('db.t')
     assert _read(reopened) == rows

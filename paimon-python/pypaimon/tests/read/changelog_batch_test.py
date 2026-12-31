@@ -24,10 +24,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket, split_snapshot, split_streaming
-from pypaimon.read.split import is_native_split, split_files, split_partition
+from pypaimon.table.source.split import is_native_split, split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser

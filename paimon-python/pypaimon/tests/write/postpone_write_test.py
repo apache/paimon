@@ -23,9 +23,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()),
@@ -67,7 +66,7 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
     table = _table(tmp_path, {}, rest_client)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for checkpoint in range(1, 3 if stream else 2):
             data = [(5, 'a/b', 10, '+I'), (1, 'a/b', 20, '-U'),
@@ -75,7 +74,7 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
             for start in (0, 2, 4):
                 writer.write_arrow_batch(_batch(data[start:start + 2]))
             messages = writer.prepare_commit(checkpoint) if stream else writer.prepare_commit()
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
             assert {m.bucket for m in python_messages(messages)} == {-2}
             files = [f for m in messages for f in message_files(m)]
             assert [f.row_count for f in files] == [4, 1]
@@ -107,7 +106,7 @@ def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
         if overwrite:
             builder.overwrite()
         writer, commit = builder.new_write(), builder.new_commit()
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         try:
             writer.write_arrow_batch(_batch([(1, 'a', 20 if overwrite else 10, '+I')]))
             messages = writer.prepare_commit()
@@ -152,7 +151,7 @@ def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
 def test_postpone_validates_retract_without_merging_events(tmp_path, engine, extra, accepted, kind):
     table = _table(tmp_path, {'merge-engine': engine, **extra})
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow_batch(_batch([(3, 'a', 10, '+I'), (1, 'a', 20, '+I'), (3, 'a', 30, '+I')]))
         retract = [(3, 'a', 5, kind)]

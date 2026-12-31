@@ -203,7 +203,7 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
 
     native = NativeTableRead(read)
     native.read_batches = Mock(return_value=Stream())
-    read._execution = SimpleNamespace(reader_type=Mock(return_value=native))
+    read._execution = native
     with patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         reader = read.to_arrow_batch_reader([], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
@@ -214,13 +214,12 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
     assert closed == [True]
 
 
-def test_python_vector_executor_never_selects_the_native_vindex_facade():
+def test_python_vector_executor_opens_the_python_reader_directly():
     from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
 
     expected = object()
     with patch('pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader.'
-               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create, \
-            patch.dict(sys.modules, {'pypaimon.globalindex.vindex_reader': None}):
+               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create:
         assert _create_vector_reader('ivf-flat', 'io', 'path', ['meta'], {'nprobe': '2'}) is expected
     create.assert_called_once_with('io', 'path', ['meta'], {'nprobe': '2'}, metric_only=False)
 
@@ -267,14 +266,16 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
     read.table = SimpleNamespace()
     read.include_row_kind = False
     read.output_projection = None
-    read._execution = SimpleNamespace(request=read, table=read.table, limit=None, _read_parallelism=1)
     read.limit = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    execution = PythonTableRead(read)
+    execution = PythonTableRead.__new__(PythonTableRead)
+    execution.request = read
+    execution.table = read.table
+    execution._read_parallelism = 1
     execution._arrow_schema = lambda: schema
     execution._arrow_batch_generator = Mock(return_value=source)
-    with patch.object(read._execution, 'reader_type', return_value=execution, create=True):
+    with patch.object(read, '_execution', execution, create=True):
         if outcome == 'schema-error':
             with pytest.raises(pa.ArrowInvalid, match="Schema at index"):
                 read.to_arrow([], parallelism=1)
@@ -367,7 +368,10 @@ def _python_read_source(primary=None, cleanup=None):
     )
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    execution = PythonTableRead(SimpleNamespace(_execution=read))
+    execution = PythonTableRead.__new__(PythonTableRead)
+    execution.request = read
+    execution.read_type = read._adapter_read_type
+    vars(execution).update(vars(read))
     execution._create_reader_for_split = lambda *args, **kwargs: source
     return execution, source, schema
 

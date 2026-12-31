@@ -17,13 +17,13 @@
 
 """Translate canonical read requests into Native builders."""
 
-import json
 from typing import List, Optional
 
-from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
+from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_utils import unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import DataField, RowType
+from pypaimon.execution.native.schema import read_type_json
+from pypaimon.schema.data_types import DataField
 
 
 def _predicate_to_native(predicate: Predicate) -> dict:
@@ -45,7 +45,7 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     result = {
         'method': predicate.method,
         'field': predicate.field,
-        'literals': [_unwrap_encoded_scalar(value) for value in predicate.literals or []],
+        'literals': [unwrap_encoded_scalar(value) for value in predicate.literals or []],
     }
     if predicate.field_path:
         result['field'] = predicate.field_path[0]
@@ -54,11 +54,11 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
-def _native_read_builder(table):
+def _native_read_builder(table, *, update_read=False):
     builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
     if getattr(table, '_read_full_scan', False):
         builder.with_full_scan()
-    return builder
+    return builder.for_update() if update_read else builder
 
 
 def configure_search_filters(native, builder):
@@ -76,8 +76,6 @@ def _with_snapshot(table, builder, *, search=None):
     if '_read_snapshot' in vars(table):
         from pypaimon.execution.native.metadata import _native_snapshot
         return builder.with_snapshot(_native_snapshot(table._read_snapshot))
-    if '_native_read_snapshot' in vars(table):
-        return builder.with_snapshot(table._native_read_snapshot)
     return builder
 
 
@@ -85,12 +83,11 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
                                    read_type: Optional[List[DataField]] = None,
                                    include_row_kind=False):
     if read_type is not None:
-        builder = builder.with_read_type(
-            json.dumps(runtime_read_type(RowType(True, read_type)).to_dict()))
-    if projection is not None and read_type is None:
+        builder = builder.with_read_type(read_type_json(read_type))
+    elif projection is not None:
         builder = builder.with_projection(projection)
     if predicate is not None:
-        builder = builder.with_filter(_predicate_to_native(predicate))
+        builder = builder.with_filter(predicate if isinstance(predicate, dict) else _predicate_to_native(predicate))
     if limit is not None:
         builder = builder.with_limit(limit)
     if include_row_kind:

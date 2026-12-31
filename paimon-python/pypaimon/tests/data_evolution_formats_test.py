@@ -1418,7 +1418,8 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['embedding', 'image']), first_row_id=1)
 
         from pypaimon.execution.native.runtime import native_runtime_available
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
+        from pypaimon.tests.split_utils import python_split
 
         native = is_rust_table(table) and native_runtime_available()
 
@@ -1445,6 +1446,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         if native:
             delta = table.copy({'incremental-between': '2,3'})
             source, = delta.new_read_builder().new_scan().plan().splits()
+            source = python_split(source)
             for fields in (['embedding'], ['image'], ['embedding', 'image']):
                 files = [f for f in source.files if set(f.write_cols).intersection(fields)]
                 split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,

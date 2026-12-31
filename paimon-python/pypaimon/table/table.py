@@ -19,10 +19,10 @@ from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, TYPE_CHECKING, Union
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.sink import BatchWriteBuilder
-from pypaimon.table.source import ReadBuilder
 
 if TYPE_CHECKING:
+    from pypaimon.table.sink import BatchWriteBuilder
+    from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.manifest.reader import ManifestListReader, ManifestFileReader, IndexManifestFileReader
@@ -41,6 +41,12 @@ if TYPE_CHECKING:
 
 class TableOptions(CoreOptions):
     """Typed table options, also accessible as a map via table.options()."""
+
+    def __setstate__(self, state):
+        # Older worker payloads wrapped an Options object instead of inheriting its data.
+        if 'options' in state and 'data' not in state:
+            state['data'] = state.pop('options').to_map()
+        vars(self).update(state)
 
     def __call__(self) -> Dict[str, str]:
         # Dynamic changes must go through Table.copy and its validation.
@@ -101,15 +107,6 @@ class Table(ABC):
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
 
-    @staticmethod
-    def _path_identifier(table_path: str) -> "Identifier":
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier, UNKNOWN_DATABASE
-        parent, _, name = table_path.rpartition("/")
-        directory = parent.rsplit("/", 1)[-1]
-        database = directory[:-3] if directory.endswith(".db") else UNKNOWN_DATABASE
-        # A directory component is a literal table name, even if it contains '$branch_'.
-        return Identifier(database, name, branch=DEFAULT_MAIN_BRANCH)
-
     def current_branch(self) -> str:
         """Get the current branch name from the identifier."""
         return self.identifier.get_branch_name_or_default()
@@ -161,7 +158,8 @@ class Table(ABC):
         raise self._unsupported("schema refresh")
 
     def path_factory(self):
-        return self.metadata_reader().path_factory()
+        """Resolve existing files with the partition layout of this table."""
+        raise self._unsupported("table paths")
 
     def _require_file_store(self, operation):
         raise self._unsupported(operation)
@@ -276,7 +274,7 @@ class Table(ABC):
         raise self._unsupported("changelog expiration")
 
     @abstractmethod
-    def new_read_builder(self) -> ReadBuilder:
+    def new_read_builder(self) -> "ReadBuilder":
         """Return a builder for batch scans and reads."""
 
     def new_stream_read_builder(self) -> "StreamReadBuilder":
@@ -284,7 +282,7 @@ class Table(ABC):
         from pypaimon.read.stream_read_builder import StreamReadBuilder
         return StreamReadBuilder(self)
 
-    def new_batch_write_builder(self) -> BatchWriteBuilder:
+    def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")
 
     def new_stream_write_builder(self) -> "StreamWriteBuilder":

@@ -33,7 +33,6 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.read.scan_request import ScanRequest
@@ -41,7 +40,6 @@ from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.write.table_commit import BatchTableCommit
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
@@ -97,7 +95,7 @@ def _commit(table, messages):
 
 
 def _files(table):
-    return [entry.index_file for entry in IndexFileHandler(table).scan(None)]
+    return [entry.index_file for entry in table.metadata_reader().index_entries()]
 
 
 def _assert_index_source(files, snapshot_id, schema_id):
@@ -112,7 +110,7 @@ def _message_files(messages):
 
 
 def _path(table, file):
-    return file.external_path or table.path_factory().global_index_path_factory().to_path(file.file_name)
+    return table.path_factory().index_file_path(file)
 
 
 def _ids(table, predicate=None):
@@ -404,6 +402,43 @@ def test_both_index_types_can_share_one_explicit_commit(rest_catalog):
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]
 
 
+@pytest.mark.parametrize('native_writer', [False, True])
+@pytest.mark.parametrize('block_size', ['16 kb', '1 b'])
+@pytest.mark.parametrize('dtype,values', [
+    # Little-endian byte order is 256, 1, 2.
+    (pa.int32(), [1, 2, 256]),
+    # The first two keys differ by one nanosecond.
+    (pa.timestamp('ns'), [255000000, 255000001, 256000000]),
+])
+def test_bitmap_dictionary_order_across_backends(rest_catalog, native_writer, block_size, dtype, values):
+    catalog, _ = rest_catalog
+    schema = pa.schema([('id', pa.int32()), ('value', dtype)])
+    table = _create(catalog, schema=schema, options={
+        'sorted-index.records-per-range': '100',
+        'bitmap-index.dictionary-block-size': block_size,
+        'bitmap-index.compression': 'none',
+    })
+    first, second, third = pa.array(values, type=dtype).to_pylist()
+    _append(table, [{'id': i, 'value': v} for i, v in enumerate([first, second, third, first])], schema)
+    python = _python_table(table)
+    writer = table if native_writer else python
+    assert writer.create_global_index('value', 'bitmap') == 1
+    _assert_index_source(_files(table), 1, table.table_schema.id)
+    unindexed = table.copy({'global-index.enabled': 'false'})
+    predicates = table.new_read_builder().new_predicate_builder()
+    for predicate, expected in [
+        (predicates.equal('value', first), [0, 3]),
+        (predicates.equal('value', second), [1]),
+        (predicates.equal('value', third), [2]),
+        (predicates.less_than('value', second), [0, 3]),
+    ]:
+        assert _ids(unindexed, predicate) == expected
+        plan = native_plan(table, ScanRequest(read_predicate=predicate))
+        assert any(split.row_ranges() is not None for split in plan.splits())
+        assert _ids(table, predicate) == expected
+        assert _ids(python, predicate) == expected
+
+
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 @pytest.mark.parametrize('source_schema_id', [0, -1])
 def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, source_schema_id):
@@ -436,17 +471,17 @@ def test_commit_response_failure_keeps_published_index_files(rest_catalog, kind)
     catalog, _ = rest_catalog
     table = _create(catalog)
     _append(table, ROWS)
-    original = BatchTableCommit.commit
-    published = []
+    from pypaimon.execution.native.write import native_index_build
+    original = native_index_build.build_native_global_index
 
-    def publish_then_raise(commit, messages, *args, **kwargs):
-        published.extend(_message_files(messages))
-        original(commit, messages, *args, **kwargs)
+    def publish_then_raise(*args, **kwargs):
+        original(*args, **kwargs)
         raise OSError('commit response lost')
 
-    with patch.object(BatchTableCommit, 'commit', publish_then_raise):
+    with patch.object(native_index_build, 'build_native_global_index', publish_then_raise):
         with pytest.raises(OSError, match='commit response lost'):
             table.create_global_index('name', index_type=kind)
+    published = _files(table)
     assert published and all(table.file_io.exists(_path(table, file)) for file in published)
     assert table.snapshot_manager().get_latest_snapshot().id == 2
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]

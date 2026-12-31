@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import split_partition
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import split_partition
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.tests.commit_utils import python_commit
 import os
@@ -37,7 +37,7 @@ from parameterized import parameterized
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.schema.data_types import AtomicType, DataField

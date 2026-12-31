@@ -23,11 +23,11 @@ from copy import copy
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform, parse_column_masking
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform, parse_column_masking
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
-from pypaimon.read.push_down_utils import rewrite_predicate_indices
-from pypaimon.read.read_support import close_read_source
-from pypaimon.read.read_type import table_read_fields
+from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
+from pypaimon.common.read_support import close_read_source
+from pypaimon.common.read_projection import table_read_fields
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -66,6 +66,14 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
             query._predicate, table_read_fields(query._table))
+    # Materialize ordinary BLOBs in the scan only when the filter cannot observe
+    # the change from descriptors to payloads. Filter-only columns count too.
+    options = query._table.options
+    blobs = set(query._readable_blob_columns())
+    if (blobs and options.get(CoreOptions.BLOB_AS_DESCRIPTOR) and not options.query_auth_enabled
+            and not options.blob_descriptor_fields() and not options.blob_view_fields()
+            and (query._predicate is None or blobs.isdisjoint(predicate_field_names(query._predicate)))):
+        query._table = query._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
     builder = query._configured_read_builder()
     fields = builder._output_fields()
     names = [field.name for field in fields]
@@ -89,15 +97,19 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
+    from pypaimon.table.source.plan import policy_splits
     read_payloads = not query._table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
-    splits = builder.new_scan().plan().splits()
-    blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
-        query._table, fields, splits, read_payloads)
+    plan = builder.new_scan().plan()
+    blob_columns, descriptor_columns, unresolved_views = [], [], []
+    if any(is_blob_file_type(field.type) for field in fields):
+        policies = policy_splits(plan, query._table)
+        blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
+            query._table, fields, policies, read_payloads)
     read = builder.new_read()
     if read_payloads and descriptor_columns:
         read._execution.configure_lance_export(descriptor_columns, _check_descriptor_column)
     reader = read._to_managed_arrow_batch_reader(
-        splits, blob_parallelism=blob_parallelism if read_payloads else None)
+        plan, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
     failure = None
     try:
@@ -144,7 +156,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
                             or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
-    from pypaimon.read.query_auth_split import split_auth
+    from pypaimon.table.source.query_auth_split import split_auth
     policies = {id(auth): auth for auth in map(split_auth, splits)}
     result = None
     for policy in list(policies.values()) or [None]:
@@ -206,7 +218,7 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
             else:
                 array = batch.column(index)
                 if array.type != field.type:
-                    array = pa.array(array.to_pylist(), type=field.type)
+                    array = array.view(field.type)
             arrays.append(array)
         yield pa.RecordBatch.from_arrays(arrays, schema=schema)
 

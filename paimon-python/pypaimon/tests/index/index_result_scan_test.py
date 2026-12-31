@@ -23,11 +23,11 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.tests.index import hybrid_search_test as hybrid
 from pypaimon.tests.index import pk_full_text_search_test as text
@@ -151,7 +151,7 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
         assert unscored.row_ranges() == split.row_ranges()
         assert unscored.scores() is None
         assert split.scores()
-    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+    with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \
             patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = table.new_read_builder().new_scan().with_global_index_result(result).plan()

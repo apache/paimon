@@ -17,9 +17,9 @@
 
 """Pass native splits through and transport explicitly supplied Python splits."""
 
-from pypaimon.globalindex.indexed_split import split_selections
-from pypaimon.read import split_serializer
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.indexed_split import split_selections
+from pypaimon.common import split_serializer
+from pypaimon.table.source.split import is_native_split
 
 
 def plan_split(split):
@@ -34,7 +34,7 @@ def read_split(table, split):
     if is_native_split(split):
         return split
 
-    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.table.source.sliced_split import SlicedSplit
     base, selectors = split_selections(split)
     native = plan_split(base)
     if not selectors:
@@ -51,48 +51,9 @@ def read_split(table, split):
 def read_splits(table, splits):
     """Pass captured plans through and adapt explicit split lists once per read."""
     from pypaimon_rust import Plan
-    from pypaimon.read.plan import resolve_read_input
+    from pypaimon.table.source.plan import resolve_read_input
 
     splits = resolve_read_input(splits)
     if isinstance(splits, Plan):
         return splits
     return [read_split(table, split) for split in splits]
-
-
-class NativeRowIdReadIndex:
-    """Keep the captured files and authorization in Rust between batches."""
-
-    def __init__(self, splits):
-        from pypaimon_rust import RowIdReadIndex
-        self._index = RowIdReadIndex(splits)
-        self._count = self._index.position_count()
-
-    @staticmethod
-    def take_indices(found, requested):
-        from pypaimon.utils.arrow_utils import as_array
-        from pypaimon_rust import RowIdReadIndex
-        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
-
-    def __contains__(self, row_id):
-        return row_id in self._index
-
-    def positions(self):
-        return self if self._count is not None else None
-
-    def __len__(self):
-        return self._count or 0
-
-    def take(self, indices):
-        return self._index.row_ids_at(indices)
-
-    def preload_blob_descriptors(self, read, max_bytes):
-        return read.preload_blob_descriptors(self._index, max_bytes)
-
-    def read(self, read, row_ids, *, blob_parallelism=None):
-        import pyarrow as pa
-        from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
-
-        reader = _table_reader(read, blob_parallelism).read_row_ids(
-            self._index, pa.array(row_ids, type=pa.int64()))
-        with arrow_reader(project_reader(reader, read), read) as batches:
-            return batches.read_all()

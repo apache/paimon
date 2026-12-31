@@ -19,7 +19,9 @@ import logging
 import os
 import time
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -40,12 +42,10 @@ from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleSta
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
-from pypaimon.read.scan_stats import ScanStats
-from pypaimon.read.scan_request import (
-    normalize_row_ranges, validate_chunk_shuffle,
-    validate_global_index_selection, validate_shard_selection, validate_slice_selection)
+from pypaimon.diagnostics.scan_stats import ScanStats
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
 from pypaimon.execution.python.read.scanner.bucket_select_converter import \
@@ -60,7 +60,7 @@ from pypaimon.execution.python.read.scanner.data_evolution_stats import \
     DataEvolutionGroupStatsFilter
 from pypaimon.execution.python.read.scanner.primary_key_table_split_generator import \
     PrimaryKeyTableSplitGenerator
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.special_fields import SpecialFields
@@ -68,10 +68,14 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
 
-def new_scan_stats() -> ScanStats:
-    """Only Python tracks partition and bucket identities during manifest filtering."""
-    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
-                     buckets_seen=set(), buckets_after_pruning=set())
+@dataclass
+class PythonScanStats(ScanStats):
+    """Only the Python scanner tracks identities while filtering manifests."""
+
+    partition_keys_before: Set[Tuple] = field(default_factory=set)
+    partition_keys_after: Set[Tuple] = field(default_factory=set)
+    buckets_seen: Set[Tuple[Tuple, int]] = field(default_factory=set)
+    buckets_after_pruning: Set[Tuple[Tuple, int]] = field(default_factory=set)
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -228,6 +232,8 @@ def _filter_manifest_entries_by_row_ranges(
 
 
 class FileScanner:
+    _request = ScanRequest()
+
     def __init__(
         self,
         table,
@@ -260,19 +266,12 @@ class FileScanner:
         self.target_split_size = options.get(py_options.SOURCE_SPLIT_TARGET_SIZE).get_bytes()
         self.open_file_cost = options.get(py_options.SOURCE_SPLIT_OPEN_FILE_COST).get_bytes()
 
-        self.idx_of_this_subtask = None
-        self.number_of_para_subtasks = None
-        self.start_pos_of_this_subtask = None
-        self.end_pos_of_this_subtask = None
-        self.chunk_shuffle: Optional[Tuple[int, int]] = None
-
         self.only_read_real_buckets = options.get(CoreOptions.BUCKET) == BucketMode.POSTPONE_BUCKET.value
         self.data_evolution = options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         self.deletion_vectors_enabled = options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         self.skip_level0 = skip_level0
         self.level_filter: Optional[Callable[[int], bool]] = None
         self.is_streaming = is_streaming
-        self._global_index_result = None
         self._row_ranges = None
         self._scanned_snapshot = None
         self._scanned_snapshot_id = None
@@ -330,24 +329,20 @@ class FileScanner:
 
     def scan(self) -> Plan:
         start_ms = time.time() * 1000
-        if self._global_index_result is not None:
+        result = self._request.global_index_result
+        if result is not None and self.table.is_primary_key_table:
             from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-            if self.table.is_primary_key_table:
-                if not isinstance(self._global_index_result, GlobalIndexSplitResult):
-                    raise ValueError(
-                        "Primary-key scan requires a GlobalIndexSplitResult, but found %s."
-                        % type(self._global_index_result).__name__)
-                # Java ignores external raw-index results under query auth:
-                # masking can invalidate both their positions and their scores.
-                if not self.table.options.query_auth_enabled:
-                    return Plan(
-                        list(self._global_index_result.splits),
-                        snapshot_id=self._global_index_result.snapshot_id,
-                    )
+            if not isinstance(result, GlobalIndexSplitResult):
+                raise ValueError(
+                    "Primary-key scan requires a GlobalIndexSplitResult, but found %s." % type(result).__name__)
+            # Java ignores external raw-index results under query auth.
+            # Masking can invalidate both their positions and their scores.
+            if not self.table.options.query_auth_enabled:
+                return Plan(list(result.splits), snapshot_id=result.snapshot_id)
         # Create appropriate split generator based on table type
-        if self.chunk_shuffle is not None:
+        if self._request.chunk_shuffle is not None:
             self._validate_chunk_shuffle_compat()
-            seed, chunk_size = self.chunk_shuffle
+            seed, chunk_size = self._request.chunk_shuffle
             # Chunk predicates are partition-only. A file window can still
             # require row-ID exclusions for hidden deletion vector anchors.
             if self.data_evolution:
@@ -405,10 +400,10 @@ class FileScanner:
             return Plan([], snapshot_id=self._scanned_snapshot_id)
 
         # Configure sharding if needed
-        if self.idx_of_this_subtask is not None:
-            split_generator.with_shard(self.idx_of_this_subtask, self.number_of_para_subtasks)
-        elif self.start_pos_of_this_subtask is not None:
-            split_generator.with_slice(self.start_pos_of_this_subtask, self.end_pos_of_this_subtask)
+        if self._request.shard is not None:
+            split_generator.with_shard(*self._request.shard)
+        elif self._request.row_slice is not None:
+            split_generator.with_slice(*self._request.row_slice)
 
         # Generate splits
         splits = split_generator.create_splits(entries)
@@ -441,21 +436,24 @@ class FileScanner:
         if (not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or predicate is None
                 or snapshot is None
-                or not splits):
+                or not any(split.raw_convertible for split in splits)):
             return splits
 
-        from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+        from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
+            PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily)
         from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
 
-        definitions = PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+        definitions = [
+            d for d in PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+            if d.family in (PrimaryKeyIndexFamily.BTREE, PrimaryKeyIndexFamily.BITMAP)
+        ]
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}
-        entries = IndexFileHandler(self.table).scan(
+        entries = self.table.metadata_reader().index_entries(
             snapshot,
             lambda entry: (
                 entry.kind == 0
@@ -466,13 +464,10 @@ class FileScanner:
         )
         index_plan = primary_key_sorted_index_scan.plan(
             snapshot.id, splits, definitions, entries)
-        evaluated = primary_key_sorted_index_scan.evaluate(
-            index_plan,
-            self.table.fields,
-            predicate,
-            definitions,
-            primary_key_sorted_index_scan.reader_factory(self.table),
-        )
+        with ThreadPoolExecutor(max_workers=self.table.options.get(py_options.GLOBAL_INDEX_THREAD_NUM)) as executor:
+            evaluated = primary_key_sorted_index_scan.evaluate(
+                index_plan, self.table.fields, predicate, definitions,
+                primary_key_sorted_index_scan.reader_factory(self.table, executor))
         return list(PrimaryKeySortedIndexResult(evaluated).splits)
 
     def _filter_data_evolution_window(self, entries, deletion_files, row_ranges):
@@ -521,9 +516,9 @@ class FileScanner:
         self._scanned_snapshot_id = snapshot.id if snapshot else None
 
         if row_ranges is None and not self.table.options.query_auth_enabled:
-            global_index_plan = self._global_index_result \
-                if self._global_index_result is not None \
-                else self._eval_global_index(snapshot)
+            global_index_plan = self._request.global_index_result
+            if global_index_plan is None:
+                global_index_plan = self._eval_global_index(snapshot)
             if global_index_plan is not None:
                 if isinstance(global_index_plan, _GlobalIndexPlanningResult):
                     global_index_result = global_index_plan.indexed_result
@@ -556,7 +551,7 @@ class FileScanner:
         # Position selection counts the complete candidate row-id space. Early
         # range pruning would renumber later files; the split generator applies
         # the range intersection after assigning slice/shard positions.
-        positional = self.idx_of_this_subtask is not None or self.start_pos_of_this_subtask is not None
+        positional = self._request.shard is not None or self._request.row_slice is not None
         early_row_ranges = None if positional else row_ranges
         if early_row_ranges is not None:
             manifest_files = _filter_manifest_files_by_row_ranges(manifest_files, early_row_ranges)
@@ -733,28 +728,15 @@ class FileScanner:
         self.only_read_real_buckets = False
         return self
 
-    def with_shard(self, idx_of_this_subtask: int, number_of_para_subtasks: int) -> 'FileScanner':
-        validate_shard_selection(idx_of_this_subtask, number_of_para_subtasks, self.start_pos_of_this_subtask)
-        self.idx_of_this_subtask = idx_of_this_subtask
-        self.number_of_para_subtasks = number_of_para_subtasks
-        return self
-
-    def with_slice(self, start_pos: int, end_pos: int) -> 'FileScanner':
-        validate_slice_selection(start_pos, end_pos, self.table.is_primary_key_table, self.idx_of_this_subtask)
-        self.start_pos_of_this_subtask = start_pos
-        self.end_pos_of_this_subtask = end_pos
-        return self
-
-    def with_global_index_result(self, result) -> 'FileScanner':
-        validate_global_index_selection(self._row_ranges)
-        self._global_index_result = result
-        return self
-
-    def with_row_ranges(self, row_ranges) -> 'FileScanner':
-        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
-        self._row_ranges = (Range.sort_and_merge_overlap(ranges, True)
-                            if isinstance(ranges, list) else Range.to_ranges(ranges.to_pylist()))
-        return self
+    def bind_request(self, request):
+        """Bind one captured selection before planning."""
+        self._request = request
+        ranges = request.row_ranges
+        if isinstance(ranges, tuple):
+            ranges = Range.sort_and_merge_overlap([Range(start, end) for start, end in ranges], True)
+        elif ranges is not None:
+            ranges = Range.to_ranges(ranges.to_pylist())
+        self._row_ranges = ranges
 
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
         """Run one scan pass while recording :class:`ScanStats` counters.
@@ -763,7 +745,7 @@ class FileScanner:
         manifest reads. Restore ordinary planning even when a hook fails.
         """
         previous = self.scan_stats
-        self.scan_stats = stats = new_scan_stats()
+        self.scan_stats = stats = PythonScanStats()
         try:
             plan = self.scan()
             plan._scan_stats = stats
@@ -771,17 +753,12 @@ class FileScanner:
         finally:
             self.scan_stats = previous
 
-    def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'FileScanner':
-        validate_chunk_shuffle(seed, chunk_size)
-        self.chunk_shuffle = (seed, chunk_size)
-        return self
-
     def _validate_chunk_shuffle_compat(self) -> None:
         validate_chunk_shuffle_compat(
             is_primary_key_table=self.table.is_primary_key_table,
-            start_pos_of_this_subtask=self.start_pos_of_this_subtask,
+            row_slice=self._request.row_slice,
             limit=self.limit,
-            global_index_result=self._global_index_result,
+            global_index_result=self._request.global_index_result,
             row_ranges=self._row_ranges,
             auth_has_non_partition_filter=self.auth_has_non_partition_filter,
             user_predicate=self._user_predicate,
@@ -1083,12 +1060,12 @@ def apply_push_down_limit(
 
 
 def validate_chunk_shuffle_compat(
-        *, is_primary_key_table, start_pos_of_this_subtask, limit,
+        *, is_primary_key_table, row_slice, limit,
         global_index_result, row_ranges, auth_has_non_partition_filter,
         user_predicate, partition_keys) -> None:
     if is_primary_key_table:
         raise ValueError("chunk_shuffle only supports append tables")
-    if start_pos_of_this_subtask is not None:
+    if row_slice is not None:
         raise ValueError("chunk_shuffle cannot combine with with_slice")
     if limit is not None:
         raise ValueError("chunk_shuffle cannot combine with limit")

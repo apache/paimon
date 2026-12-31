@@ -15,122 +15,28 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Captured scan configuration and metadata-only rules shared by backends."""
+"""Backend-neutral configuration of a batch scan."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Optional, Tuple, Union
 
 import pyarrow as pa
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
-from pypaimon.utils.arrow_utils import as_array
-
-
-def scan_option(name):
-    """Expose one field of the immutable request on either public scan view."""
-    def get(view):
-        return getattr(view._scan_configuration, name)
-
-    def set_value(view, value):
-        view._scan_configuration = replace(view._scan_configuration, **{name: value})
-
-    return property(get, set_value)
-
-
-def capture_row_ranges(ranges):
-    if ranges is None or isinstance(ranges, pa.Array):
-        return ranges
-    return tuple((r.from_, r.to) for r in ranges)
 
 
 @dataclass(frozen=True)
 class ScanRequest:
-    """One scan preparation's configuration, without an execution backend.
+    """A scan replaces its request on configuration changes. Plans retain their inputs."""
 
-    The reader owns the projection. Any filters adjusted by authorization
-    stay on the executing scanner. Mutable ranges and fields are captured
-    as tuples for this planning call.
-    """
-
-    is_primary_key_table: bool = False
-    idx_of_this_subtask: Optional[int] = None
-    number_of_para_subtasks: Optional[int] = None
-    start_pos_of_this_subtask: Optional[int] = None
-    end_pos_of_this_subtask: Optional[int] = None
+    read_predicate: Optional[Predicate] = None
+    read_limit: Optional[int] = None
+    partition_filter: Optional[Union[Predicate, dict]] = None
+    read_type: Optional[Tuple[DataField, ...]] = None
+    update_read: bool = False
+    shard: Optional[Tuple[int, int]] = None
+    row_slice: Optional[Tuple[int, int]] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None
     global_index_result: Any = None
     row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
-    read_predicate: Optional[Predicate] = None
-    read_limit: Optional[int] = None
-    # Keep explicit selectors in the caller's layout. Each planner derives
-    # partition pruning from the row predicate when this is absent.
-    partition_filter: Optional[Union[Predicate, dict]] = None
-    read_type: Optional[Tuple[DataField, ...]] = None
-    # None lets the planner choose each filter independently.
-    skip_level0: Optional[bool] = None
-    only_read_real_buckets: Optional[bool] = None
-
-    def with_shard(self, index, count):
-        validate_shard_selection(index, count, self.start_pos_of_this_subtask)
-        return replace(self, idx_of_this_subtask=index, number_of_para_subtasks=count)
-
-    def with_slice(self, start, end):
-        validate_slice_selection(start, end, self.is_primary_key_table, self.idx_of_this_subtask)
-        return replace(self, start_pos_of_this_subtask=start, end_pos_of_this_subtask=end)
-
-    def with_global_index_result(self, result):
-        validate_global_index_selection(self.row_ranges)
-        return replace(self, global_index_result=result)
-
-    def with_row_ranges(self, row_ranges, data_evolution):
-        ranges = normalize_row_ranges(row_ranges, data_evolution, self.global_index_result)
-        return replace(self, row_ranges=capture_row_ranges(ranges))
-
-    def with_chunk_shuffle(self, seed, chunk_size):
-        validate_chunk_shuffle(seed, chunk_size)
-        return replace(self, chunk_shuffle=(seed, chunk_size))
-
-
-def validate_shard_selection(index, count, slice_start):
-    validate_shard(index, count)
-    if slice_start is not None:
-        raise ValueError("with_shard and with_slice cannot be used simultaneously")
-
-
-def validate_slice_selection(start, end, is_primary_key_table, shard_index):
-    validate_slice(start, end)
-    if is_primary_key_table:
-        raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
-    if shard_index is not None:
-        raise ValueError("with_slice and with_shard cannot be used simultaneously")
-
-
-def validate_global_index_selection(row_ranges):
-    if row_ranges is not None:
-        raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
-
-
-def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
-    if not data_evolution:
-        raise ValueError("Row ranges are only supported for data evolution tables")
-    if row_ranges is None:
-        raise ValueError("row_ranges cannot be None")
-    if global_index_result is not None:
-        raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
-
-    if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
-        if row_ranges.type != pa.int64():
-            raise TypeError("Expected int64 row IDs")
-        if row_ranges.null_count:
-            raise ValueError("Row IDs cannot contain nulls")
-        return as_array(row_ranges)
-    return list(row_ranges)
-
-
-def validate_chunk_shuffle(seed, chunk_size):
-    if not isinstance(seed, int):
-        raise ValueError("chunk_shuffle seed must be an int")
-    if not isinstance(chunk_size, int) or chunk_size <= 0:
-        raise ValueError("chunk_shuffle chunk_size must be a positive int")

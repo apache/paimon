@@ -143,7 +143,7 @@ def cmd_table_read(args):
     # are included in the projection so the filter can work correctly.
     if user_columns:
         if predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
             extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
         read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 
@@ -156,7 +156,7 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        from pypaimon.read.read_support import close_read_source
+        from pypaimon.common.read_support import close_read_source
         plan = read_builder.new_scan().plan()
         if limit and where_clause:
             # Restrict the reader after planning all candidates for the filter.
@@ -311,7 +311,7 @@ def cmd_table_full_text_search(args):
     limit = args.limit
 
     try:
-        table = table.copy_with_snapshot(table.resolve_snapshot())
+        table = table.pin_read_view()
         builder = table.new_full_text_search_builder()
         builder.with_query(args.column, args.query)
         builder.with_limit(limit)

@@ -36,7 +36,7 @@ from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.write import authorized_update_test as auth_test
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.ray import (
@@ -54,6 +54,17 @@ _SKIP_CONDITION = not _HAS_DATAFUSION
 _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 
 _TEST_NUM_PARTITIONS = 2
+
+
+def _filter_tree(predicate):
+    """Compare physical filters without requiring a backend-specific predicate class."""
+    if isinstance(predicate, dict):
+        return (predicate['method'], predicate.get('field'),
+                [_filter_tree(child) for child in predicate['children']]
+                if 'children' in predicate else predicate['literals'])
+    return (predicate.method, predicate.field,
+            [_filter_tree(child) for child in predicate.literals]
+            if predicate.method in ('and', 'or') else predicate.literals)
 
 
 class RayDataEvolutionMergeIntoTest(unittest.TestCase):
@@ -3311,7 +3322,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         context = plan.context
         batch_sizes = []
         transforms = context.table._write.merge_transforms()
-        real_build_transform = transforms.for_updates
+        real_build_transform = transforms.for_matched
 
         def tracked_build_transform(*args, **kwargs):
             real_transform = real_build_transform(*args, **kwargs)
@@ -3326,12 +3337,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         try:
             with patch.object(
                     transforms,
-                    'for_updates',
+                    'for_matched',
                     side_effect=tracked_build_transform,
             ):
                 messages, count, deletes = (
                     join_module._apply_self_merge_update_group(
-                        context, next(plan.row_id_plan.iter_groups()),
+                        context, plan.row_id_plan.for_group(0),
                     )
                 )
 
@@ -3384,7 +3395,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             before.update(os.path.join(root, name) for name in files)
 
         # The worker plan captures its paths before the public groups are materialized.
-        path = split_files(plan.row_id_plan.groups[-1][2])[0].file_path
+        path = split_files(plan.row_id_plan.groups()[-1][2])[0].file_path
         os.rename(path, path + '.missing')
         try:
             with self.assertRaises(ray.exceptions.RayTaskError):
@@ -3665,9 +3676,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             },
         )
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'in')
-        self.assertEqual(predicate.field, 'id')
-        self.assertEqual(predicate.literals, [1, 3])
+        self.assertEqual(_filter_tree(predicate), ('in', 'id', [1, 3]))
         self.assertEqual(
             plan.context.scan_table.table_schema.options.get(
                 CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()),
@@ -3717,19 +3726,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(result['num_matched'], 3)
         self.assertEqual(self._read_sorted(target)['age'], [99, 99, 99])
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'and')
-        self.assertEqual(
-            (predicate.literals[0].field,
-             predicate.literals[0].literals),
-            ('name', ['Alice']),
-        )
-        large_or = predicate.literals[1]
-        self.assertEqual(large_or.method, 'or')
-        self.assertEqual(len(large_or.literals), 2000)
-        self.assertTrue(all(
-            child.method == 'and' and len(child.literals) == 2
-            for child in large_or.literals
-        ))
+        method, _, (first, second) = _filter_tree(predicate)
+        self.assertEqual(method, 'and')
+        self.assertEqual(first[1:], ('name', ['Alice']))
+        self.assertEqual(second[0], 'or')
+        self.assertEqual(len(second[2]), 2000)
+        self.assertTrue(all(op == 'and' and len(args) == 2 for op, _, args in second[2]))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_pushdown_handles_evolved_file_groups(self):
@@ -3770,14 +3772,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             ),
         )
 
-        from pypaimon.index.index_file_handler import IndexFileHandler
         snapshot = table.snapshot_manager().get_latest_snapshot()
         indexed_ranges = {
             (
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in IndexFileHandler(table).scan(snapshot)
+            for entry in table.metadata_reader().index_entries(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 
@@ -3847,8 +3848,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(result['num_matched'], 1)
         self.assertEqual(self._read_sorted(target)['id'], [1, 3])
         predicate = mock_read.call_args[1]['filter']
-        self.assertEqual((predicate.method, predicate.field, predicate.literals),
-                         ('equal', 'id', [2]))
+        self.assertEqual(_filter_tree(predicate), ('equal', 'id', [2]))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_multiple_conditions_push_down_or(self):
@@ -3873,11 +3873,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
         self.assertEqual(result['num_matched'], 2)
         predicate = plan.context.predicate
-        self.assertEqual(predicate.method, 'or')
-        self.assertEqual(
-            [(p.field, p.literals) for p in predicate.literals],
-            [('id', [1]), ('id', [3])],
-        )
+        method, _, children = _filter_tree(predicate)
+        self.assertEqual(method, 'or')
+        self.assertEqual([child[1:] for child in children], [('id', [1]), ('id', [3])])
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_unconditional_clause_disables_pushdown(self):
@@ -3952,7 +3950,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
         self.assertEqual(result['num_matched'], 2)
         predicate = plan.context.predicate
-        self.assertEqual(predicate.field, 'UserID')
+        self.assertEqual(_filter_tree(predicate)[1], 'UserID')
         table = self.catalog.get_table(target)
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
@@ -4801,7 +4799,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         )
 
     def test_restore_coalesced_keys_without_rewriting_sql(self):
-        from pypaimon.write.merge_transform import restore_join_keys
+        from pypaimon.execution.common.merge_arrow import restore_join_keys
 
         rows = pa.table({'t.id': [2, 3], 's.note': ['"s.uid"', 's.id']})
         restored = restore_join_keys(rows, [('uid', 'id')])

@@ -172,7 +172,7 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
         native_calls = stack.enter_context(patch(
             'pypaimon.execution.native.read.table_read.native_read', wraps=read_native_splits))
         if isinstance(table, RustTable):
-            stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator.__init__',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_update.ShardTableUpdator.__init__',
                                       side_effect=AssertionError('Python shard fallback')))
         shard = update.new_shard_updator(0, 1)
         reader = shard.arrow_reader()

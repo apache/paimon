@@ -24,11 +24,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
 
@@ -63,7 +62,7 @@ def _write(table, data, streaming=False, identifier=1):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         for message in messages:
@@ -79,7 +78,7 @@ def _write(table, data, streaming=False, identifier=1):
         else:
             commit.commit(messages)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         return messages
     finally:
         writer.close()
@@ -202,7 +201,7 @@ def test_python_abort_removes_native_external_sidecars(tmp_path, mode):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow(pa.table({'id': [1], 'pt': ['a/b%?#'], 'value': [10]}, schema=_SCHEMA))
         messages = writer.prepare_commit()
         files = [file for message in messages for file in message_files(message)]

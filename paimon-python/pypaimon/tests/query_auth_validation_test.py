@@ -29,7 +29,7 @@ import pytest
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -108,10 +108,8 @@ def _make_scan(auth_result, read_type, table):
     scan = TableScan.__new__(TableScan)
     scan._execution = PythonTableScan(scan, lambda select: auth_result)
     table.identifier = "db.t"
-    scan._read_type = read_type
     scan.table = table
-    scan._file_scanner = None
-    scan._scan_configuration = ScanRequest()
+    scan._request = ScanRequest(read_type=read_type)
     return scan
 
 
@@ -123,16 +121,16 @@ def _make_read(table, read_type, nested_name_paths=None):
     read.predicate = None
     read.output_projection = None
     if nested_name_paths:
-        from pypaimon.read.read_type import project_read_type
+        from pypaimon.common.read_projection import project_read_type
         read.read_type = project_read_type(table.fields, nested_name_paths)
     from pypaimon.execution.python.read.projection import reader_adapter
     adapter, paths = reader_adapter(read.read_type, table.fields)
     if nested_name_paths:
-        from pypaimon.read.read_type import OutputProjection
+        from pypaimon.common.read_projection import OutputProjection
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
-    from pypaimon.schema.arrow_schema import read_arrow_schema
-    read._execution = SimpleNamespace(
-        reader_type=PythonTableRead, schema_for_read=read_arrow_schema,
+    read._execution = PythonTableRead.__new__(PythonTableRead)
+    vars(read._execution).update(
+        request=read,
         table=table, read_type=read.read_type, predicate=None, output_projection=read.output_projection,
         _adapter_read_type=adapter, _adapter_paths=paths)
     return read
@@ -503,7 +501,7 @@ class TestReadValidationWiring(unittest.TestCase):
             [_string_field(0, "id"), _string_field(2, "s_a")],
             [["id"], ["s", "a"]])
         with self.assertRaises(RuntimeError) as ctx:
-            PythonTableRead(read)._authed_reader(None, auth)
+            read._execution._authed_reader(None, auth)
         self.assertIn("partial column", str(ctx.exception))
 
     def test_read_rejects_nested_projection_of_filter_operand(self):
@@ -514,7 +512,7 @@ class TestReadValidationWiring(unittest.TestCase):
             [_string_field(0, "id"), _string_field(2, "s_a")],
             [["id"], ["s", "a"]])
         with self.assertRaises(RuntimeError) as ctx:
-            PythonTableRead(read)._authed_reader(None, auth)
+            read._execution._authed_reader(None, auth)
         self.assertIn("partial column", str(ctx.exception))
 
 
@@ -856,6 +854,20 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
             read.to_arrow(splits, parallelism=4).to_pydict(),
             {"id": ["1"] * 8, "email": [None] * 8})
         self.assertEqual(table.catalog_environment.get_table_calls, 1)
+
+    def test_overlapping_reads_use_their_own_authorization_schema(self):
+        fields = [_string_field(0, "id"), _string_field(1, "email")]
+        table = self._table(fields, fields)
+        read = self._reader(table, fields)
+        splits = [QueryAuthSplit(object(), TableQueryAuthResult(None, {"email": _null_mask()}))
+                  for _ in range(2)]
+        with read.to_arrow_batch_reader(splits, parallelism=1) as first:
+            self.assertEqual(first.read_next_batch().to_pydict(), {"id": ["1"], "email": [None]})
+            table.catalog_environment._fields = [fields[0], _string_field(1, "mail")]
+            with self.assertRaises(ValueError):
+                read.to_arrow(splits, parallelism=1)
+            self.assertEqual(first.read_all().to_pydict(), {"id": ["1"], "email": [None]})
+        self.assertEqual(table.catalog_environment.get_table_calls, 2)
 
     def test_a_reused_reader_refreshes_between_reads(self):
         fields = [_string_field(0, "id"), _string_field(1, "email")]

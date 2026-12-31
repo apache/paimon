@@ -18,7 +18,7 @@
 """Python-planned file slices remain selectors when read with Native."""
 
 from pypaimon.tests.split_utils import split_raw
-from pypaimon.read.split import DataSplit, split_files, split_partition
+from pypaimon.table.source.split import DataSplit, split_files, split_partition
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -35,15 +35,15 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.native.read.split_adapter import plan_split, read_split
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
@@ -127,7 +127,7 @@ def _read(table, splits, projection, limit=2, predicate=None):
 @pytest.mark.parametrize('indexed_outside', [False, True])
 @pytest.mark.parametrize('deleted', [False, True], ids=['ordinary', 'dv'])
 def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog, tracked, indexed_outside, deleted):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     catalog, _ = rest_catalog
     table = _table(catalog, tracked, deleted)
@@ -148,7 +148,7 @@ def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog,
 @pytest.mark.parametrize("tracked", [False, True], ids=["positions", "row-ids"])
 @pytest.mark.parametrize("kind", ["index", "slice", "mixed"])
 def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tracked, kind):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     table = _table(rest_catalog[0], tracked)
     [sliced] = _plan(table, 'slice')
@@ -170,11 +170,11 @@ def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tra
     if tracked:
         index = table._row_id_index([selected])
         assert 9 in index and 8 not in index
-        assert pa.array(index.positions().take([0])).to_pylist() == [9]
+        assert pa.array(index.row_ids_at([0])).to_pylist() == [9]
 
 
 def test_nested_selection_does_not_apply_split_positions_to_each_primary_key_run(rest_catalog):
-    from pypaimon.read.datasource.split_provider import _chunk_metadata
+    from pypaimon.ray.split_provider import _chunk_metadata
 
     catalog, _ = rest_catalog
     catalog.create_table('default.sliced', Schema.from_pyarrow_schema(
@@ -219,7 +219,7 @@ def test_python_wrappers_narrow_captured_scores_without_reencoding(authorized):
         data = QueryAuthSplit(data, TableQueryAuthResult(None, {'value': '{}'}))
     native = plan_split(data)
     selected = IndexedSplit(SlicedSplit(native, {'first.parquet': (1, 4)}), [Range(100, 101)])
-    with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
+    with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         result = read_split(table, selected)
     assert result.row_ranges() == [(101, 101)]
     assert result.scores() == [0.5]
@@ -378,7 +378,7 @@ def test_slice_conversion_requires_the_readers_coordinate_system():
 def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
     native = plan_split(_data_split())
     sliced = SlicedSplit(native, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
-    with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
+    with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         local = read_split(_test_table(False), sliced)
         tracked = read_split(_test_table(True), sliced)
         assert local.row_ranges() == [(5, 6)]
@@ -387,10 +387,10 @@ def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
                side_effect=AssertionError('constructed a table reader to build the index')):
         table = _test_table(True)
         index = table._row_id_index([sliced])
-        assert index.take([0, 1]).to_pylist() == [201, 202]
+        assert index.row_ids_at([0, 1]).to_pylist() == [201, 202]
     with patch.object(table, '_native_table', side_effect=AssertionError('resolved an already selected split')):
         assert read_split(table, tracked) is tracked
-        assert table._row_id_index([tracked]).take([1, 0]).to_pylist() == [202, 201]
+        assert table._row_id_index([tracked]).row_ids_at([1, 0]).to_pylist() == [202, 201]
     assert native.row_ranges() is None
 
 
@@ -437,3 +437,17 @@ def test_assigning_row_metadata_preserves_empty_batches_and_schema(count):
     assert result.schema.equals(schema, check_metadata=True)
     assert result.column('_ROW_ID').to_pylist() == list(range(100, 100 + count))
     assert result.column('_SEQUENCE_NUMBER').to_pylist() == [7] * count
+
+
+@pytest.mark.parametrize('outer', ['slice', 'index'])
+def test_equivalent_nested_selectors_are_the_same_dictionary_key(outer):
+    data = _data_split()
+
+    def select(start):
+        inner = SlicedSplit(data, {'first.parquet': (0, 4)})
+        if outer == 'slice':
+            return SlicedSplit(inner, {'first.parquet': (start, 3)})
+        return IndexedSplit(inner, [Range(start, 2)], [0.5] * (3 - start))
+
+    assert {select(1): 'first', select(1): 'last', select(2): 'other'} == {
+        select(1): 'last', select(2): 'other'}

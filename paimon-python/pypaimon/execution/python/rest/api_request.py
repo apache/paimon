@@ -20,12 +20,14 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from pypaimon.common.identifier import Identifier
+from pypaimon.common.java_string import is_blank
 from pypaimon.common.json_util import json_field, optional_json_field
+from pypaimon.execution.python.rest.management import (
+    assignment_fields, policy_fields_from_dict, policy_fields_to_dict)
 from pypaimon.function.function_change import FunctionChange
 from pypaimon.function.function_definition import FunctionDefinition
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
-from pypaimon.management.java_string import is_blank
 from pypaimon.management.permission_access import PermissionAccess
 from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
@@ -252,14 +254,7 @@ class GrantPermissionRequest(RESTRequest):
 
     @classmethod
     def from_dict(cls, data: dict) -> "GrantPermissionRequest":
-        resource = data.get(PermissionAssignment.FIELD_RESOURCE)
-        columns = data.get(PermissionAssignment.FIELD_COLUMNS)
-        return cls(PermissionAssignment(
-            None if resource is None else PermissionResource.from_dict(resource),
-            data.get(PermissionAssignment.FIELD_ACCESS),
-            data.get(PermissionAssignment.FIELD_PRINCIPAL),
-            None if columns is None else PermissionColumns.from_dict(columns),
-            data.get(PermissionAssignment.FIELD_EXPIRE_TIME)))
+        return cls(PermissionAssignment(*assignment_fields(PermissionAssignment, data)))
 
 
 class RevokePermissionRequest(RESTRequest):
@@ -324,21 +319,11 @@ class PolicyRequest(RESTRequest):
         return self._principal
 
     def to_dict(self) -> dict:
-        result = {}
-        if self._row_filter is not None:
-            result[self.FIELD_ROW_FILTER] = self._row_filter.to_dict()
-        if self._column_mask is not None:
-            result[self.FIELD_COLUMN_MASK] = self._column_mask.to_dict()
-        result[self.FIELD_PRINCIPAL] = self._principal
-        return result
+        return policy_fields_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict) -> "PolicyRequest":
-        row_filter = data.get(cls.FIELD_ROW_FILTER)
-        column_mask = data.get(cls.FIELD_COLUMN_MASK)
-        return cls(None if row_filter is None else RowFilter.from_dict(row_filter),
-                   None if column_mask is None else ColumnMask.from_dict(column_mask),
-                   data.get(cls.FIELD_PRINCIPAL))
+        return cls(*policy_fields_from_dict(cls, data))
 
 
 class DropPolicyRequest(RESTRequest):

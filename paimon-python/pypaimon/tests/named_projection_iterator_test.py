@@ -27,7 +27,7 @@ from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -206,8 +206,8 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
             closed.append(True)
 
     def converted(native_read, splits, **kwargs):
-        assert native_read._read.include_row_kind
-        assert kwargs == {'parallelism': 1, 'ordered': True}
+        assert native_read is read._execution
+        assert kwargs == {'parallelism': 1, 'ordered': True, 'internal_rows': True}
         return batches()
 
     with patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=converted) as native, \
@@ -277,7 +277,7 @@ def test_variant_iterator_and_torch_rows_require_native(tmp_path, function, nest
         projection['user_id'] = 'id'
     read = catalog.get_table('db.t').new_read_builder().with_projection(projection).new_read()
     with patch.object(NativeTableRead, 'read_rows') as native, \
-            patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python Variant execution')):
+            patch.object(PythonTableRead, '_rows', side_effect=AssertionError('Python Variant execution')):
         with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
             list(read.to_iterator([]))
         native.assert_not_called()

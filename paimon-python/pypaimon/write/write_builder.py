@@ -23,15 +23,22 @@ from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
 from pypaimon.write.table_update import (BatchTableUpdate, StreamTableUpdate,
                                          TableUpdate)
-from pypaimon.write.table_write import StreamTableWrite, TableWrite
+from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableWrite
 
 
 class WriteBuilder(ABC):
+    _stream = False
+    _fixed_bucket = False
+    static_partition = None
+
     def __init__(self, table: Table):
-        from pypaimon.execution.common.commit import new_commit_user
         self.table = table
-        self.commit_user = new_commit_user(table)
         self.restore_snapshot_id = None
+        self.commit_user, self._context = table._write.init_builder(self)
+
+    def _bind(self, operation):
+        operation._write_context = self.table._write.write_context(self, update=isinstance(operation, TableUpdate))
+        return operation
 
     def new_write(self) -> TableWrite:
         """Returns a table write."""
@@ -46,7 +53,7 @@ class WriteBuilder(ABC):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
-        self.table._write.validate_restore_snapshot(self.table, snapshot_id)
+        self.table._write.validate_restore_snapshot(self, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 
@@ -58,43 +65,46 @@ class WriteBuilder(ABC):
         applications. Configure it before creating operations; existing
         operations retain the identity they were created with.
         """
+        if not isinstance(commit_user, str):
+            raise TypeError('commit_user must be a string')
         self.commit_user = commit_user
         return self
-
-    def _new_writer(self, *args, **kwargs):
-        return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
 
-    def __init__(self, table: Table):
-        super().__init__(table)
-        self.static_partition = None
-
     def validate_input_columns(self, names):
-        """Validate an input projection before starting distributed writers."""
+        if self.table._table_type_name == Table.FORMAT_TABLE:
+            self.table.validate_write_columns(names)
 
     def overwrite(self, static_partition: Optional[dict] = None):
-        self.static_partition = static_partition if static_partition is not None else {}
+        self.static_partition = dict(static_partition or {})
         return self
 
     def new_write(self) -> sink.BatchTableWrite:
-        return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
+        return BatchTableWrite(self.table, self.commit_user, self.static_partition,
+                               restore_snapshot_id=self.restore_snapshot_id,
+                               _context=self.table._write.write_context(self))
 
     def new_update(self) -> BatchTableUpdate:
-        return BatchTableUpdate(self.table, self.commit_user)
+        """Create a batch updater. Updates cannot use an overwrite builder."""
+        if self.static_partition is not None:
+            raise ValueError('BatchTableUpdate does not support overwrite')
+        return self._bind(BatchTableUpdate(self.table, self.commit_user))
 
     def new_commit(self) -> BatchTableCommit:
-        return BatchTableCommit(self.table, self.commit_user, self.static_partition)
+        return self._bind(BatchTableCommit(self.table, self.commit_user, self.static_partition))
 
 
 class StreamWriteBuilder(WriteBuilder):
+    _stream = True
 
     def new_write(self) -> StreamTableWrite:
-        return self._new_writer(stream=True, restore_snapshot_id=self.restore_snapshot_id)
+        return StreamTableWrite(self.table, self.commit_user, restore_snapshot_id=self.restore_snapshot_id,
+                                _context=self.table._write.write_context(self))
 
     def new_update(self) -> StreamTableUpdate:
-        return StreamTableUpdate(self.table, self.commit_user)
+        return self._bind(StreamTableUpdate(self.table, self.commit_user))
 
     def new_commit(self) -> StreamTableCommit:
-        return StreamTableCommit(self.table, self.commit_user)
+        return self._bind(StreamTableCommit(self.table, self.commit_user))

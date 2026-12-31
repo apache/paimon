@@ -15,26 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""
-StreamReadBuilder for building streaming table scans and reads.
+"""Configure streaming reads and consumer progress."""
 
-This module provides a builder for configuring streaming reads from Paimon
-tables, similar to ReadBuilder but for continuous streaming use cases.
-"""
+from typing import Callable, List, Optional, TYPE_CHECKING
 
-from typing import Callable, Dict, List, Optional, Set, Union, TYPE_CHECKING
-
-from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.table_read import TableRead
-from pypaimon.schema.data_types import DataField
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.read.read_builder import _ReadOptions
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.table import Table
+    from pypaimon.execution.common.stream_cursor import StreamCursor
 
 
-class StreamReadBuilder:
+class StreamReadBuilder(_ReadOptions):
     """
     Builder for streaming reads from Paimon tables.
 
@@ -50,36 +43,9 @@ class StreamReadBuilder:
             process(arrow_table)
     """
 
-    def __init__(self, table: "Table"):
-        """Initialize the StreamReadBuilder."""
-        self.table = table
-        self._read_builder = table.new_read_builder()
-        self._poll_interval_ms: int = 1000
-        self._include_row_kind: bool = False
-        self._bucket_filter: Optional[Callable[[int], bool]] = None
-        self._consumer_id: Optional[str] = None
-
-    def with_filter(self, predicate: Union[str, Predicate]) -> 'StreamReadBuilder':
-        """Set a filter predicate, either a Predicate or a SQL-like WHERE string.
-
-        Strings are parsed against the table schema, as in
-        :meth:`pypaimon.read.read_builder.ReadBuilder.with_filter`.
-        """
-        self._read_builder.with_filter(predicate)
-        return self
-
-    def with_projection(
-        self,
-        projection: Union[List[str], Dict[str, str]],
-    ) -> 'StreamReadBuilder':
-        """Set column projection for the streaming read."""
-        self._read_builder.with_projection(projection)
-        return self
-
-    def with_read_type(self, read_type: List[DataField]) -> 'StreamReadBuilder':
-        """Set the canonical reader type and reset the output projection."""
-        self._read_builder.with_read_type(read_type)
-        return self
+    _poll_interval_ms = 1000
+    _bucket_filter: Optional[Callable[[int], bool]] = None
+    _consumer_id: Optional[str] = None
 
     def with_poll_interval_ms(self, poll_interval_ms: int) -> 'StreamReadBuilder':
         """Set the poll interval in ms for checking new snapshots (default: 1000)."""
@@ -121,31 +87,14 @@ class StreamReadBuilder:
             builder.with_buckets([0, 1, 2])
             builder.with_buckets([3, 4, 5])
         """
-        bucket_set: Set[int] = set(bucket_ids)
-        return self.with_bucket_filter(lambda bucket: bucket in bucket_set)
+        return self.with_bucket_filter(frozenset(bucket_ids).__contains__)
 
-    def new_streaming_scan(self) -> Union["AsyncStreamingTableScan", "StreamTableScan"]:
+    def new_streaming_scan(self) -> "StreamCursor":
         """Create a stateful streaming scan using the configured backend."""
-        projection = self._read_builder
-        projection._validate_map_key_filter()
-        from pypaimon.read.streaming_table_scan import StreamTableScan
-        return StreamTableScan(
-            self.table, predicate=projection._predicate, read_type=projection.read_type(),
+        self._validate_map_key_filter()
+        if self.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
+        return self.table._read_builder_type.stream_scan(
+            self.table, predicate=self._predicate, read_type=self.read_type(),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,
             consumer_id=self._consumer_id)
-
-    def new_read(self) -> TableRead:
-        """Create a new TableRead with this builder's settings."""
-        return self._read_builder._new_read(include_row_kind=self._include_row_kind)
-
-    def new_predicate_builder(self) -> PredicateBuilder:
-        """Create a PredicateBuilder for building filter predicates."""
-        return self._read_builder.new_predicate_builder()
-
-    def read_type(self) -> List[DataField]:
-        """Get the read schema fields, applying projection if set."""
-        return self._read_builder.read_type()
-
-    def _nested_name_paths(self) -> Optional[List[List[str]]]:
-        """Return nested paths resolved with the batch read-builder rules."""
-        return self._read_builder._nested_name_paths()

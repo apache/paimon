@@ -23,12 +23,12 @@ from urllib.parse import urlparse
 from unittest.mock import patch
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests.write.blob_write_test import _table, _data, _read
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -46,11 +46,11 @@ def test_blob_consumer_keeps_native_writer(tmp_path):
 
     try:
         assert writer.with_blob_consumer(consumer) is writer
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow(_data())
         messages = writer.prepare_commit()
         commit.commit(messages)
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         assert [descriptor.length if descriptor is not None else None
                 for name, descriptor in received if name == 'large'] == [40, None]
         assert [descriptor.length for name, descriptor in received if name == 'small'] == [0, 3]
@@ -136,7 +136,7 @@ def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, stream, ex
             commit.commit(messages, identifier) if stream else commit.commit(messages)
             assert _read(table) == expected
             if isinstance(table, RustTable):
-                assert writer._native_writer is not None
+                assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()
@@ -160,7 +160,7 @@ def test_blob_consumer_failure_preserves_exception_and_does_not_retry(tmp_path):
             writer.write_arrow(data)
         assert caught.value is failure
         assert len(calls) == 1
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         assert table.snapshot_manager().get_latest_snapshot() is None
         # Java relinquishes deletion rights as soon as a consumer is installed.
         # The descriptor may already have been handed to another application.
@@ -189,7 +189,7 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, action):
     try:
         writer.with_blob_consumer(consumer)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         if action == 'callback-failure':
             with pytest.raises(RuntimeError, match='after exposing'):
                 writer.write_arrow(_data())
@@ -217,7 +217,7 @@ def test_blob_consumer_flush_makes_local_payload_visible_before_prepare(tmp_path
         # No roll or prepare can hide a no-op flush by closing the output.
         assert [_payload_at(descriptor) for _, descriptor in received] == [b'\x01' * 40, b'']
         assert table.snapshot_manager().get_latest_snapshot() is None
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
     finally:
         writer.close()
 
@@ -230,7 +230,7 @@ def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_pa
     received = []
     try:
         if isinstance(table, RustTable):
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
         writer.with_blob_consumer(lambda name, descriptor: pytest.fail('replaced consumer invoked'))
         with pytest.raises(TypeError, match='callable'):
             writer.with_blob_consumer(123)
@@ -248,7 +248,7 @@ def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_pa
             commit.commit(writer.prepare_commit())
         assert _read(table) == _data().to_pylist() + _data(2).to_pylist()
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()
@@ -290,13 +290,13 @@ def test_blob_consumer_reentrant_native_read_and_write_type_projection(tmp_path)
 
     try:
         writer.with_blob_consumer(consumer).with_write_type(['id', 'small'])
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Python writer fallback')):
             writer.write_arrow(_data(2))
             commit.commit(writer.prepare_commit())
         assert [name for name, _ in received] == ['small', 'small']
         assert [_payload_at(descriptor) for _, descriptor in received] == [b'', b'abc']
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()

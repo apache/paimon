@@ -23,14 +23,22 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.read.split import is_native_split, split_partition
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 
 pytestmark = pytest.mark.execution_defaults
+
+
+def test_python_simple_table_import_and_serialized_options():
+    from pypaimon.table.simple_table import SimpleTable, _SimpleTableOptions
+    assert issubclass(FormatTable, SimpleTable)
+    assert _SimpleTableOptions.__module__ == 'pypaimon.table.simple_table'
+    options = _SimpleTableOptions({'file.format': 'parquet'})
+    assert pickle.loads(pickle.dumps(options))() == options()
 
 
 def _format_table(tmp_path, schema, partition_keys=None, **options):
@@ -167,7 +175,7 @@ def test_filesystem_format_table_uses_native_splits(tmp_path):
     batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
-    with patch.object(RustTable, '__getstate__', side_effect=AssertionError('plan retained its table')):
+    with patch.object(RustTable, '__reduce_ex__', side_effect=AssertionError('plan retained its table')):
         plan = pickle.loads(pickle.dumps(plan))
     assert isinstance(plan, Plan)
     assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [4]}
@@ -233,7 +241,7 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert _native_table(table) is native
     builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
     plan = builder.new_scan().plan()
-    with patch.object(type(table.file_io), '__getstate__', side_effect=AssertionError('plan retained FileIO')):
+    with patch.object(type(table.file_io), '__reduce_ex__', side_effect=AssertionError('plan retained FileIO')):
         plan = pickle.loads(pickle.dumps(plan))
     assert isinstance(plan, Plan)
     worker, splits = pickle.loads(pickle.dumps((builder, plan.splits())))

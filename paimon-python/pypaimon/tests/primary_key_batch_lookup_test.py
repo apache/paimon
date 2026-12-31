@@ -27,10 +27,10 @@ import pytest
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.execution.python.read.split_read import SplitRead
 from pypaimon.multimodal.query import BatchVectorQuery
-from pypaimon.table.source.primary_key_scored_result import (
-    PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes,
-)
+from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
+from pypaimon.tests.split_utils import python_split
 
 
 @pytest.fixture(params=[1, 3])
@@ -262,7 +262,7 @@ def test_batch_lookup_matches_independent_scans(tmp_path, projection, deleted, p
     table = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "true"}).get_table(
         "default.test_pk_vector_golden").copy({"read.batch-size": str(batch_size)})
     plan = source_plan(table)
-    source = plan.splits()[0].data_split
+    source = python_split(plan.splits()[0].data_split)
     if deleted:
         vector = BitmapDeletionVector()
         vector.delete(1)

@@ -25,9 +25,9 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
@@ -101,7 +101,6 @@ def _read(catalog, options):
     if is_rust_table(table):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
-        assert scan.file_scanner.plan_files() is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -306,7 +305,7 @@ def test_from_creation_timestamp_starts_at_first_snapshot(catalog, staged):
 
 
 def test_creation_time_option_selects_a_new_read_view(catalog):
-    from pypaimon.write.merge_inputs import _has_selected_read_view
+    from pypaimon.execution.common.merge_inputs import _has_selected_read_view
 
     table = catalog.get_table('default.t')
     table._read_snapshot = table.snapshot_manager().get_latest_snapshot()

@@ -29,7 +29,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.write.row_id_plan import row_id_groups
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields

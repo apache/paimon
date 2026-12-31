@@ -23,7 +23,7 @@ from typing import Any
 from ray.data.block import BlockAccessor
 
 from pypaimon.ray.write_schema import _cast_to_table_schema
-from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.common.read_projection import table_arrow_schema
 from pypaimon.table.table import Table
 from pypaimon.execution.common.commit import _SnapshotIdRecorder, messages_for_commit
 
@@ -40,6 +40,28 @@ class _TaskCommitMessages(list):
 
 class DatasinkTasks:
     """Reconstruct Ray workers and normalize results across Ray versions."""
+
+    def on_write_start(self, schema=None) -> None:
+        logger.info(f"Starting write job for table {self._table_name}")
+
+        self._writer_builder = self._new_builder(schema=schema)
+
+    def write(self, blocks, ctx):
+        builder = self._writer_builder
+        if builder is None or self._postpone_bucket_plan is not None:
+            builder = self._new_builder(bucket_plan=self._postpone_bucket_plan)
+        return write_blocks(self.table, builder, blocks)
+
+    def on_write_complete(self, write_result):
+        commit_results(self, write_result)
+
+    def on_write_failed(self, error: Exception) -> None:
+        logger.error(
+            f"Write job failed for table {self._table_name}. Error: {error}",
+            exc_info=error
+        )
+        # Do not abort files returned by completed write tasks. Ray or an outer
+        # scheduler may replay those commit messages in another attempt.
 
     def _is_overwrite(self) -> bool:
         return self.overwrite or self.static_partition is not None
@@ -97,7 +119,7 @@ def write_blocks(table, builder, blocks):
     writer = builder.new_write()
     try:
         writer.prepare_for_task()
-        schema = read_arrow_schema(table.fields)
+        schema = table_arrow_schema(table, runtime=True)
         row_count = 0
         for block in blocks:
             data = BlockAccessor.for_block(block).to_arrow()

@@ -35,6 +35,7 @@ from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
 from pypaimon.read.table_scan import TableScan
 from pypaimon.write import table_commit as table_commit_module
 
@@ -115,7 +116,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
 
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
-                "pypaimon.execution.native.write.native_write.create_native_write",
+                "pypaimon.execution.native.write.builder.create_write_execution",
                 side_effect=AssertionError("Python table created a Rust writer")), patch.object(
                 table_commit_module.BatchTableCommit, "commit", record_commit):
             for value in (1.0, 2.0):
@@ -867,7 +868,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
             plan = plan_scan(scan)
             if scan.table.table_path == episodes_path:
                 self.assertEqual(3, len(plan.splits()))
-                return plan._with_splits(reversed(plan.splits()))
+                return SplitPlan(list(reversed(plan.splits())), plan_snapshot_id(plan))
             return plan
 
         def record_aggregation(parts, mapping):

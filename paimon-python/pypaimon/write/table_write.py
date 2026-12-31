@@ -28,61 +28,57 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
 
-def _batch_callback(writer, default):
-    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
-    callback = writer.write_arrow_batch
-    return None if getattr(callback, '__func__', None) is default else callback
-
-
 class TableWrite:
     """Public writer API backed by the selected execution implementation."""
 
-    def __init__(self, table, commit_user, static_partition: Optional[dict] = None, *, restore_snapshot_id=None):
-        self._initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
+    _stream = False
+    _fixed_bucket = False
+    _bucket_plan = None
 
-    def _initialize(self, table, commit_user, static_partition=None, **options):
-        self._bind(table._write.create_write_execution(table, commit_user, static_partition, **options))
-
-    @classmethod
-    def _from_execution(cls, execution):
-        writer = cls.__new__(cls)
-        writer._bind(execution)
-        return writer
-
-    def _bind(self, execution):
-        self.table = execution.table
-        self.commit_user = execution.commit_user
-        self.static_partition = execution.static_partition
-        self._execution = execution
+    def __init__(self, table, commit_user, static_partition: Optional[dict] = None, *,
+                 restore_snapshot_id=None, _context=None):
+        self.table = table
+        self.commit_user = commit_user
+        self.static_partition = None if static_partition is None else dict(static_partition)
+        self._execution = table._write.create_write_execution(self, restore_snapshot_id, _context)
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        callback = _batch_callback(self, TableWrite.write_arrow_batch)
-        return self._execution.write_arrow(data, bucket, write_batch=callback)
+        from pypaimon.execution.common.row_input import batch_callback
+        callback = batch_callback(self, TableWrite.write_arrow_batch)
+        if callback is None:
+            return self._execution.write_arrow(data, bucket)
+        return self.table._write.write_batches(self._execution, data, bucket, callback)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         return self._execution.write_arrow_batch(data, bucket)
 
     def roll_before_group_if_needed(self, row_count: int):
         """Roll current files before the next logical write group if needed."""
-        return self._execution.roll_before_group_if_needed(row_count)
+        if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count <= 0:
+            raise ValueError("Group row count must be a positive integer.")
+        # Writers which roll at actual payload boundaries need no group estimate.
+        roll = getattr(self._execution, 'roll_before_group_if_needed', None)
+        if roll is not None:
+            return roll(row_count)
 
     def write_row(self, row):
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
-        callback = _batch_callback(self, TableWrite.write_arrow_batch)
-        return self._execution.write_pandas(dataframe, write_batch=callback)
+        return self.table._write.write_pandas(self._execution, dataframe, self.write_arrow_batch)
 
     def with_write_type(self, write_cols: List[str]):
-        self._execution.with_write_type(write_cols)
+        self._execution.with_write_type(list(write_cols))
         return self
 
     def with_blob_consumer(self, blob_consumer: BlobConsumer):
-        self._execution.with_blob_consumer(blob_consumer)
+        self.table._write.with_blob_consumer(self._execution, blob_consumer)
         return self
 
     def with_blob_uri_reader_factory(self, uri_reader_factory):
+        if uri_reader_factory is not None and not callable(getattr(uri_reader_factory, 'create', None)):
+            raise TypeError('URI reader factory must provide callable create')
         self._execution.with_blob_uri_reader_factory(uri_reader_factory)
         return self
 
@@ -94,7 +90,7 @@ class TableWrite:
         ray_remote_args: Optional[Dict[str, Any]] = None,
         hash_fixed_precluster: str = "auto",
         static_partition: Optional[dict] = None,
-    ) -> None:
+    ):
         """
         Write a Ray Dataset to Paimon table.
 
@@ -128,23 +124,19 @@ class TableWrite:
         return {}
 
     def _prepare_commit(self, commit_identifier):
-        return self._execution._prepare_commit(commit_identifier)
+        return self.table._write.prepare_write(self, commit_identifier)
 
 
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):
-    _batch_committed = False
-
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
-        if self._batch_committed:
-            raise RuntimeError('BatchTableWrite only supports one-time committing.')
-        self._batch_committed = True
         return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 
 class StreamTableWrite(TableWrite):
+    _stream = True
 
-    def __init__(self, table, commit_user, *, restore_snapshot_id=None):
-        self._initialize(table, commit_user, stream=True, restore_snapshot_id=restore_snapshot_id)
+    def __init__(self, table, commit_user, *, restore_snapshot_id=None, _context=None):
+        super().__init__(table, commit_user, restore_snapshot_id=restore_snapshot_id, _context=_context)
 
     def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
         return self._prepare_commit(validate_commit_identifier(commit_identifier))

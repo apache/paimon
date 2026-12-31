@@ -36,7 +36,6 @@ from pypaimon.execution.python.read.scanner.data_evolution_split_generator impor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -105,20 +104,20 @@ class PythonTableDeleteByRowId:
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
-        from pypaimon.execution.common.row_input import normalize_row_ids
-        row_ids = normalize_row_ids(row_ids)
         if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            row_ids = row_ids.to_pylist()
+            from pypaimon.execution.common.row_input import normalize_row_ids
+            row_ids = normalize_row_ids(row_ids).to_pylist()
         return list(dict.fromkeys(row_ids))
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         if self._plan is None:
             return self._scan_anchor_ranges()
         anchors = []
-        for _, _, split in self._plan.groups:
+        for _, _, split in self._plan.groups():
             anchor = retrieve_anchor_file(split.files)
             anchors.append(_AnchorRange(anchor.row_id_range(), split.partition, split.bucket, anchor))
-        return self._plan.snapshot_id, anchors
+        snapshot_id = self._plan.snapshot_id()
+        return snapshot_id if snapshot_id is not None else -1, anchors
 
     def _scan_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         scan = self.table.new_read_builder().new_scan()
@@ -277,7 +276,7 @@ class PythonTableDeleteByRowId:
             bucket: int,
             deletion_vectors: Dict[str, DeletionVector],
     ) -> IndexManifestEntry:
-        file_name = f"{FileStorePathFactory.INDEX_PREFIX}{uuid.uuid4()}-1"
+        file_name = f"index-{uuid.uuid4()}-1"
         if self._index_paths is None:
             self._index_paths = IndexPathProvider(self.table)
         path, external = self._index_paths.new_bucket_index_path(

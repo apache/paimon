@@ -23,13 +23,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format import Format
 from pypaimon.execution.python.table.format.format_table import FormatTable

@@ -18,11 +18,11 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
-from pypaimon.utils import path_options
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.schema.table_schema import TableSchema
@@ -32,7 +32,7 @@ from pypaimon.snapshot.snapshot_manager import SnapshotPaths
 from pypaimon.schema.schema_manager import SchemaPaths
 from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag_manager import TagManager
-from pypaimon.utils.file_store_path_factory import TablePaths
+from pypaimon.table.paths import TablePaths
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -65,11 +65,7 @@ class _SnapshotCommit(SnapshotCommit):
 
 class RustTablePaths(TablePaths):
     def __init__(self, table):
-        options = table.options
-        super().__init__(str(table.table_path), table.partition_keys,
-                         options.get(path_options.PARTITION_DEFAULT_NAME),
-                         options.get(path_options.DATA_FILE_PATH_DIRECTORY),
-                         options.get(path_options.INDEX_FILE_IN_DATA_FILE_DIR))
+        super().__init__(table.table_path, table.options)
         self._table = table
 
     def _partition_bytes(self, partition):
@@ -79,20 +75,15 @@ class RustTablePaths(TablePaths):
             raise ValueError("partition arity does not match partition fields")
         return GenericRowSerializer.to_bytes(GenericRow(list(partition), fields))
 
-    def _canonical_relative_bucket_path(self, partition, bucket):
+    def relative_bucket_path(self, partition, bucket):
         return self._table._native_table().bucket_path(self._partition_bytes(partition), bucket, relative=True)
 
-    def bucket_path(self, partition, bucket, canonical_partition=False):
-        if not canonical_partition:
-            return super().bucket_path(partition, bucket)
+    def bucket_path(self, partition, bucket):
         path = self._table._native_table().bucket_path(self._partition_bytes(partition), bucket)
         return to_file_io_path(path) if self.data_file_path_directory is not None else path
 
 
 class RustTableMetadata(TableMetadataReader):
-    def _new_path_factory(self):
-        return RustTablePaths(self._table)
-
     def partition_spec(self, partition):
         from pypaimon.table.row.generic_row import GenericRowSerializer
         return dict(self._table._native_table().partition_spec(GenericRowSerializer.to_bytes(partition)))
@@ -108,10 +99,6 @@ class RustTableMetadata(TableMetadataReader):
         if self._table.is_snapshot_pinned():
             raise ValueError("Cannot commit through a pinned snapshot")
         return _SnapshotCommit(self._table._native_table())
-
-    def bind_split_stats(self, splits, snapshot_id):
-        # Split metadata already carries the file's typed bounds.
-        return ()
 
     def snapshot_manager(self):
         return RustSnapshotManager(self._table)
@@ -207,17 +194,19 @@ class RustSnapshotManager(SnapshotPaths):
 def _native_snapshot(snapshot):
     if snapshot is None:
         return None
+    from pypaimon_rust.datafusion import Snapshot
+    if isinstance(snapshot, Snapshot):
+        return snapshot
     if '_source' in vars(snapshot):
         native, original = snapshot._source
         if original == snapshot:
             return native
-    from pypaimon_rust.datafusion import Snapshot
     return Snapshot._from_json(JSON.to_json(snapshot))
 
 
 class RustTagManager(TagManager):
     def __init__(self, table):
-        super().__init__(table.file_io, table.table_path, table.current_branch())
+        super().__init__(table.table_path, table.current_branch())
         self._table = table
 
     def get(self, tag_name):
@@ -249,8 +238,8 @@ class RustTagManager(TagManager):
 
 class RustConsumerManager(ConsumerManager):
     def __init__(self, table, branch=None):
-        super().__init__(table.file_io, table.table_path, branch or table.current_branch())
         self._table = table
+        self._branch = BranchManager.normalize_branch(branch or table.current_branch())
 
     def with_branch(self, branch):
         return RustConsumerManager(self._table, branch or 'main')

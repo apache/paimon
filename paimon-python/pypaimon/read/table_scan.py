@@ -15,16 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from copy import copy
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan
-from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.scan_request import ScanRequest, capture_row_ranges, scan_option
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.table.source.plan import ScanPlan
+from pypaimon.read.scan_request import ScanRequest
+from pypaimon.utils.arrow_utils import as_array
+from pypaimon.utils.sharding import validate_shard, validate_slice
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
 
 
@@ -35,53 +36,61 @@ if TYPE_CHECKING:
 class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
-    predicate = scan_option('read_predicate')
-    limit = scan_option('read_limit')
-    partition_predicate = scan_option('partition_filter')
-
-    def __init__(
-        self,
-        table,
-        predicate: Optional[Predicate],
-        limit: Optional[int],
-        partition_predicate: Optional[Predicate] = None,
-    ):
-        self.table: "Table" = table
-        self._read_type = None
-        self._file_scanner = None
-        self._scan_configuration = ScanRequest(
-            read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate,
-            is_primary_key_table=table.is_primary_key_table)
+    def __init__(self, table: "Table", request: ScanRequest):
+        self.table = table
+        self._request = request
         self._execution = table._read_builder_type.create_scan(self)
 
     def __copy__(self):
-        scan = type(self).__new__(type(self))
-        scan.__dict__ = vars(self).copy()
-        if isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is self:
-            scan._file_scanner = copy(self._file_scanner)
-            scan._file_scanner._scan = scan
-            scan._file_scanner._set_row_ranges(capture_row_ranges(self._file_scanner._row_ranges))
-        scan._execution = scan.table._read_builder_type.create_scan(scan)
-        return scan
+        return type(self)(self.table, self._request)
 
-    @property
-    def file_scanner(self):
-        """Return file-level configuration using the selected execution backend."""
-        if self._file_scanner is None:
-            self._file_scanner = self._create_file_scanner()
-        return self._file_scanner
+    def _configure(self, **options):
+        self._request = replace(self._request, **options)
+        return self
 
-    @file_scanner.setter
-    def file_scanner(self, scanner):
-        self._file_scanner = scanner
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        validate_shard(idx_of_this_subtask, number_of_para_subtasks)
+        if self._request.row_slice is not None:
+            raise ValueError("with_shard and with_slice cannot be used simultaneously")
+        return self._configure(shard=(idx_of_this_subtask, number_of_para_subtasks))
 
-    def _scan_request(self) -> ScanRequest:
-        scanner = self._file_scanner
-        # A shared scanner contributes filters and ranges, but not its projection.
-        request = self._scan_configuration
-        if isinstance(scanner, FileScanner):
-            request = replace(scanner._scan_configuration, row_ranges=capture_row_ranges(scanner._row_ranges))
-        return replace(request, read_type=tuple(self._read_type)) if self._read_type is not None else request
+    def with_slice(self, start_pos, end_pos):
+        validate_slice(start_pos, end_pos)
+        if self.table.is_primary_key_table:
+            raise NotImplementedError("Primary key tables do not support with_slice(); use with_shard instead")
+        if self._request.shard is not None:
+            raise ValueError("with_slice and with_shard cannot be used simultaneously")
+        return self._configure(row_slice=(start_pos, end_pos))
+
+    def with_global_index_result(self, result):
+        if self._request.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
+
+    def with_row_ranges(self, row_ranges):
+        """Capture inclusive ranges or an Arrow int64 array of individual row IDs."""
+        if not self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            raise ValueError("Row ranges are only supported for data evolution tables")
+        if row_ranges is None:
+            raise ValueError("row_ranges cannot be None")
+        if self._request.global_index_result is not None:
+            raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+        if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+            if row_ranges.type != pa.int64():
+                raise TypeError("Expected int64 row IDs")
+            if row_ranges.null_count:
+                raise ValueError("Row IDs cannot contain nulls")
+            ranges = as_array(row_ranges)
+        else:
+            ranges = tuple((r.from_, r.to) for r in row_ranges)
+        return self._configure(row_ranges=ranges)
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        if not isinstance(seed, int):
+            raise ValueError("chunk_shuffle seed must be an int")
+        if not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_shuffle chunk_size must be a positive int")
+        return self._configure(chunk_shuffle=(seed, chunk_size))
 
     def plan(self) -> ScanPlan:
         return self._execution.plan()
@@ -108,30 +117,3 @@ class TableScan(source.TableScan):
         returns the shared ScanStats representation for both backends.
         """
         return self._execution.scan_with_stats()
-
-    def _configure(self, request):
-        self._scan_configuration = request
-        return self
-
-    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_shard(idx_of_this_subtask, number_of_para_subtasks))
-
-    def with_slice(self, start_pos, end_pos) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_slice(start_pos, end_pos))
-
-    def with_global_index_result(self, result) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_global_index_result(result))
-
-    def with_row_ranges(self, row_ranges) -> 'TableScan':
-        """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        request = self._scan_configuration.with_row_ranges(
-            row_ranges, self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        if self._file_scanner is not None:
-            self._file_scanner._set_row_ranges(request.row_ranges)
-        return self._configure(request)
-
-    def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_chunk_shuffle(seed, chunk_size))
-
-    def _create_file_scanner(self) -> FileScanner:
-        return FileScanner(self)

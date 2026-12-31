@@ -21,9 +21,9 @@ from typing import List, Optional
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.read_type import blob_field_indices
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.common.predicate_utils import predicate_field_names
+from pypaimon.common.read_projection import blob_field_indices
 from pypaimon.schema.data_types import DataField
 
 

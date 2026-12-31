@@ -26,10 +26,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.execution.python.read.auth_support import resolve_auth_result
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.temporal import (
     _ROW_ID, _aggregate_output_type, _arrow_rows, _checked_plan, _linear_output_type,
@@ -47,7 +47,7 @@ def time_keys(values, time_type):
 def payload_reader():
     """Share decoded groups across all payload reads in a temporal join."""
     from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
-    from pypaimon.read.read_type import OutputProjection
+    from pypaimon.common.read_projection import OutputProjection
     from pypaimon.read.table_read import TableRead
     cache = _DecodedRowGroupCache(64 * 1024 * 1024)
 
@@ -86,8 +86,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
     read_projection = list(dict.fromkeys(
         output_columns + dependencies))
     read_builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        read_builder = read_builder.with_filter(query._predicate)
+    query._apply_filters(read_builder)
     if query._limit is not None:
         read_builder = read_builder.with_limit(query._limit)
 
@@ -140,8 +139,7 @@ def payload_read(query, plan_builder, read_projection, new_read, schema, visible
     read_projection = list(dict.fromkeys(
         read_projection + dependencies + [_ROW_ID]))
     builder = table.new_read_builder().with_projection(read_projection)
-    if query._predicate is not None:
-        builder = builder.with_filter(query._predicate)
+    query._apply_filters(builder)
     read = new_read(builder)
     physical_schema = PyarrowFieldParser.from_paimon_schema(
         read.read_type)
@@ -157,7 +155,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            scan._execution._query_auth_fn, scan._read_type)
+            scan._execution._query_auth_fn, scan._request.read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(

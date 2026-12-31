@@ -38,8 +38,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
         is_supported_scalar_index,
     )
     from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
-    from pypaimon.index.index_file_handler import IndexFileHandler
-    from pypaimon.read.push_down_utils import bind_key_predicate
+    from pypaimon.common.predicate_utils import bind_key_predicate
 
     try:
         key_ids = {table.field_dict[key].id for key in match_keys}
@@ -53,7 +52,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
                         [meta.index_field_id] + (meta.extra_field_ids or [])))
                     and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
-        indexes = IndexFileHandler(table).scan(snapshot, relevant_index)
+        indexes = table.metadata_reader().index_entries(snapshot, relevant_index)
         if not indexes:
             return True
         baselines = []

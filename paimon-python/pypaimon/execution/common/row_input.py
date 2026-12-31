@@ -16,7 +16,6 @@
 # under the License.
 
 from collections.abc import Mapping
-from itertools import chain
 from typing import Any, Dict, Iterable, List
 
 import pyarrow as pa
@@ -28,17 +27,10 @@ from pypaimon.table.row.vector import Vector
 from pypaimon.write.row_input import RowIdInput
 
 
-def validate_write_columns(write_cols):
-    """Validate field selections before changing a live writer's configuration."""
-    names = list(write_cols)
-    if not names:
-        raise ValueError('write columns must not be empty')
-    seen = set()
-    for name in names:
-        if name in seen:
-            raise ValueError("Duplicate write column '%s'" % name)
-        seen.add(name)
-    return names
+def batch_callback(writer, default):
+    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
+    callback = writer.write_arrow_batch
+    return None if getattr(callback, '__func__', None) is default else callback
 
 
 def row_to_named_values(row: InternalRow, table_fields: List[DataField], selected=None) -> Dict[str, Any]:
@@ -49,8 +41,14 @@ def row_to_named_values(row: InternalRow, table_fields: List[DataField], selecte
                 "Rows without field metadata must have the same arity as the "
                 f"table schema: {len(row)} != {len(table_fields)}.")
         fields = table_fields
-    return {field.name: row.get_field(i) for i, field in enumerate(fields)
-            if selected is None or field.name in selected}
+    values = {}
+    for i, field in enumerate(fields):
+        if selected is not None and field.name not in selected:
+            continue
+        if field.name in values:
+            raise ValueError(f"duplicate row field: {field.name}")
+        values[field.name] = row.get_field(i)
+    return values
 
 
 def require_columns(
@@ -127,36 +125,3 @@ def normalize_row_ids(row_ids: RowIdInput):
             raise ValueError('_ROW_ID value must not be null.')
         values.append(int(row_id))
     return values
-
-
-def row_update_values(table, rows, row_ids_by_row, column_names):
-    """Keep one named value map per source row, independent of its target count."""
-    if not column_names:
-        raise ValueError("column_names cannot be empty")
-    if len(rows) != len(row_ids_by_row):
-        raise ValueError(
-            f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
-    selected = set(column_names)
-    values = [row_to_named_values(row, table.fields, selected) for row in rows]
-    for row in values:
-        require_columns(row, column_names, "update_rows_columns")
-    return values
-
-
-def upsert_input(data, update_cols):
-    """Inspect one item for dispatch and keep one-shot inputs iterable."""
-    if isinstance(data, pa.Table):
-        return data, data
-    if isinstance(data, (InternalRow, pa.RecordBatch, dict)):
-        first, data = data, [data]
-    else:
-        items = iter(data)
-        try:
-            first = next(items)
-        except StopIteration:
-            raise ValueError('rows must not be empty.') from None
-        if not isinstance(data, (list, tuple)):
-            data = chain((first,), items)
-    if update_cols == []:
-        raise ValueError('column_names cannot be empty')
-    return first, data

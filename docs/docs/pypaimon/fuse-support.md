@@ -6,9 +6,9 @@ sidebar_position: 7
 
 # FUSE Support
 
-When using PyPaimon REST Catalog to access remote object storage (such as OSS, S3, or HDFS), data access typically goes through remote storage SDKs. However, in scenarios where remote storage paths are mounted locally via FUSE (Filesystem in Userspace), users can access data directly through local filesystem paths for better performance.
-
-This feature enables PyPaimon to use local file access when FUSE mount is available, bypassing remote storage SDKs.
+When a REST catalog's storage is mounted locally through FUSE, you can
+access table files through the mount. Configure the same mount on every
+worker that reads or writes the table.
 
 ## Configuration
 
@@ -16,7 +16,8 @@ This feature enables PyPaimon to use local file access when FUSE mount is availa
 |--------|------|---------|-------------|
 | `fuse.enabled` | Boolean | `false` | Whether to enable FUSE local path mapping |
 | `fuse.root` | String | (none) | FUSE mounted local root path, e.g., `/mnt/fuse/warehouse` |
-| `fuse.validation-mode` | String | `strict` | Validation mode: `strict`, `warn`, or `none` |
+| `fuse.mode` | String | `pvfs` | Map logical database and table names (`pvfs`) or use the storage URI path (`raw`) |
+| `fuse.validation-mode` | String | `strict` | Validation mode, one of `strict`, `warn` or `none` |
 
 ## Usage
 
@@ -40,7 +41,9 @@ catalog = CatalogFactory.create(catalog_options)
 
 ## Validation Modes
 
-Validation is performed on first data access to verify FUSE mount correctness. The `validation-mode` controls behavior when the local path does not exist:
+On first access, PyPaimon checks the local path for the default database
+when the catalog supplies a location. Set `fuse.validation-mode` to choose
+what happens if that path is missing.
 
 | Mode | Behavior | Use Case |
 |------|----------|----------|
@@ -49,15 +52,6 @@ Validation is performed on first data access to verify FUSE mount correctness. T
 | `none` | Skip validation, use directly | Trusted environment, performance first |
 
 **Note**: Configuration errors (e.g., `fuse.enabled=true` but `fuse.root` not configured) will throw exceptions directly, regardless of validation mode.
-
-## How It Works
-
-1. When `fuse.enabled=true`, PyPaimon attempts to use local file access
-2. On first data access, validation is triggered (unless mode is `none`)
-3. Validation fetches the `default` database location and converts it to local path
-4. If local path exists, subsequent data access uses `FuseLocalFileIO`
-5. Path translation uses database/table logical names: remote path `oss://<catalog-id>/<db-id>/<table-id>` → local path `<root>/<db-name>/<table-name>`
-6. If validation fails, behavior depends on `validation-mode`
 
 ## Example Scenario
 
@@ -78,9 +72,7 @@ catalog = CatalogFactory.create({
     'fuse.validation-mode': 'none'
 })
 
-# When reading table 'my_db.my_table', PyPaimon will:
-# 1. Convert "oss://clg-paimon-xxx/db-xxx/tbl-xxx" to "/mnt/fuse/warehouse/my_db/my_table"
-# 2. Use FuseLocalFileIO to read from local path
+# The default pvfs mode maps this table to /mnt/fuse/warehouse/my_db/my_table.
 table = catalog.get_table('my_db.my_table')
 reader = table.new_read_builder().new_read()
 ```

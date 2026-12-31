@@ -37,7 +37,7 @@ from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchM
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta, GlobalIndexMeta
 from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalIndexEvaluation
@@ -114,6 +114,10 @@ class _StubTable:
         self.file_io = object()
         self._entries = entries
 
+    def metadata_reader(self):
+        from pypaimon.table.metadata_reader import TableMetadataReader
+        return TableMetadataReader(self)
+
     def tag_manager(self):
         return None
 
@@ -121,13 +125,7 @@ class _StubTable:
         return types.SimpleNamespace(get_latest_snapshot=lambda: None)
 
     def path_factory(self):
-        class _P:
-            def global_index_path_factory(self_inner):
-                class _G:
-                    def index_path(self_g):
-                        return "/tmp/unused"
-                return _G()
-        return _P()
+        return types.SimpleNamespace(index_path=lambda: "/tmp/unused")
 
     def copy(self, options):
         return self
@@ -216,7 +214,7 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
             return _Plan(self._row_ids)
 
     class _Read:
-        _read_parallelism = 1
+        table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
         def to_arrow(self, splits):
             row_ids = list(splits)
@@ -313,7 +311,7 @@ def _install_raw_full_text_read_builder(table, text_column_name, row_id_to_text,
 
 
 def _patch_snapshot(testcase, entries, snapshot=None):
-    """Stub IndexFileHandler.scan + snapshot resolution."""
+    """Stub TableMetadataReader.index_entries + snapshot resolution."""
 
     if snapshot is None:
         snapshot = types.SimpleNamespace(id=1)
@@ -335,7 +333,7 @@ def _patch_snapshot(testcase, entries, snapshot=None):
         return [e for e in entries if entry_filter(e)]
 
     testcase._scan_patch = mock.patch(
-        "pypaimon.index.index_file_handler.IndexFileHandler.scan",
+        "pypaimon.table.metadata_reader.TableMetadataReader.index_entries",
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(
@@ -379,7 +377,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertIsNone(global_index_live_row_filter.live_rows(_Table()))
 
     def test_live_rows_subtracts_deletion_vector_positions(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 
@@ -457,7 +455,7 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
         self.assertEqual([10, 12, 14], rows.to_list())
 
     def test_live_rows_does_not_readd_deleted_rows_across_overlapping_files(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.search import global_index_live_row_filter
         from pypaimon.table.source.deletion_file import DeletionFile
 
@@ -524,21 +522,17 @@ class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
     def test_empty_row_id_filter_skips_vector_index_load(self):
-        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LuminaVectorGlobalIndexReader,
         )
         from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
             PythonVindexVectorGlobalIndexReader,
         )
-        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+        from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 
         args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
         batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
-        for reader in (VindexVectorGlobalIndexReader(*args),
-                       PythonVindexVectorGlobalIndexReader(*args),
-                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+        for reader in (PythonVindexVectorGlobalIndexReader(*args),
                        LuminaVectorGlobalIndexReader(*args)):
             with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
                     reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
@@ -566,7 +560,7 @@ class VectorOptionsTest(unittest.TestCase):
     """VectorSearch options compatibility."""
 
     def test_shard_filters_share_inclusive_offsets(self):
-        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
         from pypaimon.globalindex.full_text_search import FullTextSearch
 
         first = (1 << 32) - 2
@@ -3099,7 +3093,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
                     "_ROW_ID": pa.array([5, 6], type=pa.int64()),
                 })
 
-            _read_parallelism = 1
+            table = types.SimpleNamespace(options=Options({"read.parallelism": "1"}))
 
             def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]

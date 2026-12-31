@@ -19,7 +19,16 @@
 """Backend-independent MERGE clauses and column references."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Mapping, Optional, Sequence, Union
+
+
+# Older serialized Ray requests refer to this module.
+def __getattr__(name):
+    if name == '_NormalizedClause':
+        from pypaimon.execution.common.merge_inputs import _NormalizedClause
+        return _NormalizedClause
+    raise AttributeError(name)
+
 
 SetSpec = Union[str, Mapping[str, Any]]
 OnSpec = Union[Sequence[str], Mapping[str, str]]
@@ -89,10 +98,3 @@ class WhenNotMatched:
 
     insert: SetSpec
     condition: Optional[str] = None
-
-
-@dataclass
-class _NormalizedClause:
-    spec: Dict[str, Any]
-    condition: Optional[str] = None
-    delete: bool = False

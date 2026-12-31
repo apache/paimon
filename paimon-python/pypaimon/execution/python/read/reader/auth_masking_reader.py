@@ -21,7 +21,7 @@ from typing import Callable, Dict, List, Optional
 
 import pyarrow as pa
 
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.read.arrow_predicate import _apply_predicate_transform
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator

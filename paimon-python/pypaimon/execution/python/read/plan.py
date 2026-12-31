@@ -15,26 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field, replace
-from typing import List, Optional
+from dataclasses import replace
 
-from pypaimon.read.scan_stats import ScanStats
-from pypaimon.read.split import Split
+from pypaimon.table.source.plan import SplitPlan
 
 
-@dataclass
-class Plan:
-    """The mutable split list produced by Python scans."""
-    _splits: List[Split]
-    snapshot_id: Optional[int] = None
-    _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
-
-    def splits(self) -> List[Split]:
-        return self._splits
-
-    def stats(self) -> Optional[ScanStats]:
-        return self._scan_stats
-
+class Plan(SplitPlan):
     def _with_splits(self, splits):
         stats = replace(self._scan_stats) if self._scan_stats is not None else None
         return Plan(list(splits), self.snapshot_id, stats)
