@@ -34,17 +34,9 @@ class ManifestLists(ManifestListReader):
         self.table = table
 
     def read(self, manifest_list_name, file_size=None):
-        return self._metas(self.table._native_table().read_manifest_list(manifest_list_name, file_size))
-
-    def read_all(self, snapshot):
-        if snapshot is None:
-            return []
-        return self._metas(self.table._native_table().read_snapshot_manifests(_native_snapshot(snapshot)))
-
-    def _metas(self, manifests):
         fields = self.table.partition_keys_fields
         metas = []
-        for meta in manifests:
+        for meta in self.table._native_table().read_manifest_list(manifest_list_name, file_size):
             low, high, nulls = meta.partition_stats
             stats = SimpleStats(BinaryRow(low, fields), BinaryRow(high, fields), nulls)
             metas.append(ManifestFileMeta(
@@ -52,6 +44,12 @@ class ManifestLists(ManifestListReader):
                 meta.schema_id, meta.min_row_id, meta.max_row_id, meta.extra_files, meta.min_bucket,
                 meta.max_bucket, meta.min_level, meta.max_level, meta.total_buckets))
         return metas
+
+    def read_all(self, snapshot):
+        if snapshot is None:
+            return []
+        return (self.read(snapshot.base_manifest_list, snapshot.base_manifest_list_size)
+                + self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size))
 
 
 class Manifests(ManifestFileReader):

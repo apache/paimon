@@ -219,8 +219,9 @@ reader uses native.enabled and requires the selected engine to be available.
 Batch and streaming builders share projection, filtering and reader creation.
 An explicit snapshot ID selects the historical fields using the snapshot already
 loaded by the metadata reader. Pinning the head preserves the current read schema.
-Native reads the base and delta manifest lists concurrently in Rust and returns
-them in snapshot order. Python owns its Avro codecs and commit conflict merging.
+Native reads live file entries through Rust's snapshot reader. Physical manifest
+metadata uses the existing list reader, in base-then-delta order. Python owns
+its Avro codecs and commit conflict merging.
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.
 
