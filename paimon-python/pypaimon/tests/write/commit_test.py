@@ -318,11 +318,15 @@ def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_pat
     message.check_from_snapshot = 7
     message.total_buckets = 5
     with patch.dict(sys.modules, {'pypaimon.execution.python.write.commit_message_serializer': None}):
-        imported, rebuilt = to_native_commit_messages(table, [indexed, message], conflict_check=True)
+        imported, rebuilt = to_native_commit_messages(table, [indexed, message])
         assert imported.serialize() == _JAVA_RICH_INDEXED
         assert rebuilt.serialize() == serialize_commit_message(message, [])
     assert rebuilt.total_buckets() == 5
     assert rebuilt.check_from_snapshot() == 7
+    for invalid in (True, -1, 1 << 63):
+        message.check_from_snapshot = invalid
+        with pytest.raises(ValueError, match="Invalid row-ID conflict check snapshot"):
+            to_native_commit_messages(table, [message])
 
 
 def _seed(table):

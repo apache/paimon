@@ -50,20 +50,19 @@ from pypaimon.execution.python.table_paths import PythonTablePaths
 
 class TestRowIdCheckFromMessages(unittest.TestCase):
 
-    def test_minimum_baseline_and_invalid_messages(self):
+    def test_row_id_baselines_depend_on_table_mode(self):
         tagged = CommitMessage((), 0, [], check_from_snapshot=7)
-        self.assertEqual(_row_id_check_from_messages([tagged, tagged]), 7)
-        self.assertIsNone(_row_id_check_from_messages([CommitMessage((), 0, [])]))
-
         newer = CommitMessage((), 0, [], check_from_snapshot=8)
+        untagged = CommitMessage((), 0, [Mock(first_row_id=1)])
+        self.assertEqual(_row_id_check_from_messages([tagged, tagged], True), 7)
+        self.assertIsNone(_row_id_check_from_messages([untagged], True))
+        self.assertEqual(_row_id_check_from_messages([tagged, untagged], False), 7)
         for messages in ([tagged, newer], [newer, tagged]):
-            self.assertEqual(_row_id_check_from_messages(messages), 7)
-        with self.assertRaisesRegex(ValueError, 'Invalid row-id check snapshot'):
-            _row_id_check_from_messages([
-                CommitMessage((), 0, [], check_from_snapshot=-1)])
+            self.assertEqual(_row_id_check_from_messages(messages, False), 7)
+            with self.assertRaisesRegex(ValueError, 'different row-id check snapshots'):
+                _row_id_check_from_messages(messages, True)
         with self.assertRaisesRegex(ValueError, 'missing its check-from snapshot'):
-            _row_id_check_from_messages([
-                tagged, CommitMessage((), 0, [Mock(first_row_id=1)])])
+            _row_id_check_from_messages([tagged, untagged], True)
 
     def test_compaction_lists_are_not_flattened_into_append(self):
         message = CommitMessage(
@@ -76,7 +75,10 @@ class TestRowIdCheckFromMessages(unittest.TestCase):
 
     def test_overwrite_validates_message_baseline(self):
         commit = FileStoreCommit.__new__(FileStoreCommit)
-        with self.assertRaisesRegex(ValueError, 'Invalid row-id check snapshot'):
+        commit.conflict_detection = Mock(data_evolution_enabled=True)
+        with self.assertRaisesRegex(ValueError, 'different row-id check snapshots'):
+            commit.overwrite(None, [CommitMessage((), 0, [], check_from_snapshot=i) for i in (1, 2)], 1)
+        with self.assertRaisesRegex(ValueError, 'Invalid row-ID conflict check snapshot'):
             commit.overwrite(
                 None, [CommitMessage((), 0, [], check_from_snapshot=-1)], 1)
 

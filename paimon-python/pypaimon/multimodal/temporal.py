@@ -199,17 +199,18 @@ class TemporalAlignment:
                 or not isinstance(parallelism, int) or parallelism <= 0):
             raise ValueError("parallelism must be a positive integer.")
 
-        anchor_metadata = _metadata_batches(
-            self._anchor, self._on, self._by, batch_size)
-        new_read = self._anchor._table._temporal.payload_reader()
+        cache = self._anchor._table._temporal.payload_cache()
 
         def prepare_source(source):
-            source.plan()
-            return _RowIdFetcher(source.query, new_read, source.payload_schema.names)
+            fetcher = _RowIdFetcher(source.query, cache, source.by + (source.on,), source.payload_schema.names)
+            source.plan(fetcher.metadata_plan)
+            return fetcher
 
-        tasks = [partial(_RowIdFetcher, self._anchor, new_read)]
+        tasks = [partial(_RowIdFetcher, self._anchor, cache, self._by + (self._on,))]
         tasks.extend(partial(prepare_source, source) for source in self._sources)
         anchor_fetcher, *source_fetchers = _run_source_tasks(tasks, parallelism)
+        anchor_metadata = _metadata_batches(
+            self._anchor, self._on, self._by, batch_size, anchor_fetcher.metadata_plan)
         schema = self._output_schema(anchor_fetcher.schema, source_fetchers)
         self.schema = schema
 
@@ -411,12 +412,9 @@ class _AsOfJoinRight:
         ])
         self._index = None
 
-    def plan(self):
-        metadata = _metadata_table(self.query, self.on, self.by)
-        backend = self.query._table._temporal
-        self._time_keys = backend.time_keys(metadata[self.on].combine_chunks(), self.time_type)
-        self._row_ids = metadata[_ROW_ID].combine_chunks()
-        self._index = backend.build_index(self, metadata)
+    def plan(self, plan):
+        metadata = _metadata_table(self.query, self.on, self.by, plan)
+        self._index = self.query._table._temporal.build_index(self, metadata)
 
     @staticmethod
     def output_field(field, effective=True):
@@ -693,21 +691,20 @@ def _table_schema(query):
     return PyarrowFieldParser.from_paimon_schema(query._table.fields)
 
 
-def _metadata_table(query, on, by):
+def _metadata_table(query, on, by, plan):
     read_builder, splits, key_columns, output_columns = (
-        _metadata_builders(query, on, by))
+        _metadata_builders(query, on, by, plan))
     if getattr(query, "_temporal_empty", False):
         return _empty_metadata(query, key_columns, output_columns)
     arrow = read_builder.new_read().to_arrow(splits)
     metadata = arrow.select(output_columns).combine_chunks()
     _validate_metadata(query, metadata, key_columns)
-    sort_keys = [(name, "ascending") for name in output_columns]
-    return metadata.take(pc.sort_indices(metadata, sort_keys=sort_keys))
+    return metadata
 
 
-def _metadata_batches(query, on, by, batch_size):
+def _metadata_batches(query, on, by, batch_size, plan=None):
     read_builder, splits, key_columns, output_columns = (
-        _metadata_builders(query, on, by))
+        _metadata_builders(query, on, by, plan))
     if getattr(query, "_temporal_empty", False):
         return
     read = read_builder.new_read()
@@ -726,7 +723,7 @@ def _metadata_batches(query, on, by, batch_size):
         reader.close()
 
 
-def _metadata_builders(query, on, by):
+def _metadata_builders(query, on, by, plan):
     key_columns = list(dict.fromkeys(by + (on,)))
     output_columns = key_columns + [_ROW_ID]
     table = query._table.copy_without_time_travel({
@@ -738,7 +735,7 @@ def _metadata_builders(query, on, by):
     if query._limit is not None:
         plan_builder = plan_builder.with_limit(query._limit)
     read_builder, splits = table._temporal.metadata_read(
-        query, plan_builder, key_columns, output_columns)
+        query, plan_builder, key_columns, output_columns, plan)
     return read_builder, splits, key_columns, output_columns
 
 
@@ -763,7 +760,7 @@ def _validate_metadata(query, metadata, key_columns):
 
 class _RowIdFetcher:
 
-    def __init__(self, query, new_read, output_names=None):
+    def __init__(self, query, cache, keys, output_names=None):
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -797,8 +794,8 @@ class _RowIdFetcher:
             plan_builder = plan_builder.with_projection(plan_projection)
         query._apply_filters(plan_builder)
         projection = visible_projection or [field.name for field in table.fields]
-        self._read, splits, self._schema = table._temporal.payload_read(
-            query, plan_builder, projection, new_read, self._schema, visible_paths)
+        self._read, splits, self._schema, self.metadata_plan = table._temporal.payload_read(
+            query, plan_builder, projection, cache, self._schema, visible_paths, keys)
         self._row_id_index = table._row_id_index(splits)
 
     @property
