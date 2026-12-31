@@ -21,6 +21,7 @@ from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.execution.python.read.window_index import PythonWindowIndex
 from pypaimon.execution.python.read.split_adapter import read_split, read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
@@ -40,6 +41,7 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+    window_index = PythonWindowIndex
     take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
 
     @staticmethod
@@ -76,23 +78,6 @@ class PythonReadBuilder(ReadBuilder):
     def read_system_table(read, splits):
         from pypaimon.execution.python.read.system.reader import read_system_table
         return read_system_table(read, splits)
-
-    @staticmethod
-    def window_indices(row_ids, groups, offsets, constant_pad):
-        positions, plans = {}, []
-        for start, length, anchor in groups:
-            indices, padding = [], []
-            for delta in offsets:
-                position = anchor + delta
-                clipped = min(max(position, 0), length - 1)
-                padding.append(position != clipped)
-                if constant_pad and position != clipped:
-                    indices.append(None)
-                else:
-                    row_id = int(row_ids[start + clipped])
-                    indices.append(positions.setdefault(row_id, len(positions)))
-            plans.append((indices, padding))
-        return list(positions), plans
 
     @staticmethod
     def frame_reader(table, snapshot, columns):

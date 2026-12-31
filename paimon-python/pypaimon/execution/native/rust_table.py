@@ -82,10 +82,10 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def window_indices(row_ids, groups, offsets, constant_pad):
+    def window_index(row_ids, group_starts):
         import pyarrow as pa
-        from pypaimon_rust.data import window_indices
-        return window_indices(pa.array(row_ids, type=pa.int64()), groups, offsets, constant_pad)
+        from pypaimon_rust.data import WindowIndex
+        return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
 
     @staticmethod
     def frame_reader(table, snapshot, columns):
