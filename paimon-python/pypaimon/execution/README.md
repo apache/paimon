@@ -142,6 +142,7 @@ pypaimon/
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
+        row_input.py            Named row values and BLOB conversion for Python writers
         commit_message_serializer.py Java v14 commit message decoding
         merge_transform.py      Projection planning and first-match clause evaluation
         merge_assignment.py     Arrow assignment and callable evaluation

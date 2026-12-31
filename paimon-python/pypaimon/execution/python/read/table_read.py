@@ -159,6 +159,13 @@ class PythonTableRead:
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
     @staticmethod
+    def prefetch_rows(dataset, splits):
+        if not dataset._limit_covers_all_splits():
+            return dataset._row_dicts(dataset.table_read.to_iterator(splits))
+        from pypaimon.execution.python.read.torch_prefetch import prefetch_rows
+        return prefetch_rows(dataset, splits)
+
+    @staticmethod
     def supports_row_id_projection(read):
         projection = read.output_projection
         return (read.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)

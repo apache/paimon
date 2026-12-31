@@ -37,9 +37,7 @@ def prefetch_rows(dataset, splits):
     def put_item(tag: int, payload):
         while not stop.is_set():
             try:
-                # A full queue must not hold a cancelled producer longer than
-                # the join budget. Poll cancellation even when the configured
-                # queue timeout is much longer than that budget.
+                # Poll for cancellation when a slow consumer fills the queue.
                 q.put((tag, payload), timeout=0.1)
                 return True
             except queue.Full:

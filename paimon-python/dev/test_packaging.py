@@ -231,7 +231,10 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/common/merge_arrow.py",
             "pypaimon/execution/common/merge_inputs.py",
             "pypaimon/execution/python/write/merge_inputs.py",
-            "pypaimon/execution/common/row_input.py",
+            "pypaimon/execution/python/write/row_input.py",
+            "pypaimon/execution/python/read/raw_files.py",
+            "pypaimon/execution/python/read/torch_prefetch.py",
+            "pypaimon/execution/python/read/window_index.py",
             "pypaimon/execution/python/write/pandas_input.py",
             "pypaimon/execution/python/catalog_branch_manager.py",
             "pypaimon/execution/python/filesystem_branch_manager.py",
@@ -316,6 +319,7 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("common", "python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/execution/common/row_input.py",
             "pypaimon/branch/catalog_branch_manager.py",
             "pypaimon/branch/filesystem_branch_manager.py",
             "pypaimon/common/like_optimization.py",

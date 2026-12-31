@@ -45,7 +45,6 @@ class PythonReadBuilder(ReadBuilder):
 
     prepare_read = reader.PythonTableRead
     torch = reader.PythonTableRead
-    supports_prefetch = False
     captures_scan_request = False
     window_index = PythonWindowIndex
     plan_windows = staticmethod(PythonWindowIndex.plan)

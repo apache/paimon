@@ -131,9 +131,6 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
     def new_indexed_lookup(self, key):
         return self.table._read.new_indexed_lookup(self.table, key)
 
-    def take_indices(self, found, requested):
-        return self.table._read.take_indices(found, requested)
-
     def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.
 

@@ -28,7 +28,6 @@ from pypaimon.schema.data_types import AtomicType, DataField
 
 
 __all__ = ['planner', 'reader', 'schema_for_fields', 'torch']
-supports_prefetch = True
 captures_scan_request = True
 
 

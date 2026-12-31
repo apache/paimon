@@ -20,6 +20,12 @@
 from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS
 
 
+def prefetch_rows(dataset, splits):
+    from pypaimon.execution.native.read.table_read import read_rows
+    # One ordered stream shares the row quota across all splits.
+    return dataset._row_dicts(read_rows(dataset.table_read, splits, dataset.prefetch_concurrency))
+
+
 def supports_row_id_projection(read):
     return True
 

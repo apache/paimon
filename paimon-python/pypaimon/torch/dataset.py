@@ -498,16 +498,12 @@ class TorchIterDataset(_BaseTorchIterDataset):
         worker_info = torch.utils.data.get_worker_info()
         splits_to_process = self._worker_splits(worker_info)
 
-        if self.prefetch_concurrency > 1 and self.table_read.table._read.supports_prefetch:
-            # A single ordered reader shares the row quota across all splits.
-            worker_iterator = self.table_read.table._read.reader.read_rows(
-                self.table_read, splits_to_process, self.prefetch_concurrency)
-        elif self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
-            from pypaimon.execution.python.read.torch_prefetch import prefetch_rows
-            yield from prefetch_rows(self, splits_to_process)
-            return
+        if self.prefetch_concurrency > 1:
+            yield from self.table_read.table._read.torch.prefetch_rows(self, splits_to_process)
         else:
-            worker_iterator = self.table_read.to_iterator(splits_to_process)
+            yield from self._row_dicts(self.table_read.to_iterator(splits_to_process))
+
+    def _row_dicts(self, worker_iterator):
         try:
             for offset_row in worker_iterator:
                 yield self._row_to_dict(offset_row)
