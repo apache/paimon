@@ -39,13 +39,6 @@ def create_shard_update_execution(table, projection, columns, commit_user, shard
                                      stream=stream, plan=plan, owner=owner)
 
 
-def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
-                                   stream=None, owner=None):
-    """Select one incremental updater before capturing target files."""
-    return table._write.create_row_id_update(
-        table, commit_user, commit_identifier, precomputed, stream=stream, owner=owner)
-
-
 def create_row_id_delete_execution(table, precomputed=None):
     """Select one deleter, reusing captured metadata when supplied."""
     return table._write.create_row_id_delete(table, precomputed)

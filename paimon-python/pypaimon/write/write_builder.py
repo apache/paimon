@@ -57,6 +57,8 @@ class WriteBuilder(ABC):
         applications. Configure it before creating operations; existing
         operations retain the identity they were created with.
         """
+        if not isinstance(commit_user, str):
+            raise TypeError('commit_user must be a string')
         self.commit_user = commit_user
         return self
 

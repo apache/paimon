@@ -21,7 +21,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
-from pypaimon.execution.common.merge_inputs import _NormalizedClause
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _resolve_num_partitions,
@@ -83,7 +82,7 @@ class _SelfMergeUpdateContext:
     scan_table: Any
     predicate: Any
     read_type: list
-    clauses: List[_NormalizedClause]
+    clauses: Sequence[Any]
     update_schema: pa.Schema
     callable_input_columns: Optional[List[str]]
 
@@ -99,7 +98,7 @@ class _SelfMergeUpdatePlan:
 def build_self_merge_update_plan(
     *,
     table,
-    clauses: List[_NormalizedClause],
+    clauses: Sequence[Any],
     projection,
     snapshot_id: Optional[int] = None,
     scan_predicate=None,
@@ -169,9 +168,7 @@ def _apply_self_merge_update_group(context, group_plan):
     )
     row_id_name, *update_columns = context.update_schema.names
     transforms = context.table._write.merge_transforms()
-    mixed = any(clause.delete for clause in context.clauses)
-    factory = transforms.for_matched if mixed else transforms.for_updates
-    transform = factory(
+    transform = transforms.for_matched(
         context.clauses,
         [(row_id_name, row_id_name)],
         context.update_schema,
@@ -183,13 +180,9 @@ def _apply_self_merge_update_group(context, group_plan):
             if batch.num_rows == 0:
                 continue
             matched = pa.Table.from_batches([batch])
-            updates = transform(_self_merge_aliases(
-                matched, row_id_name,
-            ))
-            if mixed:
-                updates, ids = updates
-                if len(ids):
-                    delete_parts.append(ids)
+            updates, ids = transform(_self_merge_aliases(matched, row_id_name))
+            if len(ids):
+                delete_parts.append(ids)
             if updates.num_rows > 0:
                 update_parts.append(updates)
 
@@ -276,7 +269,7 @@ def distributed_self_merge_update_apply(
 def build_self_merge_delete_ds(
     *,
     target_identifier: str,
-    clauses: List[_NormalizedClause],
+    clauses: Sequence[Any],
     projection,
     catalog_options: Dict[str, str],
     snapshot_id: Optional[int] = None,
@@ -708,7 +701,7 @@ def build_not_matched_insert_ds(
     target_identifier: str,
     source_ds,
     source_on: Sequence[str],
-    clauses: List[_NormalizedClause],
+    clauses: Sequence[Any],
     projection,
     catalog_options: Dict[str, str],
     num_partitions: int,

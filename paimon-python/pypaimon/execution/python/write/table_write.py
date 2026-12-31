@@ -93,7 +93,10 @@ class PythonTableWrite:
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         if bucket is not None:
             return self._write_precomputed_bucket(data, bucket)
-        data = self._prepare_arrow_data(data)
+        return self.write_prepared_arrow_batch(self._prepare_arrow_data(data))
+
+    def write_prepared_arrow_batch(self, data: pa.RecordBatch):
+        """Route an already validated batch without filtering or casting it twice."""
         if data.num_rows == 0:
             return
 

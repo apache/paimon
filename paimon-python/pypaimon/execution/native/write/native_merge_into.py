@@ -19,7 +19,7 @@
 
 from pypaimon.execution.native.read.builder import _native_read_builder
 from pypaimon.execution.native.runtime import unsupported_native
-from pypaimon.execution.native.write.merge_transform import compile_actions, normalize_on, validate_source_columns
+from pypaimon.execution.native.write.merge_transform import normalize_on, prepare_clauses, validate_source_columns
 from pypaimon.execution.native.write.native_update import _new_update
 
 
@@ -30,10 +30,8 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
 
     target_keys, source_keys = normalize_on(on)
     self_merge = _is_self_merge(table, source, target_keys, source_keys)
-    keys = dict(zip(target_keys, source_keys))
-    actions, inserts, required = compile_actions(
-        table.field_names, keys, matched, not_matched, partition_keys=table.partition_keys,
-        self_merge=self_merge, on_pairs=list(zip(source_keys, target_keys)))
+    actions, inserts, required = prepare_clauses(
+        table, matched, not_matched, target_keys, source_keys, self_merge)
     if _is_table_like(source):
         if not self_merge and source.is_primary_key_table and not source.trimmed_primary_keys:
             unsupported_native("MERGE source")

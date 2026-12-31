@@ -20,8 +20,6 @@ from typing import Any, Iterable, List, Mapping, Optional, Sequence
 import pyarrow
 import pyarrow as pa
 
-from pypaimon.execution.common.merge_inputs import prepare_merge
-from pypaimon.execution.common.row_id import create_shard_update_execution
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -63,6 +61,7 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
+        from pypaimon.execution.common.row_id import create_shard_update_execution
         return create_shard_update_execution(
             self.table, self.projection, self.update_cols, self.commit_user,
             shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), owner=self)
@@ -132,6 +131,7 @@ class BatchTableUpdate(TableUpdate):
             when_not_matched: Sequence = (),
     ) -> List[BatchCommitMessage]:
         """Prepare batch MERGE INTO commit messages."""
+        from pypaimon.execution.common.merge_inputs import prepare_merge
         return prepare_merge(
             self.table, source, on, when_matched, when_not_matched, self.commit_user,
             BATCH_COMMIT_IDENTIFIER, stream=False, owner=self)
@@ -216,6 +216,7 @@ class StreamTableUpdate(TableUpdate):
     ) -> List[BatchCommitMessage]:
         """Prepare stream MERGE INTO commit messages."""
         commit_identifier = validate_commit_identifier(commit_identifier)
+        from pypaimon.execution.common.merge_inputs import prepare_merge
         return prepare_merge(
             self.table, source, on, when_matched, when_not_matched, self.commit_user,
             commit_identifier, stream=True, owner=self)
@@ -226,6 +227,7 @@ class ShardTableUpdator:
 
     def __init__(self, table, projection: Optional[List[str]],
                  write_cols: List[str], commit_user, shard_num: int, total_shard_count: int):
+        from pypaimon.execution.common.row_id import create_shard_update_execution
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
 

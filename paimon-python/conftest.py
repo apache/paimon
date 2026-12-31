@@ -102,7 +102,7 @@ def _track_operations():
     def native_row_update(owner, messages, *args, **kwargs):
         return messages and owner.table._write is builder
 
-    def updated(owner, messages, *args, **kwargs):
+    def updated(_receiver, messages, *args, **kwargs):
         return messages
 
     _track(NativeTableScan, '_plan', 'plan', prepared)

@@ -21,7 +21,14 @@
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence, Union
 
-from pypaimon.execution.common.merge_inputs import _NormalizedClause  # noqa: F401 - serialized Ray clauses
+
+# Older serialized Ray requests refer to this module.
+def __getattr__(name):
+    if name == '_NormalizedClause':
+        from pypaimon.execution.common.merge_inputs import _NormalizedClause
+        return _NormalizedClause
+    raise AttributeError(name)
+
 
 SetSpec = Union[str, Mapping[str, Any]]
 OnSpec = Union[Sequence[str], Mapping[str, str]]

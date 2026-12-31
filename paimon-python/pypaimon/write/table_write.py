@@ -22,7 +22,6 @@ import pyarrow as pa
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.common.row_input import batch_callback
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 if TYPE_CHECKING:
@@ -43,6 +42,7 @@ class TableWrite:
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
+        from pypaimon.execution.common.row_input import batch_callback
         callback = batch_callback(self, TableWrite.write_arrow_batch)
         return self._execution.write_arrow(data, bucket, write_batch=callback)
 
@@ -57,6 +57,7 @@ class TableWrite:
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
+        from pypaimon.execution.common.row_input import batch_callback
         callback = batch_callback(self, TableWrite.write_arrow_batch)
         return self._execution.write_pandas(dataframe, write_batch=callback)
 

@@ -140,6 +140,8 @@ class PythonTableMergeInto:
 
 
 def _build_tables(target_table, source_table, matched, not_matched, ctx: _PrepareCtx, *, target_empty):
+    if not ctx.is_self_merge and not source_table.num_rows:
+        return None, None, None
     updates, deletes, inserts = ctx.plan.updates, ctx.plan.deletes, ctx.plan.inserts
     # UPDATE includes the conditions of every matched clause. Its input also
     # covers DELETE, and every non-self projection includes the join keys.

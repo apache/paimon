@@ -183,10 +183,10 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
-        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
-    )
     read_columns = tuple(dict.fromkeys(read_columns or ()))
+    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
+        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge, read_columns,
+    )
     has_callable = any(
         callable(value) and not isinstance(value, type)
         for clause in when_matched if not clause.delete and clause.update != '*'

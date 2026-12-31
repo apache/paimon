@@ -84,6 +84,22 @@ def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, in
     assert instrumentation._counts == {operation: 1}
 
 
+def test_merge_tracking_forwards_owner(monkeypatch, instrumentation):
+    from pypaimon.execution.native.write import native_merge_into
+
+    request = object()
+    messages = [object()]
+
+    def merge(table, *, owner):
+        assert owner is request
+        return messages
+
+    monkeypatch.setattr(native_merge_into, 'create_native_merge_into', merge)
+    instrumentation._track_operations()
+    assert native_merge_into.create_native_merge_into(object(), owner=request) is messages
+    assert instrumentation._counts == {'update.merge': 1}
+
+
 def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):
     from pypaimon.execution.native.write.native_write import NativeTableWrite
 

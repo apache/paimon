@@ -18,8 +18,18 @@
 
 """Arrow inputs shared by MERGE callbacks and distributed updates."""
 
-from pypaimon.execution.common.merge_arrow import (
-    _merge_callable_input, build_delete_schema, build_update_schema, restore_join_keys,
-)
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pypaimon.execution.common.merge_arrow import (
+        _merge_callable_input, build_delete_schema, build_update_schema, restore_join_keys,
+    )
 
 __all__ = ['build_delete_schema', 'build_update_schema', 'restore_join_keys', '_merge_callable_input']
+
+
+def __getattr__(name):
+    if name in __all__:
+        from pypaimon.execution.common import merge_arrow
+        return getattr(merge_arrow, name)
+    raise AttributeError(name)

@@ -80,7 +80,7 @@ class _MergePlan:
     matched_conditions: List[Optional[str]]
 
 
-def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge):
+def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge, read_columns=()):
     from pypaimon.execution.python.write.merge_inputs import _prepare_clauses, required_source_columns
     updates, appends = _prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge)
     return updates, appends, required_source_columns(updates, appends)

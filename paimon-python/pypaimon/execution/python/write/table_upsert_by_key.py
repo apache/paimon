@@ -16,6 +16,7 @@
 # under the License.
 
 import struct
+from contextlib import ExitStack, closing
 from functools import cached_property
 from itertools import chain, groupby
 from typing import Any, Dict, List, Optional, Tuple
@@ -78,7 +79,7 @@ class PythonTableUpsert:
         self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
         self._data = data
         self._keys = upsert_keys
-        self._columns = self.table.field_names if update_cols is None else list(update_cols)
+        self._columns = self.table.field_names if update_cols is None else list(dict.fromkeys(update_cols))
 
     def upsert(self):
         from pypaimon.execution.python.read.auth_support import _authorize_update
@@ -113,9 +114,20 @@ class PythonTableUpsert:
         if not groups:
             raise ValueError('Input data is empty.')
 
-        # Validate every winning shape before staging any file, including
-        # appends in partitions following an otherwise valid update.
+        with ExitStack() as resources:
+            plans = self._prepare_partitions(groups, keys, arrow, resources)
+        stage = self._upsert_partition if arrow else self._upsert_row_partition
+        messages = []
+        for plan in plans:
+            messages.extend(stage(*plan))
+        return messages
+
+    def _prepare_partitions(self, groups, keys, arrow, resources):
+        # Finish matching and validate all winning append batches before the
+        # first row-ID rewrite, even if an invalid row is in a later partition.
         plans = []
+        validator = None
+        partition_keys = self.table.partition_keys
         for partition, winners in groups.items():
             spec = dict(zip(partition_keys, partition))
             ids = self._build_key_to_row_ids_map(keys, spec, set(winners))
@@ -135,17 +147,20 @@ class PythonTableUpsert:
                         raise ValueError("upsert_by_key requires appended rows in the same partition "
                                          "to have the same field set.")
                     new.append(item)
-            append_cols = [name for name in self.table.field_names if append_fields and name in append_fields]
+            columns = [name for name in self.table.field_names if append_fields and name in append_fields]
             if arrow:
                 matched = self._matched_table(matched)
-                new = self._take(new, append_cols) if new else None
-            plans.append((matched, new, append_cols))
-
-        stage = self._upsert_partition if arrow else self._upsert_row_partition
-        messages = []
-        for plan in plans:
-            messages.extend(stage(*plan))
-        return messages
+                if new:
+                    # Reuse one writer for validation only. Staging later owns
+                    # at most one open partition writer at a time.
+                    if validator is None:
+                        validator = resources.enter_context(closing(create_write_execution(self.table, self._user)))
+                    validator.with_write_type(columns)
+                    new = validator._prepare_arrow_data(self._take(new, columns))
+                else:
+                    new = None
+            plans.append((matched, new, columns))
+        return plans
 
     def _arrow_entries(self, batches, keys):
         for batch in batches:
@@ -173,7 +188,7 @@ class PythonTableUpsert:
         from pypaimon.table.row.generic_row import GenericRow
 
         for row in rows:
-            values = row if isinstance(row, dict) else row_to_named_values(row, self.table.fields)
+            values = row.copy() if isinstance(row, dict) else row_to_named_values(row, self.table.fields)
             unknown = values.keys() - self.table.field_dict.keys()
             if unknown:
                 raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
@@ -231,17 +246,15 @@ class PythonTableUpsert:
         return RowIdFileIndex.from_table(self.table)
 
     def _append(self, data, columns):
-        writer = create_write_execution(self.table, self._user)
-        try:
+        with closing(create_write_execution(self.table, self._user)) as writer:
             writer.with_write_type(columns)
             if isinstance(data, pa.Table):
-                writer.write_arrow(data)
+                for batch in data.to_batches():
+                    writer.write_prepared_arrow_batch(batch)
             else:
                 for row, values in data:
                     writer.write_named_row(row, values)
             return writer.prepare_commit(self._identifier)
-        finally:
-            writer.close()
 
     def _build_key_to_row_ids_map(
             self,

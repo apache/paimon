@@ -18,10 +18,14 @@
 from typing import Dict, List, Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.execution.common.commit import claim_batch, close_commit, messages_for_commit, publish  # noqa: F401
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
 from pypaimon.table.sink import BatchCommitMessage
+
+
+def messages_for_commit(table, messages):
+    from pypaimon.execution.common.commit import messages_for_commit as prepare
+    return prepare(table, messages)
 
 
 class TableCommit:
@@ -64,6 +68,7 @@ class TableCommit:
         return execution.abort(messages)
 
     def close(self):
+        from pypaimon.execution.common.commit import close_commit
         close_commit(self)
 
 
@@ -79,11 +84,13 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
             commit_messages: List[BatchCommitMessage],
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit once, attaching optional properties to the snapshot."""
+        from pypaimon.execution.common.commit import claim_batch, publish
         claim_batch(self)
         publish(self, commit_messages, BATCH_COMMIT_IDENTIFIER, snapshot_properties)
 
     def truncate_table(self) -> None:
         """Truncate the entire table, deleting all data."""
+        from pypaimon.execution.common.commit import claim_batch
         claim_batch(self)
         return self._prepare([])[0].truncate_table(BATCH_COMMIT_IDENTIFIER)
 
@@ -108,4 +115,5 @@ class StreamTableCommit(TableCommit):
             commit_identifier: int,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit a stream checkpoint with optional snapshot properties."""
+        from pypaimon.execution.common.commit import publish
         publish(self, commit_messages, commit_identifier, snapshot_properties)

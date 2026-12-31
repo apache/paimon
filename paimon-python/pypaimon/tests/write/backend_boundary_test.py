@@ -38,6 +38,17 @@ def _table(tmp_path, options=None, *, native=False, partition_keys=None):
 
 
 @pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+def test_explicit_none_cannot_replace_the_builder_identity(tmp_path, native, stream):
+    table = _table(tmp_path, native=native)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    user = builder.commit_user
+    with pytest.raises(TypeError, match='commit_user'):
+        builder.with_commit_user(None)
+    assert builder.commit_user == user
+
+
+@pytest.mark.parametrize('native', [False, True])
 def test_overwrite_rejects_updates_before_staging(tmp_path, native):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'},
                    native=native, partition_keys=['value'])

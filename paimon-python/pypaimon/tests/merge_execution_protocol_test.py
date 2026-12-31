@@ -456,15 +456,17 @@ def test_ray_preparation_does_not_require_python_datafusion(
     else:
         output_schema = ctx.plan.inserts.output_schema
         transform = transforms.for_inserts(not_matched, output_schema)
-    batch = (pa.table({'s.id': pa.array([1], pa.int32()), 's.value': pa.array([10], pa.int32())})
-             if operation == 'insert' else _joined_batch())
+    batch = (pa.table({'s.id': pa.array([1, 2], pa.int32())}) if operation == 'insert'
+             else _joined_batch().drop(['s.value']))
+    batch = batch.append_column('s.value', pa.array([10, -1], pa.int32()))
     transform = pickle.loads(pickle.dumps(transform))
     result = transform(batch)
     assert result.schema == output_schema
-    assert result.num_rows == batch.num_rows
-    assert (matched or not_matched)[0].condition == 's.value > 0'
-    if self_merge:
-        assert any(c.delete for c in transform.clauses) == (operation == 'delete')
+    assert result.num_rows == 1
+    if operation != 'insert':
+        assert result['_ROW_ID'].to_pylist() == [7]
+    if operation != 'delete':
+        assert result['value'].to_pylist() == [5]
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])

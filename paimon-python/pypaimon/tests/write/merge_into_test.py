@@ -76,6 +76,18 @@ def _rows(table):
 
 
 @pytest.mark.python_only
+def test_empty_source_skips_target_scan_and_join(tmp_path):
+    table = _table(tmp_path, [dict(id=1, value=10, name='old')])
+    source = pa.table({'id': [], 'value': [], 'name': []})
+    update = table.new_batch_write_builder().new_update()
+    with patch('pypaimon.execution.python.write.merge_into._read_table',
+               side_effect=AssertionError('empty source triggered a target scan')):
+        for clause in [WhenMatched.update({'value': 's.value'}), WhenMatched.delete()]:
+            assert update.merge_into(source, on=['id'], when_matched=[clause]) == []
+        assert update.merge_into(source, on=['id'], when_not_matched=[WhenNotMatched('*')]) == []
+
+
+@pytest.mark.python_only
 @pytest.mark.parametrize("insert", [False, True])
 def test_mixed_actions_share_one_target_read(tmp_path, insert):
     from pypaimon.execution.python.write import merge_into as execution
