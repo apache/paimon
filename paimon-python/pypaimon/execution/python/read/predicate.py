@@ -31,6 +31,7 @@ from pyarrow import dataset as pyarrow_dataset
 
 from pypaimon.common.predicate import (
     ARRAY_METHODS, ArrayLiterals, Predicate, TimeLiterals, TimestampLiterals, _null_literal)
+from pypaimon.common.predicate_builder import try_optimize_like
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.common.decimal_arrow_predicate import DecimalLiteral, decimal_arrow_expression
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -644,7 +645,12 @@ class EndsWith(Tester):
         return isinstance(val, str) and val.endswith(literals[0])
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
-        return not _null_literal(literals)
+        if _null_literal(literals):
+            return False
+        # A suffix or substring can match a value strictly between the bounds.
+        if not isinstance(min_v, str) or min_v != max_v or not isinstance(literals[0], str):
+            return True
+        return self.test_by_value(min_v, literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
@@ -660,7 +666,11 @@ class Contains(Tester):
         return isinstance(val, str) and literals[0] in val
 
     def test_by_stats(self, min_v, max_v, literals) -> bool:
-        return not _null_literal(literals)
+        if _null_literal(literals):
+            return False
+        if not isinstance(min_v, str) or min_v != max_v or not isinstance(literals[0], str):
+            return True
+        return self.test_by_value(min_v, literals)
 
     def test_by_arrow(self, val, literals) -> bool:
         return True
@@ -780,6 +790,17 @@ class Like(Tester):
 class NotLike(Like):
     name = "notLike"
     negated = True
+
+    def test_by_stats(self, min_v, max_v, literals) -> bool:
+        if _null_literal(literals):
+            return False
+        optimized = try_optimize_like(literals[0])
+        if optimized is None or optimized[0] != 'starts_with':
+            return True
+        # Strings with the same prefix form a contiguous interval.
+        prefix = optimized[1]
+        return not (isinstance(min_v, str) and isinstance(max_v, str)
+                    and min_v.startswith(prefix) and max_v.startswith(prefix))
 
 
 def _array_element_key(value, float_format=None):

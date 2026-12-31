@@ -16,6 +16,7 @@
 
 import math
 import struct
+from contextlib import closing
 from datetime import datetime
 
 import pyarrow as pa
@@ -24,11 +25,15 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_update_by_row_id import _RowIdUpdateFileWriter
+from pypaimon.execution.python.write.writer.metadata_stats import _ParquetBounds, build_stats
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
-from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer
+from pypaimon.write.commit_message import CommitMessage
 
 
 pytestmark = pytest.mark.python_only
@@ -150,6 +155,81 @@ def test_append_manifest_stats_modes(tmp_path, mode):
     assert _bounds(file.value_stats) == expected[mode or 'truncate(16)']
     assert file.value_stats.null_counts == ([] if mode == 'none' else [0, 1])
     assert file.value_stats_cols == ([] if mode == 'none' else None)
+
+
+@pytest.mark.parametrize('mode,category_files,sku_files', [
+    ('full', 0, 0),
+    ('truncate(3)', 1, 0),  # K4A .. K4C still share the excluded prefix.
+    ('truncate(2)', 1, 1),  # K4 .. K5 no longer proves that every value starts with K4.
+    ('counts', 1, 1),
+    ('none', 1, 1),
+])
+def test_string_predicate_file_pruning(tmp_path, mode, category_files, sku_files):
+    table = _write(tmp_path, pa.table({
+        'id': [1, 2, 3], 'category': ['app-west', 'app-west', None], 'sku': ['K4A42', 'K4B43', None],
+    }), {'metadata.stats-mode': mode})
+    for condition, files, ids in [
+            ("category LIKE '%east'", category_files, []),
+            ("category LIKE '%-eas%'", category_files, []),
+            ("sku NOT LIKE 'K4%'", sku_files, []),
+            ("category LIKE '%west'", 1, [1, 2]),
+            ("category LIKE '%-wes%'", 1, [1, 2]),
+            ("sku NOT LIKE 'K4A%'", 1, [2]),
+            ("sku NOT LIKE 'K4%' OR sku IS NULL", 1, [3])]:
+        read = table.new_read_builder().with_filter(condition).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        assert sum(len(split.files) for split in splits) == files, condition
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == ids, condition
+
+
+def test_string_predicates_on_imported_parquet_with_partial_stats(tmp_path):
+    data = pa.table({
+        'id': pa.array([1, 2, 3, 4, 5, 6], type=pa.int32()),
+        'category': ['app-west'] * 3 + ['app-east', 'bpp-' + 'x' * 5000, None],
+    })
+    path = tmp_path / 'events.parquet'
+    pq.write_table(data, path, row_group_size=3)
+    metadata = pq.read_metadata(path)
+    # The long string prevents the second row group from reporting category bounds.
+    first = metadata.row_group(0).column(1).statistics
+    second = metadata.row_group(1).column(1).statistics
+    assert first.min == first.max == 'app-west'
+    assert second is None or not second.has_min_max
+
+    table = _import_parquet(path, data, metadata)
+    file, = _files(table)
+    assert _bounds(file.value_stats) == ([1, None], [6, None])
+    for condition, ids in [
+            ("category LIKE '%east'", [4]),
+            ("category LIKE '%-eas%'", [4]),
+            ("category NOT LIKE 'app-w%'", [4, 5])]:
+        read = table.new_read_builder().with_filter(condition).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        assert sum(len(split.files) for split in splits) == 1, condition
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == ids, condition
+
+
+def _import_parquet(path, data, metadata):
+    catalog = CatalogFactory.create({'warehouse': str(path.parent)})
+    catalog.create_database('db', False)
+    schema = Schema.from_pyarrow_schema(data.schema, options={'bucket': '-1', 'file.format': 'parquet'})
+    catalog.create_table('db.stats', schema, False)
+    table = catalog.get_table('db.stats')
+    # Use only footer bounds, as an importer cannot fall back to the writer's Arrow values.
+    footer = _ParquetBounds(metadata)
+    stats = []
+    for field in data.schema:
+        minimum, maximum = footer.bounds(field.name, field.type) or (None, None)
+        stats.append((minimum, maximum, data.column(field.name).null_count))
+    empty = GenericRow([], [])
+    file = DataFileMeta.create(
+        file_name='data-imported.parquet', file_size=path.stat().st_size, row_count=metadata.num_rows,
+        min_key=empty, max_key=empty, key_stats=SimpleStats.empty_stats(), value_stats=build_stats(table.fields, stats),
+        min_sequence_number=0, max_sequence_number=0, schema_id=table.table_schema.id, level=0,
+        extra_files=[], external_path=str(path))
+    with closing(table.new_batch_write_builder().new_commit()) as commit:
+        commit.commit([CommitMessage((), 0, [file])])
+    return table
 
 
 @pytest.mark.parametrize('dense', [True, False])

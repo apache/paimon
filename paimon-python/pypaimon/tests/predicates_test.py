@@ -175,6 +175,22 @@ def test_combine_constant_predicates(combine, neutral, decisive):
     assert combine([]) is None
 
 
+@pytest.mark.parametrize('minimum,maximum', [
+    (None, 'K4Z'), ('K4A', None), (None, None), ('K4A', 'K4Z'),
+])
+def test_string_predicates_keep_inconclusive_stats(minimum, maximum):
+    fields = [DataField(0, 's', AtomicType('STRING'))]
+    stats = SimpleStats(GenericRow([minimum], fields), GenericRow([maximum], fields), None)
+    pb = PredicateBuilder(fields)
+    # An intermediate value such as K4M can match even when neither bound does.
+    assert matches_stats(pb.endswith('s', 'M'), stats, 3)
+    assert matches_stats(pb.contains('s', '4M'), stats, 3)
+    assert matches_stats(pb.not_like('s', 'K4A%'), stats, 3)
+    assert matches_stats(pb.not_like('s', 'K4%Z'), stats, 3)
+    assert matches_stats(pb.not_like('s', 'K4_%'), stats, 3)
+    assert matches_stats(pb.not_like('s', r'K4\%'), stats, 3)
+
+
 @pytest.mark.parametrize('data_type', ['FLOAT', 'DOUBLE'])
 @pytest.mark.parametrize('method,arity,finite_result', [
     ('equal', 1, True), ('notEqual', 1, False),
