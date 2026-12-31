@@ -29,9 +29,8 @@ import pytest
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.merge_sdk_test_support import MergeAssignment, WhenMatched, WhenNotMatched, merge_sdk_module
 from pypaimon.execution.native.write import merge_transform as transforms
-from pypaimon.write.merge_types import (
-    LiteralValue, SourceColumnRef, TargetColumnRef, _NormalizedClause,
-)
+from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
+from pypaimon.table.data_evolution_merge_into import LiteralValue, SourceColumnRef, TargetColumnRef
 
 
 @pytest.fixture
@@ -94,13 +93,13 @@ def _update_schema():
     ])
 
 
-def _native_update(clauses, callable_input_columns=None):
-    return transforms.for_updates(
-        clauses, [('source_id', 'id')], _update_schema(), callable_input_columns=callable_input_columns,
-    )
+def _native_update(clauses):
+    typed = [WhenMatched.update(transforms._adapt_spec(c.spec), c.condition)
+             for c in clauses]
+    return transforms.for_updates(typed, [('source_id', 'id')], _update_schema())
 
 
-def test_update_restores_callable_aliases_and_preserves_result_chunks(native_protocol):
+def test_update_passes_the_original_callable_and_preserves_result_chunks(native_protocol):
     observed = []
     chunks = pa.chunked_array([
         pa.array([101], pa.int32()), pa.array([202], pa.int32()),
@@ -126,8 +125,8 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
         assert clauses[0].condition == '"t.id" > 0'
         assignment = clauses[0].assignments['value']
         assert assignment.kind == 'function'
-        callback = assignment.value
-        assert callback(rows).equals(result['value'])
+        assert assignment.value is values
+        assert values(rows).equals(result['value'])
         return result
 
     native_protocol.execute.side_effect = execute
@@ -136,29 +135,27 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
     assert actual is result
     assert actual['value'].num_chunks == 2
     assert len(observed) == 1
-    assert observed[0].column_names == ['s.source_id', 's.value', 't._ROW_ID', 't.id', 't.value']
     assert observed[0]['s.source_id'].equals(batch['t.id'])
 
 
-def test_self_update_keeps_explicit_callable_read_order(native_protocol):
+@pytest.mark.execution_defaults
+def test_self_update_keeps_explicit_callable_read_order():
+    from pypaimon_rust.datafusion import MergePlan, WhenMatched
+
     observed = []
 
     def values(view):
         observed.append(view)
         return view['value']
 
-    transform = _native_update(
-        [_NormalizedClause({'value': values})], ['value', '_ROW_ID', 'id'],
-    )
-    batch = _joined_batch()
-
-    def execute(rows, compiled):
-        callback = compiled[2][0].assignments['value'].value
-        return pa.Table.from_arrays([rows['t._ROW_ID'], callback(rows)], schema=_update_schema())
-
-    native_protocol.execute.side_effect = execute
-    assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 10}, {'_ROW_ID': 8, 'value': 20}]
-    assert observed[0].column_names == ['value', '_ROW_ID', 'id']
+    clause = WhenMatched.update(transforms._adapt_spec({'value': values}))
+    batch = _joined_batch().select(['t._ROW_ID', 't.id', 't.value']).rename_columns(['_ROW_ID', 'id', 'value'])
+    plan = MergePlan.for_self_merge(batch.schema, [clause], read_columns=['value', 'id'])
+    assert not observed
+    updates, deletes = plan.self_merge_execution(batch)
+    assert updates.to_pylist() == [{'_ROW_ID': 7, 'value': 10}, {'_ROW_ID': 8, 'value': 20}]
+    assert len(deletes) == 0
+    assert observed[0].column_names == ['value', 'id', '_ROW_ID']
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete'])
@@ -173,11 +170,11 @@ def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, oper
     if operation == 'update':
         schema = schema.append(pa.field('value', pa.int32()))
         transform = transforms.for_updates(
-            [_NormalizedClause({'value': values}, '"t.custom_id" > 0')], [], schema,
+            [WhenMatched.update(transforms._adapt_spec({'value': values}), '"t.custom_id" > 0')], [], schema,
         )
     else:
         transform = transforms.for_deletes(
-            [_NormalizedClause({}, '"t.custom_id" > 0', delete=True)], [], schema,
+            [WhenMatched.delete('"t.custom_id" > 0')], [], schema,
         )
     batch = pa.table({'t.custom_id': pa.array([7, 8], pa.int64()), 't.value': pa.array([10, 20], pa.int32())})
 
@@ -224,8 +221,9 @@ def test_transports_coalesced_and_missing_column_assignments(native_protocol):
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
     from pypaimon import CatalogFactory, Schema
-    from pypaimon.write.merge_types import WhenMatched as PublicWhenMatched, WhenNotMatched as PublicWhenNotMatched
-    from pypaimon.write.merge_types import lit, source_col, target_col
+    from pypaimon.table.data_evolution_merge_into import (
+        WhenMatched as PublicWhenMatched, WhenNotMatched as PublicWhenNotMatched)
+    from pypaimon.table.data_evolution_merge_into import lit, source_col, target_col
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -239,11 +237,11 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                native_table.new_batch_write_builder.return_value)
     builder.with_commit_user.return_value = builder
     writer = builder.new_update.return_value
-    writer.merge_into.return_value = []
+    writer.merge_from.return_value = []
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
     public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with patch('pypaimon.execution.native.write.native_update._native_table',
+    with patch('pypaimon.execution.native.table._native_table',
                return_value=native_table):
         assert public_builder.new_update().merge_into(
             source, on={'id': 'source_id'}, when_matched=[
@@ -254,35 +252,27 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
                 {'id': source_col('source_id'), 'value': lit(5)}, 's.value > 0')],
             **({'commit_identifier': 31} if stream else {})) == []
     callback.assert_not_called()
-    args, kwargs = writer.merge_into.call_args
+    args, kwargs = writer.merge_from.call_args
     assert args[0] is source
-    assert kwargs['on'] == [('id', 'source_id')]
-    if stream:
-        assert kwargs['commit_identifier'] == 31
-    else:
-        assert 'commit_identifier' not in kwargs
+    assert kwargs['on'] == {'id': 'source_id'}
+    assert set(kwargs) == {'on', 'when_matched', 'when_not_matched'}
     matched = kwargs['when_matched']
-    assert all(isinstance(clause, WhenMatched) for clause in matched)
-    assert [clause.action for clause in matched] == ['delete', 'update', 'update']
-    assert [clause.condition for clause in matched] == ['s.value < 0', 's.source_id > 0', None]
-    assert matched[2].assignments == {
+    assert [condition for condition, _ in matched] == ['s.value < 0', 's.source_id > 0', None]
+    assert matched[0][1] is None
+    assert matched[2][1] == {
         'value': MergeAssignment.source_column('value'), 'other': MergeAssignment.target_column('value'),
     }
-    inserted = kwargs['when_not_matched']
-    assert all(isinstance(clause, WhenNotMatched) for clause in inserted)
-    assert inserted[0].condition == 's.value > 0'
-    assert inserted[0].assignments == {
+    assert kwargs['when_not_matched'] == [('s.value > 0', {
         'id': MergeAssignment.source_column('source_id'), 'value': MergeAssignment.literal(5),
-    }
-    joined = pa.table({'t.id': [1], 't.value': [3], 't.other': [4], 's.value': [11]})
-    assert matched[1].assignments['value'].value(joined).to_pylist() == [11]
-    assert callback.call_args[0][0].column_names == ['s.source_id', 's.value', 't.id', 't.other', 't.value']
+    })]
+    assert matched[1][1]['value'].value is callback
+    callback.assert_not_called()
 
 
 def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
-    transform = transforms.for_deletes([_NormalizedClause({}, delete=True)], [], schema)
+    transform = transforms.for_deletes([WhenMatched.delete()], [], schema)
     native_protocol.execute.side_effect = lambda batch, compiled: pa.Table.from_arrays(
         [batch['t._ROW_ID']], schema=compiled[1])
     result = transform(_joined_batch())
@@ -290,7 +280,10 @@ def test_delete_restores_requested_field_and_schema_metadata(native_protocol):
     assert result['_ROW_ID'].to_pylist() == [7, 8]
 
 
-def test_insert_callback_retains_source_aliases_and_dictionary_types(native_protocol):
+@pytest.mark.execution_defaults
+def test_insert_callback_retains_source_aliases_and_dictionary_types():
+    from pypaimon_rust.datafusion import WhenNotMatched
+
     batch = pa.table({
         's.source_id': pa.array([1, 2], pa.int32()).dictionary_encode(),
         's.value': pa.array([10, 20], pa.int32()),
@@ -303,13 +296,8 @@ def test_insert_callback_retains_source_aliases_and_dictionary_types(native_prot
         return view['s.value']
 
     schema = pa.schema([('value', pa.int32())])
-    transform = transforms.for_inserts([_NormalizedClause({'value': values})], schema)
+    transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec({'value': values}))], schema)
 
-    def execute(rows, compiled):
-        assert compiled[3] == 'insert'
-        return pa.Table.from_arrays([compiled[2][0].assignments['value'].value(rows)], schema=schema)
-
-    native_protocol.execute.side_effect = execute
     assert transform(batch)['value'].to_pylist() == [10, 20]
     assert observed[0].column_names == ['s.source_id', 's.value']
     assert observed[0]['s.source_id'].type == batch['s.source_id'].type
@@ -323,10 +311,10 @@ def test_transform_returns_one_deferred_sdk_execution(native_protocol, operation
         transform = _native_update(clauses)
     elif operation == 'delete':
         schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-        transform = transforms.for_deletes(clauses, [('source_id', 'id')], schema)
+        transform = transforms.for_deletes([WhenMatched.delete()], [('source_id', 'id')], schema)
     else:
         schema = pa.schema([pa.field('value', pa.int32())])
-        transform = transforms.for_inserts(clauses, schema)
+        transform = transforms.for_inserts([WhenNotMatched(transforms._adapt_spec(clauses[0].spec))], schema)
     batch = _joined_batch()
     assert isinstance(transform, native_protocol.module.MergeBatchExecution)
     native_protocol.execute.return_value = schema.empty_table()
@@ -361,34 +349,35 @@ def test_failure_preserves_exception_identity_without_python_replay(native_proto
 @pytest.mark.parametrize('self_merge', [False, True])
 def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.execution.python.write.merge_transform import MergeActions
 
     transforms = Mock()
     table = SimpleNamespace(_write=SimpleNamespace(merge_transforms=lambda: transforms))
     updates = SimpleNamespace(output_schema=_update_schema())
     deletes = SimpleNamespace(output_schema=pa.schema([('_ROW_ID', pa.int64())]))
-    ctx = SimpleNamespace(
-        is_self_merge=self_merge,
-        target_on_cols=['id'], source_on_cols=['source_id'],
-        plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object()),
+    matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
+    ctx = merge._PrepareCtx(
+        target='default.t', table=table, source_ds=object(), base_snapshot=SimpleNamespace(id=3, total_record_count=1),
+        actions=MergeActions(_update_schema(), [('id', 'source_id')], matched,
+                             [_NormalizedClause({'value': LiteralValue(2)})],
+                             self_merge=self_merge),
+        plan=SimpleNamespace(updates=updates, deletes=deletes, inserts=None if self_merge else object(),
+                             self_merge_execution=object()),
         catalog_options={'warehouse': '/tmp/merge'}, self_merge_scan_predicate=None,
-        read_columns=('value',),
     )
     names = (['build_self_merge_update_plan', 'build_self_merge_delete_ds'] if self_merge else
              ['build_matched_ds', 'build_not_matched_insert_ds'])
     builders = {name: Mock(return_value=object()) for name in names}
-    matched = [_NormalizedClause({'value': LiteralValue(1)}), _NormalizedClause({}, delete=True)]
     with patch.multiple(merge, **builders):
-        update_plan, delete_plan, _ = merge._build_datasets(
-            table, 'default.t', object(), matched, [_NormalizedClause({'value': LiteralValue(2)})],
-            ctx, SimpleNamespace(id=3, total_record_count=1), 2, None,
-        )
+        update_plan, delete_plan, _ = merge._build_datasets(ctx, 2, None)
     assert delete_plan is None
     if self_merge:
         builders['build_self_merge_delete_ds'].assert_not_called()
         builder = builders['build_self_merge_update_plan']
         builder.assert_called_once()
         assert builder.call_args.kwargs['table'] is table
-        assert builder.call_args.kwargs['clauses'] is matched
+        assert builder.call_args.kwargs['transform'] is ctx.plan.self_merge_execution
+        transforms.for_matched.assert_not_called()
     else:
         builder = builders['build_matched_ds']
         builder.assert_called_once()
@@ -409,7 +398,7 @@ def test_ray_preparation_does_not_require_python_datafusion(
         tmp_path, monkeypatch, operation):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 
     catalog_options = {'warehouse': str(tmp_path), 'native.enabled': True}
     catalog = CatalogFactory.create(catalog_options)
@@ -429,10 +418,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
                [WhenMatched.update({'value': 5}, condition)] if operation == 'update' else [])
     not_matched = ([WhenNotMatched({'value': 5}, condition)] if operation == 'insert' else [])
     with patch.object(merge, '_normalize_source', return_value=source):
-        table, _, matched, not_matched, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.t' if self_merge else object(), catalog_options,
             matched, not_matched, ['_ROW_ID'] if self_merge else ['id'],
         )
+    table = ctx.table
+    matched, not_matched = ctx.actions.matched, ctx.actions.inserts
     assert is_rust_table(table)
     transforms = table._write.merge_transforms()
     assert ctx.is_self_merge is self_merge
@@ -446,9 +437,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
             assert builder.new_read().to_arrow(plan).num_rows == 0
     else:
         assert ctx.self_merge_scan_predicate is None
-    if operation == 'update':
+    if self_merge:
+        transform = ctx.plan.self_merge_execution
+        output_schema = (ctx.plan.updates or ctx.plan.deletes).output_schema
+    elif operation == 'update':
         output_schema = ctx.plan.updates.output_schema
-        transform = transforms.for_updates(matched, list(zip(ctx.source_on_cols, ctx.target_on_cols)), output_schema)
+        transform = transforms.for_updates(matched, ctx.actions.source_to_target, output_schema)
     elif operation == 'delete':
         output_schema = ctx.plan.deletes.output_schema
         transform = transforms.for_deletes(matched, [], output_schema)
@@ -459,7 +453,12 @@ def test_ray_preparation_does_not_require_python_datafusion(
              else _joined_batch().drop(['s.value']))
     batch = batch.append_column('s.value', pa.array([10, -1], pa.int32()))
     transform = pickle.loads(pickle.dumps(transform))
+    if self_merge:
+        batch = batch.select(['t._ROW_ID', 's.value']).rename_columns(['_ROW_ID', 'value'])
     result = transform(batch)
+    if self_merge and operation == 'update':
+        result, deletes = result
+        assert len(deletes) == 0
     assert result.schema == output_schema
     assert result.num_rows == 1
     if operation != 'insert':
@@ -526,11 +525,14 @@ if native:
     sys.modules['pypaimon_rust.datafusion'] = module
 if native:
     from pypaimon.execution.native.write.merge_transform import for_updates
+    clauses = [module.WhenMatched.update({'value': module.MergeAssignment.literal(5)})]
 else:
     from pypaimon.execution.python.write.merge_transform import for_updates
-from pypaimon.write.merge_types import LiteralValue, _NormalizedClause
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
+    from pypaimon.table.data_evolution_merge_into import LiteralValue
+    clauses = [_NormalizedClause({'value': LiteralValue(5)})]
 schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), pa.field('value', pa.int32())])
-transform = for_updates([_NormalizedClause({'value': LiteralValue(5)})], [], schema)
+transform = for_updates(clauses, [], schema)
 result = transform(pa.table({'t._ROW_ID': pa.array([7], pa.int64()), 't.value': pa.array([10], pa.int32())}))
 assert result.schema == schema
 assert result.num_rows == (0 if native else 1)
@@ -543,7 +545,7 @@ assert result.num_rows == (0 if native else 1)
 def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)
@@ -556,7 +558,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     source = Mock()
     source.schema.return_value = pa.schema([('key', pa.int32()), ('flag', pa.int32())])
     with patch.object(merge, '_normalize_source', return_value=source) as load:
-        _, _, matched, _, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
@@ -568,7 +570,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
 def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched, WhenNotMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)
@@ -582,7 +584,7 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
         }), False)
 
     with patch.object(merge, '_normalize_source') as load:
-        _, _, _, _, ctx = merge._prepare(
+        ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
              WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
@@ -597,10 +599,32 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
     assert ctx.plan.inserts.source_columns == ['key', 'new_val']
 
 
+def test_ray_merge_uses_the_resolved_source_for_table_aliases(tmp_path):
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
+
+    options = {'warehouse': str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('v', pa.int32())]), options={
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        }), False)
+    tables = {name: catalog.get_table('default.t') for name in ('default.t', 'default.alias')}
+    with patch.object(CatalogFactory, 'create', return_value=catalog), \
+            patch.object(catalog, 'get_table', side_effect=tables.__getitem__), \
+            patch.object(merge, '_normalize_source', side_effect=AssertionError('unexpected source scan')):
+        ctx = merge._prepare('default.t', 'default.alias', options,
+                             [WhenMatched.update({'v': 5})], [], iter(['_ROW_ID']))
+    assert ctx.is_self_merge
+    assert ctx.source_ds is None
+
+
 def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp_path):
     from pypaimon import CatalogFactory, Schema
     from pypaimon.ray import data_evolution_merge_into as merge
-    from pypaimon.write.merge_types import WhenMatched
+    from pypaimon.table.data_evolution_merge_into import WhenMatched
 
     options = {'warehouse': str(tmp_path)}
     catalog = CatalogFactory.create(options)
@@ -610,8 +634,15 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'data-evolution.merge-into.file-pruning': 'false',
     }), False)
+    catalog.create_table('default.no_dv', Schema.from_pyarrow_schema(schema, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+    }), False)
     action = WhenMatched.delete('s.value = 1')
     with patch.object(merge, '_normalize_source', side_effect=AssertionError('loaded source')):
+        with pytest.raises(ValueError, match="unknown target column 'missing'"):
+            merge._prepare('default.t', object(), options, [action], [], {'missing': 'id'})
+        with pytest.raises(ValueError, match='deletion-vectors.enabled'):
+            merge._prepare('default.no_dv', object(), options, [action, WhenMatched.update('*')], [], ['id'])
         for clauses, error in [
             ([], 'At least one'),
             ([WhenMatched.update({'unknown': 3})], 'unknown target column'),
@@ -621,7 +652,7 @@ def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp
                 merge._prepare('default.t', object(), options, clauses, [], ['id'])
         with pytest.raises(ValueError, match='read_columns'):
             merge._prepare('default.t', object(), options, [action], [], ['id'], ['value'])
-        *_, ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
+        ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
         assert ctx.self_merge_scan_predicate is None
 
 

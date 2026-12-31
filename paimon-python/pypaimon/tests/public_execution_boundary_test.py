@@ -49,6 +49,8 @@ for name in (
     'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
+    'pypaimon.ray.compute_columns', 'pypaimon.execution.common.merge_arrow',
+    'pypaimon.execution.common.write', 'pypaimon.execution.common.row_id',
 ):
     importlib.import_module(name)
 assert not {'pypaimon.torch.dataset', 'pypaimon.ray.datasource'}.intersection(sys.modules)
@@ -63,7 +65,7 @@ predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id'
 assert predicate.field == 'id'
 assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(predicate)))
 from pypaimon.ray import lit, source_col, target_col
-from pypaimon.write import merge_types
+from pypaimon.table import data_evolution_merge_into as merge_types
 assert (lit, source_col, target_col) == (merge_types.lit, merge_types.source_col, merge_types.target_col)
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)

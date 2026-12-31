@@ -703,7 +703,8 @@ class LeRobotRayImportTest(unittest.TestCase):
 
                 def prepare(*args):
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
-                    from pypaimon.write.table_write import BatchTableWrite
+                    from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
+                    from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
                     def failing_close(original):
                         def fail_close(write):
@@ -714,7 +715,8 @@ class LeRobotRayImportTest(unittest.TestCase):
                             raise error_type("injected writer close")
                         return fail_close
 
-                    with patch.object(BatchTableWrite, 'close', failing_close(BatchTableWrite.close)):
+                    with patch.object(BatchTableWrite, 'close', failing_close(BatchTableWrite.close)), \
+                            patch.object(NativeBatchTableWrite, 'close', failing_close(NativeBatchTableWrite.close)):
                         return _prepare_merged_source(*args)
 
                 with _track_ray_tasks() as tasks, \
@@ -795,7 +797,8 @@ class LeRobotRayImportTest(unittest.TestCase):
                     raise TimeoutError("Late worker was not released")
                 time.sleep(0.01)
             # Record actual file creation before handing ownership over.
-            from pypaimon.write.table_write import BatchTableWrite
+            from pypaimon.execution.python.write.table_write import PythonBatchTableWrite as BatchTableWrite
+            from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
             def recorded(original):
                 def commit(write):
@@ -804,7 +807,9 @@ class LeRobotRayImportTest(unittest.TestCase):
                     return messages
                 return commit
 
-            with patch.object(BatchTableWrite, "prepare_commit", recorded(BatchTableWrite.prepare_commit)):
+            with patch.object(BatchTableWrite, "prepare_commit", recorded(BatchTableWrite.prepare_commit)), \
+                    patch.object(NativeBatchTableWrite, "prepare_commit",
+                                 recorded(NativeBatchTableWrite.prepare_commit)):
                 return _prepare_merged_source(*args)
 
         try:

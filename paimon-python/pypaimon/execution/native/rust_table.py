@@ -70,13 +70,6 @@ class RustTable(Table):
     def comment(self):
         return self.table_schema.comment
 
-    def validate_write_columns(self, names):
-        from pypaimon_rust import TableType
-        if self.table_type is not TableType.FORMAT_TABLE:
-            return
-        if len(names) != len(self.field_names) or set(names) != set(self.field_names):
-            raise ValueError(f"Format table write schema mismatch: expected {self.field_names}, got {names}")
-
     def format(self):
         from pypaimon.table.format.format import Format
         return Format.parse(self.options.file_format())
@@ -183,8 +176,7 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        from pypaimon.write.write_builder import BatchWriteBuilder
-        return BatchWriteBuilder(self)
+        return self._write.NativeBatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):

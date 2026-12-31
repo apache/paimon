@@ -67,7 +67,7 @@ def test_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming):
     writer = builder.new_write()
     assert is_native_writer(writer)
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             writer.write_arrow_batch(_batch([1], ['regular']))
             writer.write_arrow(_batch([2, 2], ['old', 'new']), bucket=3)
@@ -93,7 +93,7 @@ def test_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partitioned):
         writer = builder.new_write()
         assert is_native_writer(writer)
         try:
-            with patch('pypaimon.execution.python.write.builder.create_write_execution',
+            with patch('pypaimon.execution.python.write.builder.new_writer',
                        side_effect=AssertionError('Python fallback')):
                 writer.write_arrow(_batch(ids, values), bucket=17)
                 messages = writer.prepare_commit()
@@ -121,7 +121,7 @@ def test_computes_java_hashes_for_multiple_batches(tmp_path, streaming, partitio
     writer = builder.new_write()
     first = _batch([1, 2], ['one', 'two'])
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             writer.write_arrow(first, bucket=12)
             # A second batch can refer to this writer's uncommitted mappings.
@@ -157,7 +157,7 @@ def test_invalid_precomputed_group_cannot_stage_half_a_partition(tmp_path, bucke
     if invalid == 'partition':
         batch = _batch([1, 2], ['a', 'b'], ['a', 'b'])
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             with pytest.raises(ValueError):
                 writer.write_arrow(batch, bucket=-1 if invalid == 'bucket' else 0)
@@ -176,7 +176,7 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     try:
         assert is_rust_table(table)
         assert is_native_writer(writer)
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             writer.with_write_type(['pt', 'id'])
             writer.write_arrow(_batch([1], ['omitted']), bucket=3)
@@ -206,8 +206,8 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
     first.close()
     pinned_id = table.snapshot_manager().get_latest_snapshot().id
     from pypaimon.tests.table_utils import python_table
-    from pypaimon.write.table_write import BatchTableWrite
-    writer = BatchTableWrite(python_table(table), 'pinned-python', restore_snapshot_id=pinned_id)
+    builder = python_table(table).new_batch_write_builder().with_commit_user('pinned-python')
+    writer = builder.with_restore_snapshot(pinned_id).new_write()
     try:
         later = table.new_batch_write_builder()
         second = later.new_write()
@@ -216,7 +216,7 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
         second.close()
         # The already-selected Python writer keeps its original restore point
         # even when the source table's default execution is Native.
-        assert writer._execution.row_key_extractor.base_snapshot_id == pinned_id
+        assert writer.row_key_extractor.base_snapshot_id == pinned_id
         writer.write_arrow(_batch([1], ['restored']), bucket=0)
         messages = writer.prepare_commit()
         assert message_files(messages[0])[0].min_sequence_number == 1
@@ -335,7 +335,7 @@ def test_arrow_table_keeps_explicit_zero_bucket_across_chunks(tmp_path, streamin
     data = pa.Table.from_batches([_batch([1, 2], ['old', 'other']), _batch([1], ['new'])])
     assert len(data.to_batches()) == 2
     try:
-        with patch('pypaimon.execution.python.write.builder.create_write_execution',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):
             writer.write_arrow(data, bucket=0)
             messages = writer.prepare_commit(1) if streaming else writer.prepare_commit()

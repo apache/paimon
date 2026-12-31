@@ -27,6 +27,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.tests.commit_utils import callback_snapshot
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 
 
@@ -70,7 +71,7 @@ class CommitCallbackTest(unittest.TestCase):
         return self.catalog.get_table(f'default.{table_name}')
 
     def _lose_commit_response_once(self, table_commit):
-        real_commit = python_commit(table_commit).file_store_commit.snapshot_commit.commit
+        real_commit = python_commit(table_commit).snapshot_commit.commit
         attempts = []
 
         def commit_then_lose_response(
@@ -80,9 +81,9 @@ class CommitCallbackTest(unittest.TestCase):
                 base_snapshot_uuid, snapshot, statistics))
             raise TimeoutError('lost snapshot commit response')
 
-        python_commit(table_commit).file_store_commit.snapshot_commit.commit = (
+        python_commit(table_commit).snapshot_commit.commit = (
             commit_then_lose_response)
-        python_commit(table_commit).file_store_commit._commit_retry_wait = lambda _: None
+        python_commit(table_commit)._commit_retry_wait = lambda _: None
         return attempts
 
     def test_callback_invoked_on_commit(self):
@@ -201,7 +202,7 @@ class CommitCallbackTest(unittest.TestCase):
         callback = RecordingCallback()
         table_commit.add_commit_callback(callback)
         attempts = self._lose_commit_response_once(table_commit)
-        python_commit(table_commit).file_store_commit.truncate_table(
+        python_commit(table_commit).truncate_table(
             BATCH_COMMIT_IDENTIFIER)
 
         self.assertEqual([2], attempts)

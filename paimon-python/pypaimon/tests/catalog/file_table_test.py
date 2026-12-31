@@ -116,7 +116,7 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
 def test_table_types_share_builders(tmp_path):
     from pypaimon_rust import TableType
     from pypaimon.read.read_builder import ReadBuilder
-    from pypaimon.write.write_builder import BatchWriteBuilder
+    from pypaimon.execution.common.write import BatchWriteBuilder
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -380,7 +380,7 @@ def test_format_default_partition_filter(tmp_path, value):
 def test_format_ray_tasks_share_commit_identity(tmp_path):
     pytest.importorskip("ray")
     from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
 
     table = _format_table(tmp_path, pa.schema([('id', pa.int64())]))
     sink = PaimonDatasink(table)

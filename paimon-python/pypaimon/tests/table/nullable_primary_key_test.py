@@ -236,7 +236,7 @@ def test_null_partition_requires_complete_dynamic_bucket_index(rest_catalog):
     try:
         # Simulate existing data whose HASH metadata is incomplete. Restoring
         # this partition must fail instead of assigning its keys new buckets.
-        writer._execution.row_key_extractor = DynamicBucketRowKeyExtractor(table.table_schema)
+        writer.row_key_extractor = DynamicBucketRowKeyExtractor(table.table_schema)
         writer.write_arrow(pa.Table.from_arrays([
             pa.array([None], type=pa.int32()), pa.array([None], type=pa.int32()),
             pa.array([10], type=pa.int32())], schema=_SCHEMA))

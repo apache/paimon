@@ -111,23 +111,23 @@ class DataFilePathDirectoryTest(unittest.TestCase):
     def test_write_dispatches_with_configured_directory(self):
         table = self._create_with_options(
             "db.t_native_write", {"data-file.path-directory": "data"})
-        from pypaimon.write.table_write import BatchTableWrite
+        from pypaimon.execution.native.write.builder import NativeBatchTableWrite
 
         builder = table.new_batch_write_builder()
-        adapter = mock.Mock(spec=BatchTableWrite)
+        adapter = mock.Mock(spec=NativeBatchTableWrite)
         messages = []
         adapter.prepare_commit.return_value = messages
-        with mock.patch("pypaimon.execution.native.write.builder.create_write_execution",
+        with mock.patch("pypaimon.execution.native.write.builder.create_native_write",
                         return_value=adapter) as prepare:
             writer = builder.new_write()
-        self.assertIs(writer._execution, adapter)
-        self.assertIs(prepare.call_args[0][0], writer)
-        self.assertEqual(writer.table.options.to_map()['data-file.path-directory'], 'data')
+        self.assertIs(writer, adapter)
+        prepare.assert_called_once_with(table, builder._context, None)
+        self.assertEqual(prepare.call_args[0][0].options.to_map()['data-file.path-directory'], 'data')
         batch = pa.record_batch(
             [pa.array([1], type=pa.int32()), ['a']], names=['id', 'v'])
         try:
             writer.write_arrow_batch(batch)
-            adapter.write_arrow_batch.assert_called_once_with(batch, None)
+            adapter.write_arrow_batch.assert_called_once_with(batch)
             self.assertIs(writer.prepare_commit(), messages)
             adapter.prepare_commit.assert_called_once_with()
         finally:
@@ -142,13 +142,13 @@ class DataFilePathDirectoryTest(unittest.TestCase):
         sentinel = mock.Mock()
         try:
             with mock.patch(
-                    "pypaimon.execution.native.write.native_commit.create_native_commit", return_value=sentinel), \
+                    "pypaimon.execution.native.write.native_commit.create_native_commit",
+                    return_value=sentinel) as create, \
                     mock.patch(
                         "pypaimon.execution.native.write.native_commit.to_native_commit_messages", return_value=[]):
-                prepared, messages = commit._prepare([])
+                prepared = commit.publisher()
                 self.assertIs(prepared, sentinel)
-                self.assertTrue(prepared._is_batch)
-                self.assertEqual(messages, [])
+                self.assertTrue(create.call_args.kwargs['batch'])
         finally:
             commit.close()
         sentinel.close.assert_called_once_with()

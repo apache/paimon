@@ -35,7 +35,7 @@ from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.tests.index import sorted_index_build_test as indexes
 from pypaimon.tests.integrations.ray_index_build_test import _Ray
 from pypaimon.tests.index.vector_search_test import _rows, _scores, _single
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 pytestmark = pytest.mark.execution_defaults
 

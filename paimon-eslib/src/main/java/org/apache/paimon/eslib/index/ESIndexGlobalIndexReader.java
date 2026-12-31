@@ -372,9 +372,7 @@ public class ESIndexGlobalIndexReader implements GlobalIndexReader {
         String physicalField = physicalField(fields.get(0).name());
         FieldIndexConfig config =
                 physicalField == null ? null : indexOptions.getConfig(physicalField);
-        return config != null && config.indexType() == FieldIndexConfig.IndexType.VECTOR
-                ? ESIndexOptions.toPaimonVectorMetric(config.metric())
-                : null;
+        return ESIndexOptions.vectorMetric(config);
     }
 
     int openStreamCount() {

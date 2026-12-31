@@ -62,7 +62,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 if TYPE_CHECKING:
     from pypaimon.read.table_read import TableRead

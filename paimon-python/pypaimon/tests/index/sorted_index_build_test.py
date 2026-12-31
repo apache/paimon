@@ -660,7 +660,7 @@ def test_build_error_does_not_retry_python_authorization(rest_catalog, restricte
 @pytest.mark.parametrize('remove_all', [False, True])
 def test_deleted_column_deltas_and_removed_source_ranges_reject_staged_index(
         rest_catalog, kind, remove_all):
-    from pypaimon.write.commit_message import CommitMessage
+    from pypaimon.execution.common.commit_message import CommitMessage
 
     catalog, _ = rest_catalog
     table = _create(catalog)

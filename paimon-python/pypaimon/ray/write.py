@@ -22,33 +22,29 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.config_option import ConfigOption
+from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.common.read_projection import table_arrow_schema
+from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
-    from pypaimon.write.ray_datasink import PaimonWriteResult
+    from pypaimon.ray.datasink import PaimonWriteResult
+
+POSTPONE_BATCH_WRITE_FIXED_BUCKET: ConfigOption[bool] = ConfigOption(
+    "postpone.batch-write-fixed-bucket", bool, default_value=True,
+    description="Whether to write data into fixed buckets for batch writes to a postpone bucket table.")
 
 
 def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
                hash_fixed_precluster='auto', static_partition=None):
     """Share Ray coordination without constructing another local data writer."""
-    from pypaimon.write.ray_datasink import write_paimon_dataset
-
     overwrite_partition = writer.static_partition if static_partition is None else static_partition
     return write_paimon_dataset(
         dataset, writer.table, overwrite=overwrite, static_partition=overwrite_partition,
         concurrency=concurrency, ray_remote_args=ray_remote_args,
         hash_fixed_precluster=hash_fixed_precluster,
         **writer._distributed_write_options(overwrite=overwrite or overwrite_partition is not None))
-
-
-def postpone_distributed_write_options(table, bucket_plan, overwrite):
-    """Build a distributed bucket plan before worker writers receive data."""
-    from pypaimon.write.input_adapter import create_postpone_bucket_planner
-
-    if bucket_plan is None and overwrite:
-        bucket_plan = {}
-    return {'postpone_bucket_planner': create_postpone_bucket_planner(table, bucket_plan)}
 
 
 def write_paimon_dataset(
@@ -61,6 +57,7 @@ def write_paimon_dataset(
     ray_remote_args: Optional[Dict[str, Any]] = None,
     hash_fixed_precluster: str = "auto",
     postpone_bucket_planner=None,
+    postpone_bucket_plan=None,
 ) -> Optional["PaimonWriteResult"]:
     """Write a Ray Dataset through the safe path for the table's bucket mode."""
     from pypaimon.ray.shuffle import (
@@ -70,12 +67,12 @@ def write_paimon_dataset(
         maybe_apply_repartition,
     )
     from pypaimon.table.bucket_mode import BucketMode
-    from pypaimon.write.ray_datasink import PaimonDatasink, POSTPONE_BATCH_WRITE_FIXED_BUCKET
+    from pypaimon.ray.datasink import PaimonDatasink
 
     validate_precluster_mode(hash_fixed_precluster)
     mode = BucketMode.from_table(table)
     postpone = mode == BucketMode.POSTPONE_MODE and (
-        postpone_bucket_planner is not None or (
+        postpone_bucket_plan is not None or postpone_bucket_planner is not None or (
             table.options.get(POSTPONE_BATCH_WRITE_FIXED_BUCKET)
             and hash_fixed_precluster != HASH_FIXED_PRECLUSTER_OFF))
     group_keys = (mode == BucketMode.HASH_FIXED and getattr(table, "is_primary_key_table", False)
@@ -83,17 +80,19 @@ def write_paimon_dataset(
     if postpone or group_keys:
         options = {}
         if postpone:
-            from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
-
-            planner = postpone_bucket_planner
-            if planner is None:
-                known = {} if overwrite or static_partition is not None else None
-                planner = create_postpone_bucket_planner(table, known_num_buckets=known)
-            plan = planner.current_plan()
-            if table.partition_keys or len(plan) == 0:
-                dataset, stats = _collect_partition_stats(dataset, planner, table)
-                plan = planner.plan(stats)
-            options = dict(bucket_router=create_input_router(table, plan), postpone_bucket_plan=plan)
+            # A caller-supplied plan is complete, including when it is empty.
+            # The router rejects missing partitions just like a local writer.
+            plan = postpone_bucket_plan
+            if plan is None:
+                planner = postpone_bucket_planner
+                if planner is None:
+                    planner = table._write.create_postpone_bucket_planner(
+                        table, overwrite=overwrite or static_partition is not None)
+                plan = planner.current_plan()
+                if table.partition_keys or not len(plan):
+                    dataset, stats = _collect_partition_stats(dataset, planner, table)
+                    plan = planner.plan(stats)
+            options = dict(bucket_router=table._write.create_input_router(table, plan), postpone_bucket_plan=plan)
         return _write_primary_key_groups(
             dataset, table, overwrite=overwrite, static_partition=static_partition,
             concurrency=concurrency, ray_remote_args=ray_remote_args, **options)
@@ -104,12 +103,12 @@ def write_paimon_dataset(
         overwrite=overwrite,
         static_partition=static_partition,
     )
-    if datasink._is_overwrite():
+    if table._table_type_name == Table.FORMAT_TABLE and datasink._is_overwrite():
         # Ray may go directly to on_write_complete([]) for a filtered dataset.
         # Use its known schema without executing a lazy source a second time.
         schema = dataset.schema(fetch_if_missing=False)
         if schema is not None and isinstance(schema.names, (list, tuple)):
-            table.new_batch_write_builder().validate_input_columns(schema.names)
+            require_format_columns(table, schema.names)
     dataset.write_datasink(
         datasink,
         concurrency=concurrency,
@@ -173,27 +172,20 @@ def _consume_write_results(
         raise
 
 
-def _partition_statistics(planner, batch):
-    stats = planner.input_statistics(batch)
-    # Ray requires unique column names, including when a partition is called row_count.
-    return pa.Table.from_batches([stats]).rename_columns([str(i) for i in range(stats.num_columns)])
-
-
-def _combine_statistics(table, batches):
-    from pypaimon.execution.common.bucket_plan import statistics_schema
-    schema = statistics_schema(table)
-    partials = (pa.RecordBatch.from_arrays(batch.columns, schema=schema)
-                for partial in batches for batch in partial.to_batches())
-    return pa.RecordBatchReader.from_batches(schema, partials)
-
-
 def _collect_partition_stats(dataset, planner, table):
     materialized = dataset.materialize()
     schema = table_arrow_schema(table, runtime=True)
-    partials = materialized.map_batches(
-        lambda batch: _partition_statistics(planner, _cast_to_table_schema(batch, schema)),
-        batch_format="pyarrow", zero_copy_batch=True)
-    return materialized, _combine_statistics(table, partials.iter_batches(batch_format="pyarrow"))
+    stats_schema = planner.statistics_schema()
+
+    def statistics(batch):
+        stats = planner.input_statistics(_cast_to_table_schema(batch, schema))
+        # Ray requires unique names, including when a partition is named row_count.
+        return pa.Table.from_arrays(stats.columns, names=[str(i) for i in range(stats.num_columns)])
+
+    partials = materialized.map_batches(statistics, batch_format="pyarrow", zero_copy_batch=True)
+    batches = (pa.RecordBatch.from_arrays(batch.columns, schema=stats_schema)
+               for part in partials.iter_batches(batch_format="pyarrow") for batch in part.to_batches())
+    return materialized, pa.RecordBatchReader.from_batches(stats_schema, batches)
 
 
 def _write_primary_key_groups(
@@ -210,7 +202,7 @@ def _write_primary_key_groups(
     import pickle
 
     from pypaimon.ray.shuffle import _group_by_partition_bucket
-    from pypaimon.write.ray_datasink import PaimonDatasink
+    from pypaimon.ray.datasink import PaimonDatasink
 
     grouped, bucket_col = _group_by_partition_bucket(
         dataset, table, router=bucket_router

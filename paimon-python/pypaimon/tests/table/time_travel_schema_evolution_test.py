@@ -462,7 +462,7 @@ class TestTimeTravelSchemaEvolution:
         self._write(original, {'id': 1})
         builder = original.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
-        snapshot_commit = python_commit(commit).file_store_commit.snapshot_commit
+        snapshot_commit = python_commit(commit).snapshot_commit
         publish = snapshot_commit.commit
         attempted_schemas = []
 

@@ -37,7 +37,7 @@ from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
 from pypaimon.read.table_scan import TableScan
-from pypaimon.write import table_commit as table_commit_module
+from pypaimon.execution.common.commit import BatchCommit
 
 try:
     from PIL import Image
@@ -97,7 +97,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table
         companion_commits = []
-        commit = table_commit_module.BatchTableCommit.commit
+        commit = BatchCommit.commit
 
         def mock_oss_companions(identifier):
             table = get_table(identifier)
@@ -116,9 +116,9 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
 
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
-                "pypaimon.execution.native.write.builder.create_write_execution",
+                "pypaimon.execution.native.write.builder.create_native_write",
                 side_effect=AssertionError("Python table created a Rust writer")), patch.object(
-                table_commit_module.BatchTableCommit, "commit", record_commit):
+                BatchCommit, "commit", record_commit):
             for value in (1.0, 2.0):
                 writer = PaimonLeRobotWriter(
                     self.connection, "reopened_writers", fps=10, features=features)
@@ -676,7 +676,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         writer = PaimonLeRobotWriter(self.connection, "lost_episode", fps=10, features=features)
         writer.add_frame({"action": np.array([1], np.float32), "task": "pick"})
         writer.save_episode()
-        commit = table_commit_module.BatchTableCommit.commit
+        commit = BatchCommit.commit
 
         def lose_response(owner, *args, **kwargs):
             result = commit(owner, *args, **kwargs)
@@ -684,7 +684,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 raise OSError("injected lost Episode response")
             return result
 
-        with patch.object(table_commit_module.BatchTableCommit, "commit", lose_response):
+        with patch.object(BatchCommit, "commit", lose_response):
             with self.assertRaisesRegex(OSError, "injected lost Episode response"):
                 writer.finalize()
         episodes = _catalog_rows(self.connection, "lost_episode_episodes")

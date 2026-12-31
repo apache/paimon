@@ -25,7 +25,7 @@ import java.util.List;
 /** A {@link GlobalIndexer} that supports vector similarity search. */
 public interface VectorGlobalIndexer extends GlobalIndexer {
 
-    /** Bind exact scoring to the persisted metric of a routed index. */
+    /** Bind exact scoring to a shard's persisted metric before any index reader is created. */
     default VectorGlobalIndexer forRead(
             GlobalIndexFileReader reader, List<GlobalIndexIOMeta> files) {
         return this;

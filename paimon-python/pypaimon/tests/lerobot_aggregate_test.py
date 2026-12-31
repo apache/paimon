@@ -1323,6 +1323,55 @@ def test_invalid_commit_options_fail_before_preparing_files(setup, import_parall
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
+@pytest.mark.parametrize("native, key, value", [
+    (False, "commit.max-retries", "invalid"),
+    (False, "commit.timeout", "invalid"),
+    (False, "commit.min-retry-wait", "invalid"),
+    (False, "commit.max-retry-wait", "invalid"),
+    (True, "commit.max-retries", "-1"),
+    (True, "commit.max-retries", "4294967296"),
+    (True, "commit.max-retries", " 3 "),
+])
+def test_invalid_commit_options_leave_no_data_files(tmp_path, native, key, value):
+    if native:
+        pytest.importorskip("pypaimon_rust")
+    warehouse = tmp_path / "warehouse"
+    conn = pm.connect(options={"warehouse": str(warehouse), "native.enabled": native})
+    with pytest.raises(ValueError):
+        conn.load_from_lerobot("robot", source(tmp_path / "input"), parallelism=1,
+                               options={key: value})
+    assert conn.get_table("robot_frames").raw_table.latest_snapshot() is None
+    assert not any(path.is_file() for path in warehouse.rglob("bucket-*/*"))
+
+
+def test_append_invalid_datasets_commit_option_leaves_no_new_files(setup, tmp_path):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.catalog.alter_table("default.robot_datasets", [
+        SchemaChange.set_option("commit.max-retries", "invalid"),
+    ])
+
+    def data_files():
+        return {path for path in (tmp_path / "warehouse").rglob("bucket-*/*") if path.is_file()}
+
+    before = data_files()
+    assert before
+    with pytest.raises(ValueError, match="invalid"):
+        conn.append_to_lerobot("robot", sources[1], parallelism=1)
+    assert data_files() == before
+
+
+def test_native_commit_durations_use_native_parser(tmp_path):
+    pytest.importorskip("pypaimon_rust")
+    conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse"), "native.enabled": True})
+    conn.load_from_lerobot("robot", source(tmp_path / "input"), parallelism=1, options={
+        "commit.timeout": "9223372036854775807", "commit.min-retry-wait": "100 millis",
+    })
+    assert rows(conn, "robot_frames").num_rows == 5
+
+
 @pytest.mark.parametrize("import_parallelism", [1, 2], indirect=True)
 def test_merge_accepts_reordered_fields_and_control_quantiles(setup, import_parallelism):
     conn, sources = setup

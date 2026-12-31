@@ -123,6 +123,8 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectPreCBORule(_ => PushDownDisjunctivePredicates)
     extensions.injectOptimizerRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
+    // Let Spark substitute cached plans before combining any branches.
+    extensions.injectOptimizerRule(_ => MergePaimonAggregates)
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
     extensions.injectOptimizerRule(_ => PaimonScanMerging)
     // Spark 3.2 uses the V1 filter translation path, which cannot translate the

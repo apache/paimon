@@ -174,7 +174,7 @@ statements = [
     "from pypaimon import CatalogFactory",
     "import pypaimon.multimodal.connection",
     "import pypaimon.table.source.query_auth_split",
-    "import pypaimon.write.table_delete",
+    "import pypaimon.table.data_evolution_merge_into",
     "import pypaimon.index.index_file_meta",
 ]
 barrier = threading.Barrier(len(statements))
@@ -222,8 +222,8 @@ if errors:
             "pypaimon.index.index_file_meta",
             "pypaimon.manifest.index_manifest_entry",
             "pypaimon.execution.python.read.scanner.bucket_select_converter",
+            "pypaimon.write.commit_callback",
             "pypaimon.table.data_evolution_merge_into",
-            "pypaimon.write.table_delete",
             "pypaimon.tag.tag_manager",
         ]:
             result = subprocess.run(

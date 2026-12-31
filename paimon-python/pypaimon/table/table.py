@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilder
     from pypaimon.table.source.vector_search_builder import VectorSearchBuilder
     from pypaimon.tag.tag import Tag
-    from pypaimon.write.write_builder import StreamWriteBuilder
 
 
 class TableOptions(CoreOptions):
@@ -275,10 +274,9 @@ class Table(ABC):
     def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")
 
-    def new_stream_write_builder(self) -> "StreamWriteBuilder":
+    def new_stream_write_builder(self):
         self._require_file_store("stream write")
-        from pypaimon.write.write_builder import StreamWriteBuilder
-        return StreamWriteBuilder(self)
+        return self._write.stream_write_builder(self)
 
     def new_full_text_search_builder(self) -> "FullTextSearchBuilder":
         self._require_file_store("full-text search")
@@ -302,10 +300,7 @@ class Table(ABC):
 
     def new_postpone_fixed_bucket_write_builder(self):
         self._require_file_store("postponed bucket writes")
-        from pypaimon.write.postpone_batch_table_write import (
-            PostponeFixedBucketWriteBuilder,
-        )
-        return PostponeFixedBucketWriteBuilder(self)
+        return self._write.postpone_write_builder(self)
 
     def create_global_index(self, index_column, index_type: str = "btree",
                             partition_filter=None, partitions=None,

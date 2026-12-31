@@ -39,7 +39,7 @@ from pypaimon.execution.python.manifest.index_manifest_file import IndexManifest
 from pypaimon.execution.native.read.plan import create_scan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.commit_message import CommitMessage
 
 
 _PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.execution_defaults, pytest.mark.skipif(

@@ -289,37 +289,36 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     assert captured.first_row_ids() == [0]
     assert [(start, end) for start, end, _ in captured.groups()] == [(0, 1)]
 
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-    from pypaimon.write.table_delete import TableDeleteByRowId
     with patch('pypaimon.read.table_scan.TableScan.plan', side_effect=AssertionError('worker replanned')):
-        updater = TableUpdateByRowId(table, 'planned', 1, captured)
+        updater = table._write.create_row_id_update(table, 'planned', 1, captured)
         updates = updater.update_columns(pa.table({'_ROW_ID': [1], 'v': [9]}), ['v'])
-        deletes = TableDeleteByRowId(table, captured).delete([0])
+        deletes = table._write.delete_planned_rows(table, captured, [0])
     assert updates and deletes
     assert all(message.check_from_snapshot == 1 for message in updates + deletes)
     with pytest.raises(ValueError, match='valid range'):
-        TableUpdateByRowId(table, 'foreign', 2, captured).update_columns(
+        table._write.create_row_id_update(table, 'foreign', 2, captured).update_columns(
             pa.table({'_ROW_ID': [2], 'v': [9]}), ['v'])
 
 
 def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
-    from pypaimon.write.merge_types import TargetColumnRef, _NormalizedClause
+    from pypaimon.execution.python.write.merge_inputs import _NormalizedClause
+    from pypaimon.table.data_evolution_merge_into import TargetColumnRef
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
-    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     _append(table, [1, 2])
     _append(table, [3, 4])
-    messages = TableUpdateByRowId(table, 'partial', 1).update_columns(
+    messages = table._write.create_row_id_update(table, 'partial', 1, None).update_columns(
         pa.table({'_ROW_ID': [0], 'v': [9]}), ['v'])
     table.new_batch_write_builder().new_commit().commit(messages)
 
     clauses = [_NormalizedClause({'v': TargetColumnRef('v')})]
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
-    projection = table._write.merge_transforms().plan_merge(
-        schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, []).updates
-    plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
+    from pypaimon.execution.python.write.merge_transform import MergeActions
+    actions = MergeActions(schema, [('_ROW_ID', '_ROW_ID')], clauses, self_merge=True)
+    merge = actions.plan()
+    plan = build_self_merge_update_plan(table=table, transform=merge.self_merge_execution, projection=merge.updates)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups()}
@@ -328,6 +327,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     submitted = []
 
     def submit(context, captured):
+        assert context.transform is merge.self_merge_execution
         assert not hasattr(context, 'row_id_plan'), 'shared context includes whole-table metadata'
         assert isinstance(captured, PythonRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
@@ -396,13 +396,13 @@ def test_captured_plan_does_not_construct_python_index(table):
 
 @pytest.mark.execution_defaults
 def test_planned_native_factory_applies_plan_before_creating_writer(table):
-    from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     _append(table, [1])
     captured = capture_row_id_plan(table)
     core = Mock()
-    update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
-    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core):
-        operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
+    update = core.new_batch_write_builder.return_value.new_update.return_value
+    update.with_plan.return_value = update
+    with patch('pypaimon.execution.native.table._native_table', return_value=core):
+        operation = table._write.create_row_id_update(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once()
     wire, = update.with_plan.call_args.args
     assert wire is captured
@@ -413,16 +413,15 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
 
 @pytest.mark.execution_defaults
 def test_planned_native_authorization_error_is_not_replayed(table):
-    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
-    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+    with patch('pypaimon.execution.native.write.native_update.worker_update',
                side_effect=failure), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:
-            create_row_id_update_execution(table, 'user', 1, captured)
+            table._write.create_row_id_update(table, 'user', 1, captured)
     assert raised.value is failure
 
 
@@ -430,8 +429,6 @@ def test_planned_native_authorization_error_is_not_replayed(table):
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('operation', ['update', 'delete'])
 def test_foreign_row_id_plan_is_rejected_before_writing(tmp_path, native, operation):
-    from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
-    from pypaimon.write.table_delete import create_row_id_delete_execution
 
     source, target = [_create_table(tmp_path / name, **{'native.enabled': native})
                       for name in ('source', 'target')]
@@ -440,9 +437,9 @@ def test_foreign_row_id_plan_is_rejected_before_writing(tmp_path, native, operat
     worker = pickle.loads(pickle.dumps(capture_row_id_plan(source).for_group(0)))
     with pytest.raises(ValueError, match='different table'):
         if operation == 'update':
-            create_row_id_update_execution(target, 'user', 1, worker)
+            target._write.create_row_id_update(target, 'user', 1, worker)
         else:
-            create_row_id_delete_execution(target, worker)
+            target._write.delete_planned_rows(target, worker, [])
 
 
 def test_captured_split_requires_the_complete_group(table):
