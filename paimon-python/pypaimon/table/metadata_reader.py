@@ -71,10 +71,13 @@ class TableMetadataReader:
         """Omit snapshot for the branch head. An explicit None selects an empty view."""
         if snapshot is _SNAPSHOT_UNSET:
             snapshot = self._table.latest_snapshot()
-        if snapshot is None:
+        if snapshot is None or not snapshot.index_manifest:
             return []
-        entries = self._table.index_manifest_file_reader().read_snapshot(snapshot)
+        entries = self._read_index_manifest(snapshot.index_manifest)
         return entries if entry_filter is None else [entry for entry in entries if entry_filter(entry)]
+
+    def _read_index_manifest(self, name: str) -> List["IndexManifestEntry"]:
+        raise NotImplementedError
 
     def consumers(self):
         return self.consumer_manager().consumers()

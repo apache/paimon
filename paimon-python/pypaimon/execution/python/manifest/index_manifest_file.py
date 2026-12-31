@@ -23,8 +23,6 @@ from typing import List, Optional, TYPE_CHECKING
 import fastavro
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.manifest.reader import IndexManifestFileReader
-
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
@@ -94,7 +92,7 @@ _ADD = 0
 _HASH_INDEX = "HASH"
 
 
-class IndexManifestFile(IndexManifestFileReader):
+class IndexManifestFile:
 
     DELETION_VECTORS_INDEX = "DELETION_VECTORS"
     HASH_INDEX = _HASH_INDEX

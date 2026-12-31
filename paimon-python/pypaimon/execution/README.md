@@ -72,7 +72,7 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Index manifest reader and file metadata values
+  manifest/                     Manifest entries and file metadata values
   snapshot/                     Snapshot values, paths, commit contract and selector names
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
@@ -155,7 +155,7 @@ pypaimon/
       runtime.py                Lazy SDK discovery and process safety
       schema.py                 Rust field conversion and Arrow schemas for reads and writes
       table.py                  Rust table/configuration bridge
-      manifest.py               Read index manifests through Rust
+      metadata.py               Rust metadata managers and index manifest reads
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```

@@ -114,7 +114,7 @@ def _deleted_record_counts(table, snapshot) -> dict:
     if not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED):
         return {}
 
-    entries = table.index_manifest_file_reader().read_snapshot(snapshot)
+    entries = table.metadata_reader().index_entries(snapshot)
     result = {}
     for entry in entries:
         if entry.kind != 0 or entry.index_file.index_type != IndexManifestFile.DELETION_VECTORS_INDEX:

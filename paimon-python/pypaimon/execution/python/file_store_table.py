@@ -192,10 +192,6 @@ class FileStoreTable(Table):
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
 
-    def index_manifest_file_reader(self):
-        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-        return IndexManifestFile(self)
-
     def branch_manager(self):
         loader = self.catalog_environment.catalog_loader
         if loader is not None and self.catalog_environment.supports_version_management:
@@ -643,6 +639,10 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def _read_index_manifest(self, name):
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+        return IndexManifestFile(self._table).read(name)
+
     def partition_spec(self, partition) -> dict:
         return self.path_factory().partition_spec(tuple(partition.values))
 

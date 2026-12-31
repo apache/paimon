@@ -35,14 +35,19 @@ class IndexEntriesTest(unittest.TestCase):
         self.assertEqual([], TableMetadataReader(table).index_entries(None))
         table.latest_snapshot.assert_not_called()
 
-    def test_filter_uses_only_the_supplied_snapshot(self):
-        table = Mock()
-        snapshot = object()
-        read = table.index_manifest_file_reader.return_value.read_snapshot
-        read.return_value = [1, 2, 3]
-        self.assertEqual([1, 3], TableMetadataReader(table).index_entries(snapshot, lambda entry: entry % 2))
+    def test_snapshot_without_index_manifest_needs_no_read(self):
+        table = Mock(spec=['latest_snapshot'])
+        self.assertEqual([], TableMetadataReader(table).index_entries(Mock(index_manifest=None)))
         table.latest_snapshot.assert_not_called()
-        read.assert_called_once_with(snapshot)
+
+    def test_filter_uses_only_the_supplied_snapshot(self):
+        table = Mock(spec=['latest_snapshot'])
+        reader = TableMetadataReader(table)
+        reader._read_index_manifest = Mock(return_value=[1, 2, 3])
+        snapshot = Mock(index_manifest="index-1")
+        self.assertEqual([1, 3], reader.index_entries(snapshot, lambda entry: entry % 2))
+        table.latest_snapshot.assert_not_called()
+        reader._read_index_manifest.assert_called_once_with("index-1")
 
 
 if __name__ == '__main__':

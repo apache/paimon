@@ -25,7 +25,6 @@ if TYPE_CHECKING:
     from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
-    from pypaimon.manifest.reader import IndexManifestFileReader
     from pypaimon.table.metadata_reader import TableMetadataReader
     from pypaimon.read.stream_read_builder import StreamReadBuilder
     from pypaimon.schema.data_types import DataField, RowType
@@ -197,9 +196,6 @@ class Table(ABC):
     def metadata_reader(self) -> "TableMetadataReader":
         """Access versioned schemas, retained snapshots and physical metadata."""
         raise self._unsupported("physical metadata inspection")
-
-    def index_manifest_file_reader(self) -> "IndexManifestFileReader":
-        raise self._unsupported("index manifest reads")
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""

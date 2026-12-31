@@ -84,6 +84,19 @@ class RustTablePaths(TablePaths):
 
 
 class RustTableMetadata(TableMetadataReader):
+    def _read_index_manifest(self, name):
+        from pypaimon.execution.native.file_metadata import index_file
+        from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+        from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+        try:
+            entries = self._table._native_table().read_index_manifest(name)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to read index manifest {name}: {exc}") from exc
+        fields = self._table.partition_keys_fields
+        return [IndexManifestEntry(kind, GenericRowDeserializer.from_bytes(partition, fields), bucket, index_file(file))
+                for kind, partition, bucket, file in entries]
+
     def partition_spec(self, partition):
         from pypaimon.table.row.generic_row import GenericRowSerializer
         return dict(self._table._native_table().partition_spec(GenericRowSerializer.to_bytes(partition)))

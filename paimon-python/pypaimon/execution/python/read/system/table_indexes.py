@@ -32,7 +32,7 @@ _DV_RANGES_TYPE = pyarrow.list_(pyarrow.struct([
 
 def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
-    entries = table.index_manifest_file_reader().read_snapshot(snapshot)
+    entries = table.metadata_reader().index_entries(snapshot)
 
     rows = {
         "partition": [],

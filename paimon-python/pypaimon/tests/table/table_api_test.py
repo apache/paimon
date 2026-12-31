@@ -18,6 +18,7 @@
 """Exercise the public table contract without constructing a file-store table."""
 
 import pickle
+from dataclasses import replace
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -28,7 +29,6 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format import Format
@@ -316,10 +316,10 @@ def test_snapshot_and_version_operations(catalog):
     _write(table)
     snapshot = table.latest_snapshot()
     assert table.snapshot(snapshot.id).id == snapshot.id
-    assert isinstance(table.index_manifest_file_reader(), IndexManifestFileReader)
-    assert table.index_manifest_file_reader().read_snapshot(snapshot) == []
+    reader = table.metadata_reader()
+    assert reader.index_entries(snapshot) == []
+    assert reader.index_entries(replace(snapshot, index_manifest="missing")) == []
     assert _read(catalog.get_table("db.events$manifests"), ["num_added_files"]) == {"num_added_files": [1]}
-    assert table.index_manifest_file_reader().read("missing") == []
     assert _read(Table.from_path(table.location()), ["id"]) == {"id": [7]}
 
     table.create_tag("first", snapshot.id)
