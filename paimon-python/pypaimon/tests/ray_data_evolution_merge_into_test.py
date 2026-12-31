@@ -4458,8 +4458,6 @@ def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, p
 
 @pytest.mark.parametrize('policy', ['filter', 'mask'])
 def test_merge_authorizes_named_source_separately(rest_catalog, policy):
-    from pypaimon.ray import data_evolution_merge_into as m
-
     catalog, server = rest_catalog
     table = auth_test._table(catalog)
     options = {key: value for key, value in table.table_schema.options.items()
@@ -4472,7 +4470,7 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     auth_test._append(source, auth_test._ROWS[1:])
     before = auth_test._files(table)
     with auth_test._restricted(server, source, policy) as authorize, patch.object(
-            m, '_normalize_source', side_effect=AssertionError('Source read before source authorization')
+            type(source), 'pin_read_view', side_effect=AssertionError('Source pinned before source authorization')
     ) as read_source, patch.object(
             server, '_table_snapshot_handle', wraps=server._table_snapshot_handle
     ) as snapshot:
