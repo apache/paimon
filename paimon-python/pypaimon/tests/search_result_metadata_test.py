@@ -89,13 +89,42 @@ def test_offset_preserves_native_ranking_and_restored_scores():
 
     source = NativeScoredResult(GlobalIndexResult.from_scored_row_ids({1: 0.25, 3: 0.75, 4: 0.5}))
     best = source.top_k(2).offset(100).top_k(1).offset(10)
-    assert best._bitmap is None and '_id_to_scores' not in vars(source)
+    assert set(vars(best)) == {'_native_result'}
     assert best._native_result.row_ids() == {113: 0.75}
     restored = pickle.loads(pickle.dumps(best))
     restored.results().add(111)
     assert restored.score_getter()(111) == 0.25
     assert list(restored.offset(2).results()) == [113, 115]
-    assert source._bitmap is None
+    assert set(vars(source)) == {'_native_result'}
+
+
+def test_scored_bitmap_is_shared_and_accepts_user_bitmaps():
+    from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+    from pypaimon.execution.native.read.native_search_plan import NativeScoredResult, to_native_scored_result
+
+    sdk = pytest.importorskip("pypaimon_rust")
+    native = sdk.GlobalIndexResult.from_scored_row_ids({1: .5, 2: .25, 3: .75})
+    hits = NativeScoredResult(native)
+    rows = hits.results()
+    assert rows._data is native.results()
+    assert to_native_scored_result(hits) is native
+    user = RoaringBitmap64()
+    user.add_range(2, 3)
+    assert rows.intersection_cardinality(user) == user.intersection_cardinality(rows) == 2
+    assert RoaringBitmap64.and_(rows, user) == user
+    assert RoaringBitmap64.or_(user, rows) == rows
+    assert RoaringBitmap64.remove_all(rows, user).to_list() == [1]
+    rows.remove_all_inplace(user)
+    assert native.row_ids() == {1: .5}
+    rows.or_inplace(user)
+    assert rows.range_cardinality(2, 3) == 2
+    assert RoaringBitmap64.deserialize(rows.serialize()) == rows
+    restored, alias = pickle.loads(pickle.dumps((hits, rows)))
+    alias.clear()
+    alias.add_range(2, 3)
+    assert restored.results() == user
+    assert restored._native_result.row_ids() == {2: .25, 3: .75}
+    assert native.row_ids() == {1: .5, 2: .25, 3: .75}
 
 
 def test_inspecting_bitmap_does_not_shift_discarded_hits():
@@ -123,7 +152,7 @@ def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
     best = hits.top_k(2)
     if is_rust_table(single._table):
         assert best._native_result.snapshot_id() == hits._native_result.snapshot_id()
-        assert hits._bitmap is best._bitmap is None
+        assert "_bitmap" not in vars(hits) and "_bitmap" not in vars(best)
         assert "_id_to_scores" not in vars(hits)
     assert single._read_global_index_result(best)["id"].to_pylist() == [1, 3]
     hits.results().remove_all_inplace(best.results())
@@ -176,6 +205,8 @@ def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column,
         monkeypatch.setattr(live, "results", unexpected)
         monkeypatch.setattr(transported, "results", unexpected)
         monkeypatch.setattr(RoaringBitmap64, "or_", unexpected)
+        monkeypatch.setattr(RoaringBitmap64, "serialize", unexpected)
+        monkeypatch.setattr(RoaringBitmap64, "deserialize", unexpected)
         monkeypatch.setattr("pypaimon.execution.python.read.search.result.vector_score_order", unexpected)
 
     def check(table, rows, scores):
@@ -336,7 +367,7 @@ def test_inspecting_and_combining_hits_keeps_original_snapshot(docs):
     assert '_id_to_scores' not in vars(first)
     assert to_native_scored_result(first).snapshot_id() == snapshot
     merged = first.or_(hits)
-    assert hits._bitmap is None
+    assert "_bitmap" not in vars(hits)
     assert merged._native_result.snapshot_id() == snapshot
     assert list(merged.results()) == list(hits.results())
     merged.results().remove_all_inplace(first.results())

@@ -131,7 +131,7 @@ class RustReader:
         def to_global(offset):
             rows = RoaringBitmap64()
             rows.add(7 + offset)
-            return SimpleNamespace(bitmap=rows.serialize, score={7 + offset: .5}.get)
+            return SimpleNamespace(results=lambda: rows._data, score={7 + offset: .5}.get)
 
         return [SimpleNamespace(to_global=to_global) for _ in vectors]
 

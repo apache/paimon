@@ -174,52 +174,44 @@ class NativeScoredResult(ScoredGlobalIndexResult):
 
     def __init__(self, native):
         self._native_result = native
-        self._bitmap = None
 
     def score_getter(self):
         return self._native_result.score
 
     def results(self):
         from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-        if self._bitmap is None:
-            self._bitmap = RoaringBitmap64.deserialize(self._native_result.bitmap())
-        return self._bitmap
-
-    def _selected(self, default_score=None):
-        if self._bitmap is None:
-            return self._native_result
-        return self._native_result.select_row_ids(self._bitmap.serialize(), default_score=default_score)
+        return RoaringBitmap64._wrap(self._native_result.results())
 
     def is_empty(self):
-        return self._bitmap.is_empty() if self._bitmap is not None else not len(self._native_result)
+        return not len(self._native_result)
 
     def or_(self, other):
         if isinstance(other, NativeScoredResult):
-            return NativeScoredResult(self._selected().or_(other._selected()))
+            return NativeScoredResult(self._native_result.or_(other._native_result))
         return super().or_(other)
 
     def offset(self, offset):
         if not offset:
             return self
-        return NativeScoredResult(self._selected().offset(offset))
+        return NativeScoredResult(self._native_result.offset(offset))
 
     def top_k(self, k):
         if k < 0:
             raise ValueError("k must be non-negative")
-        native = self._selected()
+        native = self._native_result
         if len(native) <= k:
             return self
         return NativeScoredResult(native.top_k(k))
 
 
 def to_native_scored_result(result, *, default_score=None):
-    """Reuse live hits or reconstruct the current selection after mutation."""
+    """Only convert scores for results supplied by Python callers."""
     from pypaimon_rust import GlobalIndexResult
 
     if isinstance(result, GlobalIndexResult):
         return result
     if isinstance(result, NativeScoredResult):
-        return result._selected(default_score)
+        return result._native_result
 
     rows = result.results()
     scores = {}
