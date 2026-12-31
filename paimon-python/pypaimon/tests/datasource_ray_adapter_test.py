@@ -28,8 +28,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.read.datasource.ray_datasource import RayDatasource
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.ray.datasource import RayDatasource
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 
 
 def _provider():
@@ -173,7 +173,7 @@ def test_ray_read_tasks_preserve_overridden_split_grouping_and_metadata():
     assert list(tasks[0].metadata.input_files) == ['file.parquet']
 
 
-def test_public_datasource_configuration_is_lazy_and_pickles_at_original_paths():
+def test_public_datasource_configuration_is_lazy_and_pickles_at_package_paths():
     source = r'''
 import importlib.abc
 import pickle
@@ -188,8 +188,8 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 guard = BlockExecution()
 sys.meta_path.insert(0, guard)
-from pypaimon.read.datasource.ray_datasource import RayDatasource
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.ray.datasource import RayDatasource
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 
 provider = CatalogSplitProvider('default.data', {}, projection=['id'], limit=7)
 datasource = RayDatasource(provider)
@@ -211,13 +211,8 @@ else:
     raise AssertionError('Invalid parallelism was accepted')
 resolved = PreResolvedSplitProvider(SimpleNamespace(identifier='default.data'), [], [])
 assert type(pickle.loads(pickle.dumps(resolved))) is PreResolvedSplitProvider
-from pypaimon.ray import datasource, split_provider
-from pypaimon.read.datasource.split_provider import _resolved_reader
-assert RayDatasource is datasource.RayDatasource
-assert CatalogSplitProvider is split_provider.CatalogSplitProvider
-assert _resolved_reader is split_provider._resolved_reader
-assert RayDatasource.__module__ == 'pypaimon.read.datasource.ray_datasource'
-assert CatalogSplitProvider.__module__ == 'pypaimon.read.datasource.split_provider'
+assert RayDatasource.__module__ == 'pypaimon.ray.datasource'
+assert CatalogSplitProvider.__module__ == 'pypaimon.ray.split_provider'
 
 import pyarrow as pa
 from unittest.mock import Mock, patch

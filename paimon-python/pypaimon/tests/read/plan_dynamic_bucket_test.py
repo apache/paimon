@@ -25,8 +25,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.split_utils import split_bucket, split_streaming
-from pypaimon.read.plan import plan_snapshot_id
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema

@@ -33,7 +33,3 @@ def manifest_entries(table, entries, *, native=None, drop_stats=False):
         file = data_file(entry.file, file_path=path, drop_stats=drop_stats)
         result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
     return result
-
-
-def from_native_file_plan(table, plan):
-    return manifest_entries(table, plan.files()), plan.snapshot_id()

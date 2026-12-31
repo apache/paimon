@@ -2056,7 +2056,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_for_table_includes_blob_view_fields(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2076,7 +2076,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_include_descriptor_fields_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2095,7 +2095,7 @@ class BlobTest(unittest.TestCase):
     def test_offset_row_get_blob_v1_descriptor_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -2622,7 +2622,7 @@ class BlobTest(unittest.TestCase):
             schema = PyarrowFieldParser.from_paimon_schema(fields)
             batch_reader = RecordReaderToBatchAdapter(limited, schema)
             if getattr(batch_reader, 'blob_field_indices', None) is None:
-                from pypaimon.read.read_type import (
+                from pypaimon.common.read_projection import (
                     blob_field_indices, descriptor_field_indices_for_table,
                     vector_field_indices)
                 batch_reader.file_io = file_io
@@ -3058,7 +3058,7 @@ class BlobTest(unittest.TestCase):
     def test_offset_row_get_blob_v1_resolved_blob_view_field(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -3116,7 +3116,7 @@ class BlobTest(unittest.TestCase):
 
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.read_type import descriptor_field_indices_for_table
+        from pypaimon.common.read_projection import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.common.uri_reader import FileUriReader
         from pypaimon.table.row.blob import BlobRef, BlobViewStruct
@@ -3800,7 +3800,7 @@ class BlobEndToEndTest(unittest.TestCase):
                         reader.close()
 
     def test_split_read_passes_blob_file_size(self):
-        from pypaimon.read.split import DataSplit
+        from pypaimon.table.source.split import DataSplit
         from pypaimon.execution.python.read.split_read import (DataEvolutionSplitRead, RawFileSplitRead)
 
         fields = [
@@ -6078,7 +6078,7 @@ class CapBlobParallelismTest(unittest.TestCase):
 
     def test_cap(self):
         from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism as f
-        from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS as cap
+        from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS as cap
         self.assertEqual(f(1, 1), 1)             # serial blobs, untouched
         self.assertEqual(f(16, 1), 1)            # B<=1 untouched
         self.assertEqual(f(4, 8), 8)             # 32 <= cap, untouched

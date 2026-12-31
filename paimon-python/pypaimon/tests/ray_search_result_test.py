@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
     from pypaimon.multimodal.table import MultimodalTable
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
 
 ray = pytest.importorskip("ray")
 ray_cluster = fixtures.ray_cluster

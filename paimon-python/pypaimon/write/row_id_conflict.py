@@ -28,7 +28,7 @@ __all__ = ['RowIdRewriteGroup', 'RowIdRewritePlan', 'RowIdExistenceConflict',
 
 
 if TYPE_CHECKING:
-    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.table.sink import BatchCommitMessage
 
 

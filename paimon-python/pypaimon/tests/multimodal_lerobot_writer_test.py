@@ -35,7 +35,7 @@ from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.read.plan import SplitPlan, plan_snapshot_id
+from pypaimon.table.source.plan import SplitPlan, plan_snapshot_id
 from pypaimon.read.table_scan import TableScan
 from pypaimon.write import table_commit as table_commit_module
 

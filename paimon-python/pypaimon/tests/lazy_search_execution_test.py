@@ -807,8 +807,8 @@ def test_primary_key_sources_round_trip_as_typed_splits(full_text, split_snapsho
     from pypaimon.index.index_file_meta import IndexFileMeta
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
-    from pypaimon.read.split import DataSplit
-    from pypaimon.read.split_serializer import serialize_split_v1
+    from pypaimon.table.source.split import DataSplit
+    from pypaimon.common.split_serializer import serialize_split_v1
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.table.source.deletion_file import DeletionFile

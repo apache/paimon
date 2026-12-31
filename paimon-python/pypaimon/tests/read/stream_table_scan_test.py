@@ -25,10 +25,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket, split_streaming
-from pypaimon.read.split import is_native_split, split_files
+from pypaimon.table.source.split import is_native_split, split_files
 from pypaimon.execution.native.rust_table import RustTable
 
 
@@ -327,7 +327,7 @@ def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
@@ -378,7 +378,7 @@ def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
             await iterator.aclose()
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('pypaimon.execution.common.stream_cursor.asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:

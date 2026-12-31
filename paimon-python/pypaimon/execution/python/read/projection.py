@@ -23,7 +23,7 @@ import pyarrow
 import pyarrow.compute as pc
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
 from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.common.read_projection import OutputProjection, output_schema, table_read_fields

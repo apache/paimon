@@ -27,7 +27,7 @@ from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 

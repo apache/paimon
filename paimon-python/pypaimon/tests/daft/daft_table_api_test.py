@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.daft.daft_paimon import _read_table, _source_for_table, _write_table
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 
 daft = pytest.importorskip("daft")
 

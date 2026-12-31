@@ -32,7 +32,7 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.common.table_options import MergeEngine
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.split_utils import split_raw, split_rows
 
 
@@ -249,7 +249,7 @@ class SplitGeneratorTest(unittest.TestCase):
                     merged_count, split_rows(split),
                     "merged_row_count should be <= row_count")
             
-            from pypaimon.read.sliced_split import SlicedSplit
+            from pypaimon.table.source.sliced_split import SlicedSplit
             if isinstance(split, SlicedSplit):
                 sliced_merged = split.merged_row_count()
                 if split.shard_file_idx_map():
@@ -288,7 +288,7 @@ class SplitGeneratorTest(unittest.TestCase):
         
         # Use with_shard to potentially create SlicedSplit
         # Using multiple shards increases chance of creating SlicedSplit
-        from pypaimon.read.sliced_split import SlicedSplit
+        from pypaimon.table.source.sliced_split import SlicedSplit
         
         for shard_idx in range(3):
             splits_shard = read_builder.new_scan().with_shard(shard_idx, 3).plan().splits()

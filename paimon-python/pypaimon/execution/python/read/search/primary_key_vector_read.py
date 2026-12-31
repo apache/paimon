@@ -30,8 +30,8 @@ from pypaimon.table.source.primary_key_scored_result import (
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead
 from pypaimon.execution.python.read.search.vector_search_read import (
     _iter_arrow_scores)
-from pypaimon.read.split import DataSplit
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit

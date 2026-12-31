@@ -21,8 +21,8 @@ from typing import List, Optional
 
 from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.plan import SplitPlan as SystemPlan
-from pypaimon.read.split import Split
+from pypaimon.table.source.plan import SplitPlan as SystemPlan
+from pypaimon.table.source.split import Split
 from pypaimon.table.row.generic_row import GenericRow
 
 

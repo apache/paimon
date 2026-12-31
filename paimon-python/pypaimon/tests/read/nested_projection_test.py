@@ -28,8 +28,8 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
-from pypaimon.read.read_type import output_schema
+from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
+from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.data_types import PyarrowFieldParser, RowType
 
 
@@ -215,8 +215,8 @@ def test_builder_replacement_and_ray_provider_use_one_read_type(tmp_path):
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
 @pytest.mark.execution_defaults
 def test_nested_variant_and_map_types_are_structured_native_requests(tmp_path, mode):
-    from pypaimon.read.variant_read_type import with_variant_extractions
-    from pypaimon.read.read_type import project_read_type
+    from pypaimon.schema.variant_read_type import with_variant_extractions
+    from pypaimon.common.read_projection import project_read_type
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -294,7 +294,7 @@ def test_shredded_variant_projection_retains_fallbacks_and_nulls(tmp_path, mode)
 
 def test_explicit_nested_read_type_preserves_structured_output(tmp_path):
     table, _ = _table(tmp_path, 'append', False)
-    from pypaimon.read.read_type import project_read_type
+    from pypaimon.common.read_projection import project_read_type
     fields = project_read_type(table.fields, [['profile', 'detail', 'score'], ['id']])
     builder = table.new_read_builder().with_read_type(fields)
     result = builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
@@ -511,8 +511,8 @@ def test_map_aggregation_projects_keys_after_merging_original_values(tmp_path, d
 
 @pytest.mark.execution_defaults
 def test_reversed_nested_variant_fields_keep_their_own_paths(tmp_path):
-    from pypaimon.read.read_type import project_read_type
-    from pypaimon.read.variant_read_type import with_variant_extractions
+    from pypaimon.common.read_projection import project_read_type
+    from pypaimon.schema.variant_read_type import with_variant_extractions
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)

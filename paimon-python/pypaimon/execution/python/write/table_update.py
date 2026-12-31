@@ -32,17 +32,18 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex import Range
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.read.scan_distribution import filter_files
+from pypaimon.table.source.split import DataSplit
 from pypaimon.common.read_projection import OutputProjection
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
-from pypaimon.read.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -81,7 +82,7 @@ def _filter_by_whole_file_shard(splits: List[DataSplit], sub_task_id: int, total
     filtered_splits = []
 
     for split in splits:
-        split = split.filter_file(filter_data_file)
+        split = filter_files(split, filter_data_file)
         if split is not None:
             filtered_splits.append(split)
 

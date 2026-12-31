@@ -47,7 +47,7 @@ def wrap_record_reader_with_blob_inline_convert(
     from pypaimon.execution.python.read.reader.auth_masking_reader import (
         BatchToRecordReaderAdapter, RecordReaderToBatchAdapter)
     from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import BlobInlineConvertReader
-    from pypaimon.read.read_type import (
+    from pypaimon.common.read_projection import (
         blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 
     schema = PyarrowFieldParser.from_paimon_schema(read_fields)

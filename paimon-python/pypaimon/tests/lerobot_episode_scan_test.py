@@ -25,7 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
@@ -260,7 +260,7 @@ def test_video_index_matches_regular_read(group, monkeypatch):
     assert DataEvolutionSplitRead.video_indexes(table, splits[0], ["action"]) is None
     # Existing column versions or query authorization must use the standard
     # reader. A descriptor lookup based solely on the file name is unsafe.
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
     assert DataEvolutionSplitRead.video_indexes(table, QueryAuthSplit(splits[0], None), names) is None
     files = splits[0].files
     video = next(f for f in files if f.file_name.endswith(".video"))

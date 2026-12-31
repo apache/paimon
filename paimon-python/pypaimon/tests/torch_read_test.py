@@ -39,7 +39,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
 
-from pypaimon.read.datasource.torch_dataset import (
+from pypaimon.torch.dataset import (
     TorchDataset,
     TorchIterDataset,
     TorchBatchIterDataset,
@@ -874,8 +874,8 @@ class TorchReadTest(unittest.TestCase):
                          bounded.__getitems__([2, 8, 3, 2]))
 
     def test_map_descriptor_cache_restrictions(self):
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_restrictions')
         builder = table.new_read_builder().with_projection(['image', 'id'])
@@ -922,8 +922,8 @@ class TorchReadTest(unittest.TestCase):
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table, info, append = self._map_blob_source('default.test_map_demand_blobs')
@@ -1744,7 +1744,7 @@ class TorchReadTest(unittest.TestCase):
             )
 
     def test_non_binding_limit_uses_merged_row_counts(self):
-        from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+        from pypaimon.torch.dataset import TorchIterDataset
 
         table_read = _EmptyTableRead(limit=8)
         splits = [
@@ -1783,7 +1783,7 @@ class TorchReadTest(unittest.TestCase):
         )
 
     def test_default_tensor_converter_supports_fixed_size_list(self):
-        from pypaimon.read.datasource.torch_dataset import _default_to_tensor
+        from pypaimon.torch.dataset import _default_to_tensor
 
         values = pa.array([1, 2, 3, 4, 5, 6], type=pa.int32())
         features = pa.FixedSizeListArray.from_arrays(values, 3)
