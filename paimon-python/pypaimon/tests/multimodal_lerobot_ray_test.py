@@ -704,7 +704,6 @@ class LeRobotRayImportTest(unittest.TestCase):
                 def prepare(*args):
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_merged_source
                     from pypaimon.write.table_write import BatchTableWrite
-                    from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
                     def failing_close(original):
                         def fail_close(write):
@@ -715,8 +714,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                             raise error_type("injected writer close")
                         return fail_close
 
-                    with patch.object(BatchTableWrite, 'close', failing_close(BatchTableWrite.close)), \
-                            patch.object(NativeBatchTableWrite, 'close', failing_close(NativeBatchTableWrite.close)):
+                    with patch.object(BatchTableWrite, 'close', failing_close(BatchTableWrite.close)):
                         return _prepare_merged_source(*args)
 
                 with _track_ray_tasks() as tasks, \
@@ -798,7 +796,6 @@ class LeRobotRayImportTest(unittest.TestCase):
                 time.sleep(0.01)
             # Record actual file creation before handing ownership over.
             from pypaimon.write.table_write import BatchTableWrite
-            from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
             def recorded(original):
                 def commit(write):
@@ -807,9 +804,7 @@ class LeRobotRayImportTest(unittest.TestCase):
                     return messages
                 return commit
 
-            with patch.object(BatchTableWrite, "prepare_commit", recorded(BatchTableWrite.prepare_commit)), \
-                    patch.object(NativeBatchTableWrite, "prepare_commit",
-                                 recorded(NativeBatchTableWrite.prepare_commit)):
+            with patch.object(BatchTableWrite, "prepare_commit", recorded(BatchTableWrite.prepare_commit)):
                 return _prepare_merged_source(*args)
 
         try:

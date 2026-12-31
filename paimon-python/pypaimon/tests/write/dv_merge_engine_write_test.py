@@ -24,10 +24,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import Schema
-from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _table(catalog, engine, bucket, changelog=False, extra=None):
@@ -61,7 +60,7 @@ def _write(table, schema, rows, stream=False, identifier=1, overwrite=None, rest
     if restore is not None:
         builder.with_restore_snapshot(restore)
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         for group in rows:
             writer.write_arrow(pa.Table.from_pylist(group, schema=schema))

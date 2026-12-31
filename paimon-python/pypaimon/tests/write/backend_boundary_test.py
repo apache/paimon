@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
+from pypaimon.tests.commit_utils import writer_with_core
 from pypaimon.write.table_write import BatchTableWrite
 
 
@@ -101,10 +101,9 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
             consumed.append(batch)
             yield batch
 
-    def receive(data, keys, *, row_adapter):
+    def receive(data, keys):
         if as_iterator:
             assert consumed == []
-            assert callable(row_adapter)
         else:
             assert data is batches
         assert list(data) == batches
@@ -297,15 +296,14 @@ def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct)
     table = _table(tmp_path, native=True)
     builder = table.new_batch_write_builder()
     writer = BatchTableWrite(table, builder.commit_user) if direct else builder.new_write()
-    execution = writer._execution if direct else writer
     data = pa.table({'id': pa.array([1], pa.int32()), 'value': ['one']})
     data = pa.concat_tables([data] * 8)
-    core = execution._native_writer
+    core = writer._execution
     commit = builder.new_commit()
     try:
-        execution._native_writer = Mock(wraps=core)
+        writer._execution = Mock(wraps=core)
         writer.write_arrow(data)
-        execution._native_writer.write_arrow.assert_called_once_with(data, None)
+        writer._execution.write_arrow.assert_called_once_with(data, None)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -316,13 +314,13 @@ def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct)
 
 def test_adapter_owns_only_one_backend(tmp_path):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
+    writer = writer_with_core(_table(tmp_path, native=True), core)
     for name in ('_python_writer', '_new_python_writer', '_switch_to_python',
                  'file_store_write', 'row_key_extractor'):
         assert not hasattr(writer, name)
     writer.write_arrow_batch(pa.record_batch(
         [pa.array([1], pa.int32()), ['one']], names=['id', 'value']))
-    core.write_arrow.assert_called_once()
+    core.write_arrow_batch.assert_called_once()
     writer.close()
     core.close.assert_called_once_with()
 
@@ -350,21 +348,16 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
         writer.close()
 
 
-@pytest.mark.parametrize('row_bridge', [False, True])
-def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
+def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
+    writer = writer_with_core(_table(tmp_path, native=True), core)
     factory = Mock()
-    if row_bridge:
-        writer._blob_rows = Mock()
     try:
         assert writer.with_blob_uri_reader_factory(factory) is writer
-        core.with_blob_uri_reader_factory.assert_called_once_with(writer._blob_rows if row_bridge else factory)
+        core.with_blob_uri_reader_factory.assert_called_once_with(factory)
         core.with_blob_uri_reader_factory.reset_mock()
         with pytest.raises(TypeError, match='factory must provide callable create'):
             writer.with_blob_uri_reader_factory(42)
-        if row_bridge:
-            assert writer._blob_rows.fallback is factory
         core.with_blob_uri_reader_factory.assert_not_called()
     finally:
         writer.close()
@@ -376,7 +369,7 @@ def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row
 ])
 def test_facade_does_not_expose_execution_state(tmp_path, attribute):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
+    writer = writer_with_core(_table(tmp_path, native=True), core)
     try:
         with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                    side_effect=AssertionError('attribute inspection selected Python')):
@@ -384,7 +377,7 @@ def test_facade_does_not_expose_execution_state(tmp_path, attribute):
             with pytest.raises(AttributeError):
                 getattr(writer, attribute)
             core.close.assert_not_called()
-            assert writer._native_writer is not None
+            assert writer._execution is core
     finally:
         writer.close()
     core.close.assert_called_once_with()

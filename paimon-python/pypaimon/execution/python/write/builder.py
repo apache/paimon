@@ -23,26 +23,45 @@ from pypaimon.execution.python.read.auth_support import _authorize_update
 from pypaimon.write import commit_options
 
 
-def new_commit_user(table):
+def init_builder(owner):
     """Create one identity for the builder, including distributed workers."""
-    prefix = table.options.get(commit_options.COMMIT_USER_PREFIX)
+    prefix = owner.table.options.get(commit_options.COMMIT_USER_PREFIX)
     user = str(uuid.uuid4())
-    return user if prefix is None else f"{prefix}_{user}"
+    return (user if prefix is None else f"{prefix}_{user}"), None
 
 
-def new_writer(table, commit_user, static_partition=None, stream=False,
-               restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
-    from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-    if fixed_bucket:
-        from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        return PostponeFixedBucketBatchTableWrite(table, commit_user, static_partition, bucket_plan)
-    if stream:
-        return StreamTableWrite(table, commit_user, restore_snapshot_id=restore_snapshot_id)
-    return BatchTableWrite(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
+def write_context(owner, *, update=False):
+    return None
 
 
-def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
-                           restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+def write_batches(writer, data, bucket, callback):
+    return writer.write_arrow(data, bucket, write_batch=callback)
+
+
+def write_pandas(writer, dataframe, callback):
+    return writer.write_pandas(dataframe, write_batch=callback)
+
+
+def with_blob_consumer(writer, consumer):
+    writer.with_blob_consumer(consumer)
+
+
+def prepare_write(owner, identifier):
+    return owner._execution._prepare_commit(identifier)
+
+
+def distributed_write_options(owner, overwrite):
+    return owner._execution._distributed_write_options(overwrite=overwrite)
+
+
+def create_write_execution(owner, restore_snapshot_id, context):
+    return create_python_writer(owner.table, owner.commit_user, owner.static_partition, stream=owner._stream,
+                                restore_snapshot_id=restore_snapshot_id, fixed_bucket=owner._fixed_bucket,
+                                bucket_plan=owner._bucket_plan)
+
+
+def create_python_writer(table, commit_user, static_partition=None, *, stream=False, restore_snapshot_id=None,
+                         fixed_bucket=False, bucket_plan=None):
     if fixed_bucket:
         from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
         execution = PythonPostponeFixedBucketWrite()
@@ -53,6 +72,10 @@ def create_write_execution(table, commit_user, static_partition=None, stream=Fal
         execution.initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
     execution.stream = stream
     return execution
+
+
+def publish(owner, execution, messages, identifier, snapshot_properties):
+    return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
 
 
 def prepare_commit(owner, messages):

@@ -23,12 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.tests.split_utils import split_streaming
 from pypaimon.table.source.split import split_files
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -70,12 +70,12 @@ def _descriptor(tmp_path, name, value=None):
 def _write(table, rows):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist(
             rows, schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()

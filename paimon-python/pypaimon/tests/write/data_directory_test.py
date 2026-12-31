@@ -26,11 +26,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
@@ -62,7 +61,7 @@ def _write(table, data, streaming=False, identifier=1):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         if isinstance(table, RustTable):
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         factory = table.path_factory()
@@ -76,7 +75,7 @@ def _write(table, data, streaming=False, identifier=1):
         else:
             commit.commit(messages)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()

@@ -116,7 +116,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
 
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
-                "pypaimon.execution.native.write.native_write.create_native_write",
+                "pypaimon.execution.native.write.builder.create_write_execution",
                 side_effect=AssertionError("Python table created a Rust writer")), patch.object(
                 table_commit_module.BatchTableCommit, "commit", record_commit):
             for value in (1.0, 2.0):
