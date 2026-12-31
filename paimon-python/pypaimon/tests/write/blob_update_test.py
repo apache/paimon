@@ -558,7 +558,8 @@ def test_row_update_streams_blob_objects_without_materializing(tmp_path, kind):
     assert [row['payload'] for row in _read(table)] == [original[0], expected, original[2], original[3]]
 
 
-def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
+@pytest.mark.parametrize('stream', [False, True])
+def test_one_live_blob_can_update_multiple_file_groups(tmp_path, stream):
     from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
 
     table, _ = _table(tmp_path)
@@ -566,14 +567,16 @@ def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
     fields = [table.field_dict['payload']]
     value = _StreamingOnlyBlob(b'shared')
     unused = _StreamingOnlyBlob(b'unused')
-    builder = table.new_batch_write_builder()
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     with _native_only():
-        updater = builder.new_update().new_update_by_row_id()
+        update = builder.new_update()
+        updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+        assert isinstance(updater, RustTableUpdateByRowId)
         messages = updater.update_rows_columns(
             [GenericRow([value], fields), GenericRow([unused], fields)],
             [[ids[3], ids[0]], []], ['payload'])
     assert value.opened and not unused.opened
-    _commit(builder, messages, False)
+    _commit(builder, messages, stream)
     assert [row['payload'] for row in _read(table)] == [b'shared', None, b'', b'shared']
 
 
