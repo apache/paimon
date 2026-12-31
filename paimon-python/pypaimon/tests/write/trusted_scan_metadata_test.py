@@ -37,7 +37,8 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
             raise AssertionError('Writer metadata entered public scanner dispatch')
 
     scan = Scan()
-    scan._execution = Mock(spec=PythonTableScan)
+    execution = Mock(spec=PythonTableScan)
+    scan._execution = execution
     builder = Mock()
     builder.new_scan.return_value = scan
     builder.with_filter.return_value = builder
@@ -58,7 +59,7 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
     scanner.plan_files.side_effect = plan_files
     scanner.manifest_scanner.return_value = (['manifest'], None)
     scanner.manifest_file_manager.read_entries_parallel.return_value = entries
-    scan._execution._file_scanner.return_value = scanner
+    execution._file_scanner.return_value = scanner
     if operation == 'sequence':
         writer = object.__new__(FileStoreWrite)
         writer.table = table
@@ -69,11 +70,16 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
         writer._sequence_read_table = lambda: table
         assert writer._load_seq_number_stats(()) == {3: 9, 4: 7}
     elif operation == 'dynamic':
-        with patch('pypaimon.execution.python.write.bucket_metadata.bucket_read_builder', return_value=builder):
+        # A native table can also drive the Python assigner. Its own scan
+        # executor cannot provide the private Python manifest scanner.
+        scan._execution = object()
+        with patch('pypaimon.execution.python.write.bucket_metadata.bucket_read_builder', return_value=builder), \
+                patch('pypaimon.execution.python.read.table_scan.PythonTableScan', return_value=execution) as factory:
             assert dynamic_bucket_data_buckets(table, (), object()) == {3, 4}
+        factory.assert_called_once_with(scan)
     else:
         assert PythonPostponeBucketPlanner._load_bucket_metadata(table) == {('a',): 8}
         scanner.manifest_file_manager.read_entries_parallel.assert_called_once_with(
             ['manifest'], max_workers=4)
-    scan._execution._file_scanner.assert_called_once_with()
-    scan._execution._authorize.assert_not_called()
+    execution._file_scanner.assert_called_once_with()
+    execution._authorize.assert_not_called()
