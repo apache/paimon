@@ -18,6 +18,7 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
+from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
@@ -203,7 +204,7 @@ def _native_snapshot(snapshot):
 
 class RustTagManager(TagManager):
     def __init__(self, table):
-        super().__init__(table.file_io, table.table_path, table.current_branch())
+        super().__init__(table.table_path, table.current_branch())
         self._table = table
 
     def get(self, tag_name):
@@ -235,8 +236,8 @@ class RustTagManager(TagManager):
 
 class RustConsumerManager(ConsumerManager):
     def __init__(self, table, branch=None):
-        super().__init__(table.file_io, table.table_path, branch or table.current_branch())
         self._table = table
+        self._branch = BranchManager.normalize_branch(branch or table.current_branch())
 
     def with_branch(self, branch):
         return RustConsumerManager(self._table, branch or 'main')
