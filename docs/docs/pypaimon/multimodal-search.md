@@ -50,6 +50,34 @@ docs.create_index("embedding", index_type="ivf-flat")
 docs.create_index("content", index_type="full-text")
 ```
 
+### Creating and dropping global indexes
+
+Use a fresh [Python API table](./python-api) from the target branch for
+`create_global_index()` and `drop_global_index()`. Both operations reject
+pinned views, time travel selectors and incremental scans. The same rule
+applies to `dry_run=True` and the explicit builders.
+
+| Selection | Effect on create and drop |
+| --- | --- |
+| Omit both selection arguments | All partitions |
+| `partitions={"region": "us"}` or a list of such dictionaries | Matching partitions |
+| `partitions=[]` | No files, no commit and a count of zero |
+| `partition_filter=predicate` | Partitions matching a predicate on partition columns |
+| An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
+
+A partition spec and the equivalent predicate accept the same Arrow scalar
+literals. For example, `partitions={"region": pa.scalar("us")}` selects the same
+rows as `partition_filter=builder.equal("region", "us")`.
+
+With native execution, both local operations run in Rust and return file
+counts. To commit separately, use `GlobalIndexBuilder.build()` or
+`GlobalIndexDropper.build()` to obtain commit messages. For builder imports,
+see [Index metadata and imports](./api-migration#index-metadata-and-imports).
+
+Index commits can retry after an unrelated append. They reject missing
+source rows, changed indexed columns in Data Evolution tables and stale file
+deletions. Set `commit.user-prefix` to label commits as `<prefix>_<uuid>`.
+
 ### Centroid shards and Bitmap filters
 
 On a Parquet Data Evolution append table, use `ivf-flat.sharding=centroid`
@@ -243,6 +271,108 @@ query skips final row lookup if there is no `where()` and query authorization
 is disabled. Raw search, prefiltering, and vector refinement can still read
 data. Historical snapshot and deletion semantics remain the same. Plain
 `select([])` without either method retains its existing behavior.
+
+## Native local search
+
+These examples use a [Python API table](./python-api) from
+`catalog.get_table()`. The `docs` object above uses the higher-level
+multimodal API. Choose the execution backend when opening the catalog or
+table. Native errors propagate to the caller. Use `native.enabled=false`
+for Python-only features.
+
+### Vector search
+
+With `native.enabled=true`, Rust executes local
+[vector searches](../multimodal-table/global-index/vector#vector-search)
+on filesystem and REST tables. Single-vector searches support Data Evolution
+and configured primary-key vector indexes. Batch searches use the Data
+Evolution result API.
+
+Rust plans one snapshot, applies scalar and partition filters before Top-K,
+searches indexes, scans uncovered rows and performs refinement. The returned
+Python result can be passed to `with_global_index_result` for row lookup, including
+scored physical-position splits for primary-key tables. Distributed Ray searches keep the
+selected backend for planning and reading.
+
+### Full-text search
+
+On filesystem and REST Data Evolution tables with row tracking and Parquet
+files, `native.enabled=true` delegates local full-text search to Rust.
+For a table with an indexed `content` field and a `category` column, use
+`with_filter()` to restrict matches before ranking.
+
+```python
+import json
+
+predicate = table.new_read_builder().new_predicate_builder().equal('category', 'news')
+result = (table.new_full_text_search_builder()
+          .with_query('content', json.dumps({'match': {'query': 'paimon'}}))
+          .with_filter(predicate)
+          .with_limit(10)
+          .execute_local())
+```
+
+Primary-key full-text indexes accept only partition filters. Both local and
+staged searches reject a filter on a non-partition field. All modes require
+a full-text index definition, including `full` and `detail`.
+
+Rust uses one snapshot and applies the documented
+[row filter and BM25 scoring rules](../multimodal-table/global-index/full-text#row-filters).
+The `fast`, `full` and `detail` modes follow Java coverage semantics.
+Scalar candidate refinement obeys `global-index.filter.refine-from-data`.
+Search predicates `contains`, `endsWith`, and residual `LIKE` require
+refinement for both BTree and bitmap indexes, as in Java. Simple `LIKE`
+patterns are first rewritten to equality, prefix, suffix or substring
+predicates. Equality and prefix retain the underlying index's exactness.
+
+### Vector index range reads
+
+Native vector indexes (`ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, and `diskann`)
+read multiple file ranges concurrently when the input stream supports
+thread-safe positional reads. Set the table option `vindex.read.parallelism`
+to a positive integer to control the maximum number of concurrent reads per
+index reader, including reads from concurrent native query callbacks.
+
+The default is **4** for remote index paths and **1** for local paths (including
+`file://`). Setting it to **1** disables range-level concurrency. Streams that
+only support `seek` and `read` remain serialized. Workers are created lazily
+and released when the index reader closes. Separate readers have separate
+budgets. Shard search and native compute concurrency are independent of this
+setting.
+
+### Local index builds
+
+With `native.enabled=true`, Rust builds local full-text and vector indexes
+for eligible filesystem and REST Data Evolution tables. Set
+[`global-index.build.parallelism`](../multimodal-table/global-index/manage-indexes#shared-options)
+on the table or per build. Each shard owns its writer. Commit messages retain
+shard plan order.
+
+`GlobalIndexBuilder.build()` returns unpublished messages for either committer.
+A failed build waits for started shards and cleans its private outputs.
+After messages are returned, the caller owns those files. A failed or uncertain
+commit retains them. Abort only when the messages will never be committed.
+
+### Vector index training
+
+The native vector index writer submits training vectors in bounded batches.
+`<index-type>.train.sample-ratio` (or its field-level override) selects
+the same evenly spaced non-null vectors in the same order. Native training
+receives the final corpus size for automatic IVF sizing. This bounds Python
+training buffers. Native training and index construction have their own
+memory requirements.
+
+### Vector fallback scoring and refinement
+
+Raw vector fallback and refinement score regular FLOAT vectors in bounded
+blocks using NumPy. List, large-list and fixed-size-list Arrow arrays are
+supported, including slices and multiple chunks. Null or unsupported blocks
+use the scalar path. Candidate filters are applied before scoring.
+
+L2 and cosine retain scalar accumulation order. Inner product retains Python
+`sum` semantics, including its behavior on newer Python versions. Existing
+Top-K tie-breaking rules are preserved. The same scoring path is used for raw and
+refined primary-key vector results.
 
 ## Distributed Vector Search
 

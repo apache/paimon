@@ -54,6 +54,7 @@ with other table types or control scan and commit steps directly.
 | Task | Guides |
 | --- | --- |
 | Connect and define data | [Catalogs and tables](./catalogs), [data types](./data-types) |
+| Migrate code that uses lower-level Python APIs | [Python API migration](./api-migration) |
 | Read and write batches | [Batch writes](./writing), [batch reads](./reading) |
 | Follow new data | [Streaming reads and consumers](./streaming) |
 | Retain a dataset version | [Tags](./manage-tags), [branches and rollback](./branches) |
@@ -62,7 +63,7 @@ with other table types or control scan and commit steps directly.
 | Backfill derived features | [Ray row IDs and backfills](./ray-row-ids) |
 | Retrieve candidates | [Vector and full-text search](./multimodal-search), [row IDs](./multimodal-reading#row-ids) |
 | Import robot data | [HDF5 and ROSBag](./dataset-ingestion), [LeRobot](./lerobot) |
-| Configure storage access | [FUSE](./fuse-support), [PyJindoSDK](./pyjindosdk-support) |
+| Configure storage access | [HDFS and OSS](./filesystems), [FUSE](./fuse-support), [PyJindoSDK](./pyjindosdk-support) |
 | Inspect metadata | [System tables](./system-tables), [CLI query and inspect](./cli-query) |
 
 ## Environment Settings

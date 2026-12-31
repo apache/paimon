@@ -29,7 +29,7 @@ Match input rows to existing data-evolution rows using business keys. Choose ups
 | Operation | Matching behavior | Duplicate source keys |
 | --- | --- | --- |
 | `upsert_by_key` | Update matches; append new keys | Last input occurrence wins |
-| `merge_into` | Evaluate matched and unmatched clauses | Multiple source rows matching one target row raise an error |
+| `merge_into` | Evaluate matched and unmatched clauses | Multiple matches per target row fail unless the only matched clause is an unconditional delete |
 
 The complete examples below use separate tables. Run each example with a fresh
 warehouse, or reuse the database with `ignore_if_exists=True` and choose a new
@@ -190,11 +190,13 @@ clauses; `with_update_type` is not needed.
   `row-tracking.enabled = true`.
 - Matched delete clauses require `deletion-vectors.enabled = true`.
 - `source` must be a `pyarrow.Table`, `pandas.DataFrame`, or another PyPaimon
-  table object.
+  table object. When the source is a table, open it with the same execution
+  backend as the target.
 - `on` can be a list of same-named key columns, or `{target_col: source_col}`
   for renamed source keys.
-- If multiple source rows match the same target `_ROW_ID`, `merge_into` raises
-  an error. Deduplicate the source before merging.
+- NULL join keys do not match. If multiple source rows match the same target
+  `_ROW_ID`, `merge_into` raises an error before evaluating action conditions.
+  The exception is a single unconditional `WhenMatched.delete()` clause.
 
 ```python
 import pyarrow as pa
@@ -284,9 +286,10 @@ messages = table_update.merge_into(
 
 Conditions use SQL-style expressions with `s.` (source) and `t.` (target)
 column prefixes. `WhenNotMatched` conditions may only reference source columns
-(`s.*`). Condition evaluation uses the PyPaimon DataFusion extra.
-Python 3.10 or newer is required. Install it with
-`pip install 'pypaimon[datafusion]'`.
+(`s.*`). For the Python backend, install `pypaimon[datafusion]` on Python
+3.10 or newer. The `pypaimon[sql]` extra also includes this dependency.
+The native backend evaluates conditions through the Rust DataFusion adapter
+without loading the Python DataFusion package.
 
 ```python
 messages = table_update.merge_into(
@@ -320,3 +323,29 @@ messages = table_update.merge_into(
 - Blob columns can be updated and inserted by `merge_into`. With `update="*"`
   or `insert="*"`, the source must include the corresponding blob columns.
   If an insert mapping omits a blob column, that column is written as `NULL`.
+
+### Native MERGE execution
+
+With `native.enabled=true`, batch and stream `merge_into` use Rust for eligible
+Data Evolution Parquet targets, including self-merge on `_ROW_ID`. Rust pins
+the target snapshot, matches keys, selects the first satisfied clause and
+prepares updates, deletion vectors and inserts. Python passes normalized
+clauses to Rust and returns the commit messages.
+
+Rust evaluates SQL conditions, including subqueries. For a table source,
+Rust independently pins the selected source branch and
+snapshot. It reads only keys and referenced columns. Ordinary append and
+primary-key sources do not need Data Evolution. Both backends honor source
+scan options and any captured snapshot, including a fixed empty view or
+retained snapshot metadata. Rust resolves numeric
+`incremental-between-timestamp` windows.
+
+For current main-branch REST sources with `query-auth.enabled=true`, Rust
+requests authorization for every source column on each MERGE, even for a
+key-only delete. A row filter, column mask or denied grant fails the operation
+before target actions, as with Python's `plan_all()`.
+
+For Python execution of non-REST BLOB views that require catalog resolution
+or packed-video inserts, open the tables with `native.enabled=false` before
+starting the merge. Native failures propagate to the caller. PyPaimon
+preserves files from earlier prepared actions and does not retry in Python.

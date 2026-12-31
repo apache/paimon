@@ -90,18 +90,24 @@ the same method. Changing a builder affects only operations created afterward.
 
 ### Native Write and Commit
 
-On Python 3.10+, `native.enabled=true` defaults to Rust for supported writes and
-filesystem and REST snapshot publication. This includes fixed-bucket append writes and shredded
-VARIANT writes and updates. Set `native.enabled=false` when creating the catalog
-to use Python for both writing and committing.
+On Python 3.10+, PyPaimon defaults to Rust for supported writes and commits.
+Native Parquet writes support ordinary append tables (including fixed buckets),
+primary-key tables and Data Evolution tables, including top-level scalar BLOB
+columns and shredded VARIANT writes and updates. A writer keeps its backend
+for its lifetime. Batch overwrite and reusable stream writers retain the
+builder's commit user and identifier.
+
+Native writers and bucket routers accept chunked `pyarrow.Table` inputs
+directly. They also support `RecordBatch` inputs and custom
+`write_arrow_batch` hooks.
 
 For Data Evolution commits that retain row IDs, Rust validates written field
 IDs against the current schema on each snapshot attempt.
 Batch and stream writers retain the same
 prepare-and-commit lifecycle. Native commits also support overwrite,
 `truncate_table()`, `truncate_partitions()` and commit callbacks.
-Overwrite and truncate record an OVERWRITE snapshot even when no files match,
-and remove index metadata for the replaced partitions. Physical files remain
+Truncate records an OVERWRITE snapshot even when no files match.
+Overwrite and truncate remove index metadata for the replaced partitions. Physical files remain
 available to historical snapshots. Changelog-only commits also publish a snapshot.
 For Parquet tables, both paths support `manifest.compression=null`, `deflate`,
 `snappy`, `zstd`, `bzip2` and `xz`, including manifests retained from earlier
@@ -172,11 +178,23 @@ Batch `prepare_commit()` accepts no arguments and can be called once. Stream
 
 Native commits support filesystem, JDBC and REST catalogs and tables
 opened with `Table.from_path()`. Set `native.enabled=false` for custom Python
-FileIO implementations. Binary partition keys require `partition.legacy-name=false` for
-portable names across implementations.
+FileIO implementations.
 
-To replace data, configure overwrite on the write builder before creating the
-writer and commit object:
+### Overwrite
+
+For file-store tables, configure overwrite on `BatchWriteBuilder` before
+creating the writer and committer. `StreamWriteBuilder` does not expose
+overwrite. The batch builder preserves the commit user and honors
+`dynamic-partition-overwrite`. For Format tables, see
+[staged writes](./python-api#batch-writes).
+
+- Dynamic overwrite replaces only partitions present in the messages. Empty
+  input leaves the table unchanged.
+- Static overwrite replaces partitions matching the spec, even for empty
+  input. An empty spec matches the whole table.
+- An empty overwrite of an unpartitioned table truncates it. Both backends
+  record an OVERWRITE snapshot for static and unpartitioned overwrite even
+  when no files match.
 
 ```python
 # overwrite whole table
@@ -185,6 +203,168 @@ write_builder = table.new_batch_write_builder().overwrite()
 # overwrite partition 'dt=2024-01-01'
 write_builder = table.new_batch_write_builder().overwrite({'dt': '2024-01-01'})
 ```
+
+### Prepared files and commit messages
+
+For file-store tables, native writers and update operations return read-only
+`pypaimon_rust.CommitMessage` objects. Pass them directly to `commit()` or
+`abort()`. They can also be pickled for transfer between workers. Use
+`message.written_files()` for file names, row counts and sizes, or
+`message.new_files_increment().new_files()` for full native file metadata.
+Python execution continues to produce mutable Python commit messages.
+
+For staged Format table writes, you can also transfer prepared messages
+between workers with pickle. Call `commit()` or `abort()` on the corresponding
+write builder's committer. Closing the writer alone leaves staged files
+unpublished.
+
+A successful `prepare_commit()` transfers ownership of the prepared files to
+the caller. Writer `abort()` and `close()` preserve those files and can clean
+up only outputs still owned by the writer. Internal failure paths also
+preserve prepared files.
+
+:::warning Unknown commit outcome
+
+Call `commit.abort(messages)` only if the messages are known to be uncommitted
+and will never be submitted. It deletes newly written data, changelog files,
+sidecars and added indexes. If publication succeeded but the response was
+lost, a snapshot may already reference those files.
+
+:::
+
+The native writer and committer exchange standard commit messages using the
+Java v14 wire format. Batch append commits honor `snapshot.ignore-empty-commit`.
+Stream commits publish empty checkpoints with their identifier and snapshot
+properties so recovery can track progress even when no records arrive.
+Neither the Python nor the native committer supports compact increments.
+For concurrent writers using Python FileIO on OSS, check the
+[conditional creation requirements](./filesystems#conditional-creation).
+
+### REST commit leases
+
+On a REST table with `rest.commit.lock-enabled=true`, enable a commit lease
+for retries on the writer's table copy.
+
+```python
+retrying_table = table.copy({"rest.commit.retry-acquire-lock": "true"})
+builder = retrying_table.new_batch_write_builder()
+```
+
+The first publication is optimistic. On retry, the writer acquires the lease
+before refreshing the snapshot and preparing the next publication. It renews
+the lease during preparation and releases it after the attempt. Busy responses
+share the commit retry and timeout budgets. Use a distinct commit user per
+concurrent writer. Rust handles lease acquisition for native commits.
+
+### File locations and partition paths
+
+Native writes honor `data-file.path-directory` and the configured
+`data-file.external-paths` strategy. Existing files keep their recorded locations
+when the write destinations change. Python and native readers and committers
+can exchange these files, including external data files and their index sidecars.
+
+Python and native writers use Java's escaped partition directories for data,
+changelog, BLOB and row sidecar files, including external locations. Both
+planners, file-range metadata, commit callbacks and explicit aborts use the same
+path rules. Row sidecar reads resolve that path even when the primary file is
+unavailable.
+
+Binary partition keys use UTF-8 text and normal partition escaping in both
+`partition.legacy-name` modes, matching Java. Repeated writes of the same
+binary value use a stable directory. For path construction, see
+[File paths](./api-migration#file-paths).
+
+### MAP columns with shared shredding
+
+MAP columns configured with `fields.<name>.map.storage-layout=shared-shredding`
+support native Parquet writes and Data Evolution updates, including predicate
+updates and upserts. Rust applies Java's `plain`, `sequential` and `lru` column
+placement policies (`lru` by default), and adapts the physical column count
+between completed files. Files remain readable by the Python reader, including
+literal MAP-key projections. Shared-shredding requires `none`, `lz4` or `zstd`
+compression.
+
+### Primary-key rows
+
+For primary-key writes through the row API, `rowkind.field` takes precedence
+over the object's `RowKind`. Without that option, the writer preserves the
+object's event. Plain Arrow input defaults to INSERT. Both Python and native
+writers apply `ignore-delete` and `ignore-update-before` before routing rows.
+
+Set `primary-key.nullable=true` when creating a primary-key table to allow NULL
+keys, including keys declared NOT NULL in the input schema. Both writers use
+null-safe equality to merge NULL keys and restore their dynamic bucket
+assignments across restarts. In SQL `MERGE ON`, a NULL in any join-key column
+does not match another NULL.
+
+### Dynamic and cross-partition buckets
+
+For `bucket=-1`, routing depends on whether the primary key contains all
+partition columns.
+
+- **All partition columns in the key.** The native writer restores HASH
+  indexes on restart. After reaching `dynamic-bucket.max-buckets`, it reuses
+  existing buckets. Dynamic buckets use the trimmed primary key, so omit
+  `bucket-key`. Give each bucket one writer owner. A HASH ADD replaces the
+  complete previous index without checking a concurrent writer's baseline.
+  Rewrite partitions that contain data but lack HASH indexes before
+  incremental writes.
+- **Cross-partition keys.** The native writer rebuilds the global index from
+  live rows on startup and preserves the full primary key. Deduplicate moves
+  a key by deleting its old location. First-row keeps its first partition.
+  Partial-update and aggregation apply changes in the existing partition.
+  Use one writer for the global key space. Index TTL, `sequence.field` and
+  `bucket-key` are unsupported. This mode requires native execution because
+  the Python writer does not implement cross-partition routing.
+
+### Postpone buckets
+
+Ordinary postpone writes (`bucket=-2`) support native Parquet deduplicate writes
+without BLOB columns. Pending files retain input order, row kinds and duplicates, and
+roll at a batch boundary after reaching `target-file-row-num`. Normal scans expose
+only real buckets after deferred bucket assignment.
+
+The fixed-bucket postpone builder uses native Parquet writes for deduplicate,
+first-row, partial-update and aggregation when supplied with a shared bucket plan
+or `postpone.default-bucket-num`. The default count is used exactly, without
+rounding or applying the inference limit. Append reuses each existing partition's
+bucket count. Overwrite uses the new count for overwritten partitions. Pending
+files may coexist with real buckets and remain available for later assignment.
+
+For a table partitioned by a date string, the driver can share a
+`PostponeBucketPlan` with every worker. Each worker writes its own rows.
+The coordinator publishes all prepared messages in one commit. The example
+below uses a single writer.
+
+```python
+from pypaimon.write.postpone_bucket import PostponeBucketPlan
+
+plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
+builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+writer = builder.new_write()
+try:
+    writer.write_arrow(arrow_table)
+    messages = writer.prepare_commit()
+finally:
+    writer.close()
+commit = builder.new_commit()
+try:
+    commit.commit(messages)
+finally:
+    commit.close()
+```
+
+All rows for one partition/bucket must have one writer owner. Python and native
+committers reject overlapping owners or writes that became stale after their
+baseline snapshot. Different real buckets and pending files can be appended
+concurrently. Overwrite detects concurrent changes to any overwritten partition.
+A shared plan must cover every input partition. A configured default does not
+fill missing entries in an explicit plan. Ray workers use native routing and
+writing with the driver's shared plan.
+
+The Python planner handles local size estimation. Native writes through the
+fixed-bucket postpone builder exclude BLOB and deletion-vector tables. They
+do not stage, compact or automatically rescale existing partitions.
 
 ### Sparse Updates on Primary-key Tables
 
@@ -230,9 +410,10 @@ Python Parquet writers write page indexes by default on PyArrow >= 13; older
 versions omit them. Set `parquet.write-page-index.enabled=false` to disable them,
 or `true` to require them. Explicit `true` on PyArrow < 13 fails before creating files.
 
-This affects new files only, independently of read-side filtering. When enabled,
+This affects new files only, independently of
+[read-side filtering](./reading#parquet-page-index-reads). When enabled,
 page-level statistics move from page headers into the index. Check reader
-compatibility when upgrading; PyArrow reads do not currently use these indexes.
+compatibility when upgrading. PyArrow reads do not currently use these indexes.
 
 ### Manifest Merging
 

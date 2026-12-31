@@ -398,7 +398,8 @@ const sidebars = {
           "pypaimon/streaming",
           "pypaimon/data-types",
           "pypaimon/manage-tags",
-          "pypaimon/branches"
+          "pypaimon/branches",
+          "pypaimon/api-migration"
         ]
       },
       {
@@ -466,6 +467,7 @@ const sidebars = {
             ]
           },
           "pypaimon/system-tables",
+          "pypaimon/filesystems",
           "pypaimon/fuse-support",
           "pypaimon/pyjindosdk-support"
         ]

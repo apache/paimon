@@ -68,6 +68,9 @@ The setting belongs to the client. Table copies and branch changes preserve the
 selected backend. Python 3.6–3.9 default to Python execution. With native execution
 enabled, a missing extension or an unsupported operation raises an error. To use a
 Python-only feature, reopen the catalog or table with `native.enabled=false`.
+PyPaimon never retries a failed native operation through the Python backend.
+When upgrading PyPaimon, install the matching `pypaimon-rust` release. Native
+operations call its APIs directly without probing for older versions.
 
 ## Optional dependencies
 
@@ -82,7 +85,7 @@ dependency availability can also depend on the operating system.
 | Daft DataFrames | `python -m pip install 'pypaimon[daft]'` | 3.10+ |
 | PyTorch datasets | `python -m pip install 'pypaimon[torch]'` | Must also satisfy the selected PyTorch version |
 | SQL queries | `python -m pip install 'pypaimon[sql]'` | 3.10+ |
-| Conditional merge expressions | `python -m pip install 'pypaimon[datafusion]'` | 3.10+ |
+| Conditional merge expressions on the Python backend | `python -m pip install 'pypaimon[datafusion]'` | 3.10+ |
 | HDF5 import | `python -m pip install 'pypaimon[hdf5]'` | 3.8+ |
 | ROSBag import | `python -m pip install 'pypaimon[rosbag]'` | 3.10+ |
 | LeRobot datasets | `python -m pip install 'pypaimon[lerobot]'` | 3.10+ |
@@ -99,15 +102,19 @@ Extras can be combined, for example:
 python -m pip install 'pypaimon[daft,ray]'
 ```
 
-For OSS access options, see [Catalogs and Tables](./catalogs) and
-[PyJindoSDK](./pyjindosdk-support). Parquet and the multimodal API's default file
-formats do not require a file-format extra.
+For Python storage clients, see [Catalogs and Tables](./catalogs),
+[HDFS and OSS](./filesystems) and [PyJindoSDK](./pyjindosdk-support).
+Parquet and the multimodal API's default file formats do not require a
+file-format extra.
 
 ## Install from source
 
-These docs describe the current source tree. A published package may not yet
-include every feature described here. From the repository root, install the
-Python module with:
+Development builds on Python 3.10+ require the Rust bindings from the
+[revision pinned in CI](https://github.com/apache/paimon/blob/@@BRANCH@@/.github/workflows/ci-python.yml).
+Build and install that wheel before installing PyPaimon from this checkout.
+The published `pypaimon-rust` 0.6.0 RC2 wheel lacks some of these bindings.
+
+Run the following command from the repository root to install the Python module.
 
 ```shell
 python -m pip install ./paimon-python

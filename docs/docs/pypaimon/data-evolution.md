@@ -116,6 +116,30 @@ table_commit.close()
 #   'f1': [-1001, 1002]
 ```
 
+### Select columns with a row ID updater
+
+You can also pass column names directly to `update_columns()`. Use the
+`data2` Arrow table from the previous example, which contains `_ROW_ID` and
+`f0`. Create the updater and committer from the same builder so they share
+a commit user.
+
+```python
+builder = table.new_batch_write_builder()
+updater = builder.new_update().new_update_by_row_id()
+messages = updater.update_columns(data2, ["f0"])
+commit = builder.new_commit()
+try:
+    commit.commit(messages)
+finally:
+    commit.close()
+```
+
+For [stream updates](#stream-mode), use `table.new_stream_write_builder()`
+and pass the same identifier to
+`new_update().new_update_by_row_id(commit_identifier)` and
+`commit.commit(messages, commit_identifier)`. When reusing a native scan
+for a row ID update, pass the plan directly to preserve the captured Rust splits.
+
 ## Update Columns By Predicate
 
 You can use `update_by_predicate` for SQL-like `UPDATE ... SET ... WHERE ...`
@@ -263,6 +287,9 @@ pb = table.new_read_builder().new_predicate_builder()
 rb = table.new_read_builder().with_filter(pb.equal('_ROW_ID', 0))
 result = rb.new_read().to_arrow(rb.new_scan().plan().splits())
 ```
+
+To select ranges directly, use [`with_row_ranges()`](./reading#shards-slices-and-row-ranges).
+For contiguous ranges, see [Parquet page-index reads](./reading#parquet-page-index-reads).
 
 ## Upsert By Key
 

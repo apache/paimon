@@ -81,14 +81,56 @@ Limitations:
 
 ### Generate Splits
 
-Then you can step into Scan Plan stage to get `splits`:
+Create a scan from the read builder to get its splits.
 
 ```python
 table_scan = read_builder.new_scan()
 splits = table_scan.plan().splits()
 ```
 
-Finally, you can read data from the `splits` to various data format.
+Use the same table for planning and reading. The read builder works with
+file-store, Format and Object tables. On a file-store table with `id` and
+`name` columns, you can pass the plan directly to the reader.
+
+```python
+builder = table.new_read_builder().with_projection(["id", "name"])
+plan = builder.new_scan().plan()
+rows = builder.new_read().to_arrow(plan)
+explanation = builder.explain()
+print(explanation.native_planned)
+```
+
+Pass the plan directly to `to_arrow()`, `to_arrow_batch_reader()` or
+`to_iterator()`. Native execution can then read and pickle the plan without
+building a Python object for each split. All three methods also accept a list
+of splits. Native plans are immutable, and each call to `plan.splits()` returns
+a fresh list. Use `plan[:1]` to read the first split, or pass an edited list
+directly to the reader.
+
+Native scans return a `pypaimon_rust.Plan` containing read-only
+`pypaimon_rust.Split` objects. Python scans return a
+`pypaimon.execution.python.read.plan.Plan` with Python splits.
+
+- For file-store tables, use `split.files()` for paths and sizes,
+  `split.data_files()` for full metadata and `split.row_ranges()` for inclusive
+  range pairs. A full split has no ranges. Use `split.row_count()` for selected
+  or physical rows and `split.merged_row_count()` for the logical count when known.
+- For Format tables, `split.files()[0]` provides the file's `path` and `file_size`.
+  `split.partition()` returns the partition spec with the configured default
+  name for nulls. The reader returns null values for those partitions.
+- For Object tables, the split captures the directory. `split.files()` is empty
+  because the reader lists objects when it runs.
+
+Native plans preserve `plan.snapshot_id()` even when pruning removes every
+split. Python plans keep the `plan.snapshot_id` attribute and their mutable
+split list. Both planners support `plan, stats = builder.new_scan().scan_with_stats()`.
+
+Use `plan.stats().to_dict()` for the Rust planning counters. The same counters
+are available through `explanation.planning_counters` in
+[`explain()`](#explain-scan-plan). Slicing a plan, balancing work with
+`plan.split_by_size(n)` and selecting row ID groups preserve the original
+planning work and snapshot. Split, file and byte totals reflect each selection.
+See [Native scan planning](#native-scan-planning) for pruning and row selection.
 
 ### Read Apache Arrow
 
@@ -393,7 +435,11 @@ What the fields tell you:
 
 :::info
 
-**Cost**: `explain()` reads the manifest list and manifest files but does not open any data files. It suppresses the manifest-reader's early bucket filter and forces single-threaded manifest decoding so the before/after counters are accurate. On tables where the early filter usually prunes aggressively (e.g. very wide HASH_FIXED tables with a tight predicate), this can make `explain()` measurably slower than a regular `new_scan().plan()`.
+`explain()` reads manifest metadata without opening data files. The native
+planner reports counters from a regular planning pass. The Python planner
+disables early bucket filtering and decodes manifests in one thread to count
+splits before and after pruning. On tables where early filtering usually
+skips many buckets, this can make `explain()` slower than `new_scan().plan()`.
 
 :::
 
@@ -419,6 +465,168 @@ paimon -c paimon.yaml table explain default.events --format json
 ```
 
 `--where` accepts the same SQL-like syntax as `paimon table read`. With `--format json`, the result is a structured dump of `ExplainResult` suitable for piping into `jq` or further processing.
+
+## Native scan planning
+
+The native planner applies early manifest, sidecar and LIMIT optimizations.
+It applies the row limit after shard or slice selection.
+
+### Snapshots and incremental reads
+
+Batch scans use `scan.mode=latest` or `latest-full` for the latest complete
+snapshot and `from-snapshot-full` with `scan.snapshot-id` for a selected
+complete snapshot. The same modes apply to table sources in
+[`merge_into`](./merge-into#native-merge-execution). The planner checks the
+resolved branch before planning and supports watermark time travel.
+`scan.version` resolves tags first, then snapshot IDs or `watermark-<value>`,
+and uses the historical schema.
+
+Rust plans batch windows specified by snapshot IDs, tags or timestamps.
+For [timestamp windows](#incremental-read), bounds are signed 64-bit
+milliseconds in Java integer syntax. Equal bounds produce an empty result.
+`scan.mode=latest-delta` reads the latest delta manifest. On Data Evolution
+tables, creation-time windows and latest-delta scans return only the selected
+files. Missing columns read as NULL.
+
+Range-based incremental scans skip OVERWRITE snapshots. AUTO selects physical
+changelog files when a changelog producer is configured. Each split carries
+the ending snapshot ID, which also supplies plan metadata. Readers preserve
+physical events, including repeated primary keys and retracts across commits.
+They do not merge the window into a final table state or apply endpoint
+deletion vectors or global indexes.
+
+[Continuous streaming](./streaming) has separate startup policies. Rust manages
+planning and resume state for both initial and delta frames. When
+`changelog-producer` is enabled, subsequent frames request Rust's explicit
+`changelog` mode and read the physical changelog manifests.
+
+### Shards, slices and row ranges
+
+- **Ordinary append tables.** `with_shard()` and `with_slice()` select positions
+  in split and file order after statistics pruning.
+- **Data Evolution append tables.** The planner assigns positions before
+  pruning file groups. To select inclusive row ID ranges, call
+  `builder.new_scan().with_row_ranges(ranges).plan()`. The scan captures the
+  endpoints when configured. A second call replaces the selection, and an
+  empty list selects no rows.
+- **Primary-key tables.** `with_shard()` assigns buckets, including dynamic
+  and cross-partition buckets. The writer's index maintains key migration
+  across partitions.
+
+For both kinds of append tables, PyPaimon uses the Rust bindings
+`TableScan.with_row_position_slice()` and `with_row_position_shard()` to
+plan positional selection directly into splits. Selection precedes reader
+filtering and deletion vectors, so surviving row counts can differ by shard.
+
+For chunk shuffle, Rust plans files and deletion vectors, sizes chunks by live
+row count, shuffles them using the seed and balances them across workers. Both
+planners select the same chunks for the same seed. Projection preserves all
+aligned column files until chunks are built. Chunk shuffle supports partition
+filters, deletion vectors and timestamp-based incremental scans. Restrictions
+on limits, slices, row ranges and global-index results still apply.
+
+### Buckets and primary-key merging
+
+Fixed-bucket pruning handles ORs of equality and IN predicates, intersects
+repeated key constraints and specializes predicates per partition. It follows
+Java's limit of 1,000 candidate combinations and keeps buckets when a predicate
+cannot determine them. Masked fields cannot drive raw-value bucket pruning.
+Ordinary batch scans of postpone-bucket tables exclude pending files in
+negative buckets.
+
+First-row batch scans exclude uncompacted level-0 files. With deletion vectors,
+batch scans exclude level 0 unless `deletion-vectors.merge-on-read=true`.
+When enabled, overlapping key ranges that include level 0 and require merging
+stay together. Fully materialized files with deletion vectors across levels
+use raw splits, including on first-row clustering tables.
+
+Native planning can combine first-row level-0 runs and ordered materialized
+files in a merge read. Files entering the merge reader must be ordered by
+primary key. The reader preserves physical positions until it applies deletion
+vectors and evaluates residual predicates after merging. Write scans and
+incremental scans retain level 0.
+
+### Index files and search results
+
+Deletion-vector scans decode index manifests using their schema. An explicit
+external index location takes precedence. Otherwise,
+`index-file-in-data-file-dir` selects the bucket or table index directory.
+Bucket paths use typed partition values and `partition.legacy-name` to match
+Java formatting, including timestamp precision. Python bucket-index writes
+use the same paths. Explicit paths identify external files and floating-point
+partition directories whose spelling depends on the JDK version. A missing
+bucket index raises an error without searching alternative directory layouts.
+
+For scored global-index results on Data Evolution tables, Rust plans row
+ranges and Python attaches scores to those ranges and reads the data.
+For primary-key sorted indexes, Rust refines native batch splits while
+preserving the selected snapshot and any splits that require merging.
+
+### REST authorization and full scans
+
+Rust evaluates authorization captured by a native plan. Standard REST query
+authorization, historical and branch reads, and precomputed primary-key
+global-index results use Rust planning. Rules are validated against the current
+catalog schema and bound to historical field IDs and names. Older data files
+can retain statistics for dropped columns. Custom Python authorization
+policies require a Python catalog.
+
+The native reader can consume Python-planned and transferred splits after
+checking live REST authorization, snapshot files, deletion vectors and merge
+groups. Transferred metadata never supplies a live grant. A grant incompatible
+with the captured plan fails the read.
+
+`TableScan.plan_all()` includes level 0 and every Data Evolution column file,
+retains scan filters and limits, and requires unrestricted query authorization.
+Writer restore, overwrite and index construction use this entry point.
+
+## Native readers
+
+Native reads return PyArrow batches through the Arrow C Data interface.
+Rust reconstructs splits refined by Python index or shuffle logic using the
+shared split contract. On Data Evolution tables with row tracking, map-style
+[PyTorch datasets](./pytorch) can look up row IDs with nested projections,
+aliases and row-kind output. Lookups preserve input order and repeated indices.
+
+### Parallelism and ordering
+
+The `parallelism` argument overrides `read.parallelism`. With neither set,
+Rust uses the CPU count and caps the number of workers by the number of
+independent file groups. It balances split groups by bytes and manages
+bounded prefetch, the shared row limit and cancellation. The Rust reader
+defaults to `ordered=False`. PyPaimon chooses the ordering for each method.
+
+| Method | Behavior |
+| --- | --- |
+| `to_arrow()` | Requests `ordered=True` and emits groups in the supplied split order. |
+| `to_arrow_batch_reader()` | Requests `ordered=False` and emits batches as groups become ready. |
+| `to_iterator()` | Visits splits serially with one shared row limit. Yields a reusable `InternalRow` view with row kind, BLOB and VECTOR accessors. Close the iterator when stopping early. |
+
+Both Arrow methods preserve row order within each split. Ordered parallel
+reads disable background Parquet row-group prefetch so that later groups
+cannot hold scheduling permits needed by earlier groups. Split workers
+still read concurrently.
+
+An unfiltered limit caps reader fan-out. Limited BLOB reads visit splits
+lazily with the remaining quota before resolving payloads. The scheduler
+buffers at most one batch per worker. Closing the batch reader interrupts
+in-flight native reads. Reader setup, I/O and data errors propagate to the
+caller.
+
+## Parquet page-index reads
+
+On row-tracking tables with a Parquet OffsetIndex, PyPaimon can read a
+contiguous `_ROW_ID` range, including standard VARIANT columns, without
+decoding the full row group. This optimization is enabled by default.
+To disable it, copy the table with the following read option.
+
+```python
+table = table.copy({"parquet.filter.columnindex.enabled": "false"})
+```
+
+Unsupported reads use the normal path. Reading fewer bytes may require more
+object-store requests.
+See [Parquet page indexes](./writing#parquet-page-indexes) for write options.
 
 ## Predicate
 
