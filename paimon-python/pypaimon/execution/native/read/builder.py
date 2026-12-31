@@ -17,14 +17,13 @@
 
 """Translate canonical read requests into Native builders."""
 
-import json
 from typing import List, Optional
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_utils import unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
-from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import DataField, RowType
+from pypaimon.execution.native.schema import read_type_json
+from pypaimon.schema.data_types import DataField
 
 
 def _predicate_to_native(predicate: Predicate) -> dict:
@@ -84,9 +83,8 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
                                    read_type: Optional[List[DataField]] = None,
                                    include_row_kind=False):
     if read_type is not None:
-        builder = builder.with_read_type(
-            json.dumps(runtime_read_type(RowType(True, read_type)).to_dict()))
-    if projection is not None and read_type is None:
+        builder = builder.with_read_type(read_type_json(read_type))
+    elif projection is not None:
         builder = builder.with_projection(projection)
     if predicate is not None:
         builder = builder.with_filter(_predicate_to_native(predicate))

@@ -27,8 +27,8 @@ from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.table.source.plan import SplitPlan
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
+from pypaimon.execution.native.schema import arrow_schema
+from pypaimon.schema.data_types import AtomicType
 
 
 def read_builder(read, *, internal_rows=False):
@@ -220,9 +220,7 @@ class NativeTableRead:
 
     def schema_for_read(self, fields):
         from pypaimon_rust import TableType
-        if self.request.table.table_type is TableType.OBJECT_TABLE:
-            return PyarrowFieldParser.from_paimon_schema(fields)
-        return read_arrow_schema(fields)
+        return arrow_schema(fields, runtime=self.request.table.table_type is not TableType.OBJECT_TABLE)
 
     def configure_lance_export(self, columns, validate):
         # Core never expands legacy video descriptors in ordinary BLOB columns.

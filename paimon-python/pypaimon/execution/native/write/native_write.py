@@ -22,7 +22,8 @@ from typing import List
 import pyarrow as pa
 
 from pypaimon.table import sink
-from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
+from pypaimon.schema.data_types import is_blob_file_field
+from pypaimon.execution.native.schema import arrow_schema
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.common.row_input import batch_callback, row_to_named_values
@@ -62,20 +63,12 @@ class NativeTableWrite:
             self._native_writer.with_blob_uri_reader_factory(self._blob_rows)
 
     @cached_property
-    def _table_schema(self):
-        # Native Arrow and row writers already know the schema. Pandas and
-        # explicit schema access are the only consumers of the PyArrow copy.
-        from pypaimon_rust import TableType
-        if self.table.table_type is TableType.FORMAT_TABLE:
-            from pypaimon.execution.native.file_table import format_arrow_schema
-            return format_arrow_schema(self.table.fields)
-        return PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)
-
-    @cached_property
     def _schema(self):
-        if self._write_cols is None:
-            return self._table_schema
-        return pa.schema([self._table_schema.field(name) for name in self._write_cols])
+        # The writer's transport schema may relax NOT NULL for DELETE payloads.
+        fields = self.table.fields
+        if self._write_cols is not None:
+            fields = [self.table.field_dict[name] for name in self._write_cols]
+        return arrow_schema(fields)
 
     def with_write_type(self, write_cols):
         names = list(write_cols)

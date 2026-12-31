@@ -25,6 +25,7 @@ from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.read.split_adapter import read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
+from pypaimon.execution.native.schema import arrow_schema
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
@@ -33,6 +34,8 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    schema_for_fields = staticmethod(arrow_schema)
+
     @staticmethod
     def row_id_index(splits):
         from pypaimon_rust import RowIdReadIndex
@@ -79,7 +82,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read, splits[0]) if splits else read._empty_table()
+        return read_system_table(read, splits)
 
     @staticmethod
     def window_index(row_ids, group_starts):

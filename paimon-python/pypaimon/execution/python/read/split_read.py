@@ -501,7 +501,8 @@ class SplitRead(ABC):
 
         index_mapping = self.create_index_mapping()
         partition_info = self._create_partition_info()
-        system_fields = SpecialFields.find_system_fields(self.read_fields)
+        system_fields = {field.name: index for index, field in enumerate(self.read_fields)
+                         if SpecialFields.is_system_field(field.name)}
         table_schema_fields = (
             SpecialFields.row_type_with_row_tracking(self.table.table_schema.fields)
             if row_tracking_enabled else self.table.table_schema.fields

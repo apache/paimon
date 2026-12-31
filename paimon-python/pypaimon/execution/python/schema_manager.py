@@ -35,7 +35,7 @@ from pypaimon.execution.python.schema.column_directive_utils import (
 from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
-                                        VectorType, contains_decimal256,
+                                        VectorType, is_decimal256,
                                         is_array_blob_type, is_blob_file_field,
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
@@ -460,7 +460,7 @@ def _validate_blob_fields(
     map_blob_field_names = {field.name for field in map_blob_fields}
 
     for field in fields:
-        if not is_blob_file_type(field.type) and _contains_blob_type(field.type):
+        if not is_blob_file_type(field.type) and _contains_type(field.type, is_blob_type):
             raise ValueError(
                 f"Field '{field.name}' has unsupported nested BLOB type {field.type}. "
                 f"BLOB is only supported as a top-level BLOB, ARRAY<BLOB>, or "
@@ -601,7 +601,7 @@ def _validate_sequence_group_ordering_fields(
         for field_name in ordering_fields_str.split(","):
             field_name = field_name.strip()
             field = field_map.get(field_name)
-            if field is not None and _contains_blob_type(field.type):
+            if field is not None and _contains_type(field.type, is_blob_type):
                 raise ValueError(
                     f"Field '{field_name}' with type {field.type} cannot be used as a "
                     f"sequence-group ordering field in option '{option_key}'."
@@ -780,12 +780,12 @@ def _duplicates(names: List[str]) -> List[str]:
 
 
 def validate_decimal_formats(schema: Union[Schema, TableSchema]):
-    if not any(contains_decimal256(field.type) for field in schema.fields):
+    wide_fields = [field for field in schema.fields if _contains_type(field.type, is_decimal256)]
+    if not wide_fields:
         return
     options = CoreOptions.from_dict(schema.options)
     inline = options.blob_descriptor_fields() | options.blob_view_fields()
-    if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
-               for field in schema.fields):
+    if not any(not is_blob_file_field(field) or field.name in inline for field in wide_fields):
         return
     levels = schema.options.get(py_options.FILE_FORMAT_PER_LEVEL.key(), '')
     formats = list(levels.values()) if isinstance(levels, dict) else [
@@ -903,19 +903,14 @@ def _validate_row_tracking(options: dict, primary_keys: List[str]):
         )
 
 
-def _contains_blob_type(data_type: DataType) -> bool:
-    if is_blob_type(data_type):
-        return True
-    if isinstance(data_type, (ArrayType, MultisetType)):
-        return _contains_blob_type(data_type.element)
+def _contains_type(data_type: DataType, matches) -> bool:
+    if isinstance(data_type, (ArrayType, MultisetType, VectorType)):
+        return _contains_type(data_type.element, matches)
     if isinstance(data_type, MapType):
-        return (
-            _contains_blob_type(data_type.key)
-            or _contains_blob_type(data_type.value)
-        )
+        return _contains_type(data_type.key, matches) or _contains_type(data_type.value, matches)
     if isinstance(data_type, RowType):
-        return any(_contains_blob_type(field.type) for field in data_type.fields)
-    return False
+        return any(_contains_type(field.type, matches) for field in data_type.fields)
+    return matches(data_type)
 
 
 def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
@@ -1071,6 +1066,15 @@ def _external_schema_type_key(data_type: DataType):
     return prefix + (data_type,)
 
 
+def read_schema(file_io: FileIO, schema_path: str) -> TableSchema:
+    try:
+        return TableSchema.from_json(file_io.read_file_utf8(schema_path))
+    except FileNotFoundError as e:
+        raise RuntimeError(f"Schema file not found: {schema_path}") from e
+    except Exception as e:
+        raise RuntimeError(f"Failed to read schema from {schema_path}") from e
+
+
 class SchemaManager(SchemaPaths):
 
     def __init__(self, file_io: FileIO, table_path: str, branch: str = DEFAULT_MAIN_BRANCH):
@@ -1193,8 +1197,7 @@ class SchemaManager(SchemaPaths):
             schema_path = self._to_schema_path(schema_id)
             if not self.file_io.exists(schema_path):
                 return None
-            schema = TableSchema.from_path(self.file_io, schema_path)
-            self.schema_cache[schema_id] = schema
+            self.schema_cache[schema_id] = read_schema(self.file_io, schema_path)
         return self.schema_cache[schema_id]
 
     def earliest_creation_time(self) -> int:

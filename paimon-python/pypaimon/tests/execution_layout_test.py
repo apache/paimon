@@ -66,7 +66,7 @@ modules = [
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
-    'pypaimon.schema.schema_manager', 'pypaimon.table.paths',
+    'pypaimon.schema.schema_manager', 'pypaimon.table.paths', 'pypaimon.table.simple_table',
     'pypaimon.common.auth_transform',
     'pypaimon.common.predicate',
     'pypaimon.common.uri_reader', 'pypaimon.table.format',

@@ -30,7 +30,45 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.ray.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 from pypaimon.common.read_projection import output_schema
-from pypaimon.schema.data_types import PyarrowFieldParser, RowType
+from pypaimon.schema.data_types import AtomicType, DataField, MultisetType, PyarrowFieldParser, RowType
+
+
+@pytest.mark.execution_defaults
+def test_native_multiset_schema_and_round_trip(tmp_path):
+    # MULTISET is supported by Core but has no Python Arrow type mapping.
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema([
+        DataField(0, 'id', AtomicType('INT', False), 'identifier'),
+        DataField(1, 'bag', MultisetType(False, AtomicType('STRING', False))),
+    ]), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_read_builder()
+    declared = builder.arrow_schema()
+    assert declared.field('id').metadata == {b'description': b'identifier'}
+    bag = declared.field('bag')
+    assert not bag.nullable and pa.types.is_map(bag.type)
+    assert not bag.type.item_field.nullable
+    read = builder.new_read()
+    assert PreResolvedSplitProvider.from_read(read, []).arrow_schema().equals(declared, check_metadata=True)
+
+    write = table.new_batch_write_builder()
+    writer, commit = write.new_write(), write.new_commit()
+    try:
+        assert writer._schema.equals(declared, check_metadata=True)
+        writer.write_arrow(pa.table({'id': [1], 'bag': [[('orange', 2)]]}, schema=declared))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    result = read.to_arrow(builder.new_scan().plan())
+    assert result.to_pylist() == [{'id': 1, 'bag': [('orange', 2)]}]
+    assert result.schema.field('bag').nullable
+    assert result.schema.equals(read._output_arrow_schema(), check_metadata=True)
+
+    audit = catalog.get_table('default.t$audit_log').new_read_builder().with_projection(['bag'])
+    assert audit.new_read().to_arrow([]).schema.equals(audit.arrow_schema(), check_metadata=True)
+    assert audit.arrow_schema().field('bag').type == bag.type
 
 
 @pytest.mark.execution_defaults
