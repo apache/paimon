@@ -28,6 +28,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Random;
@@ -158,6 +159,38 @@ public class BloomFilterFileIndexTest {
 
         // a valid configuration still builds.
         createWriter("10000", "0.02");
+    }
+
+    @Test
+    public void testUnsignedHashFunctionCountNullAndTruncatedPayload() {
+        Options options = new Options();
+        options.set("items", "100");
+        options.set("fpp", "1e-40");
+        BloomFilterFileIndex filter = new BloomFilterFileIndex(DataTypes.BIGINT(), options);
+        FileIndexWriter writer = filter.createWriter();
+        writer.write(42L);
+        byte[] serializedBytes = writer.serializedBytes();
+        // numHashFunctions = round(-log2(1e-40)) = 133 (>= 128, negative if byte 3 is signed).
+        Assertions.assertThat(serializedBytes[3] & 0xFF).isGreaterThanOrEqualTo(128);
+
+        FileIndexReader reader =
+                filter.createReader(
+                        new ByteArraySeekableStream(serializedBytes), 0, serializedBytes.length);
+        Assertions.assertThat(reader.visitEqual(null, 42L).remain()).isTrue();
+        Assertions.assertThat(reader.visitEqual(null, 999L).remain()).isFalse();
+        Assertions.assertThat(reader.visitEqual(null, null).remain()).isFalse();
+        Assertions.assertThat(reader.visitIn(null, Arrays.asList(999L, null)).remain()).isFalse();
+        Assertions.assertThat(reader.visitIn(null, Arrays.asList(42L, null)).remain()).isTrue();
+
+        byte[] truncated = new byte[3];
+        Assertions.assertThatThrownBy(
+                        () ->
+                                filter.createReader(
+                                        new ByteArraySeekableStream(truncated),
+                                        0,
+                                        truncated.length))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload length");
     }
 
     private static FileIndexWriter createWriter(String items, String fpp) {
