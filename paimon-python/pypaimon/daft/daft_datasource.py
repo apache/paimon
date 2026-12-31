@@ -407,7 +407,10 @@ class PaimonDataSource(DataSource):
     def _init_table(self, table: Table) -> None:
         self._table = table
 
-        pa_schema = _promote_time32_schema_for_daft(table.new_read_builder().arrow_schema())
+        table_schema = table.new_read_builder().arrow_schema()
+        pa_schema = _promote_time32_schema_for_daft(table_schema)
+        # Daft decodes the Parquet schema before applying the projection.
+        self._needs_time_promotion = pa_schema != table_schema
 
         self._scalar_blob_column_names = {
             field.name for field in table.fields if is_blob_type(field.type)
@@ -516,6 +519,7 @@ class PaimonDataSource(DataSource):
 
         partitions = plan.partition_values() if self._table.partition_keys and is_native_plan(plan) else None
         if partitions is not None:
+            partitions = _promote_time32_batch_for_daft(partitions)
             partitions = RecordBatch.from_arrow_record_batches([partitions], partitions.schema)
 
         for position, split in enumerate(plan.splits()):
@@ -655,15 +659,16 @@ class PaimonDataSource(DataSource):
             splits=explained_splits,
         )
 
-    @staticmethod
-    def _parquet_files(files, split):
-        if not files:
+    def _parquet_files(self, files, split):
+        if self._needs_time_promotion or not files:
             return None
         if is_native_split(split):
             return files if all(f.file_format == PAIMON_FILE_FORMAT_PARQUET for f in files) else None
         return files if all(f.file_name.endswith(".parquet") for f in files) else None
 
     def _fallback_reason(self, split, has_auth, candidates, columns):
+        if self._needs_time_promotion:
+            return "Daft requires time32 promotion"
         if candidates:
             return "non-parquet format"
         if has_auth:

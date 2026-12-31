@@ -555,14 +555,12 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
         catalog.create_table('default.' + name, Schema.from_pyarrow_schema(schema, options={
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         }), False)
-    source = Mock()
-    source.schema.return_value = pa.schema([('key', pa.int32()), ('flag', pa.int32())])
-    with patch.object(merge, '_normalize_source', return_value=source) as load:
+    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
-    assert set(load.call_args.kwargs['projection']) == {'key', 'flag'}
+    assert {f.name for f in load.call_args.args[0].read_type} == {'key', 'flag'}
     assert ctx.plan.updates.source_columns == ['key', 'flag']
     assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id']
 
@@ -583,14 +581,14 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
             'deletion-vectors.enabled': 'true',
         }), False)
 
-    with patch.object(merge, '_normalize_source') as load:
+    with patch('pypaimon.read.table_read.TableRead.to_ray', autospec=True) as load:
         ctx = merge._prepare(
             'default.t', 'default.src', options,
             [WhenMatched.update({'b': SourceColumnRef('val')}, 's.key > t.floor AND s.flag = 1'),
              WhenMatched.delete('s.flag = 0'), WhenMatched.update({'a': 42})],
             [WhenNotMatched({'a': SourceColumnRef('new_val')}, 's.key > 0')], {'id': 'key'})
 
-    assert load.call_args.kwargs['projection'] == ['key', 'flag', 'val', 'new_val']
+    assert [f.name for f in load.call_args.args[0].read_type] == ['key', 'flag', 'val', 'new_val']
     assert ctx.plan.updates.output_schema.names == ['_ROW_ID', 'a', 'b']
     assert ctx.plan.updates.target_columns == ['_ROW_ID', 'id', 'a', 'b', 'floor']
     assert ctx.plan.updates.source_columns == ['key', 'flag', 'val']
@@ -614,7 +612,7 @@ def test_ray_merge_uses_the_resolved_source_for_table_aliases(tmp_path):
     tables = {name: catalog.get_table('default.t') for name in ('default.t', 'default.alias')}
     with patch.object(CatalogFactory, 'create', return_value=catalog), \
             patch.object(catalog, 'get_table', side_effect=tables.__getitem__), \
-            patch.object(merge, '_normalize_source', side_effect=AssertionError('unexpected source scan')):
+            patch('pypaimon.read.table_read.TableRead.to_ray', side_effect=AssertionError('unexpected source scan')):
         ctx = merge._prepare('default.t', 'default.alias', options,
                              [WhenMatched.update({'v': 5})], [], iter(['_ROW_ID']))
     assert ctx.is_self_merge

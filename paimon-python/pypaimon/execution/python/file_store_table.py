@@ -40,7 +40,6 @@ from pypaimon.table.table import Table
 
 class PythonReadBuilder(ReadBuilder):
     from pypaimon.execution.python.read import table_read as reader
-    from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
     from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
 
@@ -418,6 +417,10 @@ class FileStoreTable(Table):
         return BucketMode.from_table(self)
 
     _read = PythonReadBuilder
+
+    def _new_indexed_lookup(self, key):
+        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
+        return new_indexed_lookup(self, key)
 
     def _row_id_index(self, splits):
         return PythonRowIdReadIndex(read_splits(self, splits))

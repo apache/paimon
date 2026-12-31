@@ -18,11 +18,12 @@
 """Search factories. SDK scans, plans, splits, readers and hits stay in Rust."""
 
 
-from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.predicate import Predicate
 
 
 def _and(previous, predicate):
-    return predicate if previous is None else PredicateBuilder.and_predicates([previous, predicate])
+    # Rust validates each original field before folding constants.
+    return predicate if previous is None else Predicate('and', None, None, [previous, predicate])
 
 
 def with_filter(request, predicate):

@@ -17,6 +17,7 @@
 
 """Whole-operation native hybrid execution against REST, vector and text indexes."""
 
+import pickle
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
@@ -474,6 +475,30 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
                           native.to_route_result(text_route, text_result)])
     batches = ranked.new_read_builder().with_projection(['id']).read()
     assert sorted(pa.Table.from_batches(batches)['id'].to_pylist()) == [5, 6]
+
+
+def test_captured_route_clears_search_mode_override(rest_catalog):
+    table = _table(rest_catalog[0], indexed=False)
+    option = 'vector-index.search-mode'
+    search = table.new_hybrid_search_builder().with_limit(2).add_vector_route(
+        'embedding', [1., 0.], 2, options={option: 'fast'})
+    route, = search.route_builders()
+    vector = route.search_builder
+    assert vector.with_options(None) is vector
+    assert not route.execute_local().row_ids()
+    assert vector.with_option(option, None).with_limit(1) is vector
+    for current in (route, pickle.loads(pickle.dumps(route))):
+        assert list(current.execute_local().row_ids()) == [1]
+
+
+def test_partition_filters_validate_all_fields_before_folding(rest_catalog):
+    table = _table(rest_catalog[0], indexed=False)
+    pb = table.new_read_builder().new_predicate_builder()
+    vector = (table.new_vector_search_builder().with_vector_column('embedding')
+              .with_query_vector([1., 0.]).with_limit(1))
+    for builder in (vector, _builder(table, routes='vector')):
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            builder.with_partition_filter(pb.equal('id', 1)).with_partition_filter(pb.always_false()).execute_local()
 
 
 def test_public_route_uses_mutated_search_builder(rest_catalog):

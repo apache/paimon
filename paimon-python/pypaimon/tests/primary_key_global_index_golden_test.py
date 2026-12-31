@@ -17,6 +17,7 @@
 
 import json
 import os
+import pickle
 import sys
 import tarfile
 
@@ -149,6 +150,58 @@ def test_java_primary_key_vector_index(catalog, refine):
                 .execute_local())
     filtered_rows = _read_search_result(table, filtered)
     assert filtered_rows.column("id").to_pylist() == [3]
+
+
+@pytest.mark.execution_defaults
+def test_primary_key_hybrid_rejects_physical_hits_from_another_branch(tmp_path):
+    from pypaimon.common.identifier import Identifier
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    name = "test_pk_vector_golden"
+    options = {"ivf-flat.metric": "inner_product", "vector-index.search-mode": "full"}
+    main = catalog.get_table("default." + name).copy(options)
+    main.create_tag("base")
+    main.create_branch("other", tag_name="base")
+    other = catalog.get_table(Identifier("default", name, branch="other")).copy(options)
+
+    def hit(table):
+        _append_unindexed_vector(table)
+        pb = table.new_read_builder().new_predicate_builder()
+        search = (table.new_hybrid_search_builder().with_limit(3)
+                  .add_vector_route("embedding", [0., 1., 0., 0.], 3).with_filter(pb.equal("id", 5)))
+        route, = search.route_builders()
+        return search, search.to_route_result(route, route.execute_local())
+
+    search, left = hit(main)
+    _, right = hit(other)
+    assert left.result.snapshot_id() == right.result.snapshot_id()
+    for foreign in (right, pickle.loads(pickle.dumps(right))):
+        with pytest.raises(Exception, match="same table and branch"):
+            search.rank([left, foreign])
+        with pytest.raises(Exception, match="same table and branch"):
+            _read_search_result(main, foreign.result)
+
+
+@pytest.mark.execution_defaults
+def test_primary_key_full_text_data_filter_is_rejected_for_all_routes(tmp_path):
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    table = catalog.get_table("default.test_pk_full_text_golden")
+    predicate = table.new_read_builder().new_predicate_builder().equal("id", 1)
+    query = json.dumps({"match": {"query": "Paimon"}})
+
+    def hybrid():
+        return table.new_hybrid_search_builder().with_limit(2).add_full_text_route("content", query, 2)
+
+    match = "non-partition"
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().with_filter(predicate).execute_local()
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().with_filter(predicate).route_builders()
+    with pytest.raises(NotImplementedError, match=match):
+        hybrid().route_builders()[0].search_builder.with_filter(predicate)
+    with pytest.raises(NotImplementedError, match=match):
+        table.new_full_text_search_builder().with_query("content", query).with_limit(2).with_filter(
+            predicate).execute_local()
 
 
 @pytest.mark.execution_defaults

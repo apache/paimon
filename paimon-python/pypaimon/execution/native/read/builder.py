@@ -134,10 +134,6 @@ def prepare_blob_read(query, names, parallelism):
     return builder, materialize, parallelism
 
 
-def new_indexed_lookup(table, key):
-    return _native_read_builder(table).new_indexed_lookup(key)
-
-
 def system_table_type(table):
     from pypaimon.execution.native.read.system_table import system_table_type
     return system_table_type(table)

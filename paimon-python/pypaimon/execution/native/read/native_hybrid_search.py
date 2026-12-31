@@ -70,35 +70,24 @@ class _RouteSearch:
         return self
 
     def with_options(self, options):
-        self._builder.with_options(_options_to_native(options))
+        if options is not None:
+            self._builder.with_options(_options_to_native(options, overrides=True))
         return self
 
     def with_option(self, key, value):
         return self.with_options({key: value})
 
-    def with_limit(self, limit):
-        self._builder.with_limit(limit)
-        return self
-
-    def with_query(self, field_name, query):
-        self._builder.with_query(field_name, query)
-        return self
-
-    def with_vector_column(self, name):
-        self._builder.with_vector_column(name)
-        return self
-
-    def with_query_vector(self, vector):
-        self._builder.with_query_vector(vector)
-        return self
-
-    def with_multi_vector(self, vectors):
-        self._builder.with_multi_vector(vectors)
-        return self
-
     def __getattr__(self, name):
         if name.startswith("new_"):
             return getattr(self._builder, name)
+        if name in ('with_limit', 'with_query', 'with_vector_column', 'with_query_vector', 'with_multi_vector'):
+            configure = getattr(self._builder, name)
+
+            def apply(*args, **kwargs):
+                configure(*args, **kwargs)
+                return self
+
+            return apply
         raise AttributeError(name)
 
 

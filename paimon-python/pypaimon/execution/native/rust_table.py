@@ -142,6 +142,9 @@ class RustTable(Table):
         from pypaimon.execution.native.read import builder
         return builder
 
+    def _new_indexed_lookup(self, key):
+        return self._read._native_read_builder(self).new_indexed_lookup(key)
+
     def _row_id_index(self, splits):
         from pypaimon_rust import RowIdReadIndex
         return RowIdReadIndex(read_splits(self, splits))

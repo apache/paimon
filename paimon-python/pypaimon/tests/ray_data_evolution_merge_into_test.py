@@ -3438,6 +3438,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [field.name for field in plan.context.read_type],
             ['_ROW_ID', 'id', 'age'],
         )
+        self.assertTrue(callable(plan.context.transform))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_callable_updates_variant_path(self):
@@ -3528,6 +3529,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             [], ['_ROW_ID'],
         )
         self.assertEqual(ctx.plan.updates.target_columns, ['_ROW_ID', 'id', 'name', 'age'])
+        self.assertTrue(callable(ctx.plan.self_merge_execution))
 
         with self.assertRaisesRegex(
                 ValueError, 'read_columns requires a callable SET value'):
