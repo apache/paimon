@@ -179,6 +179,16 @@ fixed = table.copy({"postpone.default-bucket-num": "3"})
 write_builder = fixed.new_postpone_fixed_bucket_write_builder()
 ```
 
+To specify different counts in one write, supply a plan covering every input
+partition. Use partition values in the table's partition key order.
+
+```python
+from pypaimon.write.postpone_bucket import PostponeBucketPlan
+
+plan = PostponeBucketPlan({("2026-10-01",): 3, ("2026-10-02",): 5})
+write_builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
+```
+
 Assign each partition and bucket pair to a single writer. Native writes
 with this builder do not support BLOB columns or deletion vectors.
 

@@ -25,6 +25,19 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
 
+def bucket_plan_batch(table, counts):
+    """Encode partition values in schema order followed by the resolved bucket count."""
+    import pyarrow as pa
+    from pypaimon.common.read_projection import table_arrow_schema
+
+    fields = [table.field_dict[name] for name in table.partition_keys]
+    schema = table_arrow_schema(table, fields)
+    columns = [pa.array([key[i] for key in counts], type=field.type) for i, field in enumerate(schema)]
+    columns.append(pa.array(list(counts.values()), type=pa.int32()))
+    return pa.RecordBatch.from_arrays(
+        columns, schema=schema.append(pa.field('total_buckets', pa.int32(), nullable=False)))
+
+
 def require_format_columns(table, names):
     """Format writes require each declared column once, in any order."""
     expected = table.field_names
@@ -94,7 +107,7 @@ class WriteBuilder:
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
     def overwrite(self, static_partition: Optional[dict] = None):
-        self.static_partition = static_partition if static_partition is not None else {}
+        self.static_partition = {} if static_partition is None else dict(static_partition)
         return self
 
 

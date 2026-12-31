@@ -37,6 +37,10 @@ class PythonPostponeFixedBucketWriteBuilder(PythonBatchWriteBuilder):
         super().__init__(table)
         self._bucket_plan = bucket_plan
 
+    def with_bucket_plan(self, bucket_plan):
+        self._bucket_plan = bucket_plan.as_dict(self.table)
+        return self
+
     def new_write(self):
         return PythonPostponeFixedBucketWrite(
             self.table, self.commit_user, self.static_partition, self._bucket_plan)
@@ -96,14 +100,14 @@ class PythonPostponeFixedBucketWrite(PythonBatchTableWrite):
             for partition in self._planner.input_partition_stats(data)
         )
 
-    def write_arrow(self, table: pa.Table, bucket=None):
+    def write_arrow(self, data: pa.Table, bucket=None):
         if bucket is not None:
             raise ValueError('Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables')
-        table = self._prepare_arrow_data(table)
-        if not self._buffer_input(table):
-            return super().write_arrow(table)
+        data = self._prepare_arrow_data(data)
+        if not self._buffer_input(data):
+            return super().write_arrow(data)
         self._pending_inputs.extend(
-            ("batch", batch, self.file_store_write.write_cols) for batch in table.to_batches())
+            ("batch", batch, self.file_store_write.write_cols) for batch in data.to_batches())
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket=None):
         if bucket is not None:

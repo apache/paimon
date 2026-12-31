@@ -165,9 +165,9 @@ def test_default_bucket_validation_is_not_silently_ignored(tmp_path, count):
 
 
 def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
+    from pypaimon.write.postpone_bucket import PostponeBucketPlan
     table = _table(tmp_path)
-    builder = table._write.postpone_write_builder(
-        table, bucket_plan(table, {('a',): 2}))
+    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(PostponeBucketPlan({('a',): 2}))
     writer = builder.new_write()
     assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     try:
@@ -317,13 +317,15 @@ def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
 
 
 def test_plan_arrow_encoding_preserves_colliding_partition_name(tmp_path):
+    from pypaimon.write.postpone_bucket import PostponeBucketPlan
     schema = pa.schema([('id', pa.int32()), ('total_buckets', pa.string()), ('v', pa.int32())])
     table = _table(tmp_path, schema=schema, partition_keys=['total_buckets'])
-    plan = bucket_plan(table, {('a',): 3})
-    encoded = plan
+    plan = PostponeBucketPlan({('a',): 3})
+    encoded = plan.to_arrow(table)
     assert encoded.column(0).to_pylist() == ['a']
     assert encoded.column(1).to_pylist() == [3]
-    builder = table._write.postpone_write_builder(table, plan)
+    assert PostponeBucketPlan(encoded).as_dict() == plan.as_dict()
+    builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)

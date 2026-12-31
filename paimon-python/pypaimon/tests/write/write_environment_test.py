@@ -60,6 +60,25 @@ def _rows(table):
                   key=lambda row: row['id'])
 
 
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('change_before_commit_creation', [True, False])
+def test_overwrite_captures_static_partition_at_configuration(tmp_path, use_native, change_before_commit_creation):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
+    table = _table(tmp_path, catalog).copy({'dynamic-partition-overwrite': 'false'})
+    _write(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    spec = {'pt': 'a'}
+    builder = table.new_batch_write_builder().overwrite(spec)
+    if change_before_commit_creation:
+        spec['pt'] = 'b'
+    commit = builder.new_commit()
+    spec.clear()
+    try:
+        commit.commit([])
+    finally:
+        commit.close()
+    assert _rows(table) == [{'id': 2, 'pt': 'b'}]
+
+
 @pytest.mark.parametrize('operation,args', [
     ('truncate_table', ()), ('truncate_partitions', ([{'pt': 'a'}],)),
 ])
@@ -185,6 +204,26 @@ def _merge_table(tmp_path):
     return table
 
 
+@native
+@pytest.mark.parametrize('stream', [False, True])
+def test_predicate_update_preserves_user_exception(tmp_path, stream):
+    class AssignmentError(NotImplementedError):
+        pass
+
+    cause = AssignmentError('unsupported user input')
+
+    def fail(batch):
+        raise cause
+
+    table = _merge_table(tmp_path)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    args = {'commit_identifier': 1} if stream else {}
+    with pytest.raises(AssignmentError) as caught:
+        builder.new_update().update_by_predicate(None, {'value': fail}, read_columns=['value'], **args)
+    assert caught.value is cause
+    assert [row['value'] for row in _rows(table)] == [10, 20]
+
+
 @pytest.mark.parametrize('source_key', ['id', 'source_id'])
 @pytest.mark.parametrize('dictionary_key', [False, True])
 def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, source_key, dictionary_key):
@@ -298,6 +337,33 @@ def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     assert plan.updates.target_columns == ['_ROW_ID', 'value']
     plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
     assert plan.updates.target_columns == ['_ROW_ID'] + fields
+
+
+@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_postpone_write_arrow_keyword_and_partition_plan(tmp_path, use_native, explicit):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        _SCHEMA, primary_keys=['id', 'pt'], partition_keys=['pt'],
+        options={'bucket': '-2', 'postpone.default-bucket-num': '2'}), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_postpone_fixed_bucket_write_builder()
+    if explicit:
+        from pypaimon.write.postpone_bucket import PostponeBucketPlan
+        builder = builder.with_bucket_plan(PostponeBucketPlan({('a',): 3, ('b',): 5}))
+    rows = [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}]
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(data=pa.Table.from_pylist(rows, schema=_SCHEMA))
+        messages = writer.prepare_commit()
+        expected = {('a',): 3, ('b',): 5} if explicit else {('a',): 2, ('b',): 2}
+        assert {m.partition: m.total_buckets for m in python_messages(messages)} == expected
+        commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert _rows(table) == rows
 
 
 def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):

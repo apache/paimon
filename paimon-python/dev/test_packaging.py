@@ -423,7 +423,7 @@ class PackagingTest(unittest.TestCase):
         def check_write_package(paths, prefix=""):
             root = prefix + "pypaimon/write/"
             self.assertEqual({name[len(root):] for name in paths if name.startswith(root)},
-                             {"__init__.py", "commit_callback.py"})
+                             {"__init__.py", "commit_callback.py", "postpone_bucket.py"})
 
         check_write_package(names)
         for name in internal_aliases:

@@ -127,6 +127,10 @@ class NativePostponeFixedBucketWriteBuilder(_NativeWriteBuilder, BatchWriteBuild
         super().__init__(table)
         self._bucket_plan = bucket_plan
 
+    def with_bucket_plan(self, bucket_plan):
+        self._bucket_plan = bucket_plan.to_arrow(self.table)
+        return self
+
 
 def stream_write_builder(table):
     return NativeStreamWriteBuilder(table)

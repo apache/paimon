@@ -123,9 +123,9 @@ class NativeBatchTableUpdate(_NativeUpdate, BatchUpdate):
         return prepare_native(self._update.upsert_by_key, rows, upsert_keys)
 
     def update_by_predicate(self, predicate, assignments, read_columns=None):
-        return prepare_native(
-            self._update.update_by_predicate, _predicate(predicate), dict(assignments),
-            read_columns=list(read_columns or ()))
+        # The SDK preserves exceptions from user assignments, including NotImplementedError.
+        return self._update.update_by_predicate(
+            _predicate(predicate), dict(assignments), read_columns=list(read_columns or ()))
 
     def delete_by_predicate(self, predicate):
         return prepare_native(self._update.delete_by_predicate, _predicate(predicate))
@@ -152,9 +152,8 @@ class NativeStreamTableUpdate(_NativeUpdate, StreamUpdate):
 
     def update_by_predicate(self, predicate, assignments, commit_identifier, read_columns=None):
         identifier = validate_commit_identifier(commit_identifier)
-        return prepare_native(
-            self._update.update_by_predicate, _predicate(predicate), dict(assignments), identifier,
-            read_columns=list(read_columns or ()))
+        return self._update.update_by_predicate(
+            _predicate(predicate), dict(assignments), identifier, read_columns=list(read_columns or ()))
 
     def delete_by_predicate(self, predicate, commit_identifier):
         identifier = validate_commit_identifier(commit_identifier)
