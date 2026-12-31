@@ -898,9 +898,11 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         episode_builder = episodes.new_batch_write_builder()
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
-        # Initialize both lazy committers before local or Ray writers stage files.
+        # Initialize all three lazy committers before local or Ray writers stage files.
         commit._prepare([])
         episode_commit._prepare([])
+        with closing(tables["datasets"].new_batch_write_builder().new_commit()) as dataset_commit:
+            dataset_commit._prepare([])
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False
