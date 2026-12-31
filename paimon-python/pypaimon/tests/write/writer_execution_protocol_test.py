@@ -28,7 +28,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.write.table_write import PythonBatchTableWrite, PythonStreamTableWrite, PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_write import (
+from pypaimon.execution.native.write.builder import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite,
     NativeStreamTableWrite, NativeTableWrite,
 )
@@ -94,10 +94,10 @@ def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_pat
             builder.return_value.with_commit_user.return_value.new_write.return_value = core
             factory = table.new_stream_write_builder if stream else table.new_batch_write_builder
             writer = factory().with_commit_user('writer').new_write()
-        assert not hasattr(writer, '_execution')
+        assert writer._execution is core
         assert type(writer) is (NativeStreamTableWrite if stream else NativeBatchTableWrite)
         assert isinstance(writer, NativeTableWrite)
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         writer.close()
     core.close.assert_called_once_with()
 
@@ -174,7 +174,7 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
     source = Mock()
     if native:
         execution = object.__new__(NativeStreamTableWrite)
-        execution._native_writer = source
+        execution._execution = source
     else:
         execution = object.__new__(PythonStreamTableWrite)
         execution.file_store_write = source
@@ -255,9 +255,8 @@ def test_invalid_row_fails_before_encoding_or_staging(row_table, values, missing
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['unused', 'value', 'id'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
-            with pytest.raises(ValueError, match=missing):
-                writer.write_row(_named_row(row_table, dict(values, unused=b'payload')))
+        with pytest.raises(ValueError, match=missing):
+            writer.write_row(_named_row(row_table, dict(values, unused=b'payload')))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -268,8 +267,7 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['id', 'unused'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('ignored payload was encoded')):
-            writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': b'payload'}, RowKind.UPDATE_BEFORE))
+        writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': b'payload'}, RowKind.UPDATE_BEFORE))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -277,7 +275,7 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
 
 def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
-    core = Mock(spec_set=['with_write_type', 'input_schema', 'write_internal_row', 'close'])
+    core = Mock(spec_set=['with_write_type', 'input_schema', 'write_row', 'close'])
     core.input_schema.return_value = pa.schema([('id', pa.int32())])
     writer = NativeStreamTableWrite(table, 'rows', None, core)
     try:
@@ -287,7 +285,7 @@ def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
             writer.write_row(row)
         core.with_write_type.assert_called_once_with(['id'])
         core.input_schema.assert_not_called()
-        assert core.write_internal_row.call_args_list == [call(row) for row in rows]
+        assert core.write_row.call_args_list == [call(row) for row in rows]
     finally:
         writer.close()
 

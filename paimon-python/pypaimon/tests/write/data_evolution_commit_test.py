@@ -30,13 +30,13 @@ from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.execution.native.write.native_commit import NativeTableCommit
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_sidecar import read_sidecar, SUFFIX
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -73,7 +73,7 @@ def _commit(builder, messages, identifier=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, identifier)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert is_native_commit(commit._execution)
     finally:
         commit.close()
 

@@ -26,7 +26,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -64,12 +64,12 @@ def test_inactive_changelog_format_qualifies_for_native_write(
         if partition is not None:
             selected.overwrite(partition)
         writer = selected.with_commit_user('job').new_write()
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
+    from pypaimon.execution.native.write.builder import NativeTableWrite as NativeWrite
     assert isinstance(writer, NativeWrite)
     create.assert_called_with(table)
     if partition is not None:
         builder.with_overwrite.assert_called_once_with(partition)
-    assert writer._native_writer is builder.new_write.return_value
+    assert writer._execution is builder.new_write.return_value
     writer.close()
 
 

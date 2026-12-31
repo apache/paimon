@@ -17,7 +17,7 @@
 
 from typing import Dict, List, Optional
 
-from pypaimon.execution.common.commit import BatchCommit, Commit
+from pypaimon.execution.common.commit import BatchCommit, Commit, initialize_commit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table import sink
 from pypaimon.table.sink import BatchCommitMessage
@@ -37,10 +37,10 @@ class BatchTableCommit(BatchCommit, sink.BatchTableCommit):
     def truncate_table(self) -> None:
         """Truncate the entire table, deleting all data."""
         self._claim_batch()
-        return self.initialize().truncate_table(BATCH_COMMIT_IDENTIFIER)
+        return initialize_commit(self).truncate_table()
 
     def truncate_partitions(self, partitions: List[Dict[str, str]]) -> None:
-        return self.initialize().truncate_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
+        return initialize_commit(self).truncate_partitions(partitions)
 
 
 class StreamTableCommit(Commit):

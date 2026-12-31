@@ -102,7 +102,6 @@ pypaimon/
       merge_inputs.py           MERGE backend checks and self-merge detection
       pandas_input.py           DataFrame conversion using the writer's column layout
       row_id.py                 Row ID plans, shard ranges and conflict checks
-      row_input.py              Named row values, format columns and row ID inputs
     python/
       catalog_branch_manager.py Catalog-managed branches for Python tables
       file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
@@ -241,15 +240,13 @@ read skips them. Statistics belong to one plan.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
-adding SELECT requirements. Shared input statistics stay outside either backend.
-Each backend owns its bucket arithmetic.
+adding SELECT requirements. Each backend computes its own input
+statistics and bucket counts. Ray transports Arrow batches between workers.
 
 Manifest-source and follow-up-scanner callbacks belong to Python execution
 internals. The Python planner selects the snapshot, delta or changelog strategy.
-Public writers and committers do not expose file writers, key extractors or
-file committers. Inspecting an unknown attribute never initializes another
-backend. Backend-owned schemas, routing and file state remain on the selected
-executor; public table/user/partition configuration stays on the facade.
+Inspecting an unknown writer or committer attribute never initializes another
+backend. The selected executor owns schemas, routing and file state.
 
 Deletion-vector codecs, file loading and row filtering belong to Python
 execution, corresponding to Rust Core's deletion-vector implementation.
@@ -434,7 +431,7 @@ types at that boundary.
 | Split read | `PythonTableRead` | `NativeTableRead` / `TableRead` |
 | Stream scan | `AsyncStreamingTableScan` | `StreamTableScan` / `StreamTableScan` |
 | Write | `PythonTableWrite` | `NativeTableWrite` |
-| Commit | `PythonTableCommit` | `NativeTableCommit` / `TableCommit` |
+| Commit | `PythonTableCommit` | `BatchTableCommit` / `StreamTableCommit` |
 | Row ID / predicate update and delete | Python update executors | `BatchTableUpdate` / `StreamTableUpdate` |
 | Incremental row ID update | `PythonTableUpdateByRowId` | `TableUpdateByRowId` |
 | Shard update | `ShardTableUpdator` | `ShardTableUpdator` / `ShardTableUpdater` |
@@ -496,19 +493,18 @@ yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
 Row and Pandas inputs use the selected writer's routing columns and required
-fields. The Rust writer caches this layout and extracts values from internal rows,
-including the row kind, through the same binding used by upserts. Projected rows
+fields. The Rust writer uses its input schema to extract values from internal rows.
+Writers and upserts share positional row conversion. Projected rows
 read only selected and routing values. Python passes the same values through
-bucket assignment and dedicated column writers. Shared adapters in
-`execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.
-Rust accepts iterators of batches or named rows directly.
+bucket assignment and dedicated column writers. Python row conversion lives in
+`execution/python/write/row_utils.py`. Rust accepts iterators of batches or rows directly.
 Incremental row-ID updates share the same captured file groups and overlap
 checks across Arrow and row inputs. Row updates read only the selected values.
 Python upserts reuse named values for both updates and appends.
 Python execution expands and sorts the target IDs and separates live BLOB
 values. Native passes dictionaries or positional rows and their ID groups
-to Rust. Rust reads only selected columns, calls the Python encoder for live
-BLOB values when needed and orders matches within each file.
+to Rust. Rust reads only selected columns, encodes live BLOBs as needed and orders
+matches within each file.
 Arrow inputs for deletes, routing and file group selection reach Rust with
 their original integer types and chunks. The Rust plan visits chunks in order
 and groups selections across chunk boundaries. Rust returns group anchors or

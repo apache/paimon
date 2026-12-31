@@ -25,6 +25,13 @@ if TYPE_CHECKING:
     from ray.data import Dataset
 
 
+def require_format_columns(table, names):
+    """Format writes require each declared column once, in any order."""
+    expected = table.field_names
+    if len(names) != len(expected) or set(names) != set(expected):
+        raise ValueError(f"Format table write schema mismatch: expected {expected}, got {names}")
+
+
 class DistributedWrite:
     def write_ray(
         self,

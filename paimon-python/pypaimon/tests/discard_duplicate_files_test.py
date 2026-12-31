@@ -116,8 +116,8 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.commit(messages)
-        from pypaimon.execution.native.write.native_commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == is_rust_table(table)
+        from pypaimon.tests.commit_utils import is_native_commit
+        assert is_native_commit(commit._execution) == is_rust_table(table)
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

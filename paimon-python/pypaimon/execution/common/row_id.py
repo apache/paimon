@@ -18,6 +18,16 @@
 """Bind file groups to their original table and snapshot before dispatching mutations."""
 
 
+def normalize_arrow_row_ids(row_ids):
+    """Validate identity before casting Arrow chunks for distributed readers and writers."""
+    import pyarrow as pa
+    if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)) or not pa.types.is_integer(row_ids.type):
+        raise TypeError('_ROW_ID input must be an integer Arrow array')
+    if row_ids.null_count:
+        raise ValueError('_ROW_ID value must not be null.')
+    return row_ids.cast(pa.int64(), safe=True)
+
+
 def capture_row_id_plan(table, plan=None):
     """Reuse a matching scan or capture complete file groups in the selected backend."""
     if plan is not None:

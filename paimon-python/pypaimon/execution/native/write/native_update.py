@@ -20,8 +20,6 @@
 import json
 from copy import copy
 
-import pyarrow as pa
-
 from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import AtomicType, RowType
@@ -54,11 +52,9 @@ def create_native_update(request, columns=None, *, plan=None):
 
 def create_native_update_by_row_id(request, commit_identifier, plan=None):
     update = create_native_update(request, plan=plan)
-    from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    encoder = NativeBlobRows.update_encoder(request.table)
     if request._stream:
-        return update.new_update_by_row_id(commit_identifier, blob_row_encoder=encoder)
-    return update.new_update_by_row_id(blob_row_encoder=encoder)
+        return update.new_update_by_row_id(commit_identifier)
+    return update.new_update_by_row_id()
 
 
 def _simple_projection(table, names):
@@ -90,11 +86,6 @@ def create_native_shard_updator(request, shard, shard_count, plan=None):
 
 def upsert_by_key(request, data, keys):
     writer = create_native_update(request, request.update_cols)
-    if not isinstance(data, (pa.Table, pa.RecordBatch)):
-        from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        encoder = NativeBlobRows.update_encoder(request.table)
-        if encoder is not None:
-            return writer.upsert_by_key(data, keys, blob_row_encoder=encoder)
     return writer.upsert_by_key(data, keys)
 
 

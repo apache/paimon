@@ -19,7 +19,8 @@
 def python_commit(owner):
     """Access a Python publisher only in tests that explicitly select it."""
     from pypaimon.execution.python.write.table_commit import PythonTableCommit
-    commit = owner.initialize()
+    from pypaimon.execution.common.commit import initialize_commit
+    commit = initialize_commit(owner)
     assert isinstance(commit, PythonTableCommit)
     return commit
 
@@ -81,3 +82,25 @@ def plan_counts(batch):
 
 def partition_stats(batch):
     return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in batch.columns))}
+
+
+def is_native_writer(writer):
+    try:
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+    except ImportError:
+        return False
+    return isinstance(getattr(writer, '_execution', None), (BatchTableWrite, StreamTableWrite))
+
+
+def is_native_commit(execution):
+    try:
+        from pypaimon_rust import BatchTableCommit, StreamTableCommit
+    except ImportError:
+        return False
+    return isinstance(execution, (BatchTableCommit, StreamTableCommit))
+
+
+def writer_with_core(table, core):
+    """Inject a test SDK writer at the builder boundary."""
+    from pypaimon.execution.native.write.builder import NativeBatchTableWrite
+    return NativeBatchTableWrite(table, 'job', None, core)

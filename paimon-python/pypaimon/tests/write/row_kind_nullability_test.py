@@ -27,7 +27,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeBatchTableWrite, NativeTableWrite
 from pypaimon.execution.python.write.row_kind import skip_write_row
 
 
@@ -94,7 +94,7 @@ def test_ignored_delete_may_omit_non_key_not_null_values(tmp_path, input_, strea
         assert isinstance(writer, NativeTableWrite) == native
         _write(writer, table, schema, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
         if native:
-            assert writer._native_writer is not None
+            assert writer._execution is not None
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
         commit.commit(messages, 1) if stream else commit.commit(messages)
     finally:
@@ -120,7 +120,7 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
         # fields, and would reject this DELETE before its row kind is applied.
         _write(writer, table, transport, [dict(id=1, op='-D', seq=1, value=None), expected], input_)
         if native:
-            assert writer._native_writer is not None
+            assert writer._execution is not None
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
         commit.commit(messages, 1) if stream else commit.commit(messages)
     finally:
@@ -145,7 +145,7 @@ def test_filtered_events_keep_required_null_checks(tmp_path, input_, stream, kin
         assert isinstance(writer, NativeTableWrite)
         with pytest.raises(ValueError, match=r'non-null column\(%s\)' % field):
             _write(writer, table, schema, [invalid], input_)
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         assert not list(tmp_path.rglob('*.parquet'))
         assert table.snapshot_manager().get_latest_snapshot() is None
     finally:
@@ -164,7 +164,7 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
             writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
         receive.assert_called_once()
         transported = receive.call_args[0][0]
-        assert writer._native_writer is not None
+        assert writer._execution is not None
     finally:
         writer.close()
     assert transported.to_pylist() == rows

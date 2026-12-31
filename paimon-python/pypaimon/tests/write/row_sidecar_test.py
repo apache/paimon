@@ -30,7 +30,7 @@ from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 from pypaimon.execution.native.runtime import native_runtime_available
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(

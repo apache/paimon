@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from ray.data.block import BlockAccessor
 from ray.data.datasource.datasink import Datasink
 
-from pypaimon.execution.common.row_input import require_format_columns
+from pypaimon.execution.common.write import require_format_columns
 from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.table.table import Table

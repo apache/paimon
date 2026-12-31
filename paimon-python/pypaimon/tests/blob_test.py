@@ -155,7 +155,7 @@ def _fake_blob_values(reader, positions):
 class RowUtilsTest(unittest.TestCase):
 
     def test_blob_validation_only_scans_blob_fields(self):
-        from pypaimon.execution.common.row_input import value_for_arrow
+        from pypaimon.execution.python.write.row_utils import value_for_arrow
 
         class TrackingList(list):
             def __init__(self, values):

@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
-from pypaimon.execution.common.row_input import require_format_columns
+from pypaimon.execution.common.write import require_format_columns
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions

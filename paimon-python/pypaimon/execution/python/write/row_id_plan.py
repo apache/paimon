@@ -173,7 +173,7 @@ class PythonRowIdPlan:
     def _positions(self, row_ids):
         import numpy as np
 
-        from pypaimon.execution.common.row_input import normalize_arrow_row_ids
+        from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 
         row_ids = normalize_arrow_row_ids(row_ids)
         if isinstance(row_ids, pa.ChunkedArray):

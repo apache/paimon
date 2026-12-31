@@ -49,7 +49,7 @@ for name in (
     'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
     'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
     'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
-    'pypaimon.ray.compute_columns', 'pypaimon.execution.common.merge_arrow', 'pypaimon.execution.common.row_input',
+    'pypaimon.ray.compute_columns', 'pypaimon.execution.common.merge_arrow',
     'pypaimon.execution.common.write', 'pypaimon.execution.common.row_id',
 ):
     importlib.import_module(name)

@@ -37,7 +37,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_read_by_row_id,
 )
 from pypaimon.table.table import Table
-from pypaimon.execution.common.row_input import normalize_arrow_row_ids
+from pypaimon.execution.common.row_id import normalize_arrow_row_ids
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,

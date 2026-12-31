@@ -26,7 +26,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 from pypaimon.tests.write.blob_write_test import _read, _physical_files
 
 pytestmark = pytest.mark.execution_defaults
@@ -92,7 +92,7 @@ def test_collection_blob_write_cross_reads_and_rolls(tmp_path, external, descrip
             commit.commit(messages, identifier) if stream else commit.commit(messages)
             assert _read(table) == expected
             if isinstance(table, RustTable):
-                assert writer._native_writer is not None
+                assert writer._execution is not None
     finally:
         writer.close()
         commit.close()
@@ -112,8 +112,8 @@ def test_collection_blob_descriptors_are_payload_ranges(tmp_path, rest_client, o
                   if file.file_name.endswith('.parquet')]
         assert all(file.write_cols == (None if optimize else ['id']) for file in normal)
         commit.commit(messages)
-        from pypaimon.execution.native.write.native_commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
+        from pypaimon.tests.commit_utils import is_native_commit
+        assert is_native_commit(commit._execution) == isinstance(table, RustTable)
         rows = _read(table.copy({'blob-as-descriptor': 'true'}))
         assert rows[1]['items'] is None and rows[2]['items'] == []
         assert rows[1]['attrs'] is None and rows[2]['attrs'] == []
@@ -214,7 +214,8 @@ def test_collection_commit_exception_preserves_files(
         files = _physical_files(tmp_path)
         assert {path.suffix for path in files} >= {'.parquet', '.blob'}
         if isinstance(table, RustTable):
-            native = commit.initialize()
+            from pypaimon.execution.common.commit import initialize_commit
+            native = initialize_commit(commit)
             proxy = Mock(wraps=native)
             publish = native.commit
         else:

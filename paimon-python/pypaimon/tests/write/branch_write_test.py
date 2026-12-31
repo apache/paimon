@@ -28,12 +28,12 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.write.native_commit import NativeTableCommit
+from pypaimon.tests.commit_utils import is_native_commit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.common.table_options import MergeEngine
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('p', pa.string())])
@@ -56,7 +56,7 @@ def _prepare(builder, rows, checkpoint=None):
     try:
         writer.write_arrow(rows if isinstance(rows, pa.Table)
                            else pa.Table.from_pylist(rows, schema=_SCHEMA))
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         return writer.prepare_commit() if checkpoint is None else writer.prepare_commit(checkpoint)
     finally:
         writer.close()
@@ -72,7 +72,7 @@ def _commit(builder, messages, checkpoint=None, overwrite=False):
                 commit.commit(messages)
             else:
                 commit.commit(messages, checkpoint)
-        assert isinstance(commit._execution, NativeTableCommit)
+        assert is_native_commit(commit._execution)
     finally:
         commit.close()
 

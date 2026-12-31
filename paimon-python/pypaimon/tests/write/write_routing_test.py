@@ -33,7 +33,7 @@ from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
-from pypaimon.execution.native.write.native_write import (
+from pypaimon.execution.native.write.builder import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
 from pypaimon.tests.commit_utils import bucket_plan, plan_counts
@@ -177,7 +177,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     write_dataset.assert_called_once_with(
         dataset, table, overwrite=True, concurrency=3, ray_remote_args={'num_cpus': 2},
         hash_fixed_precluster='map_groups', static_partition={'pt': 'builder'} if partition is None else partition)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
     underlying.close.assert_not_called()
 
 
@@ -194,7 +194,7 @@ def test_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
     planner = options['postpone_bucket_planner']
     assert plan_counts(planner.current_plan()) == ({} if plan is None else {('a',): 4})
     assert options['static_partition'] == ({} if overwrite else None)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
 
 
 @pytest.mark.parametrize('mode', ['append', 'builder-overwrite', 'call-overwrite', 'call-partition', 'call-empty'])
@@ -234,7 +234,7 @@ def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
         for count in (True, False, 0, -1, 1.0, '1', None):
             with pytest.raises(ValueError, match='positive integer'):
                 writer.roll_before_group_if_needed(count)
-    assert writer._native_writer is not None
+    assert writer._execution is not None
     underlying.close.assert_not_called()
 
 
@@ -245,9 +245,9 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
     assert writer.with_write_type(iter(names)) is writer
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
-    assert underlying.write_arrow.call_args[0][0].schema.names == SCHEMA.names
+    assert underlying.write_arrow_batch.call_args[0][0].schema.names == SCHEMA.names
     underlying.with_write_type.assert_called_once_with(list(names))
-    assert writer._native_writer is underlying
+    assert writer._execution is underlying
 
 
 @pytest.mark.parametrize('full_input', [False, True])
@@ -262,7 +262,7 @@ def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, fu
     assert actual.schema.names == data.schema.names
     assert actual.to_pylist() == data.to_pylist()
     assert bucket is None
-    assert writer._native_writer is not None
+    assert writer._execution is not None
 
 
 def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):

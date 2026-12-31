@@ -24,11 +24,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import python_messages
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _NATIVE = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -87,7 +86,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
         builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite) == native
+            assert is_native_writer(writer) == native
             _write(writer, table, schema, [dict(id=1, seq=seq, value=value, op=kind)], input_)
             messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
             # Data and INPUT changelog writers share the relaxed value type.
@@ -102,7 +101,7 @@ def test_retained_delete_persists_only_required_values(tmp_path, native, input_,
             assert _read(table, predicate) == expected
             assert not table.table_schema.fields[2].type.nullable
             if native:
-                assert writer._native_writer is not None
+                assert is_native_writer(writer)
         finally:
             writer.close()
             commit.close()

@@ -71,17 +71,18 @@ def test_structured_conflict_survives_worker_serialization(from_entry):
 
 @pytest.mark.parametrize('batch', [False, True])
 def test_commit_translates_only_typed_row_id_conflicts(batch):
-    from pypaimon.execution.native.write.native_commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
     native = _native_conflict(module)
     core = Mock()
     core.commit.side_effect = native
-    commit = NativeTableCommit(core, is_batch=batch)
+    from pypaimon.execution.native.write.builder import publish
+    from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
+    owner = Mock(spec=BatchTableCommit if batch else StreamTableCommit)
     with patch.dict(sys.modules, {'pypaimon_rust': module}):
         with pytest.raises(RowIdExistenceConflict) as raised:
-            commit.commit([], 7)
+            publish(owner, core, [], 7, None)
     error = raised.value
     assert error.__cause__ is native
     assert error.entry is None
@@ -96,7 +97,6 @@ def test_commit_translates_only_typed_row_id_conflicts(batch):
 @pytest.mark.parametrize('opaque_message', ['unknown commit result', 'Row ID existence conflict: not a typed error'])
 @pytest.mark.parametrize('native_available', [False, True])
 def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_available):
-    from pypaimon.execution.native.write.native_commit import NativeTableCommit
     from pypaimon.ray.row_id_conflict_rewriter import _find_row_id_conflict
 
     module = _native_error_module()
@@ -106,7 +106,9 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
     core.commit.side_effect = failure
     with patch.dict(sys.modules, {'pypaimon_rust': module if native_available else None}):
         with pytest.raises(ValueError) as raised:
-            NativeTableCommit(core, is_batch=True).commit([], 7)
+            from pypaimon.execution.native.write.builder import publish
+            from pypaimon.write.table_commit import BatchTableCommit
+            publish(Mock(spec=BatchTableCommit), core, [], 7, None)
     assert raised.value is failure
     assert _find_row_id_conflict(failure) is None
     core.abort.assert_not_called()

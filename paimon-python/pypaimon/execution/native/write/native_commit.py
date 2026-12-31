@@ -17,6 +17,7 @@
 
 """Publish native messages and import explicitly constructed Python messages."""
 
+from contextlib import contextmanager
 from functools import cached_property
 
 from pypaimon.write.commit_callback import CommitCallbackContext
@@ -50,6 +51,36 @@ def validate_file_store_messages(table, messages):
         _check_compaction(message)
         _validate_file_paths(message, lambda: table.path_factory().bucket_path(
             message.partition, message.bucket))
+
+
+@contextmanager
+def commit_errors():
+    try:
+        yield
+    except Exception as error:
+        converted = native_commit_error(error)
+        if converted is error:
+            raise
+        raise converted from error
+
+
+def prepare_native_commit(owner, messages):
+    """Prepare the wire bridge before any snapshot mutation starts."""
+    from pypaimon.table.sink import BatchTableCommit
+
+    if owner._execution is None:
+        batch = isinstance(owner, BatchTableCommit)
+        owner._execution = create_native_commit(
+            owner.table, owner.commit_user, owner.overwrite_partition, batch=batch,
+            context=vars(owner).get('_write_context'))
+        owner._callbacks_registered = False
+    native_messages = to_native_commit_messages(owner.table, messages)
+    # Callbacks may be registered after the native committer is created.
+    # The public commit lifecycle owns callback closure in either execution path.
+    if owner._commit_callbacks and not owner._callbacks_registered:
+        owner._execution.add_commit_callback(native_commit_callback(owner.table, owner._commit_callbacks))
+        owner._callbacks_registered = True
+    return owner._execution, native_messages
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):
@@ -107,7 +138,7 @@ def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
     converted = to_native_commit_messages(table, messages, conflict_check=True)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    return NativeTableCommit(native, is_batch=True), converted
+    return native, converted
 
 
 class _NativeCommitContext(CommitCallbackContext):
@@ -140,80 +171,3 @@ def native_commit_callback(table, callbacks):
             callback.call(context)
 
     return notify
-
-
-class NativeTableCommit:
-    """Adapt prepared Rust messages to the common commit execution protocol."""
-
-    def __init__(self, native_commit, is_batch=False, *, table=None, callbacks=None):
-        self._native_commit = native_commit
-        self._is_batch = is_batch
-        self._table = table
-        self._callbacks = callbacks
-        self._callbacks_registered = False
-
-    def _messages(self, messages):
-        if self._table is None:
-            return messages
-        return to_native_commit_messages(self._table, messages)
-
-    def commit(self, messages, commit_identifier, snapshot_properties=None):
-        messages = self._messages(messages)
-        self._register_callbacks()
-        kwargs = ({} if snapshot_properties is None else
-                  {'snapshot_properties': snapshot_properties})
-        try:
-            if self._is_batch:
-                return self._native_commit.commit(messages, **kwargs)
-            return self._native_commit.commit(commit_identifier, messages, **kwargs)
-        except Exception as error:
-            self._raise_commit_error(error)
-
-    def plan_row_id_rewrite(self, messages, snapshot):
-        try:
-            return self._native_commit.plan_row_id_rewrite(messages, snapshot)
-        except Exception as error:
-            self._raise_commit_error(error)
-
-    def check_row_id_conflicts(self, messages, latest_snapshot_id, check_from_snapshot):
-        try:
-            return self._native_commit.check_row_id_conflicts(messages, latest_snapshot_id, check_from_snapshot)
-        except Exception as error:
-            self._raise_commit_error(error)
-
-    @staticmethod
-    def _raise_commit_error(error):
-        converted = native_commit_error(error)
-        if converted is error:
-            raise error
-        raise converted from error
-
-    def abort(self, messages):
-        return self._native_commit.abort(self._messages(messages))
-
-    def truncate_table(self, commit_identifier):
-        # The public batch API supplies the batch identifier. The Rust batch
-        # binding owns that same identifier for both truncate operations.
-        self._register_callbacks()
-        return self._native_commit.truncate_table()
-
-    def truncate_partitions(self, partitions, commit_identifier):
-        self._register_callbacks()
-        return self._native_commit.truncate_partitions(partitions)
-
-    def close(self):
-        return self._native_commit.close()
-
-    def _register_callbacks(self):
-        if self._callbacks and not self._callbacks_registered:
-            self._native_commit.add_commit_callback(native_commit_callback(self._table, self._callbacks))
-            self._callbacks_registered = True
-
-
-def prepare_native_commit(owner):
-    from pypaimon.table.sink import BatchTableCommit
-
-    batch = isinstance(owner, BatchTableCommit)
-    native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch,
-                                  context=vars(owner).get('_write_context'))
-    return NativeTableCommit(native, is_batch=batch, table=owner.table, callbacks=owner._commit_callbacks)

@@ -111,7 +111,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_update',
                   side_effect=AssertionError('Python MERGE tried to create a Rust updater')) as create_update, \
-            patch('pypaimon.execution.native.write.native_write.create_native_write',
+            patch('pypaimon.execution.native.write.builder.create_native_write',
                   side_effect=AssertionError('Python MERGE tried to select Native insert')) as select_insert:
         try:
             update = builder.new_update()

@@ -25,12 +25,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -137,7 +136,7 @@ def test_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize):
     writer, commit = builder.new_write(), builder.new_commit()
     expected = []
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         for identifier in (1, 2):
             for start in range((identifier - 1) * 6, identifier * 6, 2):
                 data = _data(start)
@@ -161,7 +160,7 @@ def test_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize):
                     groups[-1][file.write_cols[0]].append(file.row_count)
             assert groups == [{'large': [1, 1], 'small': [2]}] * 3
             commit.commit(messages, identifier)
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
             assert _read(table) == expected
     finally:
         writer.close()
@@ -206,7 +205,7 @@ def test_blob_abort_preserves_prepared_and_removes_outstanding_files(tmp_path, e
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         for identifier in range(1, 3 if stream else 2):
             writer.write_arrow(_data(identifier * 2))
             messages = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
@@ -280,15 +279,15 @@ def test_blob_abort_preserves_files_after_commit_exception(tmp_path, published):
         writer.write_arrow(_data())
         messages = writer.prepare_commit()
         prepared = _physical_files(tmp_path)
-        from pypaimon.execution.native.write.native_commit import NativeTableCommit
-        original_commit = NativeTableCommit.commit
+        from pypaimon_rust import BatchTableCommit as RustBatchTableCommit
+        original_commit = RustBatchTableCommit.commit
 
         def fail_commit(*args, **kwargs):
             if published:
                 original_commit(*args, **kwargs)
             raise RuntimeError('Commit outcome is unknown')
 
-        with patch.object(NativeTableCommit, 'commit', fail_commit):
+        with patch.object(RustBatchTableCommit, 'commit', fail_commit):
             with pytest.raises(RuntimeError, match='Commit outcome is unknown'):
                 commit.commit(messages)
         writer.abort()
@@ -323,11 +322,11 @@ def test_blob_object_rows_keep_native_writer(tmp_path):
     writer, commit = builder.new_write(), builder.new_commit()
     blob = _StreamingBlob(b'stream')
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_row(GenericRow([0, b'bytes', None], table.fields))
         writer.write_row(GenericRow([1, blob, None], table.fields))
         writer.write_arrow(_data(2))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
         assert blob.opened
         expected = [{'id': 0, 'large': b'bytes', 'small': None},
@@ -347,7 +346,7 @@ def test_blob_object_rows_mix_with_native_arrow_writes(tmp_path):
         writer.write_arrow(_data())
         writer.write_row(GenericRow([2, blob, None], table.fields))
         assert blob.opened
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
         assert _read(table) == _data().to_pylist() + [
             {'id': 2, 'large': b'stream', 'small': None}]
@@ -368,7 +367,7 @@ def test_inline_descriptors_keep_v1_v2_and_null_semantics(tmp_path, trailing):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
@@ -581,7 +580,7 @@ def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, len
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         # Write a preceding local payload to ensure HTTP input works after
         # native ownership is established, without any late fallback.
         prior = data if inline else _data(1)
@@ -589,7 +588,7 @@ def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, len
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         expected = [{'id': 0, 'large': b'pay' if length == 3 else b'payload', 'small': None}]
         expected += expected if inline else prior.to_pylist()
         assert _read(table) == expected

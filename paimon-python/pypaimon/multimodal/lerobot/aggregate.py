@@ -899,8 +899,9 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
         # Initialize both lazy committers before local or Ray writers stage files.
-        commit.initialize()
-        episode_commit.initialize()
+        from pypaimon.execution.common.commit import initialize_commit
+        initialize_commit(commit)
+        initialize_commit(episode_commit)
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False

@@ -87,9 +87,15 @@ def new_writer(table, commit_user, static_partition=None, stream=False, restore_
     return writer(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
 
-def prepare_commit(owner):
-    from pypaimon.execution.python.write.table_commit import create_python_commit
-    return create_python_commit(owner)
+def publish(owner, execution, messages, identifier, snapshot_properties):
+    return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
+
+
+def prepare_commit(owner, messages):
+    if owner._execution is None:
+        from pypaimon.execution.python.write.table_commit import create_python_commit
+        owner._execution = create_python_commit(owner)
+    return owner._execution, messages
 
 
 def configure_update(owner, columns):

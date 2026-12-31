@@ -25,7 +25,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_commit import BatchTableCommit
 
 
@@ -105,8 +104,8 @@ def test_merge_tracking_forwards_request(monkeypatch, instrumentation):
 
 
 def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
 
+    from pypaimon_rust import BatchTableWrite
     calls = []
     result = object()
 
@@ -114,12 +113,12 @@ def test_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, ins
         calls.append((data, bucket))
         return result
 
-    monkeypatch.setattr(NativeTableWrite, 'write_arrow_batch', write_arrow_batch)
+    monkeypatch.setattr(BatchTableWrite, 'write_arrow_batch', write_arrow_batch)
     instrumentation._track_operations()
-    assert inspect.signature(NativeTableWrite.write_arrow_batch) == inspect.signature(write_arrow_batch)
+    assert inspect.signature(BatchTableWrite.write_arrow_batch) == inspect.signature(write_arrow_batch)
     data = SimpleNamespace(num_rows=1)
-    writer = SimpleNamespace(_native_writer=object())
-    assert NativeTableWrite.write_arrow_batch(writer, data, bucket=7) is result
+    writer = SimpleNamespace()
+    assert BatchTableWrite.write_arrow_batch(writer, data, bucket=7) is result
     assert calls == [(data, 7)]
     assert instrumentation._counts['write'] == 1
 
@@ -132,9 +131,9 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
     backend = Mock()
     calls = []
 
-    def prepare(owner):
+    def prepare(owner, messages):
         calls.append(owner)
-        return backend
+        return backend, messages
 
     from pypaimon.execution.native.write import builder
     monkeypatch.setattr(builder, 'prepare_commit', prepare)
@@ -154,5 +153,4 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
         getattr(commit, operation)(*args)
     assert calls == [commit]
     assert instrumentation._counts['commit'] == 1
-    getattr(backend, operation).assert_called_once_with(*args, BATCH_COMMIT_IDENTIFIER)
-    assert commit._execution is backend
+    getattr(backend, operation).assert_called_once_with(*args)

@@ -27,8 +27,7 @@ from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_string
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
-from pypaimon.execution.common.row_input import require_columns
-from pypaimon.execution.python.write.row_utils import row_to_named_values, validate_write_columns
+from pypaimon.execution.python.write.row_utils import require_columns, row_to_named_values, validate_write_columns
 from pypaimon.execution.common.commit_message import CommitMessage
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER, validate_commit_identifier
 from pypaimon.table import sink

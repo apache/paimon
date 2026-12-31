@@ -19,9 +19,13 @@
 
 from copy import copy
 from functools import cached_property
+from typing import List
 
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
-from pypaimon.execution.common.write import BatchWriteBuilder, WriteBuilder
+from pypaimon.execution.common.write import BatchWriteBuilder, DistributedWrite, WriteBuilder
+from pypaimon.execution.native.write.native_commit import commit_errors
+from pypaimon.snapshot.snapshot import validate_commit_identifier
+from pypaimon.table import sink
 
 
 class _WriteContext:
@@ -102,7 +106,6 @@ class _NativeWriteBuilder:
         return self._context
 
     def new_write(self):
-        from pypaimon.execution.native.write.native_write import create_native_write
         context = prepare_native(self._configured_builder)
         return prepare_native(create_native_write, self.table, context, self._bucket_plan)
 
@@ -167,9 +170,18 @@ def prepare_native(factory, *args, **kwargs):
         raise
 
 
-def prepare_commit(owner):
+def prepare_commit(owner, messages):
     from pypaimon.execution.native.write.native_commit import prepare_native_commit
-    return prepare_native(prepare_native_commit, owner)
+    return prepare_native(prepare_native_commit, owner, messages)
+
+
+def publish(owner, execution, messages, identifier, snapshot_properties):
+    from pypaimon.table.sink import BatchTableCommit
+    args = (messages,) if isinstance(owner, BatchTableCommit) else (identifier, messages)
+    with commit_errors():
+        if snapshot_properties is None:
+            return execution.commit(*args)
+        return execution.commit(*args, snapshot_properties=snapshot_properties)
 
 
 def configure_update(owner, columns):
@@ -309,7 +321,7 @@ def plan_row_id_rewrite(table, messages, snapshot):
     from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
 
     commit, converted = prepare_native_row_id_conflict_check(table, messages)
-    with closing(commit):
+    with closing(commit), commit_errors():
         return commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
 
 
@@ -318,7 +330,8 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
     commit, native_messages = prepare_native_row_id_conflict_check(table, messages)
     failure = None
     try:
-        commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)
+        with commit_errors():
+            commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)
     except BaseException as error:
         failure = error
         raise
@@ -353,3 +366,109 @@ def merge_into(request, source, on, when_matched, when_not_matched, commit_ident
 def merge_transforms():
     from pypaimon.execution.native.write import merge_transform
     return merge_transform
+
+
+def create_native_write(table, context, bucket_plan=None):
+    """Wrap one writer from the configured Rust builder."""
+    if context.fixed_bucket:
+        return NativePostponeFixedBucketTableWrite(
+            table, context.user, context.overwrite, bucket_plan, context.builder.new_write(bucket_plan=bucket_plan))
+    writer = NativeStreamTableWrite if context.stream else NativeBatchTableWrite
+    return writer(table, context.user, context.overwrite, context.builder.new_write())
+
+
+class NativeTableWrite(DistributedWrite):
+    """Adapt Python inputs and commit messages to one Rust writer."""
+
+    def __init__(self, table, commit_user, static_partition, native_writer):
+        self.table = table
+        self.commit_user = commit_user
+        self.static_partition = static_partition
+        self._execution = native_writer
+
+    def with_write_type(self, write_cols):
+        self._execution.with_write_type(list(write_cols))
+        self.__dict__.pop('_input_schema', None)
+        return self
+
+    def with_blob_consumer(self, blob_consumer):
+        if blob_consumer is None:
+            self._execution.with_blob_consumer(None)
+            return self
+        if not callable(blob_consumer):
+            raise TypeError('blob_consumer must be callable')
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        def consume(field_name, encoded):
+            descriptor = None if encoded is None else BlobDescriptor.deserialize(encoded)
+            return blob_consumer(field_name, descriptor)
+
+        self._execution.with_blob_consumer(consume)
+        return self
+
+    def with_blob_uri_reader_factory(self, uri_reader_factory):
+        if uri_reader_factory is not None and not callable(getattr(uri_reader_factory, 'create', None)):
+            raise TypeError('URI reader factory must provide callable create')
+        self._execution.with_blob_uri_reader_factory(uri_reader_factory)
+        return self
+
+    def write_arrow(self, data, bucket=None):
+        return self._execution.write_arrow(data, bucket)
+
+    def write_arrow_batch(self, data, bucket=None):
+        return self._execution.write_arrow_batch(data, bucket)
+
+    @cached_property
+    def _input_schema(self):
+        return self._execution.input_schema()
+
+    def write_pandas(self, dataframe):
+        import pyarrow as pa
+        self.write_arrow_batch(pa.RecordBatch.from_pandas(dataframe, schema=self._input_schema))
+
+    def roll_before_group_if_needed(self, row_count):
+        if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count <= 0:
+            raise ValueError('Group row count must be a positive integer.')
+        # Core detects payload changes across Arrow batches and rolls at the
+        # actual video boundary, independently of a caller's group estimates.
+
+    def write_row(self, row):
+        return self._execution.write_row(row)
+
+    def close(self):
+        return self._execution.close()
+
+    def abort(self):
+        return self._execution.abort()
+
+
+class NativeBatchTableWrite(NativeTableWrite, sink.BatchTableWrite):
+    def prepare_commit(self) -> List[sink.BatchCommitMessage]:
+        messages = self._execution.prepare_commit()
+        from pypaimon_rust import TableType
+        if self.table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_messages
+            return format_messages(messages)
+        return messages
+
+
+class NativeStreamTableWrite(NativeTableWrite):
+    def prepare_commit(self, commit_identifier) -> List[sink.BatchCommitMessage]:
+        return self._execution.prepare_commit(validate_commit_identifier(commit_identifier))
+
+
+class NativePostponeFixedBucketTableWrite(NativeBatchTableWrite):
+    """Fixed-bucket batches retain the standard native ownership contract.
+
+    The Rust planner resolves bucket counts and passes its Arrow plan to
+    the router and each worker through Ray.
+    """
+
+    def __init__(self, table, commit_user, static_partition, bucket_plan, native_writer):
+        super().__init__(table, commit_user, static_partition, native_writer)
+        self._bucket_plan = bucket_plan
+
+    def _distributed_write_options(self, *, overwrite=False):
+        planner = self.table._write.create_postpone_bucket_planner(
+            self.table, self._bucket_plan, overwrite=overwrite)
+        return {'postpone_bucket_planner': planner}

@@ -27,7 +27,7 @@ from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
+from pypaimon.execution.native.write.builder import NativePostponeFixedBucketTableWrite
 from pypaimon.tests.commit_utils import bucket_plan, plan_counts
 
 pytestmark = pytest.mark.execution_defaults
@@ -89,7 +89,7 @@ def test_fixed_buckets_are_visible_to_both_readers(
         writer.write_arrow(pa.Table.from_pylist(expected, schema=_SCHEMA))
         writer.write_row(GenericRow([11, 'b', 999], table.fields))
         messages = writer.prepare_commit()
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         assert messages and all(m.bucket() >= 0 for m in messages)
         for message in messages:
             count = 5 if explicit_plan and python_message(message).partition == ('b',) else 3
@@ -177,7 +177,7 @@ def test_provided_plan_does_not_fill_missing_partitions_from_default(tmp_path):
         with pytest.raises(Exception, match='closed or failed'):
             writer.prepare_commit()
         assert table.snapshot_manager().get_latest_snapshot() is None
-        assert writer._native_writer is not None
+        assert writer._execution is not None
     finally:
         writer.abort()
 
@@ -240,7 +240,7 @@ def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
 
     table = _table(tmp_path)
     plan = {('a',): 7}
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
+    with patch('pypaimon.execution.native.write.builder.create_native_write', return_value=None):
         writer = table._write.postpone_write_builder(table, plan).new_write()
     assert isinstance(writer, PythonPostponeFixedBucketWrite)
     try:
@@ -261,7 +261,7 @@ def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, cl
     factory = UriReaderFactory.from_file_io(table.file_io)
     plan = {('a',): 7}
     builder = table._write.postpone_write_builder(table, plan)
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
+    with patch('pypaimon.execution.native.write.builder.create_native_write', return_value=None):
         writer = builder.new_write()
     commit = builder.new_commit()
     try:
@@ -291,7 +291,7 @@ def test_writer_does_not_expose_python_diagnostics(tmp_path, write_first):
         for name in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema', 'restore_snapshot_id'):
             with pytest.raises(AttributeError, match=name):
                 getattr(writer, name)
-        assert writer._native_writer is not None
+        assert writer._execution is not None
         if not write_first:
             writer.write_arrow_batch(_batch([(1, 'a', 10)]))
         assert writer.prepare_commit()

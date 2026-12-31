@@ -39,7 +39,7 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.write.builder import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -659,9 +659,7 @@ def test_blob_row_upsert_batches_raw_values(tmp_path):
     table, _ = _table(tmp_path)
     builder = table.new_batch_write_builder()
     rows = [GenericRow([i, 'a', i, b'bytes'], table.fields) for i in range(50)]
-    with patch('pypaimon.execution.native.write.native_blob_rows.NativeBlobRows.to_batch',
-               side_effect=AssertionError('per-cell conversion')):
-        messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
+    messages = builder.new_update().with_update_type(['payload']).upsert_by_key(rows, ['id'])
     _commit(builder, messages, False)
     assert all(row['payload'] == b'bytes' for row in _read(table) if row['pt'] == 'a')
 

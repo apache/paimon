@@ -68,7 +68,7 @@ def test_write_error_cannot_trigger_python_replay():
     table = SimpleNamespace(options=SimpleNamespace(), is_primary_key_table=False)
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
+    with patch('pypaimon.execution.native.write.builder.create_native_write', return_value=native), \
             patch.object(table_write, 'new_writer') as python_write:
         from pypaimon.execution.native.write.builder import NativeBatchWriteBuilder
         with patch('pypaimon.execution.native.table._native_table', return_value=Mock()):
@@ -113,7 +113,7 @@ def test_merge_failure_never_replays_python(phase):
 
 
 def test_writer_has_no_backend_switch():
-    from pypaimon.execution.native.write.native_write import NativeTableWrite
+    from pypaimon.execution.native.write.builder import NativeTableWrite
     assert not hasattr(NativeTableWrite, '_switch_to_python')
     assert not hasattr(table_write, 'switch_writer_to_python')
 

@@ -96,6 +96,12 @@ def prepare_publication(owner, messages):
     return messages
 
 
+def initialize_commit(owner):
+    """Prepare a publisher before truncation or a coordinated multi-table write."""
+    execution, _ = owner.table._write.prepare_commit(owner, [])
+    return execution
+
+
 class Commit:
     """Own a lazy publisher and the lifetime of its Python callbacks."""
 
@@ -107,11 +113,6 @@ class Commit:
         self._execution = None
         self._closed = False
 
-    def initialize(self):
-        if self._execution is None:
-            self._execution = self.table._write.prepare_commit(self)
-        return self._execution
-
     def add_commit_callback(self, callback: CommitCallback) -> None:
         """Register a callback to be invoked after each successful commit."""
         self._commit_callbacks.append(callback)
@@ -121,11 +122,13 @@ class Commit:
         messages = prepare_publication(self, messages)
         if messages is not None:
             # A failed response can follow publication. Never abort here.
-            self.initialize().commit(messages, identifier, snapshot_properties=snapshot_properties)
+            execution, prepared = self.table._write.prepare_commit(self, messages)
+            self.table._write.publish(self, execution, prepared, identifier, snapshot_properties)
 
     def abort(self, commit_messages):
         """Delete only explicitly abandoned files known to be uncommitted."""
-        return self.initialize().abort(commit_messages)
+        execution, prepared = self.table._write.prepare_commit(self, commit_messages)
+        return execution.abort(prepared)
 
     def close(self):
         if self._closed:

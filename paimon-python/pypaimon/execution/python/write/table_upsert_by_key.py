@@ -35,7 +35,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.execution.common.row_input import require_columns
+from pypaimon.execution.python.write.row_utils import require_columns
 from pypaimon.execution.python.write.builder import create_row_id_update
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 

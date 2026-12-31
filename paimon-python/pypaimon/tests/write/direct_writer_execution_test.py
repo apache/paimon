@@ -59,7 +59,7 @@ def test_native_batch_preparation_failure_consumes_one_attempt(tmp_path):
     table, _ = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
     try:
-        writer._native_writer.close()
+        writer._execution.close()
         with pytest.raises(TypeError):
             writer.prepare_commit(1)
         with pytest.raises(RuntimeError, match='closed'):
