@@ -733,7 +733,7 @@ class FileScanner:
 
     def bind_request(self, request):
         """Bind one captured selection, including changes made by a scan hook."""
-        request.validate_selection(self.table.is_primary_key_table, self.data_evolution)
+        request.validate_selection(self.table)
         self._request = request
         ranges = request.row_ranges
         if isinstance(ranges, tuple):

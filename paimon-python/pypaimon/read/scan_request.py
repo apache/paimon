@@ -48,21 +48,29 @@ class ScanOptions:
     limit = scan_option('read_limit')
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
-        return self._configure(ScanRequest.with_shard, idx_of_this_subtask, number_of_para_subtasks)
+        validate_shard_selection(idx_of_this_subtask, number_of_para_subtasks,
+                                 self._active_request.start_pos_of_this_subtask)
+        return self._configure(idx_of_this_subtask=idx_of_this_subtask,
+                               number_of_para_subtasks=number_of_para_subtasks)
 
     def with_slice(self, start_pos, end_pos):
-        return self._configure(ScanRequest.with_slice, start_pos, end_pos)
+        request = self._active_request
+        validate_slice_selection(start_pos, end_pos, request.is_primary_key_table, request.idx_of_this_subtask)
+        return self._configure(start_pos_of_this_subtask=start_pos, end_pos_of_this_subtask=end_pos)
 
     def with_global_index_result(self, result):
-        return self._configure(ScanRequest.with_global_index_result, result)
+        if self._active_request.row_ranges is not None:
+            raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
+        return self._configure(global_index_result=result)
 
     def with_row_ranges(self, row_ranges):
         """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        return self._configure(ScanRequest.with_row_ranges, row_ranges,
-                               self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
+        validate_row_ranges(row_ranges, self.table, self._active_request.global_index_result)
+        return self._configure(row_ranges=capture_row_ranges(row_ranges))
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
-        return self._configure(ScanRequest.with_chunk_shuffle, seed, chunk_size)
+        validate_chunk_shuffle(seed, chunk_size)
+        return self._configure(chunk_shuffle=(seed, chunk_size))
 
 
 def capture_row_ranges(ranges):
@@ -110,38 +118,18 @@ class ScanRequest:
                        partition_filter=dict(selector) if isinstance(selector, dict) else selector,
                        read_type=tuple(self.read_type) if self.read_type is not None else None)
 
-    def validate_selection(self, primary_key, data_evolution):
+    def validate_selection(self, table):
         """Direct attribute edits and borrowed settings can bypass the fluent setters."""
         if self.idx_of_this_subtask is not None:
             validate_shard_selection(self.idx_of_this_subtask, self.number_of_para_subtasks,
                                      self.start_pos_of_this_subtask)
         if self.start_pos_of_this_subtask is not None:
             validate_slice_selection(self.start_pos_of_this_subtask, self.end_pos_of_this_subtask,
-                                     primary_key, self.idx_of_this_subtask)
+                                     self.is_primary_key_table, self.idx_of_this_subtask)
         if self.row_ranges is not None:
-            validate_row_ranges(self.row_ranges, data_evolution, self.global_index_result)
+            validate_row_ranges(self.row_ranges, table, self.global_index_result)
         if self.chunk_shuffle is not None:
             validate_chunk_shuffle(*self.chunk_shuffle)
-
-    def with_shard(self, index, count):
-        validate_shard_selection(index, count, self.start_pos_of_this_subtask)
-        return replace(self, idx_of_this_subtask=index, number_of_para_subtasks=count)
-
-    def with_slice(self, start, end):
-        validate_slice_selection(start, end, self.is_primary_key_table, self.idx_of_this_subtask)
-        return replace(self, start_pos_of_this_subtask=start, end_pos_of_this_subtask=end)
-
-    def with_global_index_result(self, result):
-        validate_global_index_selection(self.row_ranges)
-        return replace(self, global_index_result=result)
-
-    def with_row_ranges(self, row_ranges, data_evolution):
-        validate_row_ranges(row_ranges, data_evolution, self.global_index_result)
-        return replace(self, row_ranges=capture_row_ranges(row_ranges))
-
-    def with_chunk_shuffle(self, seed, chunk_size):
-        validate_chunk_shuffle(seed, chunk_size)
-        return replace(self, chunk_shuffle=(seed, chunk_size))
 
 
 def validate_shard_selection(index, count, slice_start):
@@ -158,13 +146,8 @@ def validate_slice_selection(start, end, is_primary_key_table, shard_index):
         raise ValueError("with_slice and with_shard cannot be used simultaneously")
 
 
-def validate_global_index_selection(row_ranges):
-    if row_ranges is not None:
-        raise ValueError("with_global_index_result and with_row_ranges are mutually exclusive")
-
-
-def validate_row_ranges(row_ranges, data_evolution, global_index_result):
-    if not data_evolution:
+def validate_row_ranges(row_ranges, table, global_index_result):
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError("Row ranges are only supported for data evolution tables")
     if row_ranges is None:
         raise ValueError("row_ranges cannot be None")

@@ -46,6 +46,7 @@ def _new_scan(builder, request, *, batch_files=False):
 
 def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False):
     """Apply the captured request directly to the Rust builder and scan."""
+    request.validate_selection(table)
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
         projection = [field.name for field in request.read_type]

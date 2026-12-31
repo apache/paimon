@@ -20,8 +20,7 @@ from typing import Dict, List, Optional, Union, TYPE_CHECKING, TypeVar
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
-    ReadPredicateBuilder, normalize_filter, normalize_scalar_literals,
-    predicate_field_names, predicate_matches_physical_names, validate_map_key_filter, validate_predicate_paths)
+    ReadPredicateBuilder, normalize_filter, partition_selector, validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
@@ -128,18 +127,8 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
         An empty dictionary clears the selector. Only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
-        self._partition_filter = self._partition_selector(self.table, partition_filter)
+        self._partition_filter = partition_selector(self.table, partition_filter)
         return self
-
-    @staticmethod
-    def _partition_selector(table, selector):
-        if isinstance(selector, dict):
-            return dict(selector) or None
-        if selector is not None and (
-                not table.partition_keys or not predicate_matches_physical_names(selector)
-                or not predicate_field_names(selector).issubset(table.partition_keys)):
-            raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        return normalize_scalar_literals(selector)
 
     def _resolve_projection_columns(self, projection):
         return resolve_projection_columns(table_read_fields(self.table), projection)

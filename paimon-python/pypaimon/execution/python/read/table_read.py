@@ -42,6 +42,7 @@ from pypaimon.execution.python.read.push_down import exclude_predicate_with_fiel
 from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.table.source.indexed_split import has_nested_selection
+from pypaimon.table.source.sliced_split import SlicedSplit
 from pypaimon.table.source.query_auth_split import QueryAuthSplit, split_auth
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
@@ -733,7 +734,7 @@ class PythonTableRead:
                 table=self.table,
                 predicate=predicate,
                 read_type=scan_read_type,
-                split=normalize_file_slices(split, True),
+                split=normalize_file_slices(split, True) if isinstance(split, SlicedSplit) else split,
                 row_tracking_enabled=True,
                 nested_name_paths=(
                     None if outer_extract_name_paths

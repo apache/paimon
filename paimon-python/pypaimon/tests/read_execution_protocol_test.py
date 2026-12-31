@@ -569,7 +569,9 @@ def test_conflict_rewrite_keeps_staged_plan_captured(tmp_path):
         assert update.call_args[1]['estimated_size_bytes'] > 0
 
 
-@pytest.mark.parametrize('wrapper,expected', [('slice', [1]), ('index', [2]), ('nested', [2])])
+@pytest.mark.parametrize('wrapper,expected', [
+    ('slice', [1]), ('index', [2]), ('nested', [2]), ('overshoot', [2, 3]), ('overlap', [1, 2, 3]),
+])
 @pytest.mark.parametrize('evolution', [False, True])
 def test_native_split_inside_python_selectors(tmp_path, wrapper, expected, evolution):
     from pypaimon.table.source.indexed_split import IndexedSplit
@@ -586,6 +588,10 @@ def test_native_split_inside_python_selectors(tmp_path, wrapper, expected, evolu
         selected = SlicedSplit(split, {name: (0, 1)})
     elif wrapper == 'index':
         selected = IndexedSplit(split, [Range(1, 1)])
+    elif wrapper == 'overshoot':
+        selected = IndexedSplit(split, [Range(1, 4)])
+    elif wrapper == 'overlap':
+        selected = IndexedSplit(split, [Range(0, 1), Range(1, 2)])
     else:
         selected = IndexedSplit(SlicedSplit(split, {name: (1, 3)}), [Range(0, 1)])
     for view in (table, python_table(table)):
@@ -620,7 +626,9 @@ def test_torch_selectors_and_custom_read_constructor(tmp_path, native):
     split, = table.new_read_builder().new_scan().plan().splits()
     view = table if native else python_table(table)
     reader = TaggedRead(view, None, view.new_read_builder().read_type(), tag='source')
-    assert reader.to_torch([IndexedSplit(split, [Range(1, 1)])])[0]['id'] == 2
+    dataset = reader.to_torch([IndexedSplit(split, [Range(1, 4)])])
+    assert len(dataset) == 2
+    assert dataset[:] == [{'id': 2}, {'id': 3}]
     sliced = SlicedSplit(split, {split_files(split)[0].file_name: (0, 1)})
     limited = view.new_read_builder().with_limit(1).new_read()
     assert list(limited.to_torch([sliced], streaming=True)) == [{'id': 1}]
@@ -630,10 +638,22 @@ def test_torch_selectors_and_custom_read_constructor(tmp_path, native):
     (pa.array([0], type=pa.int32()), TypeError),
     (pa.array([None], type=pa.int64()), ValueError),
 ])
-def test_python_scanner_revalidates_edited_arrow_ids(tmp_path, ids, error):
-    table = _table(tmp_path, native=False, options={
+@pytest.mark.parametrize('native', [False, True])
+def test_scanner_revalidates_edited_arrow_ids(tmp_path, ids, error, native):
+    table = _table(tmp_path, native=native, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
     scan = table.new_read_builder().new_scan()
     scan.file_scanner._row_ranges = ids
     with pytest.raises(error, match='int64 row IDs|cannot contain nulls'):
+        scan.plan()
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_row_ids_require_data_evolution_on_receiver(tmp_path, native):
+    options = {'row-tracking.enabled': 'true', 'bucket': '-1'}
+    source = _table(tmp_path / 'source', native=True, options={**options, 'data-evolution.enabled': 'true'})
+    target = _table(tmp_path / 'target', native=native, options=options)
+    scan = target.new_read_builder().new_scan()
+    scan.file_scanner = source.new_read_builder().new_scan().with_row_ranges([Range(0, 1)]).file_scanner
+    with pytest.raises(ValueError, match='data evolution'):
         scan.plan()

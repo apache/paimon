@@ -80,6 +80,7 @@ pypaimon/
   utils/sharding.py             Row bounds shared by scans and datasets
   table/system/                 System table schemas, SystemSplit and Arrow output
   torch/
+    factory.py                  TableRead.to_torch options and dataset selection
     dataset.py                  Map-style and streaming PyTorch datasets
     factory.py                  Dataset construction and option validation
   ray/

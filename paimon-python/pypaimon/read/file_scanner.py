@@ -16,7 +16,7 @@
 
 """File-level configuration for the public table scanner."""
 
-from pypaimon.common.predicate_utils import bind_key_predicate, predicate_for_physical_fields
+from pypaimon.common.predicate_utils import bind_key_predicate, partition_selector, predicate_for_physical_fields
 from pypaimon.common.read_support import restore_state
 from pypaimon.read.scan_request import ScanOptions, scan_option
 from pypaimon.utils.range import Range
@@ -57,8 +57,8 @@ class FileScanner(ScanOptions):
     def _active_request(self):
         return self._scan._scan_configuration
 
-    def _configure(self, *args, **options):
-        self._scan._configure(*args, **options)
+    def _configure(self, **options):
+        self._scan._configure(**options)
         return self
 
     @property
@@ -77,7 +77,7 @@ class FileScanner(ScanOptions):
 
     @partition_key_predicate.setter
     def partition_key_predicate(self, value):
-        self._partition_predicate = self.table._read_builder_type._partition_selector(self.table, value)
+        self._partition_predicate = partition_selector(self.table, value)
 
     @property
     def _row_ranges(self):

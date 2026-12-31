@@ -93,13 +93,6 @@ class PythonReadBuilder(ReadBuilder):
         return PythonTableRead(read)
 
     @staticmethod
-    def _partition_selector(table, selector):
-        if isinstance(selector, dict):
-            from pypaimon.execution.python.partition_spec import partition_spec_filter
-            return partition_spec_filter(table, selector)
-        return ReadBuilder._partition_selector(table, selector)
-
-    @staticmethod
     def create_scan(scan):
         from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.execution.python.read.scan_config import validate_scan_options

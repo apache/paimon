@@ -237,7 +237,13 @@ def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_cat
     finally:
         writer.close()
         commit.close()
+    # The owner's null marker is an ordinary value on the receiving table.
+    owner = python_table(table.copy({'partition.default-name': '20'}))
+    scanner = owner.new_read_builder().with_partition_filter({'pt': '20'}).new_scan().file_scanner
     for view in (table, python_table(table)):
+        scan = view.new_read_builder().new_scan()
+        scan.file_scanner = scanner
+        assert view.new_read_builder().new_read().to_arrow(scan.plan())['id'].to_pylist() == [3]
         assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
         assert _read(view, {'pt': 'missing'})[1] == [4]
         spec = {'pt': '10'}

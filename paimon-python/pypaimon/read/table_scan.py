@@ -127,10 +127,10 @@ class TableScan(ScanOptions, source.TableScan):
         """
         return self._execution.scan_with_stats()
 
-    def _configure(self, update=replace, *args, **options):
+    def _configure(self, **options):
         current = self._active_request
         borrowed = self._borrowed_scanner
-        self._scan_configuration = update(current.snapshot() if borrowed else current, *args, **options)
+        self._scan_configuration = replace(current.snapshot() if borrowed else current, **options)
         if borrowed:
             # Detach only after validation succeeds. Hooks belong to the original scan.
             self._file_scanner = None

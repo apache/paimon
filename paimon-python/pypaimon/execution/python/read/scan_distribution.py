@@ -20,7 +20,7 @@
 from copy import copy
 from typing import List
 
-from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection, split_selections
+from pypaimon.table.source.indexed_split import IndexedSplit, split_selections
 from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.table.source.sliced_split import SlicedSplit
 from pypaimon.table.source.split import Split
@@ -98,7 +98,7 @@ def slice_append_splits(splits: List[Split], start: int, end: int) -> List[Split
 def normalize_file_slices(split, ranges_use_row_ids):
     """Intersect selectors in the reader's coordinates, leaving scores on the original result."""
     selected = split.split if isinstance(split, QueryAuthSplit) else split
-    if not isinstance(selected, SlicedSplit) and not has_nested_selection(split):
+    if not isinstance(selected, (SlicedSplit, IndexedSplit)):
         return split
     base, selectors = split_selections(split)
     # A slice already clips the selection to actual files. Indexes alone can span gaps.
