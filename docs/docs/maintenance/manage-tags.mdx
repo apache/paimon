@@ -191,11 +191,10 @@ A newer Parquet write must cover the same rows and columns under the same schema
 Repack skips files shared across tags, snapshots or changelogs on any branch.
 Rewriting a tag without a TTL can delay expiration by `older_than`.
 
-**Before applying changes**, use only filesystem-managed tags on storage with atomic
-overwrites and consistent listings. Pause tag reads and changes, branch changes,
-snapshot expiration and orphan cleanup. Verify tagged reads before resuming cleanup.
-After a crash, confirm the operation has stopped before removing its marker from
-`branch/.tag-operations`.
+**Apply only during an exclusive maintenance window across all branches.**
+Repack does not lock the table. Concurrent branch creation or cleanup can cause data loss.
+Use filesystem-managed tags with atomic overwrites and consistent listings.
+Verify tagged reads before resuming cleanup.
 
 ## Delete Tags
 

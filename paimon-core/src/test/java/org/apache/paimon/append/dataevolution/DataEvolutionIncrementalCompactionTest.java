@@ -89,7 +89,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -1084,77 +1083,19 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
     }
 
     @Test
-    public void testFailedMarkerWrite() throws Exception {
+    public void testBranchCreatedBetweenPreviewAndApply() throws Exception {
         FileStoreTable table = writeVersions(false);
-        table.createTag("release");
-        LocalFileIO io =
-                new LocalFileIO() {
-                    @Override
-                    public void writeFile(Path path, String content, boolean overwrite)
-                            throws IOException {
-                        super.writeFile(path, content, overwrite);
-                        if (path.getName().startsWith("repack-")) {
-                            throw new IOException("marker close failed");
-                        }
-                    }
-                };
-        FileStoreTable failing = FileStoreTableFactory.create(io, table.location());
-        assertThatThrownBy(() -> new TagRepacker(failing).repack(null, false))
-                .hasMessageContaining("marker close failed");
-        table.createBranch("dev", "release");
-        assertThat(new TagRepacker(table).repack(null, false)).isZero();
-    }
-
-    @Test
-    public void testBranchCreationDuringRepack() throws Exception {
-        FileStoreTable table = writeVersions(false);
+        List<InternalRow> expected = read(table);
         table.createTag("release");
         update(table, "c", 400);
         compactAndExpire(table);
-        Path path = table.tagManager().tagPath("release");
-        LocalFileIO io =
-                new LocalFileIO() {
-                    @Override
-                    public void overwriteFileUtf8(Path target, String content) throws IOException {
-                        if (target.equals(path)) {
-                            CompletableFuture<Void> create =
-                                    CompletableFuture.runAsync(
-                                            () -> table.createBranch("dev", "release"));
-                            assertThatThrownBy(create::join)
-                                    .hasRootCauseInstanceOf(IllegalStateException.class)
-                                    .hasMessageContaining("repack");
-                        }
-                        super.overwriteFileUtf8(target, content);
-                    }
-                };
-        FileStoreTable other = FileStoreTableFactory.create(io, table.location());
-        assertThat(new TagRepacker(other).repack(null, false)).isOne();
-        table.createBranch("dev", "release");
-        assertThat(read(table.switchToBranch("dev"))).hasSize(ROW_COUNT);
-    }
 
-    @Test
-    public void testRepackDuringBranchCreation() throws Exception {
-        FileStoreTable table = writeVersions(false);
-        table.createTag("release");
-        update(table, "c", 400);
-        expireOldSnapshots(table);
-        Path path = table.tagManager().tagPath("release");
-        LocalFileIO io =
-                new LocalFileIO() {
-                    @Override
-                    public void copyFile(Path source, Path target, boolean overwrite)
-                            throws IOException {
-                        if (source.equals(path)) {
-                            assertThatThrownBy(() -> new TagRepacker(table).repack(null, false))
-                                    .hasMessageContaining("branch");
-                        }
-                        super.copyFile(source, target, overwrite);
-                    }
-                };
-        FileStoreTable other = FileStoreTableFactory.create(io, table.location());
-        other.createBranch("dev", "release");
-        assertThat(new TagRepacker(table).repack(null, false)).isZero();
+        TagRepacker repacker = new TagRepacker(table);
+        assertThat(repacker.repack("release", true)).isOne();
+        table.createBranch("dev", "release");
+        assertThat(repacker.repack("release", false)).isZero();
+        assertThat(read(reopen(table).switchToBranch("dev")))
+                .containsExactlyInAnyOrderElementsOf(expected);
     }
 
     @Test

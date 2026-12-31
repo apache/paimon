@@ -28,7 +28,6 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.DataEvolutionUtils;
-import org.apache.paimon.utils.FileSystemBranchManager;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
@@ -38,7 +37,6 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.Obje
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -74,18 +72,11 @@ public final class TagRepacker {
         this.manifests = table.store().manifestFileFactory().create();
     }
 
-    /** Returns the number of references removed (or removable), not the number of orphan files. */
+    /**
+     * Returns the number of references removed (or removable), not the number of orphan files.
+     * Applying changes requires exclusive access to the table across all branches.
+     */
     public long repack(@Nullable String tagName, boolean dryRun) throws IOException {
-        try (Closeable ignored =
-                dryRun
-                        ? null
-                        : FileSystemBranchManager.guardTagOperation(
-                                table.fileIO(), table.location(), true)) {
-            return repackTags(tagName, dryRun);
-        }
-    }
-
-    private long repackTags(@Nullable String tagName, boolean dryRun) throws IOException {
         SnapshotManager snapshots = table.snapshotManager();
         Long earliest = snapshots.earliestSnapshotId();
         if (earliest == null) {

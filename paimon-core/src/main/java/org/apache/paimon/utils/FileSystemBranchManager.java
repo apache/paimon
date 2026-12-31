@@ -37,7 +37,6 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
@@ -50,7 +49,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -148,10 +146,9 @@ public class FileSystemBranchManager implements BranchManager {
             return;
         }
         validateBranch(branchName);
-        boolean evolution =
-                new CoreOptions(schemaManager.latest().get().options()).dataEvolutionEnabled();
-        try (Closeable ignored = evolution ? guardTagOperation(fileIO, tablePath, false) : null) {
-            Snapshot snapshot = tagManager.getOrThrow(tagName).trimToSnapshot();
+        Snapshot snapshot = tagManager.getOrThrow(tagName).trimToSnapshot();
+
+        try {
             // Copy the corresponding tag, snapshot and schema files into the branch directory
             fileIO.copyFile(
                     tagManager.tagPath(tagName),
@@ -174,33 +171,6 @@ public class FileSystemBranchManager implements BranchManager {
                             "Exception occurs when create branch '%s' (directory in %s).",
                             branchName, BranchManager.branchPath(tablePath, branchName)),
                     e);
-        }
-    }
-
-    // Publish intent before reading the source tag or enumerating branches. With consistent
-    // listings, two overlapping operations cannot both miss each other's marker.
-    public static Closeable guardTagOperation(FileIO io, Path table, boolean repack)
-            throws IOException {
-        Path dir = new Path(table, "branch/.tag-operations");
-        String name = (repack ? "repack-" : "branch-") + UUID.randomUUID();
-        Path marker = new Path(dir, name);
-        try {
-            io.writeFile(marker, "", false);
-            boolean visible = false;
-            for (FileStatus status : io.listStatus(dir)) {
-                String other = status.getPath().getName();
-                if (name.equals(other)) {
-                    visible = true;
-                } else if (repack || other.startsWith("repack-")) {
-                    throw new IllegalStateException(
-                            "Conflicting tag repack or branch creation: " + other);
-                }
-            }
-            checkState(visible, "Cannot verify tag operation marker %s", marker);
-            return () -> io.delete(marker, false);
-        } catch (IOException | RuntimeException e) {
-            io.deleteQuietly(marker);
-            throw e;
         }
     }
 
