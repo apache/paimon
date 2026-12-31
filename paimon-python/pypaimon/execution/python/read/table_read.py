@@ -1097,7 +1097,3 @@ def _has_blob_payloads(read) -> bool:
         return True
     inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()
     return any(field.name in inline_fields for field in read._scan_read_type)
-
-
-# Older TableRead pickles stored this layout separately from the executor.
-PythonReadState = PythonTableRead

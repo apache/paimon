@@ -62,13 +62,8 @@ class TableRead(TorchReadMixin, source.TableRead):
 
     def __setstate__(self, state):
         read_support.restore_state(self, state)
-        if 'update_read' not in vars(self):
-            self.update_read = vars(self).pop('_for_merge', False)
-        # Older worker payloads carried only a prepared layout. Rebuild it with
-        # the selected backend's current options. Copies can share the caches.
-        if not hasattr(self._execution, 'request'):
-            self._execution = self.table._read_builder_type.prepare_read(self)
-        elif self._execution.request is not self:
+        # A shallow copy needs its own request while sharing the prepared caches.
+        if self._execution.request is not self:
             self._execution = copy(self._execution)
             self._execution.request = self
 

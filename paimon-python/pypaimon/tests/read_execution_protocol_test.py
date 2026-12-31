@@ -18,9 +18,7 @@
 """Bound scan/read executors share an explicit protocol and live configuration."""
 
 import pickle
-import sys
 from copy import copy
-from dataclasses import replace
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -78,24 +76,32 @@ def _table(tmp_path, native, options=None, primary_keys=None):
 
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('scanner_first', [False, True])
-def test_restore_legacy_scan_preserves_projection_and_edited_range(tmp_path, native, scanner_first):
+def test_scan_round_trip_keeps_only_the_configured_selection(tmp_path, native, scanner_first):
     table = _table(tmp_path, native, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
     builder = table.new_read_builder().with_projection(['id'])
-    scan = builder.new_scan().with_row_ranges([Range(0, 2)])
+    scan = builder.new_scan()
     scanner = scan.file_scanner
-    # Older scans kept projection and mutable file ranges outside ScanRequest.
-    vars(scan)['_read_type'] = scan._read_type
-    scan._scan_configuration = replace(scan._scan_configuration, read_type=None)
-    vars(scanner)['_row_ranges'] = [Range(0, 0)]
+    ranges = [Range(0, 0)]
+    assert scanner.with_row_ranges(ranges) is scanner
+    ranges[0].to = 2
+    ranges.clear()
+    scanner.plan_files()
+    plan, stats = scanner.scan_with_stats()
+    assert stats is not None
+    assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [1]}
+    assert not {'_row_ranges', '_scanned_snapshot', '_scanned_snapshot_id', 'scan_stats'} & vars(scanner).keys()
     restored = pickle.loads(pickle.dumps(scanner if scanner_first else scan))
     if scanner_first:
+        assert restored is restored._scan.file_scanner
         restored = restored._scan
     assert restored._scan_request().read_type == tuple(builder.read_type())
     assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [1]}
-    restored.file_scanner._row_ranges[0].to = 1
-    again = pickle.loads(pickle.dumps(restored))
-    assert builder.new_read().to_arrow(again.plan()).to_pydict() == {'id': [1, 2]}
+    restored.file_scanner.with_row_ranges([Range(1, 2)])
+    assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [2, 3]}
+    restored.with_row_ranges([])
+    assert builder.new_read().to_arrow(restored.plan()).num_rows == 0
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [1]}
 
 
 def test_scan_uses_the_request_captured_before_authorization(table):
@@ -119,23 +125,14 @@ def test_empty_python_plan_does_not_open_a_native_reader(tmp_path):
         assert list(reader.to_iterator(Plan([]))) == []
 
 
-def test_old_native_dataset_restores_lazy_split(tmp_path):
-    from pypaimon.execution.native.read import split_adapter
+def test_native_split_round_trip_preserves_selection(tmp_path):
+    from pypaimon.table.source.indexed_split import IndexedSplit
 
-    table = _table(tmp_path, native=True)
-    builder = table.new_read_builder()
-    source = builder.new_scan().plan().splits()[0]
-    legacy = type('_DataSplit', (), {'__module__': split_adapter.__name__})
-    with patch.object(split_adapter, '_DataSplit', legacy, create=True):
-        split = legacy()
-        split._source = source
-        split._partition_fields = table.partition_keys_fields
-        split._key_fields = table.trimmed_primary_keys_fields
-        data = pickle.dumps(split)
-
-    restored = pickle.loads(data)
-    assert restored.row_count == 3
-    assert builder.new_read().to_arrow([pickle.loads(pickle.dumps(restored))]).to_pydict() == {'id': [1, 2, 3]}
+    builder = _table(tmp_path, native=True).new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    selected = IndexedSplit(split, [Range(1, 2)])
+    restored = pickle.loads(pickle.dumps(selected))
+    assert builder.new_read().to_arrow([restored]).to_pydict() == {'id': [2, 3]}
 
 
 def test_python_reader_keeps_the_public_request_and_state_separate(table):
@@ -207,38 +204,17 @@ class _TaggedRead(TableRead):
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_read_restores_previously_pickled_executor_state(tmp_path, native):
+def test_read_round_trip_preserves_copy_and_subclass_state(tmp_path, native):
     builder = _table(tmp_path, native).new_read_builder()
-    read = _TaggedRead(builder.table, None, builder.read_type())
-    read.tag = 'legacy'
-    del read.update_read
-    # Older datasets serialized a prepared layout without a back-reference to TableRead.
-    module = sys.modules[type(read._execution).__module__]
-    name = 'NativeReadState' if native else 'PythonReadState'
-    legacy = type(name, (), {'__module__': module.__name__})
-    with patch.object(module, name, legacy, create=True):
-        state = legacy()
-        vars(state).update({k: v for k, v in vars(read._execution).items() if k != 'request'})
-        read._execution = state
-        # A shallow copy formerly shared this same layout with the original.
-        other = _TaggedRead(builder.table, None, builder.read_type(), limit=1)
-        other._execution = state
-        del other.update_read
-        from pypaimon.common.options.options import Options
-        # Before TableOptions inherited Options, its pickle wrapped an Options instance.
-        options = read.table.options
-        with patch.dict(vars(options), {'options': Options(options.to_map())}, clear=True):
-            data = pickle.dumps((read, other))
-
-    restored, short = pickle.loads(data)
+    read = _TaggedRead(builder.table, None, builder.read_type(), update_read=True)
+    read.tag = 'original'
+    short = copy(read)
+    short.limit = 1
+    restored, short = pickle.loads(pickle.dumps((read, short)))
     restored.limit = 2
     plan = builder.new_scan().plan()
-    assert copy(restored).tag == 'legacy'
-    assert not restored.update_read
-    legacy_merge = copy(restored)
-    del legacy_merge.update_read
-    legacy_merge._for_merge = True
-    assert pickle.loads(pickle.dumps(legacy_merge)).update_read
+    assert restored.tag == short.tag == 'original'
+    assert restored.update_read and short.update_read
     assert restored.to_arrow(plan).to_pydict() == {'id': [1, 2]}
     assert short.to_arrow(plan).to_pydict() == {'id': [1]}
 
@@ -317,7 +293,7 @@ def test_copied_scan_rebinds_its_scanner_subclass(table):
     scan = builder.new_scan()
     scan.file_scanner = SlicedScanner(scan)
     assert builder.new_read().to_arrow(copy(scan).plan())['id'].to_pylist() == [1]
-    assert scan.file_scanner.start_pos_of_this_subtask is None
+    assert scan._scan_request().start_pos_of_this_subtask is None
 
 
 def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
@@ -639,12 +615,35 @@ def test_torch_selectors_and_custom_read_constructor(tmp_path, native):
     (pa.array([None], type=pa.int64()), ValueError),
 ])
 @pytest.mark.parametrize('native', [False, True])
-def test_scanner_revalidates_edited_arrow_ids(tmp_path, ids, error, native):
+def test_scanner_rejects_invalid_arrow_ids_without_changing_selection(tmp_path, ids, error, native):
     table = _table(tmp_path, native=native, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
     scan = table.new_read_builder().new_scan()
-    scan.file_scanner._row_ranges = ids
+    scan.with_row_ranges([Range(0, 0)])
     with pytest.raises(error, match='int64 row IDs|cannot contain nulls'):
+        scan.file_scanner.with_row_ranges(ids)
+    assert table.new_read_builder().new_read().to_arrow(scan.plan()).to_pydict() == {'id': [1]}
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_uses_the_receiving_bucket_layout(tmp_path, native):
+    source = _table(tmp_path / 'source', native=not native, options={'bucket': '2', 'bucket-key': 'id'})
+    target = _table(tmp_path / 'target', native=native, options={'bucket': '1', 'bucket-key': 'id'})
+    builder = target.new_read_builder()
+    scan = builder.new_scan()
+    scan.file_scanner = source.new_read_builder().new_scan().file_scanner
+    buckets = scan._execution.group_by_bucket()
+    assert list(buckets) == [0]
+    assert builder.new_read().to_arrow(buckets[0]).to_pydict() == {'id': [1, 2, 3]}
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_slice_is_rejected_by_primary_key_receiver(tmp_path, native):
+    source = _table(tmp_path / 'source', native=not native)
+    target = _table(tmp_path / 'target', native=native, primary_keys=['id'], options={'bucket': '1'})
+    scan = target.new_read_builder().new_scan()
+    scan.file_scanner = source.new_read_builder().new_scan().with_slice(0, 1).file_scanner
+    with pytest.raises(NotImplementedError, match='Primary key tables'):
         scan.plan()
 
 

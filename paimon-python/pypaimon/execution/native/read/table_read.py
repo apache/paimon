@@ -215,7 +215,3 @@ class NativeTableRead:
     def configure_lance_export(self, columns, validate):
         # Core never expands legacy video descriptors in ordinary BLOB columns.
         pass
-
-
-# Older TableRead pickles stored this layout separately from the executor.
-NativeReadState = NativeTableRead

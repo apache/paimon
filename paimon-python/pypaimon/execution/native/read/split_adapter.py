@@ -19,26 +19,7 @@
 
 from pypaimon.table.source.indexed_split import split_selections
 from pypaimon.common import split_serializer
-from pypaimon.table.source.split import DataSplit, is_native_split
-
-
-class _DataSplit(DataSplit):
-    """Restore the lazy Python wrapper stored in older native datasets."""
-
-    def __setstate__(self, state):
-        source = state.pop('_source', None)
-        if source is not None:
-            from pypaimon.table.source.query_auth_split import QueryAuthSplit
-
-            # The old pickle already wraps this physical split with its selectors and auth.
-            split = split_serializer.deserialize_split_v1(
-                source.serialize(), state.pop('_partition_fields'), state.pop('_key_fields'))
-            while isinstance(split, QueryAuthSplit):
-                split = split.split
-            base, _ = split_selections(split)
-            vars(self).update(vars(base))
-            state.pop('_native_split', None)
-        vars(self).update(state)
+from pypaimon.table.source.split import is_native_split
 
 
 def plan_split(split):

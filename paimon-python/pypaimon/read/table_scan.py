@@ -22,7 +22,6 @@ from typing import Optional, Tuple, TYPE_CHECKING
 from pypaimon.common.predicate import Predicate
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.common.read_support import restore_state
 from pypaimon.read.scan_request import ScanOptions, ScanRequest, scan_option
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
@@ -51,26 +50,18 @@ class TableScan(ScanOptions, source.TableScan):
         self._file_scanner = None
         self._scan_configuration = ScanRequest(
             read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate, read_type=read_type,
-            update_read=update_read, is_primary_key_table=table.is_primary_key_table)
+            update_read=update_read)
         self._execution = table._read_builder_type.create_scan(self)
-
-    def __setstate__(self, state):
-        restore_state(self, state)
-        if '_read_type' in vars(self):
-            self._scan_configuration = replace(self._scan_configuration, read_type=vars(self).pop('_read_type'))
-            if isinstance(self._file_scanner, FileScanner):
-                self._file_scanner._restore_ranges()
 
     def __copy__(self):
         scan = type(self).__new__(type(self))
         scan.__dict__ = vars(self).copy()
-        scan._scan_configuration = self._active_request.snapshot()
-        if isinstance(self._file_scanner, FileScanner):
-            if self._file_scanner._scan is self:
-                scan._file_scanner = copy(self._file_scanner)
-                scan._file_scanner._scan = scan
-            else:
-                scan._file_scanner = None
+        scan._scan_configuration = self._scan_request()
+        if self._borrowed_scanner:
+            scan._file_scanner = None
+        elif isinstance(self._file_scanner, FileScanner):
+            scan._file_scanner = copy(self._file_scanner)
+            scan._file_scanner._scan = scan
         scan._execution = scan.table._read_builder_type.create_scan(scan)
         return scan
 
@@ -94,9 +85,8 @@ class TableScan(ScanOptions, source.TableScan):
         local = self._scan_configuration
         if not self._borrowed_scanner:
             return local
-        # Share live options, but keep the receiving table's constraints and projection.
-        return replace(self._file_scanner._active_request, is_primary_key_table=local.is_primary_key_table,
-                       read_type=local.read_type, update_read=local.update_read)
+        # The receiving scan owns its projection and update mode.
+        return replace(self._file_scanner._active_request, read_type=local.read_type, update_read=local.update_read)
 
     def _scan_request(self) -> ScanRequest:
         return self._active_request.snapshot()

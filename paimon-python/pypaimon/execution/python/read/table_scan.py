@@ -66,8 +66,7 @@ class PythonTableScan:
 
     def _request(self):
         request = self._scan._scan_request()
-        # A borrowed scanner may still hold a textual partition spec. Bind it
-        # using the receiving table before authorization and file selection.
+        # Bind textual partition specs against the receiving table before authorization.
         if isinstance(request.partition_filter, dict):
             from pypaimon.execution.python.partition_spec import partition_spec_filter
             return replace(request, partition_filter=partition_spec_filter(self._scan.table, request.partition_filter))
@@ -189,7 +188,7 @@ class PythonTableScan:
                     return delegate(method)
         # Calling a different public operation is a new authorization boundary:
         # a projected-row grant must never authorize an explicit raw-file request.
-        return self._run_file_scan(method, base=True, file_view=scanner)
+        return self._run_file_scan(method, base=True)
 
     def _file_scanner(self, request=None):
         """Return the private Python scanner without entering public dispatch."""
@@ -200,9 +199,6 @@ class PythonTableScan:
         if request is None:
             request = self._request()
         scanner = self._file_scanner_cache
-        # Mutable public range/configuration containers can change without a
-        # facade setter. Refresh this backend's scanner from the captured values
-        # while retaining Python selection and applying authorization afterward.
         if scanner is None or self._configuration != request:
             scanner = self._create_file_scanner(request)
             scanner.bind_request(request)
@@ -210,7 +206,7 @@ class PythonTableScan:
             self._configuration = request
         return scanner
 
-    def _run_file_scan(self, method, *, base=False, all_files=False, file_view=None):
+    def _run_file_scan(self, method, *, base=False, all_files=False):
         scan = self._scan
         request = self._request()
         unrestricted = all_files or method == 'plan_files'
@@ -262,12 +258,7 @@ class PythonTableScan:
                 prune_scanner_by_auth(scan.table, scanner, auth_result)
             if all_files:
                 scanner.skip_level0 = False
-            result = getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)()
-            if method == 'plan_files':
-                target = configuration if file_view is None else file_view
-                target._scanned_snapshot = scanner._scanned_snapshot
-                target._scanned_snapshot_id = scanner._scanned_snapshot_id
-            return result
+            return getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)()
 
         try:
             with file_scanner_execution(scanner, configuration, delegate):
@@ -287,7 +278,7 @@ class PythonTableScan:
 
     def group_by_bucket(self):
         bucket_count = self._scan.table.options.get(CoreOptions.BUCKET)
-        entries = self._scan.file_scanner.plan_files()
+        entries = self.plan_files()
         stale = {entry.total_buckets for entry in entries if entry.total_buckets != bucket_count}
         if stale:
             raise ValueError(f"Bucket join requires bucket count {bucket_count}, but found "
@@ -304,7 +295,7 @@ class PythonTableScan:
 
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper
-        files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]
+        files = [entry.file for entry in self.plan_files()]
         groups = RangeHelper(lambda file: file.non_null_row_id_range()).merge_overlapping_ranges(files)
         return sorted((Range(min(file.non_null_row_id_range().from_ for file in group),
                              max(file.non_null_row_id_range().to for file in group))
@@ -322,10 +313,10 @@ class PythonTableScan:
 
     def list_partition_entries(self):
         from pypaimon.execution.python.manifest.partition_listing import partition_entries
-        return partition_entries(self._scan.table, self.scan_files(self._scan.file_scanner))
+        return partition_entries(self._scan.table, self.plan_files())
 
-    def scan_files(self, scanner):
-        return self._run_file_scan('plan_files', file_view=scanner)
+    def plan_files(self):
+        return self._run_file_scan('plan_files')
 
 
 _file_scanner_calls = local()

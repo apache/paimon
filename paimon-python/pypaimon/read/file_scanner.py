@@ -17,41 +17,22 @@
 """File-level configuration for the public table scanner."""
 
 from pypaimon.common.predicate_utils import bind_key_predicate, partition_selector, predicate_for_physical_fields
-from pypaimon.common.read_support import restore_state
 from pypaimon.read.scan_request import ScanOptions, scan_option
-from pypaimon.utils.range import Range
 
 
 class FileScanner(ScanOptions):
     """A file-level view of the TableScan request."""
 
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
-    _partition_predicate = scan_option('partition_filter')
     skip_level0 = scan_option('skip_level0')
     only_read_real_buckets = scan_option('only_read_real_buckets')
-    idx_of_this_subtask = scan_option('idx_of_this_subtask')
-    number_of_para_subtasks = scan_option('number_of_para_subtasks')
-    start_pos_of_this_subtask = scan_option('start_pos_of_this_subtask')
-    end_pos_of_this_subtask = scan_option('end_pos_of_this_subtask')
-    chunk_shuffle = scan_option('chunk_shuffle')
-    _global_index_result = scan_option('global_index_result')
-
-    scan_stats = None
-    _scanned_snapshot = None
-    _scanned_snapshot_id = None
 
     def __init__(self, scan):
         self._scan = scan
-        self.table = scan.table
 
-    def __setstate__(self, state):
-        restore_state(self, state)
-        self._restore_ranges()
-
-    def _restore_ranges(self):
-        # Either end of the old scan/scanner cycle can be unpickled first.
-        if '_row_ranges' in vars(self) and getattr(self._scan, '_file_scanner', None) is self:
-            self._row_ranges = vars(self).pop('_row_ranges')
+    @property
+    def table(self):
+        return self._scan.table
 
     @property
     def _active_request(self):
@@ -62,13 +43,9 @@ class FileScanner(ScanOptions):
         return self
 
     @property
-    def _explicit_partition_filter(self):
-        return self._partition_predicate is not None
-
-    @property
     def partition_key_predicate(self):
         # Only callers inspecting the scanner need partition-row indices.
-        selector = self._partition_predicate
+        selector = self._active_request.partition_filter
         if isinstance(selector, dict):
             return selector
         if selector is None:
@@ -77,26 +54,13 @@ class FileScanner(ScanOptions):
 
     @partition_key_predicate.setter
     def partition_key_predicate(self, value):
-        self._partition_predicate = partition_selector(self.table, value)
-
-    @property
-    def _row_ranges(self):
-        # Legacy callers edit Range objects in place. Materialize them only on access.
-        ranges = self._active_request.row_ranges
-        if isinstance(ranges, tuple):
-            self._row_ranges = ranges = [Range(start, end) for start, end in ranges]
-        return ranges
-
-    @_row_ranges.setter
-    def _row_ranges(self, ranges):
-        self._configure(row_ranges=ranges)
+        self._configure(partition_filter=partition_selector(self.table, value))
 
     def scan(self):
         return self._scan._execution.file_scanner_call(self, 'scan')
 
     def scan_with_stats(self):
-        plan, self.scan_stats = self._scan._execution.file_scanner_call(self, 'scan_with_stats')
-        return plan, self.scan_stats
+        return self._scan._execution.file_scanner_call(self, 'scan_with_stats')
 
     def plan_files(self):
         return self._scan._execution.file_scanner_call(self, 'plan_files')
@@ -105,10 +69,7 @@ class FileScanner(ScanOptions):
         self.only_read_real_buckets = False
         return self
 
-    def _set_predicate(self, predicate):
-        self.predicate = predicate
-
 
 def plan_files(scanner):
     """Plan raw file metadata only with unrestricted whole-table permission."""
-    return scanner._scan._execution.scan_files(scanner)
+    return scanner._scan._execution.plan_files()

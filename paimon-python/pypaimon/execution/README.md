@@ -227,14 +227,20 @@ before applying authorization. Each stream retains its original row kind.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
 scanner keeps its own projection and follows the scanner's live settings until
-the receiving scan changes its configuration. This captures the current request,
-including mutable ranges and partition specs. Scanner hooks stay on the original
+the receiving scan changes its configuration. Scanner hooks stay on the original
 view. Each scan retains its executor across changes. A shallow copy captures
 the same settings and binds a new executor.
+
+Use `with_row_ranges()` to replace a selection. The request captures range
+endpoints when configured and preserves an empty selection. Use `with_shard()`,
+`with_slice()`, `with_chunk_shuffle()` and `with_global_index_result()` to set
+the other selectors. A file scanner keeps no separate copy of the request,
+last snapshot or statistics. Read those results from the plan and
+`scan_with_stats()`. Pickle transfers the current scan configuration. Recreate
+scans and readers saved with older internal layouts.
+
 Python binds partition specs against the receiving table and uses the same
-request for authorization and file planning.
-It compares requests before reusing a private file scanner, so in-place changes
-to range containers refresh planning. Instance and subclass
+request for authorization and file planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
 restores the scanner's methods when the operation finishes. Statistics are
 collected for one scan, including when the scanner is reused.

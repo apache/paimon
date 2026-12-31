@@ -67,7 +67,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
             raise ValueError(str(error)) from error
     if request.idx_of_this_subtask is not None:
         shard = (request.idx_of_this_subtask, request.number_of_para_subtasks)
-        if request.is_primary_key_table or request.chunk_shuffle is not None:
+        if table.is_primary_key_table or request.chunk_shuffle is not None:
             scan = scan.with_shard(*shard)
         else:
             scan = scan.with_row_position_shard(*shard)
@@ -136,22 +136,16 @@ class NativeTableScan:
         """Plan complete file metadata before query result transformations."""
         try:
             plan = self._file_scan(batch_files=True).plan_files()
-            from pypaimon.execution.native.read.file_scan import from_native_file_plan
-            return from_native_file_plan(self._scan.table, plan)
+            from pypaimon.execution.native.read.file_scan import manifest_entries
+            return manifest_entries(self._scan.table, plan.files())
         except Exception as error:
             runtime.propagate_fork_safety_error(error)
             raise
 
     def file_scanner_call(self, scanner, method):
         if method == 'plan_files':
-            return self.scan_files(scanner)
+            return self.plan_files()
         return self.plan() if method == 'scan' else self.scan_with_stats()
-
-    def scan_files(self, scanner):
-        entries, snapshot_id = self.plan_files()
-        scanner._scanned_snapshot = None
-        scanner._scanned_snapshot_id = snapshot_id
-        return entries
 
     def scan_with_stats(self):
         # Core records counters in the same planning pass.
