@@ -28,7 +28,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.plan import Plan

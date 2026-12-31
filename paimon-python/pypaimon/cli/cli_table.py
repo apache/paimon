@@ -156,7 +156,7 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        from pypaimon.read.read_support import close_read_source
+        from pypaimon.common.read_support import close_read_source
         plan = read_builder.new_scan().plan()
         if limit and where_clause:
             # Restrict the reader after planning all candidates for the filter.

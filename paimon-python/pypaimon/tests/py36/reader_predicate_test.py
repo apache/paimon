@@ -25,7 +25,7 @@ import pyarrow as pa
 from pypaimon import CatalogFactory
 from pypaimon import Schema
 from pypaimon.execution.python.read.push_down import trim_predicate_by_fields
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 
 
 class ReaderPredicateTest(unittest.TestCase):

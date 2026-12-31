@@ -17,7 +17,7 @@
 from types import SimpleNamespace
 
 from pypaimon.multimodal.columns import _prepare_column_shard
-from pypaimon.read.read_support import close_read_source
+from pypaimon.common.read_support import close_read_source
 from pypaimon.write.table_update import create_shard_update_execution
 from pypaimon.write.row_id_plan import capture_row_id_plan
 

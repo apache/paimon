@@ -40,7 +40,7 @@ from pypaimon.daft.daft_explain import (
     READER_MODE_PYPAIMON_FALLBACK,
 )
 from pypaimon.daft.daft_predicate_visitor import convert_filters_to_paimon
-from pypaimon.read.split import DataSplit, is_native_split, split_files, split_partition
+from pypaimon.table.source.split import DataSplit, is_native_split, split_files, split_partition
 from pypaimon.utils.path import to_file_io_path
 from pypaimon.schema.data_types import (
     ArrayType,
@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.diagnostics.explain import ExplainSplitInfo
-    from pypaimon.read.split import Split
+    from pypaimon.table.source.split import Split
     from pypaimon.table.table import Table
 
     from daft.daft import PyExpr, StorageConfig

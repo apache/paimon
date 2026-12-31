@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.split import is_native_split, split_partition
+from pypaimon.table.source.split import is_native_split, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -237,7 +237,13 @@ def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_cat
     finally:
         writer.close()
         commit.close()
+    # The owner's null marker is an ordinary value on the receiving table.
+    owner = python_table(table.copy({'partition.default-name': '20'}))
+    scanner = owner.new_read_builder().with_partition_filter({'pt': '20'}).new_scan().file_scanner
     for view in (table, python_table(table)):
+        scan = view.new_read_builder().new_scan()
+        scan.file_scanner = scanner
+        assert view.new_read_builder().new_read().to_arrow(scan.plan())['id'].to_pylist() == [3]
         assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
         assert _read(view, {'pt': 'missing'})[1] == [4]
         spec = {'pt': '10'}
@@ -248,3 +254,18 @@ def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_cat
         assert builder.new_read().to_arrow(builder.new_scan().plan()).num_rows == 4
         with pytest.raises(ValueError, match='partition'):
             view.new_read_builder().with_partition_filter({'id': '1'}).new_scan().plan()
+
+
+def test_python_borrower_binds_native_partition_spec_on_each_plan(source):
+    table, _, _ = source
+    owner = table.new_read_builder().with_partition_filter({'p': 'a'}).new_scan()
+    builder = python_table(table).new_read_builder().with_projection(['id'])
+    scan = builder.new_scan()
+    scan.file_scanner = owner.file_scanner
+    read = builder.new_read()
+    assert sorted(read.to_arrow(scan.plan())['id'].to_pylist()) == [1, 3]
+    owner.partition_predicate['p'] = 'b'
+    assert sorted(read.to_arrow(scan.scan_with_stats()[0])['id'].to_pylist()) == [2, 4]
+    scan.partition_predicate = {'region': 'west', 'p': 'a'}
+    assert read.to_arrow(scan.plan())['id'].to_pylist() == [3]
+    assert owner.partition_predicate == {'p': 'b'}

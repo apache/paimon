@@ -26,7 +26,7 @@ import pytest
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.tests import read_backend_retention_test as retention
 
 search_table = retention.search_table

@@ -20,9 +20,9 @@
 from typing import List, Optional
 
 from pypaimon.diagnostics.explain import PruningStat
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.diagnostics.scan_stats import ScanStats
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.read.table_scan import TableScan
 
 

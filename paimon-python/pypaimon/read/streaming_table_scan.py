@@ -17,79 +17,14 @@
 
 """Public streaming scans selecting Python or Native execution."""
 
-import asyncio
-from typing import AsyncGenerator, Callable, Iterator, Optional
+from typing import Callable, Optional
 
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan
+from pypaimon.execution.common.stream_cursor import StreamPolling
 
 
-class _StreamPolling:
-    """Acknowledge a yielded frame only when its iterator resumes."""
-
-    def __init__(self, poll_interval_ms):
-        self.poll_interval = poll_interval_ms / 1000.0
-
-    @property
-    def next_snapshot_id(self):
-        return self.checkpoint()
-
-    @next_snapshot_id.setter
-    def next_snapshot_id(self, next_snapshot_id):
-        self.restore(next_snapshot_id)
-
-    # Only the polling iterator owns an unacknowledged frame. A cursor used
-    # through plan() alone never creates pending progress.
-    _pending = None
-
-    @property
-    def _pending_consumer_snapshot(self):
-        return self._pending[1] if self._pending is not None else None
-
-    def _flush_pending_consumer(self):
-        if self._pending_consumer_snapshot is not None:
-            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._pending = None
-
-    async def stream(self) -> AsyncGenerator[ScanPlan, None]:
-        """Poll public controls and acknowledge a yielded frame on resume."""
-        owner = object()
-        try:
-            while True:
-                self._flush_pending_consumer()
-                checkpoint = self.checkpoint()
-                plan = self.plan()
-                if plan is None:
-                    next_snapshot = self.checkpoint()
-                    if next_snapshot is not None and next_snapshot != checkpoint:
-                        self._pending = (owner, next_snapshot)
-                        self._flush_pending_consumer()
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                self._pending = (owner, self.checkpoint())
-                yield plan
-        except (GeneratorExit, asyncio.CancelledError):
-            if self._pending is not None and self._pending[0] is owner:
-                self._pending = None
-                self.cancel_prefetch()
-            raise
-
-    def stream_sync(self) -> Iterator[ScanPlan]:
-        """Synchronously poll this scan and close its asynchronous iterator."""
-        loop = asyncio.new_event_loop()
-        iterator = self.stream()
-        try:
-            while True:
-                yield loop.run_until_complete(iterator.__anext__())
-        finally:
-            try:
-                loop.run_until_complete(iterator.aclose())
-            finally:
-                loop.close()
-
-
-class _StreamingScan(_StreamPolling):
+class _StreamingScan(StreamPolling):
     """Public lifecycle and polling over one prepared streaming executor."""
 
     def __init__(self, table, predicate, read_type, poll_interval_ms,

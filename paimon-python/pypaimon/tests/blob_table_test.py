@@ -5536,7 +5536,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         from unittest import mock
 
         from pypaimon import Schema
-        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
         from pypaimon.execution.python.read.split_read import (RawFileSplitRead)
         from pypaimon.table.row.blob import BlobViewStruct
         from pypaimon.utils.range import Range

@@ -38,7 +38,7 @@ import unittest
 
 import pyarrow as pa
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -318,7 +318,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
             shutil.rmtree(tempdir, ignore_errors=True)
 
     def test_remaps_leaf_index_to_position_in_read_fields(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()
@@ -336,7 +336,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual(rewritten.index, 0)
 
     def test_remaps_inside_and_or(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()
@@ -368,13 +368,13 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
 
     def test_preserves_constant_predicates(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
 
         for predicate in (PredicateBuilder.always_true(), PredicateBuilder.always_false()):
             self.assertIs(rewrite_predicate_indices(predicate, []), predicate)
 
     def test_returns_none_for_none_input(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
 
         self.assertIsNone(rewrite_predicate_indices(None, []))
 
@@ -424,7 +424,7 @@ class RewritePredicateIndicesUnitTest(unittest.TestCase):
         self.assertEqual(actual.column(0).to_pylist(), [None, None])
 
     def test_raises_when_leaf_field_missing(self):
-        from pypaimon.read.push_down_utils import rewrite_predicate_indices
+        from pypaimon.common.predicate_utils import rewrite_predicate_indices
         from pypaimon.schema.data_types import AtomicType, DataField
 
         pb = self._build_predicate()

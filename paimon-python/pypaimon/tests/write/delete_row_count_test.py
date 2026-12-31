@@ -24,7 +24,7 @@ from pyarrow import orc
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.split import DataSplit
 
 pytestmark = pytest.mark.python_only
 

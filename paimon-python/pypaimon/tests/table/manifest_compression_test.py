@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.tests.write.commit_semantics_test import _publication

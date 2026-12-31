@@ -29,7 +29,7 @@ from pypaimon.execution.python.globalindex.index_freshness import key_indexes_ar
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, append_video_columns

@@ -21,12 +21,11 @@ from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
+from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS, _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.plan import SplitPlan
-from pypaimon.read.split import PlannedSplit
+from pypaimon.table.source.plan import SplitPlan
+from pypaimon.table.source.split import PlannedSplit
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
@@ -117,7 +116,7 @@ class NativeTableRead:
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
         from pypaimon_rust import Plan
-        from pypaimon.read.split import DataSplit, is_native_split
+        from pypaimon.table.source.split import DataSplit, is_native_split
         from pypaimon.schema.data_types import is_blob_type
 
         read = dataset.table_read
@@ -216,7 +215,3 @@ class NativeTableRead:
     def configure_lance_export(self, columns, validate):
         # Core never expands legacy video descriptors in ordinary BLOB columns.
         pass
-
-
-# Older TableRead pickles stored this layout separately from the executor.
-NativeReadState = NativeTableRead
