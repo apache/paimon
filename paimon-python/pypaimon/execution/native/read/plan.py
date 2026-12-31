@@ -32,7 +32,7 @@ def create_scan(table, request: ScanRequest = ScanRequest()):
         request.read_predicate, request.read_limit, projection)
     selection = request.partition_filter
     if isinstance(selection, dict):
-        builder = builder.with_partition_spec(selection)
+        builder = builder.with_partition_filter(spec=selection)
     elif selection is not None:
         builder = builder.with_partition_filter(native_builder._predicate_to_native(selection))
     if request.row_ranges is not None:

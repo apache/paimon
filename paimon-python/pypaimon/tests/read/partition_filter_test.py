@@ -220,19 +220,23 @@ def test_reader_rechecks_partition_filter_on_independently_planned_splits(source
 
 def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_catalog):
     catalog, _ = rest_catalog
-    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32())])
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('method', pa.string())])
     catalog.create_table('default.spec', Schema.from_pyarrow_schema(
-        schema, partition_keys=['pt'], options={'partition.default-name': 'missing'}), False)
+        schema, partition_keys=['pt', 'method'], options={'partition.default-name': 'missing'}), False)
     table = catalog.get_table('default.spec')
     wb = table.new_batch_write_builder()
     writer, commit = wb.new_write(), wb.new_commit()
     try:
-        writer.write_arrow(pa.table({'id': [1, 2, 3, 4], 'pt': [10, 10, 20, None]}, schema=schema))
+        writer.write_arrow(pa.table({
+            'id': [1, 2, 3, 4], 'pt': [10, 10, 20, None],
+            'method': ['alwaysFalse', 'equal', 'alwaysFalse', 'equal'],
+        }, schema=schema))
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
         commit.close()
     for view in (table, python_table(table)):
+        assert _read(view, {'method': 'alwaysFalse', 'pt': '10'})[1] == [1]
         assert _read(view, {'pt': '20'})[1] == [3]
         assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
         assert _read(view, {'pt': 'missing'})[1] == [4]
