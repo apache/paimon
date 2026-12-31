@@ -60,6 +60,34 @@ def _append(table, rows):
         commit.close()
 
 
+def test_read_type_does_not_expose_table_fields(table):
+    builder = table.new_read_builder()
+    builder.read_type().clear()
+    assert [field.name for field in table.fields] == ['id', 'pt']
+    assert [field.name for field in builder.read_type()] == ['id', 'pt']
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_scan_and_reader_keep_the_same_projection_after_input_changes(table, streaming):
+    _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
+    fields = [table.fields[0]]
+    builder = table.new_stream_read_builder() if streaming else table.new_read_builder()
+    builder.with_read_type(fields)
+    scan = builder.new_streaming_scan() if streaming else builder.new_scan()
+    try:
+        reader = builder.new_read()
+        plan = scan.plan()
+        fields[:] = [table.fields[1]]
+        builder.read_type().clear()
+        result = reader.to_arrow(plan)
+        assert result.column_names == ['id']
+        assert sorted(result['id'].to_pylist()) == [1, 2]
+        assert [field.name for field in builder.read_type()] == ['id']
+    finally:
+        if streaming:
+            scan.close()
+
+
 def test_iterator_uses_an_explicit_split_selection(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     builder = table.new_read_builder().with_projection(['id'])
