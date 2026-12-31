@@ -359,6 +359,15 @@ class RustTable(Table):
         # REST clients can independently assign a creation time to the same schema.
         if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
             return self
+        return self._with_schema(native, schema)
+
+    def _copy_as_of(self, snapshot):
+        from pypaimon.execution.native.metadata import _native_snapshot
+        native = self._native_table().copy_as_of(_native_snapshot(snapshot))
+        view = self._with_schema(native, TableSchema.from_json(native.schema_json()))
+        return view._copy_with_snapshot(snapshot)
+
+    def _with_schema(self, native, schema):
         view = copy(self)
         view._native = native
         view._set_schema(schema)

@@ -19,7 +19,6 @@
 
 from typing import Callable, List, Optional, TYPE_CHECKING
 
-from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.read.read_builder import _ReadOptions
 
 
@@ -92,8 +91,6 @@ class StreamReadBuilder(_ReadOptions):
     def new_streaming_scan(self) -> "StreamCursor":
         """Create a stateful streaming scan using the configured backend."""
         self._validate_map_key_filter()
-        if self.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         return self.table._read_builder_type.stream_scan(
             self.table, predicate=self._predicate, read_type=list(self.read_type()),
             poll_interval_ms=self._poll_interval_ms, bucket_filter=self._bucket_filter,

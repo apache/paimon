@@ -243,6 +243,24 @@ def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
         assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
 
 
+def test_snapshot_and_manifest_lists_use_direct_native_reads(table):
+    native = Mock(wraps=table._native_table())
+    with patch.object(table, "_native_table", return_value=native):
+        snapshots = table.snapshot_manager()
+        assert snapshots.read_latest_file() == "1"
+        snapshot = snapshots.get_snapshot_by_id(1)
+        reader = table.manifest_list_reader()
+        assert reader.read_all(None) == []
+        manifest, = reader.read_all(snapshot)
+        assert manifest.num_added_files == 1
+    native.latest_snapshot_id.assert_called_once()
+    native.latest_snapshot.assert_not_called()
+    native.snapshot.assert_called_once()
+    native.snapshots_by_id.assert_not_called()
+    native.read_snapshot_manifests.assert_called_once()
+    native.read_manifest_list.assert_not_called()
+
+
 def test_manifest_stats_are_optional_on_both_entry_paths(table):
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats

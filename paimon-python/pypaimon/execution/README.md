@@ -71,7 +71,8 @@ pypaimon/
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Reader contracts, manifest entries and schemas
+  manifest/                     Reader contracts and file metadata values
+  snapshot/                     Snapshot values, paths, commit contract and selector names
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
     split.py                    Physical files and split metadata
@@ -117,7 +118,7 @@ pypaimon/
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
-      manifest/                 Manifest I/O, sidecars, statistics and partition listing
+      manifest/                 Avro schemas and codecs, manifest I/O, sidecars and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         explain.py              Split summaries and pruning counts from Python scans
         projection.py           Flat file-reader fields and nested Arrow extraction
@@ -145,7 +146,7 @@ pypaimon/
       catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      manifest.py               Rust manifest readers
+      manifest.py               Adapt Rust manifest lists, live entries and index files
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -216,6 +217,13 @@ LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
 Batch and streaming builders share projection, filtering and reader creation.
+An explicit snapshot ID selects the historical fields using the snapshot already
+loaded by the metadata reader. Pinning the head preserves the current read schema.
+Native reads the base and delta manifest lists concurrently in Rust and returns
+them in snapshot order. Python owns its Avro codecs and commit conflict merging.
+Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
+chunk and merges the ranges during planning.
+
 Each `TableRead` binds one executor. Ray workers and Torch row-ID readers
 rebuild readers from the constructor fields, preserving update mode without
 copying the executor or subclass state. Python

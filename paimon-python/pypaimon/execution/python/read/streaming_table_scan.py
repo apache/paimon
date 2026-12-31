@@ -21,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable, List, Optional
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.common.predicate import Predicate
 from pypaimon.consumer.consumer import Consumer
@@ -75,6 +75,8 @@ class AsyncStreamingTableScan(StreamCursor):
         read_type=None
     ):
         """Initialize the streaming table scan."""
+        if table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
+            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         self.table = table
         self.predicate = predicate
         super().__init__(poll_interval_ms)

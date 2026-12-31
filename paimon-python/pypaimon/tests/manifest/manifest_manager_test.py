@@ -39,8 +39,8 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
-                                                     ManifestEntry)
+from pypaimon.execution.python.manifest.avro import MANIFEST_ENTRY_SCHEMA, MANIFEST_FILE_META_SCHEMA
+from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType, DataField
@@ -159,8 +159,6 @@ def _write_zstandard_manifest_list_file(table, list_name):
     from io import BytesIO
     import fastavro
     from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-    from pypaimon.manifest.schema.manifest_file_meta import (
-        MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)
     from pypaimon.table.row.generic_row import GenericRowSerializer
 
     meta = ManifestFileMeta(

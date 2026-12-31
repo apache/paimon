@@ -119,6 +119,7 @@ class FileStoreTable(Table):
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
         self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
+        self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
@@ -507,7 +508,7 @@ class FileStoreTable(Table):
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""
-        from pypaimon.snapshot.time_travel_util import full_snapshot_options
+        from pypaimon.execution.python.snapshot.time_travel_util import full_snapshot_options
         table = self.copy_without_time_travel(full_snapshot_options(self.table_schema.options, snapshot))
         table._read_snapshot = snapshot
         return table
@@ -548,7 +549,7 @@ class FileStoreTable(Table):
         new_table_schema = self.table_schema.copy(new_options=new_options)
 
         # Cumulative copy() overrides (removals kept as None) vs the on-disk schema.
-        applied_options = {**getattr(self, '_applied_dynamic_options', {}), **options}
+        applied_options = {**self._applied_dynamic_options, **options}
 
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
         preserve_snapshot = hasattr(self, "_read_snapshot") and not any(
@@ -604,16 +605,25 @@ class FileStoreTable(Table):
             snapshot = self._travel_to_snapshot(options)
             if snapshot is None:
                 return None
-            historical_schema = self.metadata_reader().schema(snapshot.schema_id)
-            return historical_schema.copy(new_options=self._exclude_current_schema_field_options(
-                historical_schema, options, dynamic_option_keys))
+            return self._snapshot_schema(snapshot, options, dynamic_option_keys)
         except Exception:
             return None
+
+    def _snapshot_schema(self, snapshot, options, dynamic_option_keys):
+        schema = self.metadata_reader().schema(snapshot.schema_id)
+        if schema is None:
+            raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot.id}.")
+        return schema.copy(new_options=self._exclude_current_schema_field_options(
+            schema, options, dynamic_option_keys))
+
+    def _copy_as_of(self, snapshot):
+        schema = self._snapshot_schema(snapshot, self.options, set(self._applied_dynamic_options))
+        return self._with_schema(schema)._copy_with_snapshot(snapshot)
 
     def _with_schema(self, schema: "TableSchema") -> "Table":
         view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
         view._applied_dynamic_options = {
-            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
+            key: schema.options.get(key) for key in self._applied_dynamic_options}
         return view
 
     def copy_with_latest_schema(self) -> Table:

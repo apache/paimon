@@ -39,12 +39,12 @@ from datetime import datetime, timezone
 
 from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
+from pypaimon.execution.python.manifest.avro import MANIFEST_ENTRY_SCHEMA, avro_codec
 from pypaimon.execution.python.manifest.manifest_sidecar import (
     Query, read_sidecar, read_selected_bytes,
 )
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
-                                                     ManifestEntry)
+from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import AtomicType
@@ -159,7 +159,6 @@ class ManifestFileManager(ManifestFileReader):
         self.partition_keys_fields = self.table.partition_keys_fields
         self.primary_keys_fields = self.table.primary_keys_fields
         self.trimmed_primary_keys_fields = self.table.trimmed_primary_keys_fields
-        from pypaimon.manifest import avro_codec
         self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
@@ -194,17 +193,6 @@ class ManifestFileManager(ManifestFileReader):
                 selected_blocks=selected,
                 file_size=manifest_file.file_size)
 
-        def _entry_identifier(e: ManifestEntry) -> tuple:
-            return (
-                tuple(e.partition.values),
-                e.bucket,
-                e.file.level,
-                e.file.file_name,
-                tuple(e.file.extra_files) if e.file.extra_files else (),
-                e.file.embedded_index,
-                e.file.external_path,
-            )
-
         deleted_entry_keys = set()
         added_entries = []
 
@@ -213,7 +201,7 @@ class ManifestFileManager(ManifestFileReader):
                 if entry.kind == 0:  # ADD
                     added_entries.append(entry)
                 else:  # DELETE
-                    deleted_entry_keys.add(_entry_identifier(entry))
+                    deleted_entry_keys.add(entry.identifier())
 
         if len(manifest_files) == 1:
             # Avoid executor overhead and keep native block decoding on the
@@ -225,11 +213,9 @@ class ManifestFileManager(ManifestFileReader):
                         _process_single_manifest, manifest_files):
                     _collect(entries)
 
-        final_entries = [
-            entry for entry in added_entries
-            if _entry_identifier(entry) not in deleted_entry_keys
-        ]
-        return final_entries
+        if not deleted_entry_keys:
+            return added_entries
+        return [entry for entry in added_entries if entry.identifier() not in deleted_entry_keys]
 
     def read(self, manifest_file_name: str, manifest_entry_filter=None, drop_stats=True,
              early_entry_filter: Optional[Callable[[int, int], bool]] = None,

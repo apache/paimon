@@ -86,10 +86,7 @@ class TableMetadataReader:
         if snapshot_id is not None and snapshot.schema_id != table.schema().id:
             if snapshot.schema_id is None:
                 raise ValueError(f"Snapshot {snapshot.id} does not contain a schema ID.")
-            from pypaimon.snapshot.time_travel_util import full_snapshot_options
-            table = table.copy(full_snapshot_options(table.schema().options, snapshot))
-            if table.schema().id != snapshot.schema_id:
-                raise ValueError(f"Schema {snapshot.schema_id} not found for snapshot {snapshot_id}.")
+            return snapshot, table._copy_as_of(snapshot)
         return snapshot, table._copy_with_snapshot(snapshot)
 
     def load_system_table(self, name):

@@ -156,10 +156,10 @@ class RustSnapshotManager(SnapshotPaths):
         return _snapshot(self._table._native_table().latest_snapshot(branch=self.branch))
 
     def read_latest_file(self, max_retries=5):
-        latest = self.get_latest_snapshot()
+        latest = self._table._native_table().latest_snapshot_id(branch=self.branch)
         if latest is None:
             raise RuntimeError(f"No snapshot content found in {self.snapshot_dir}")
-        return str(latest.id)
+        return str(latest)
 
     def try_get_earliest_snapshot(self, stop_snapshot_id=None):
         return _snapshot(self._table._native_table().earliest_snapshot(
@@ -178,7 +178,7 @@ class RustSnapshotManager(SnapshotPaths):
         return self._table._native_table().list_snapshot_ids(branch=self.branch)
 
     def get_snapshot_by_id(self, snapshot_id):
-        return _snapshot(self._table._native_table().snapshots_by_id([snapshot_id], branch=self.branch)[0])
+        return _snapshot(self._table._native_table().snapshot(snapshot_id, branch=self.branch))
 
     def get_snapshots_batch(self, snapshot_ids, max_workers=4):
         snapshots = self._table._native_table().snapshots_by_id(

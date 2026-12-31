@@ -31,7 +31,6 @@ from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFil
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 
 from pypaimon.snapshot.snapshot import Snapshot
@@ -39,7 +38,7 @@ from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
+from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdExistenceConflict,
@@ -568,7 +567,7 @@ class FileStoreCommit:
                 base_data_files = list(commit_fail_retry.base_data_files)
                 if incremental:
                     base_data_files.extend(incremental)
-                    base_data_files = FileEntry.merge_entries(base_data_files)
+                    base_data_files = merge_entries(base_data_files)
             elif latest_snapshot is not None:
                 # First attempt, or incremental could not be built (missing
                 # snapshot): scan the changed partitions in full.

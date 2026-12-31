@@ -23,7 +23,6 @@ import pyarrow as pa
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.sharding import validate_shard, validate_slice
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
@@ -80,10 +79,8 @@ class TableScan(source.TableScan):
                 raise TypeError("Expected int64 row IDs")
             if row_ranges.null_count:
                 raise ValueError("Row IDs cannot contain nulls")
-            ranges = as_array(row_ranges)
-        else:
-            ranges = tuple((r.from_, r.to) for r in row_ranges)
-        return self._configure(row_ranges=ranges)
+            return self._configure(row_ranges=row_ranges)
+        return self._configure(row_ranges=tuple((r.from_, r.to) for r in row_ranges))
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int):
         if not isinstance(seed, int):

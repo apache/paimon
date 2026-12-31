@@ -28,6 +28,7 @@ from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
+from pypaimon.execution.python.manifest.avro import avro_codec
 from pypaimon.execution.python.manifest.centroid_index_groups import (
     centroid_routers, check_centroid_deletes,
 )
@@ -97,8 +98,6 @@ class IndexManifestFile(IndexManifestFileReader):
     HASH_INDEX = _HASH_INDEX
 
     def __init__(self, table: "Table"):
-        from pypaimon.manifest import avro_codec
-
         self.table = table
         manifest_path = table.table_path.rstrip('/')
         self.manifest_path = f"{manifest_path}/manifest"

@@ -44,7 +44,7 @@ from pypaimon.execution.python.manifest.manifest_sidecar import (
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.schema.manifest_file_meta import MANIFEST_FILE_META_SCHEMA
+from pypaimon.execution.python.manifest.avro import MANIFEST_FILE_META_SCHEMA
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, PythonScanStats
 from pypaimon.tests.manifest import manifest_entry_identifier_test as existing
 from pypaimon.schema.schema import Schema

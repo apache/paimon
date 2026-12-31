@@ -25,13 +25,12 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict
 from pypaimon.execution.python.write.commit.row_id_fields import resolve_write_fields
-from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
+from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner, merge_entries
 
 
 class RowIdColumnConflictChecker:
@@ -173,14 +172,14 @@ class ConflictDetection:
             commit_kind,
             delta_index_entries=None):
         try:
-            FileEntry.merge_entries(delta_entries)
+            merge_entries(delta_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))
 
         all_entries = list(base_entries) + list(delta_entries)
         try:
-            merged_entries = FileEntry.merge_entries(all_entries)
+            merged_entries = merge_entries(all_entries)
         except Exception as e:
             return RuntimeError(
                 "File deletion conflicts detected! Give up committing. " + str(e))

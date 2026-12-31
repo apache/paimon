@@ -17,6 +17,7 @@
 
 from pathlib import Path
 from dataclasses import replace
+from unittest.mock import patch
 
 import pickle
 import pyarrow as pa
@@ -86,6 +87,26 @@ class TestTimeTravelSchemaEvolution:
         for view in (current.copy({'scan.snapshot-id': '1'}), explicit):
             assert view.field_names == ['id']
             assert self._read(view) == [{'id': 1}]
+
+    def test_snapshot_view_reuses_captured_metadata_after_schema_change(self):
+        initial = self._create([DataField(0, 'id', AtomicType('INT'))])
+        self._write(initial, {'id': 1})
+        self.catalog.alter_table('test.t', [SchemaChange.rename_column('id', 'renamed')])
+        current = self.catalog.get_table('test.t')
+        self._write(current, {'renamed': 2})
+        window = current.copy({'incremental-between': '1,2', 'read.batch-size': '7'})
+        captured = window.snapshot(1)
+        window.file_io.delete(window.snapshot_manager().get_snapshot_path(1))
+
+        with patch.object(type(window), 'snapshot', return_value=captured) as lookup:
+            snapshot, view = window.metadata_reader().snapshot_view(1)
+        lookup.assert_called_once_with(1)
+        assert snapshot is captured
+        assert view.options()['read.batch-size'] == '7'
+        assert 'incremental-between' not in view.options()
+        assert window.options()['incremental-between'] == '1,2'
+        assert self._read(view) == [{'id': 1}]
+        assert self._read(pickle.loads(pickle.dumps(view))) == [{'id': 1}]
 
     def test_explicit_snapshot_and_time_travel_keep_the_same_sequence_order(self):
         self.catalog.create_table('test.t', Schema.from_pyarrow_schema(
