@@ -21,17 +21,15 @@ from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pyarrow
 
-
 from pypaimon.common.predicate import Predicate
 from pypaimon.table.source.plan import ScanPlan
 from pypaimon.table.source.split import PlannedSplit
-from pypaimon.common.read_projection import ROW_KIND_COLUMN, OutputProjection, output_schema
+from pypaimon.common.read_projection import OutputProjection, output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 from pypaimon.torch.factory import TorchReadMixin
 
 from pypaimon.common import read_support
-from pypaimon.utils.arrow_utils import convert_rows_to_arrow_batch
 
 
 if TYPE_CHECKING:
@@ -42,8 +40,6 @@ if TYPE_CHECKING:
 @dataclass(eq=False, repr=False)
 class TableRead(TorchReadMixin, source.TableRead):
     """Public read facade selecting the configured execution backend."""
-
-    _row_kind_column = ROW_KIND_COLUMN
 
     table: "Table"
     predicate: Optional[Predicate]
@@ -147,10 +143,6 @@ class TableRead(TorchReadMixin, source.TableRead):
         """
         return self._execution._materialize(splits, parallelism, blob_parallelism)
 
-    @property
-    def nested_name_paths(self):
-        return self.output_projection.nested_name_paths() if self.output_projection else None
-
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
         return output_schema(self._execution.schema_for_read(self.read_type), self.output_projection)
@@ -211,7 +203,5 @@ class TableRead(TorchReadMixin, source.TableRead):
             ray_remote_args=ray_remote_args, concurrency=concurrency,
             override_num_blocks=override_num_blocks, read_args=read_args)
 
-    convert_rows_to_arrow_batch = staticmethod(convert_rows_to_arrow_batch)
 
-
-__all__ = ["TableRead", "ROW_KIND_COLUMN"]
+__all__ = ["TableRead"]

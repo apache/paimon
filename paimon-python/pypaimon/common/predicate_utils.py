@@ -255,7 +255,7 @@ def predicate_matches_physical_names(predicate: Optional[Predicate]) -> bool:
 
 
 def partition_selector(table, selector):
-    """Keep partition specs unbound until the receiving scanner is known."""
+    """Capture partition specs now and let the selected backend bind them."""
     if isinstance(selector, dict):
         return dict(selector) or None
     if selector is not None and (

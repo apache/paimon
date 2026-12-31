@@ -167,20 +167,20 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Shared request loaded an executor: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
-from pypaimon.read.table_scan import TableScan
+from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.write.update_validation import check_update_access
 
 table = SimpleNamespace(_read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
-scan = TableScan(table, None, None)
-request = scan.with_shard(1, 3)._scan_request()
-assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
+scan = ReadBuilder(table).new_scan()
+request = scan.with_shard(1, 3)._request
+assert request.shard == (1, 3)
 try:
-    scan.file_scanner.with_shard(3, 3)
+    scan.with_shard(3, 3)
 except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-assert scan._scan_request() == request
+assert scan._request == request
 table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
 assert check_update_access(table) is table
 '''

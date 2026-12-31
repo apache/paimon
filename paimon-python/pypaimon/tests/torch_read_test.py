@@ -1195,7 +1195,7 @@ class TorchReadTest(unittest.TestCase):
                     arrow.assert_not_called()
                     self.assertEqual(workers, dataset._blob_parallelism)
                     if not lazy:
-                        self.assertIn(read._row_kind_column, result[0])
+                        self.assertIn('_row_kind', result[0])
                 else:
                     arrow.assert_called_once()
                     self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))

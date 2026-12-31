@@ -380,6 +380,8 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/system_table_scan.py",
             "pypaimon/common/merge_engine_dispatch.py",
             "pypaimon/read/native_plan.py",
+            "pypaimon/read/file_scanner.py",
+            "pypaimon/read/streaming_table_scan.py",
             "pypaimon/read/native_row_iterator.py",
             "pypaimon/table/source/full_text_read.py",
             "pypaimon/table/source/vector_search_scan.py",

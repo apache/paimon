@@ -21,6 +21,7 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
 from pypaimon.common.read_support import MAX_TOTAL_BLOB_WORKERS, _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
@@ -75,7 +76,7 @@ def output_projection(read, *, internal_rows=False):
     aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
     if include_row_kind:
         # The leading transport field must not overwrite a user's alias.
-        kind = 'rowkind' if internal_rows else read._row_kind_column
+        kind = 'rowkind' if internal_rows else ROW_KIND_COLUMN
         while kind in aliases:
             kind = '_' + kind
         aliases = {kind: 'rowkind', **aliases}
@@ -91,8 +92,8 @@ def arrow_reader(reader, read):
     if read.include_row_kind:
         # Row kind is positional, even when a projection repeats field names.
         names = reader.schema.names
-        if names[0] != read._row_kind_column:
-            reader.rename_columns([read._row_kind_column, *names[1:]])
+        if names[0] != ROW_KIND_COLUMN:
+            reader.rename_columns([ROW_KIND_COLUMN, *names[1:]])
     return pa.RecordBatchReader.from_stream(reader)
 
 

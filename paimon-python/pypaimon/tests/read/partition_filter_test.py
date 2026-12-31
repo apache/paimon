@@ -153,10 +153,7 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
         builder = selected.new_read_builder().with_projection(['id'])
         builder.with_filter(predicates.equal('p', 'a'))
         builder.with_partition_filter(predicates.equal('region', 'west'))
-        scan = builder.new_scan()
-        scanner = scan.file_scanner
-        # None removes the explicit selection; p=a still prunes partitions.
-        scanner.partition_key_predicate = None
+        scan = builder.with_partition_filter(None).new_scan()
         with ExitStack() as stack:
             if view is table:
                 stack.enter_context(patch(
@@ -166,7 +163,7 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
             assert {tuple(split_partition(split).values) for split in plan.splits()} == {
                 ('east', 'a'), ('west', 'a')}
             assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
-            assert {tuple(entry.partition.values) for entry in scanner.plan_files()} == {
+            assert {(entry.spec['region'], entry.spec['p']) for entry in scan.list_partition_entries()} == {
                 ('east', 'a'), ('west', 'a')}
 
 
@@ -237,13 +234,8 @@ def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_cat
     finally:
         writer.close()
         commit.close()
-    # The owner's null marker is an ordinary value on the receiving table.
-    owner = python_table(table.copy({'partition.default-name': '20'}))
-    scanner = owner.new_read_builder().with_partition_filter({'pt': '20'}).new_scan().file_scanner
     for view in (table, python_table(table)):
-        scan = view.new_read_builder().new_scan()
-        scan.file_scanner = scanner
-        assert view.new_read_builder().new_read().to_arrow(scan.plan())['id'].to_pylist() == [3]
+        assert _read(view, {'pt': '20'})[1] == [3]
         assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
         assert _read(view, {'pt': 'missing'})[1] == [4]
         spec = {'pt': '10'}
@@ -256,16 +248,12 @@ def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_cat
             view.new_read_builder().with_partition_filter({'id': '1'}).new_scan().plan()
 
 
-def test_python_borrower_binds_native_partition_spec_on_each_plan(source):
+def test_reused_builder_does_not_rebind_an_existing_scan(source):
     table, _, _ = source
-    owner = table.new_read_builder().with_partition_filter({'p': 'a'}).new_scan()
-    builder = python_table(table).new_read_builder().with_projection(['id'])
-    scan = builder.new_scan()
-    scan.file_scanner = owner.file_scanner
-    read = builder.new_read()
-    assert sorted(read.to_arrow(scan.plan())['id'].to_pylist()) == [1, 3]
-    owner.partition_predicate['p'] = 'b'
-    assert sorted(read.to_arrow(scan.scan_with_stats()[0])['id'].to_pylist()) == [2, 4]
-    scan.partition_predicate = {'region': 'west', 'p': 'a'}
-    assert read.to_arrow(scan.plan())['id'].to_pylist() == [3]
-    assert owner.partition_predicate == {'p': 'b'}
+    for view in (table, python_table(table)):
+        builder = view.new_read_builder().with_projection(['id'])
+        first = builder.with_partition_filter({'p': 'a'}).new_scan()
+        second = builder.with_partition_filter({'p': 'b'}).new_scan()
+        read = builder.new_read()
+        assert sorted(read.to_arrow(first.plan())['id'].to_pylist()) == [1, 3]
+        assert sorted(read.to_arrow(second.scan_with_stats()[0])['id'].to_pylist()) == [2, 4]

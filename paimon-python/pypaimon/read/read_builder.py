@@ -22,6 +22,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
     ReadPredicateBuilder, normalize_filter, partition_selector, validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
+from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
 from pypaimon.common.read_projection import OutputProjection, output_fields, project_columns, table_read_fields
@@ -90,10 +91,6 @@ class _ReadOptions:
         """
         return self._read_type if self._read_type is not None else self.table.fields
 
-    def _nested_name_paths(self):
-        """List-projection paths available to the predicate builder."""
-        return self._output_projection.predicate_paths() if self._output_projection else None
-
     def new_predicate_builder(self) -> PredicateBuilder:
         return ReadPredicateBuilder.for_projection(self.table, self._read_type, self._output_projection)
 
@@ -148,14 +145,10 @@ class ReadBuilder(_ReadOptions, source.ReadBuilder):
 
     def new_scan(self) -> TableScan:
         self._validate_map_key_filter()
-        return TableScan(
-            table=self.table,
-            predicate=self._predicate,
-            limit=self._limit,
-            update_read=self._update_read,
-            partition_predicate=self._partition_filter,
-            read_type=self._read_type,
-        )
+        return TableScan(self.table, ScanRequest(
+            read_predicate=self._predicate, read_limit=self._limit, update_read=self._update_read,
+            partition_filter=self._partition_filter,
+            read_type=tuple(self._read_type) if self._read_type is not None else None))
 
     def _output_name_paths(self):
         return self._output_projection.nested_name_paths() if self._output_projection else None

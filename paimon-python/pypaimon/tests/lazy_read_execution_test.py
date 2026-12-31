@@ -68,7 +68,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
     assert plan.snapshot_id() == 7
     assert native.call_args[0][1].row_ranges == ((1, 4), (3, 8))
     request = native.call_args[0][1]
-    assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
+    assert request.shard == (1, 3)
 
 
 def test_preparation_failure_does_not_construct_python_scanner(table):
@@ -79,8 +79,8 @@ def test_preparation_failure_does_not_construct_python_scanner(table):
         with pytest.raises(RuntimeError, match='prepare'):
             scan.plan()
         create.assert_not_called()
-        request = scan._scan_request()
-        assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
+        request = scan._request
+        assert request.shard == (1, 3)
         assert request.row_ranges == ((1, 4),)
 
 
@@ -105,15 +105,12 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
     assert 'incremental_range' not in native.call_args.kwargs
 
 
-def test_explicit_scanner_access_and_mutation_remain_visible_to_native(table):
-    scan = table.new_read_builder().new_scan()
-    scanner = scan.file_scanner
-    assert scanner is scan.file_scanner
-    scanner.with_slice(2, 9).with_row_ranges([Range(20, 30)])
+def test_scan_forwards_slice_and_row_ids_to_native(table):
+    scan = table.new_read_builder().new_scan().with_slice(2, 9).with_row_ranges([Range(20, 30)])
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=_empty_plan()) as native:
         NativeTableScan(scan).plan()
     request = native.call_args[0][1]
-    assert (request.start_pos_of_this_subtask, request.end_pos_of_this_subtask) == (2, 9)
+    assert request.row_slice == (2, 9)
     assert native.call_args[0][1].row_ranges == ((20, 30),)
 
 

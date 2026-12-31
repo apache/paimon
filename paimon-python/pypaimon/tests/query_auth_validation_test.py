@@ -109,8 +109,7 @@ def _make_scan(auth_result, read_type, table):
     scan._execution = PythonTableScan(scan, lambda select: auth_result)
     table.identifier = "db.t"
     scan.table = table
-    scan._file_scanner = None
-    scan._scan_configuration = ScanRequest(read_type=read_type)
+    scan._request = ScanRequest(read_type=read_type)
     return scan
 
 

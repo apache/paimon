@@ -76,9 +76,9 @@ class _FakeScan(TableScan):
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         self.table = SimpleNamespace(identifier=Identifier("db", "table"))
         self.table.options = None
-        self._scan_configuration = ScanRequest()
-        self.file_scanner = SimpleNamespace(skip_level0=False, scan=lambda: plan)
+        self._request = ScanRequest()
         self._execution = PythonTableScan(self)
+        self._execution._file_scanner = lambda request: SimpleNamespace(skip_level0=False, scan=lambda: plan)
         self._execution._authorize = lambda all_columns, request: auth_result if all_columns else None
 
 

@@ -106,7 +106,7 @@ def summarize_splits(splits: List[Split]):
 
 
 def _partition_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
-    if scan.predicate is None:
+    if scan._request.read_predicate is None:
         return None
     table_partition_keys = scan.table.partition_keys or []
     if not table_partition_keys:
@@ -139,7 +139,7 @@ def _file_skipping(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
     # notably the "do not read level-0 file" rule for DV-enabled PK
     # tables, which is an LSM-shape decision rather than a predicate
     # test).
-    if scan.predicate is None:
+    if scan._request.read_predicate is None:
         return None
     return PruningStat(before=stats.entries_after_bucket, after=stats.entries_after_stats)
 

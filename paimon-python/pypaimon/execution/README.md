@@ -62,7 +62,7 @@ pypaimon/
     variant_read_type.py        Typed Variant projection metadata
   read/                         Public batch and streaming read APIs
     read_builder.py             Shared projection, predicate and reader configuration
-    scan_request.py             Scan options shared by TableScan and FileScanner
+    scan_request.py             Batch scan request shared by both backends
   write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
     merge_transform.py          Update schema and MERGE callback entry points
@@ -183,12 +183,12 @@ operation, the adapter raises `NotImplementedError` with the option for selectin
 Python. Setup and execution failures propagate to the caller. A captured
 row-ID plan and its table must use the same backend, as must the source and
 target of a table MERGE. Shared plans and commit messages keep their public representations.
-The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
-`StreamTableScan` are backend-neutral facades, including direct construction.
-Accessing file configuration does not construct a Python scanner. File plans
-require unrestricted whole-table authorization because they expose raw file
-metadata. Internal writer metadata restoration uses the selected executor's
-private scanner and retains its write authorization boundary.
+`TableScan` and `StreamReadBuilder` select the table's backend. The streaming
+builder returns the backend cursor directly. That cursor owns pending
+acknowledgements, restore and cancellation. Only Python execution constructs
+a file scanner. Native planning sends the request to Rust. Writer metadata
+restoration uses the selected executor's private scanner and retains its
+write authorization boundary.
 
 Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
@@ -226,29 +226,16 @@ Each backend accepts plans and explicit splits. Rust consumes SDK plans directly
 Python decodes SDK splits inside selectors and resolves nested selections
 before applying authorization. Each stream retains its original row kind.
 
-`TableScan` and its file scanner share one request. A scan that borrows another
-scanner keeps its own projection and follows the scanner's live settings until
-the receiving scan changes its configuration. Scanner hooks stay on the original
-view. Each scan retains its executor across changes. A shallow copy captures
-the same settings and binds a new executor.
+`TableScan` captures the builder's filters, projection, limit and update mode.
+Each `with_*` call replaces its immutable request. Row range endpoints are
+captured at configuration time and an empty list selects no rows. A shallow
+copy starts with the same request and binds its own executor.
 
-Use `with_row_ranges()` to replace a selection. The request captures range
-endpoints when configured and preserves an empty selection. Use `with_shard()`,
-`with_slice()`, `with_chunk_shuffle()` and `with_global_index_result()` to set
-the other selectors. A file scanner keeps no separate copy of the request,
-last snapshot or statistics. Read those results from the plan and
-`scan_with_stats()`. Pickle transfers the current scan configuration. Recreate
-scans and readers saved with older internal layouts.
-
-Python binds partition specs against the receiving table and uses the same
-request for authorization and file planning. Instance and subclass
-hooks require a Python table. The executor binds them after authorization and
-restores the scanner's methods when the operation finishes. Statistics are
-collected for one scan, including when the scanner is reused.
-Scanner hooks delegate base calls to the current Python scanner, preserving its
-snapshot and statistics when nested hooks change configuration. Unchanged query
-scopes reuse their grant and wrap the plan once. Adding protected filter fields
-requires a new grant. Explicit raw-file calls still require whole-table permission.
+Python uses one request for authorization and file planning. A restricted
+query can read authorized splits but cannot list raw file metadata or run
+`plan_all()`. Scan partition listings follow batch visibility. Catalog
+listings and `plan_all()` include level-zero files even when a normal batch
+read skips them. Statistics belong to one plan.
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
@@ -256,8 +243,7 @@ adding SELECT requirements. Shared input statistics stay outside either backend.
 Each backend owns its bucket arithmetic.
 
 Manifest-source and follow-up-scanner callbacks belong to Python execution
-internals. Public scanner configuration selects the existing snapshot, delta
-or changelog strategies without accepting custom scanner callbacks.
+internals. The Python planner selects the snapshot, delta or changelog strategy.
 Public writers and committers do not expose file writers, key extractors or
 file committers. Inspecting an unknown attribute never initializes another
 backend. Backend-owned schemas, routing and file state remain on the selected
@@ -460,8 +446,8 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. The public streaming scans and both cursors share polling,
-cancellation and checkpoint acknowledgement. Each cursor owns its generation
+batch arguments. Both backends use `StreamCursor` for polling, cancellation
+and checkpoint acknowledgement. Each cursor owns its generation
 and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
 late restore cannot reopen a closed cursor.
 

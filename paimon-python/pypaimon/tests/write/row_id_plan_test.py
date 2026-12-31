@@ -182,18 +182,18 @@ def test_single_group_uses_the_captured_index(table):
 
 
 @pytest.mark.execution_defaults
-def test_reused_file_scanner_keeps_the_receiving_projection(table):
+def test_scans_keep_their_projections_after_column_update(table):
     _append(table, [1, 2])
     write = table.new_batch_write_builder()
     update = write.new_update().new_update_by_row_id()
     write.new_commit().commit(update.update_columns(pa.table({'_ROW_ID': [0], 'v': [9]}), ['v']))
 
-    source = table.new_read_builder().with_projection(['id']).new_scan()
-    builder = table.new_read_builder().with_projection(['v'])
-    scan = builder.new_scan()
-    scan.file_scanner = source.file_scanner
+    builder = table.new_read_builder().with_projection(['id'])
+    source = builder.new_scan()
+    reader = builder.new_read()
+    scan = builder.with_projection(['v']).new_scan()
     assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
-    assert [field.name for field in source._scan_request().read_type] == ['id']
+    assert reader.to_arrow(source.plan())['id'].to_pylist() == [1, 2]
 
 
 @pytest.mark.execution_defaults

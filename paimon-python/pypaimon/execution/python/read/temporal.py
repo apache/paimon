@@ -157,7 +157,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            scan._execution._query_auth_fn, scan._read_type)
+            scan._execution._query_auth_fn, scan._request.read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(

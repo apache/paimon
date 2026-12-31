@@ -160,7 +160,8 @@ class PythonTableRead:
 
     @staticmethod
     def supports_row_id_projection(read):
-        return not read.include_row_kind and not read.nested_name_paths
+        projection = read.output_projection
+        return not read.include_row_kind and (projection is None or not projection.nested_name_paths())
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
