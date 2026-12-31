@@ -1344,6 +1344,25 @@ def test_invalid_commit_options_leave_no_data_files(tmp_path, native, key, value
     assert not any(path.is_file() for path in warehouse.rglob("bucket-*/*"))
 
 
+def test_append_invalid_datasets_commit_option_leaves_no_new_files(setup, tmp_path):
+    from pypaimon.schema.schema_change import SchemaChange
+
+    conn, sources = setup
+    conn.load_from_lerobot("robot", sources[0])
+    conn.catalog.alter_table("default.robot_datasets", [
+        SchemaChange.set_option("commit.max-retries", "invalid"),
+    ])
+
+    def data_files():
+        return {path for path in (tmp_path / "warehouse").rglob("bucket-*/*") if path.is_file()}
+
+    before = data_files()
+    assert before
+    with pytest.raises(ValueError, match="invalid"):
+        conn.append_to_lerobot("robot", sources[1], parallelism=1)
+    assert data_files() == before
+
+
 def test_native_commit_durations_use_native_parser(tmp_path):
     pytest.importorskip("pypaimon_rust")
     conn = pm.connect(options={"warehouse": str(tmp_path / "warehouse"), "native.enabled": True})
