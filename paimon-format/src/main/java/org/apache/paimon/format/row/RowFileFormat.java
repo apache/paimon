@@ -29,6 +29,7 @@ import org.apache.paimon.types.RowType;
 import javax.annotation.Nullable;
 
 import java.util.List;
+import java.util.function.Supplier;
 
 /** Row-store file format with block-level ZSTD compression and O(1) row-number lookup. */
 public class RowFileFormat extends FileFormat {
@@ -47,10 +48,10 @@ public class RowFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
-        return new RowFormatReaderFactory(dataSchemaRowType, projectedRowType);
+        return new RowFormatReaderFactory(dataSchemaSupplier.get(), projectedRowType);
     }
 
     @Override

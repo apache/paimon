@@ -122,7 +122,7 @@ public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
                     FileUtils.createFormatReader(
                                     fileIO,
                                     fileFormat.createReaderFactory(
-                                            manifestType,
+                                            () -> manifestType,
                                             projection.projectedType(),
                                             Collections.emptyList()),
                                     pathFactory.toPath(fileName),
@@ -194,7 +194,7 @@ public class IndexManifestFile extends ObjectsFile<IndexManifestEntry> {
                     fileIO,
                     fileFormat,
                     schema,
-                    fileFormat.createReaderFactory(schema, schema, new ArrayList<>()),
+                    fileFormat.createReaderFactory(() -> schema, schema, new ArrayList<>()),
                     fileFormat.createWriterFactory(schema),
                     compression,
                     pathFactory.indexManifestFileFactory(),

@@ -61,6 +61,7 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Vortex {@link FileFormat}. */
 public class VortexFileFormat extends FileFormat {
@@ -122,11 +123,11 @@ public class VortexFileFormat extends FileFormat {
 
     @Override
     public FormatReaderFactory createReaderFactory(
-            RowType dataSchemaRowType,
+            Supplier<RowType> dataSchemaSupplier,
             RowType projectedRowType,
             @Nullable List<Predicate> predicates) {
         return new VortexReaderFactory(
-                dataSchemaRowType, projectedRowType, predicates, workerThreads());
+                dataSchemaSupplier.get(), projectedRowType, predicates, workerThreads());
     }
 
     @Override
