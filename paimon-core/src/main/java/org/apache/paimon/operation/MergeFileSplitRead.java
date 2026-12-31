@@ -55,7 +55,6 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
@@ -385,55 +384,20 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
         }
 
         // Clustered files are ordered by the clustering columns instead of the primary key.
-        ReaderSupplier<KeyValue> source =
-                () ->
-                        createClusteringReader(
-                                partition, bucket, files, deletionFiles, null, keepDelete);
-        if (ioManager != null) {
-            return sortByKey(source, ioManager);
-        }
-
-        // Without a caller-provided IO manager, the sorted reader owns the spill directory.
-        IOManager temporary = IOManager.create(System.getProperty("java.io.tmpdir"));
-        try {
-            RecordReader<KeyValue> sorted = sortByKey(source, temporary);
-            return new RecordReader<KeyValue>() {
-                @Nullable
-                @Override
-                public RecordIterator<KeyValue> readBatch() throws IOException {
-                    return sorted.readBatch();
-                }
-
-                @Override
-                public void close() throws IOException {
-                    try {
-                        IOUtils.closeAll(sorted, temporary);
-                    } catch (Exception e) {
-                        throw new IOException(e);
-                    }
-                }
-            };
-        } catch (IOException | RuntimeException e) {
-            IOUtils.closeQuietly(temporary);
-            throw e;
-        }
-    }
-
-    private RecordReader<KeyValue> sortByKey(
-            ReaderSupplier<KeyValue> source, IOManager sortIOManager) throws IOException {
-        // Both sides must be able to spill independently of the table's write buffer settings.
+        // Only spill when the caller provides an IO manager, regardless of write buffer settings.
         SortBufferWriteBuffer buffer =
                 new SortBufferWriteBuffer(
                         keyType,
                         mergeSorter.valueType(),
                         null,
                         mergeSorter.memoryPool(),
-                        true,
+                        ioManager != null,
                         MemorySize.MAX_VALUE,
                         options.localSortMaxNumFileHandles(),
                         options.spillCompressOptions(),
-                        sortIOManager);
-        try (RecordReader<KeyValue> reader = source.get()) {
+                        ioManager);
+        try (RecordReader<KeyValue> reader =
+                createClusteringReader(partition, bucket, files, deletionFiles, null, keepDelete)) {
             RecordReader.RecordIterator<KeyValue> batch;
             while ((batch = reader.readBatch()) != null) {
                 try {
@@ -445,7 +409,8 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                 record.key(),
                                 record.value())) {
                             throw new IOException(
-                                    "Sort buffer for clustered files is full. Increase sort-spill-buffer-size.");
+                                    "Sort buffer for clustered files is full. Provide an IO manager "
+                                            + "via withIOManager or increase sort-spill-buffer-size.");
                         }
                     }
                 } finally {
@@ -457,8 +422,10 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                 buffer.clear();
                 return new EmptyRecordReader<>();
             }
-            // Spill the rest, as the other side of a diff sorts with the same memory pool.
-            buffer.flushMemory();
+            // Both sides of the diff sort with the same memory pool.
+            if (ioManager != null) {
+                buffer.flushMemory();
+            }
             return buffer.createReader(
                     keyComparator, unwrapLookup(mfFactory).create(actualReadType()));
         } catch (IOException | RuntimeException e) {

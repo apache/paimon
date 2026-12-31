@@ -66,6 +66,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -290,7 +291,7 @@ class ClusteringTableTest {
                         GenericRow.of(7, 70)));
         compact(table);
 
-        assertThat(incrementalDiff(table, before))
+        assertThat(incrementalDiff(table, before, false))
                 .containsExactlyInAnyOrder("+I[2, 5]", "+I[7, 70]");
         assertThat(incrementalDiff(new AuditLogTable((FileStoreTable) table), before))
                 .containsExactlyInAnyOrder("+I[+I, 2, 5]", "+I[-D, 5, 20]", "+I[+I, 7, 70]");
@@ -382,8 +383,9 @@ class ClusteringTableTest {
         options.put(SORT_SPILL_BUFFER_SIZE.key(), "256 kb");
         options.put(PAGE_SIZE.key(), "32 kb");
         assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
-        assertThat(incrementalDiff(table.copy(options), before, false))
-                .containsExactly("+I[100, -1]");
+        assertThatThrownBy(() -> incrementalDiff(table.copy(options), before, false))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("withIOManager");
 
         options.put(WRITE_BUFFER_SPILLABLE.key(), "false");
         assertThat(incrementalDiff(table.copy(options), before)).containsExactly("+I[100, -1]");
