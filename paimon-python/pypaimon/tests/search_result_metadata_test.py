@@ -82,8 +82,19 @@ def test_metadata_only_skips_final_lookup(docs, batch, projection, indexed):
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
 
 
+def test_scored_result_transport_preserves_shifted_and_unselected_hits():
+    from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
+
+    source = DictBasedScoredIndexResult({1: 0.25, 3: 0.75})
+    best = pickle.loads(pickle.dumps(source.top_k(1).offset(10)))
+    assert list(best.results()) == [13]
+    best.results().add(11)
+    assert [best.score_getter()(row) for row in best.results()] == [0.25, 0.75]
+    empty = pickle.loads(pickle.dumps(ScoredGlobalIndexResult.create_empty()))
+    assert empty.is_empty() and empty.score_getter()(0) == 0.0
+
+
 def test_offset_preserves_native_ranking_and_restored_scores():
-    import pickle
     GlobalIndexResult = pytest.importorskip('pypaimon_rust').GlobalIndexResult
     from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
 
@@ -173,7 +184,7 @@ def test_top_k_can_restore_original_hits(docs, inspect_first):
     best = hits.top_k(2).top_k(1)
     if is_rust_table(single._table) and not inspect_first:
         assert "_id_to_scores" not in vars(hits)
-        best = pickle.loads(pickle.dumps(best))
+    best = pickle.loads(pickle.dumps(best))
     row_id = next(row["_ROW_ID"] for row in docs.scan().select(["id"]).with_row_id().to_list()
                   if row["id"] == 2)
     best.results().add(row_id)

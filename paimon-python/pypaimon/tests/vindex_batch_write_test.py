@@ -24,7 +24,9 @@ import pyarrow as pa
 
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
-from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder, _write_vector_batch
+from pypaimon.execution.python.globalindex.create_global_index import (
+    PythonGlobalIndexBuilder, _IndexBuildContext, _write_vector_batch,
+)
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import VindexVectorIndexWriter
 from pypaimon.schema.data_types import ArrayType, AtomicType
 from pypaimon.utils.range import Range
@@ -187,11 +189,10 @@ class VindexBatchWriteTest(unittest.TestCase):
         })
         read._to_managed_arrow_batch_reader.return_value = table.to_reader()
         module = 'pypaimon.execution.python.globalindex.create_global_index'
-        with patch(module + '._split_by_global_index_shard', return_value=[
-            (Mock(), Range(0, 9)),
-        ]), patch(module + '.ADD_BATCH_SIZE', 1):
+        context = _IndexBuildContext(builder, Mock(), read, b"source")
+        with patch(module + '.ADD_BATCH_SIZE', 1):
             with self.assertRaisesRegex(ValueError, '_ROW_ID is null'):
-                builder._build_generic_index([], [], Mock(), read, IndexPathProvider(builder._table))
+                builder._build_generic_index([(Mock(), Range(0, 9))], context, IndexPathProvider(builder._table))
         writer.write_batch.assert_not_called()
         writer.finish.assert_not_called()
         writer.close.assert_called_once()

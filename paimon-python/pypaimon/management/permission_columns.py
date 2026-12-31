@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Iterable, Optional, Tuple
 
 from pypaimon.common.java_string import is_blank
 
@@ -38,15 +38,6 @@ class PermissionColumns:
 
     def get_excluded_column_names(self) -> Optional[Tuple[str, ...]]:
         return self._excluded_column_names
-
-    def to_dict(self) -> Dict[str, Any]:
-        from pypaimon.execution.python.rest.management import permission_columns_to_dict
-        return permission_columns_to_dict(self)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "PermissionColumns":
-        from pypaimon.execution.python.rest.management import permission_columns_from_dict
-        return permission_columns_from_dict(cls, data)
 
     def __eq__(self, other):
         if not isinstance(other, PermissionColumns):

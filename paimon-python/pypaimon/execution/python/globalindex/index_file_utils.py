@@ -47,6 +47,13 @@ class PositionOutput:
         self._output_stream.close()
 
 
+def index_field_ids(meta) -> tuple:
+    """Ordered index key. Centroid filter fields are auxiliary to the vector key."""
+    if not meta.extra_field_ids or meta.is_centroid_index():
+        return (meta.index_field_id,)
+    return (meta.index_field_id, *meta.extra_field_ids)
+
+
 def new_global_index_file_name(prefix: str) -> str:
     return "%s-global-index-%s.index" % (prefix, uuid.uuid4())
 

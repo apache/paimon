@@ -18,6 +18,7 @@
 """Vector search global index result."""
 
 from abc import abstractmethod
+from functools import partial
 from typing import Callable, Dict, Optional
 
 from pypaimon.globalindex.global_index_result import GlobalIndexResult, _offset_bitmap
@@ -26,6 +27,14 @@ from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 # Type alias for score getter function
 ScoreGetter = Callable[[int], Optional[float]]
+
+
+def _offset_score(getter: ScoreGetter, offset: int, row_id: int) -> Optional[float]:
+    return getter(row_id - offset)
+
+
+def _empty_score(row_id: int) -> float:
+    return 0.0
 
 
 class ScoredGlobalIndexResult(GlobalIndexResult):
@@ -47,7 +56,7 @@ class ScoredGlobalIndexResult(GlobalIndexResult):
 
         rows = self.results()
         getter = self.score_getter()
-        return SimpleScoredGlobalIndexResult(_offset_bitmap(rows, offset), lambda row_id: getter(row_id - offset))
+        return SimpleScoredGlobalIndexResult(_offset_bitmap(rows, offset), partial(_offset_score, getter, offset))
 
     def or_(self, other: GlobalIndexResult) -> GlobalIndexResult:
         """Returns the union of this result and the other result."""
@@ -84,7 +93,7 @@ class ScoredGlobalIndexResult(GlobalIndexResult):
     @staticmethod
     def create_empty() -> 'ScoredGlobalIndexResult':
         """Returns an empty ScoredGlobalIndexResult."""
-        return SimpleScoredGlobalIndexResult(RoaringBitmap64(), lambda row_id: 0.0)
+        return SimpleScoredGlobalIndexResult(RoaringBitmap64(), _empty_score)
 
     @staticmethod
     def create(
@@ -124,4 +133,4 @@ class DictBasedScoredIndexResult(ScoredGlobalIndexResult):
         return self._bitmap
 
     def score_getter(self) -> ScoreGetter:
-        return lambda row_id: self._id_to_scores.get(row_id)
+        return self._id_to_scores.get

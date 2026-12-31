@@ -30,9 +30,13 @@ def test_index_metadata_does_not_load_array_libraries_or_execution():
 import sys
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC, GlobalIndexMeta
+from pypaimon.globalindex import index_request
+
+assert not hasattr(index_request, 'IndexRequest')
 
 meta = GlobalIndexMeta(0, 1, 2, [3], CENTROID_INDEX_MAGIC + b"\x01R")
 assert meta.has_centroid_scalar_fields() and meta.is_centroid_router()
+assert not hasattr(meta, 'index_field_ids')
 assert 'pyarrow' not in sys.modules and 'numpy' not in sys.modules
 assert 'pypaimon.execution.python' not in sys.modules
 """

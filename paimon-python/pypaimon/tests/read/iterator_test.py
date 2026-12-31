@@ -28,7 +28,7 @@ from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 

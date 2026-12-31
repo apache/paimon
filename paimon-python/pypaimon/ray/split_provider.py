@@ -32,7 +32,7 @@ from functools import partial
 from operator import itemgetter
 from typing import Dict, Iterable, List, Optional, Union
 
-from pypaimon.common.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.source.indexed_split import IndexedSplit, has_nested_selection
 from pypaimon.table.source.plan import ScanPlan, is_native_plan, resolve_read_input
 from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split

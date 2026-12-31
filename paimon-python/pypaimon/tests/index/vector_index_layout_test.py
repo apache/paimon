@@ -125,6 +125,10 @@ def test_centroid_shards_and_bitmap_filter(catalog):
     assert table.create_global_index('embedding', 'ivf-flat', options=CENTROID,
                                      extra_fields={'status': 'bitmap', 'tenant': 'bitmap'}) == 5
     files = indexes._files(table)
+    for view in (table, python_table(table)):
+        with pytest.raises(ValueError, match='column'):
+            view.drop_global_index(['embedding', 'status', 'tenant'], 'ivf-flat')
+        assert view.drop_global_index('embedding', 'ivf-flat', dry_run=True) == len(files)
     roles = Counter(file.global_index_meta.index_meta[:10] for file in files)
     assert roles == {b'PAIMCENT\x01R': 1, b'PAIMCENT\x01S': 2, b'PAIMCENT\x01B': 2}
     assert sum(file.global_index_meta.is_centroid_router() for file in files) == 1
@@ -538,6 +542,14 @@ def test_invalid_multi_vector_queries_and_index_layout(tmp_path):
         table.create_global_index('embedding', 'ivf-flat', options=CENTROID)
     with pytest.raises(Exception, match='cosine'):
         table.create_global_index('embedding', 'ivf-flat', options=RANGE)
+
+
+def test_python_multi_vector_column_requires_native_for_single_and_matrix_queries(filesystem_catalog):
+    schema = pa.schema([('embedding', pa.list_(pa.list_(pa.float32())))])
+    table = python_table(_table(filesystem_catalog, schema))
+    for builder in (_single(table), _single(table).with_multi_vector([[1, 0], [0, 1]])):
+        with pytest.raises(NotImplementedError, match='MultiVector search requires native.enabled'):
+            builder.new_vector_search_read()
 
 
 def test_matrix_search_requires_an_embedding_list_column(filesystem_catalog):

@@ -402,6 +402,43 @@ def test_both_index_types_can_share_one_explicit_commit(rest_catalog):
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]
 
 
+@pytest.mark.parametrize('native_writer', [False, True])
+@pytest.mark.parametrize('block_size', ['16 kb', '1 b'])
+@pytest.mark.parametrize('dtype,values', [
+    # Little-endian byte order is 256, 1, 2.
+    (pa.int32(), [1, 2, 256]),
+    # The first two keys differ by one nanosecond.
+    (pa.timestamp('ns'), [255000000, 255000001, 256000000]),
+])
+def test_bitmap_dictionary_order_across_backends(rest_catalog, native_writer, block_size, dtype, values):
+    catalog, _ = rest_catalog
+    schema = pa.schema([('id', pa.int32()), ('value', dtype)])
+    table = _create(catalog, schema=schema, options={
+        'sorted-index.records-per-range': '100',
+        'bitmap-index.dictionary-block-size': block_size,
+        'bitmap-index.compression': 'none',
+    })
+    first, second, third = pa.array(values, type=dtype).to_pylist()
+    _append(table, [{'id': i, 'value': v} for i, v in enumerate([first, second, third, first])], schema)
+    python = _python_table(table)
+    writer = table if native_writer else python
+    assert writer.create_global_index('value', 'bitmap') == 1
+    _assert_index_source(_files(table), 1, table.table_schema.id)
+    unindexed = table.copy({'global-index.enabled': 'false'})
+    predicates = table.new_read_builder().new_predicate_builder()
+    for predicate, expected in [
+        (predicates.equal('value', first), [0, 3]),
+        (predicates.equal('value', second), [1]),
+        (predicates.equal('value', third), [2]),
+        (predicates.less_than('value', second), [0, 3]),
+    ]:
+        assert _ids(unindexed, predicate) == expected
+        plan = native_plan(table, ScanRequest(read_predicate=predicate))
+        assert any(split.row_ranges() is not None for split in plan.splits())
+        assert _ids(table, predicate) == expected
+        assert _ids(python, predicate) == expected
+
+
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 @pytest.mark.parametrize('source_schema_id', [0, -1])
 def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, source_schema_id):

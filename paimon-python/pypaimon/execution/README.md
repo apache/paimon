@@ -50,12 +50,13 @@ pypaimon/
     data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
     split_serializer.py         Cross-language SplitSerializer frames
     file_io.py                  Storage contract and filesystem factory entry point
+    metadata.py                 Field comparisons for index metadata and subclasses
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
     predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
     read_projection.py          Reader fields, projected names and Arrow result schemas
-    read_support.py             Reader ownership and output helpers
+    read_support.py             Reader cleanup, state restoration and read options
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
@@ -66,7 +67,6 @@ pypaimon/
   write/                        Public updates, commits and commit callbacks
   table/data_evolution_merge_into.py  MERGE clauses, column references and entry point
   globalindex/                  Public index contracts and backend coordination
-    vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
   manifest/                     Reader contracts, manifest entries and schemas
@@ -88,12 +88,14 @@ pypaimon/
     write.py                    Write planning, group tasks and partition statistics
     write_schema.py             Conversion from Ray blocks to the target Arrow schema
     datasink.py                 Worker writes, coordinator commits and snapshot reporting
-    vector_index_build.py       Ray index tasks, shard workers and failure draining
+    global_index_build.py       Native Ray index tasks, shard workers and failure draining
   execution/
     common/
       write.py                  Shared builder options and distributed write methods
       catalog.py                Load data and system tables on the selected branch
       stream_cursor.py          Polling, restore and progress for both streaming backends
+      vindex_input.py           Vector index input callbacks and stream ownership
+      vindex_reader.py          Lazy initialization and close for standalone vector readers
       commit.py                 Publication, callbacks and file increment filtering
       commit_message.py         Mutable file increments for Python writers and native imports
       commit_options.py         Commit settings and retry limits shared with Ray
@@ -268,7 +270,9 @@ queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
 including for a shard starting at zero. Emptiness checks, offsets and top-k
 selection stay in Rust and preserve the read snapshot. Once a caller obtains the
 mutable bitmap, future operations use its current contents. Python execution
-owns the paimon-vindex writer options and the full-text SDK metadata codec.
+owns vector type checks, the paimon-vindex writer options and the full-text
+SDK metadata codec. Built-in scored results support pickle after selection,
+offsets and bitmap access. Custom score getters must themselves support pickle.
 The public query types share one conversion from global to shard-local row IDs.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
@@ -315,7 +319,9 @@ partition literal normalization. Explicit builders and Ray planning produce
 staged messages. Python binds partition predicate positions to its partition
 row layout. Rust binds by name. Publication checks row ID coverage on tracked
 append tables and indexed column changes on Data Evolution tables.
-Primary-key tables use their own file indexes.
+The Python builder captures the scan snapshot and schema once and passes
+them to local and Ray workers for every index shard. Primary-key tables use
+their own file indexes.
 The public sorted index metadata type delegates binary encoding to
 `execution/python/globalindex`. Centroid marker checks are pure metadata
 operations. The Python manifest layer validates complete centroid groups.
@@ -418,6 +424,82 @@ selects latest. Shard callbacks use an internal binding bridge; they are not par
 Plan/Read API. SDK vector, batch-vector, full-text and hybrid builders share
 one `execute()` entry point. PyPaimon's existing public search methods delegate
 to it through the Native adapters.
+
+## Migrating index implementations
+
+* Replace internal imports of `pypaimon.globalindex.vindex_input` with
+  `pypaimon.execution.common.vindex_input`. The standalone reader import
+  in `pypaimon.globalindex.vindex_reader` is unchanged. Shared execution
+  now owns lazy initialization, cancellation and close. Python vector type
+  checks moved to `pypaimon.execution.python.globalindex.vindex_options`.
+* Replace direct imports of `pypaimon.globalindex.index_request.IndexRequest`
+  with `GlobalIndexBuilder` or `GlobalIndexDropper` from `pypaimon.globalindex`.
+  Their shared request base is private.
+* Rebuild uncommitted Python vector or full-text shards produced by older
+  workers before publishing them. Those messages lack the scan metadata
+  needed to detect concurrent column updates.
+* Python local and Ray builds plan shards on the driver. Custom scan
+  implementations must supply the scan snapshot ID for nonempty plans.
+  Keep that snapshot available until commit. Upgrade drivers and workers
+  together so they use the same build context.
+* Upgrade Python readers before writing new Bitmap indexes. Readers accept
+  both legacy byte order and the logical key order used by Native. A legacy
+  Python Bitmap index with no build schema can still require a full scan
+  in Native. Drop and rebuild it to enable ordered probes. If you tested an
+  earlier build that recorded a schema ID on a byte-ordered dictionary,
+  rebuild that index before using it with Native.
+* Rebuild Python Bitmap and BTree indexes on timestamps with precision
+  greater than six. Old Python builds lost sub-microsecond digits. Python
+  skips scalar indexes for the affected field if any shard has snapshot-only
+  source metadata. Native can still use an old BTree, so disable global
+  indexes for affected reads until the rebuild completes.
+* `IndexFileMeta` equality includes deletion vector ranges, the external
+  path and global index metadata. To group files by type and name alone,
+  use `(file.index_type, file.file_name)`.
+* Python build, drop and manifest code uses `index_field_ids(meta)` from
+  `pypaimon.execution.python.globalindex.index_file_utils` to match definitions.
+  A multi-column `es-index` uses all its columns in key order. A centroid
+  vector index uses the vector field alone. Update conflict checks still
+  include auxiliary scalar fields.
+* For `fm`, `multivalue` and `rtree`, pass a single index column to create
+  or drop. Both backends validate the key before applying the partition
+  selection, including an empty selection.
+* `IndexFileMeta`, `DeletionVectorMeta`, `GlobalIndexMeta` and `GlobalIndexIOMeta`
+  compare their declared fields across subclasses. A client can annotate a
+  staged delete without changing its identity. The manifest checks persisted
+  fields independently of a custom `IndexFileMeta.__eq__`. A changed
+  external path, deletion vector range or index source invalidates the delete.
+* Internal readers that prepend a row-kind column should import
+  `_add_row_kind_to_schema` from `pypaimon.common.read_projection`.
+  `pypaimon.common.read_support` now handles cleanup without loading Arrow.
+  When closing multiple resources, `close_read_sources` attempts every
+  close and preserves the original read error or the first cleanup failure.
+
+## Migrating management code
+
+REST and Native call `request.resource()` once when listing permissions and
+validate the access filter against that target. The constructor validates
+the original resource without calling the override. Subclasses can set up
+their target after `super().__init__()` or build it from the five getters
+for the original resource type, database, table, function and view.
+Custom JSON field names on a `PermissionResource` subclass affect its JSON
+representation only. The REST query uses `resourceType`, `database`, `table`,
+`function` and `view` for the target.
+
+The nested values below no longer have standalone `to_dict()` or `from_dict()`
+methods. Use the enclosing record for REST JSON. Each example assumes the
+corresponding field is present and `payload` contains the full record.
+
+| Value | Write the nested field | Read it from a response |
+| --- | --- | --- |
+| `PermissionColumns` | `assignment.to_dict()["columns"]` | `PermissionAssignment.from_dict(payload).get_columns()` |
+| `RowFilter` | `policy.to_dict()["rowFilter"]` | `DataPolicy.from_dict(payload).get_row_filter()` |
+| `ColumnMask` | `policy.to_dict()["columnMask"]` | `DataPolicy.from_dict(payload).get_column_mask()` |
+
+For a standalone value, use its constructor and getters. For example,
+`RowFilter(data["predicate"])` reads a filter and `get_predicate()` returns
+the predicate string. To submit a new grant, construct a `PermissionAssignment`
+so the client validates the access and expiration time.
 
 ## Corresponding execution APIs
 
@@ -553,7 +635,9 @@ Close retained readers on completion, cancellation and failures. Cleanup errors
 must not replace a primary read/conversion failure. Ray adapters close their
 worker readers, and Torch prefetch producers observe cancellation while waiting
 on a full queue. Vindex initialization/close support callback reentry without
-publishing a candidate cancelled during initialization.
+publishing a candidate cancelled during initialization. When a parallel input
+callback closes its own reader, the loader drains the reads and releases the
+candidate. An independent caller waits for initialization to finish.
 
 Tests cover process-isolated backend imports, public hooks and serialization,
 empty results versus unsupported operations, source cleanup, fallback boundaries

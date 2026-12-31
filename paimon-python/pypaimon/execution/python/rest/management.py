@@ -40,33 +40,6 @@ def permission_resource_from_dict(cls, data):
                data.get(cls.FIELD_VIEW))
 
 
-def permission_columns_to_dict(value):
-    names = value.get_column_names()
-    if names is not None:
-        return {value.FIELD_COLUMN_NAMES: list(names)}
-    return {value.FIELD_EXCLUDED_COLUMN_NAMES: list(value.get_excluded_column_names())}
-
-
-def permission_columns_from_dict(cls, data):
-    return cls(data.get(cls.FIELD_COLUMN_NAMES), data.get(cls.FIELD_EXCLUDED_COLUMN_NAMES))
-
-
-def row_filter_to_dict(value):
-    return {value.FIELD_PREDICATE: value.get_predicate()}
-
-
-def row_filter_from_dict(cls, data):
-    return cls(data.get(cls.FIELD_PREDICATE))
-
-
-def column_mask_to_dict(value):
-    return {value.FIELD_ON_COLUMN: value.get_on_column(), value.FIELD_TRANSFORM: value.get_transform()}
-
-
-def column_mask_from_dict(cls, data):
-    return cls(data.get(cls.FIELD_ON_COLUMN), data.get(cls.FIELD_TRANSFORM))
-
-
 def permission_assignment_to_dict(value):
     resource = value.get_resource()
     columns = value.get_columns()
@@ -76,7 +49,12 @@ def permission_assignment_to_dict(value):
         value.FIELD_PRINCIPAL: value.get_principal(),
     }
     if columns is not None:
-        result[value.FIELD_COLUMNS] = permission_columns_to_dict(columns)
+        names = columns.get_column_names()
+        if names is not None:
+            result[value.FIELD_COLUMNS] = {columns.FIELD_COLUMN_NAMES: list(names)}
+        else:
+            result[value.FIELD_COLUMNS] = {
+                columns.FIELD_EXCLUDED_COLUMN_NAMES: list(columns.get_excluded_column_names())}
     if value.get_expire_time() is not None:
         result[value.FIELD_EXPIRE_TIME] = value.get_expire_time()
     return result
@@ -84,23 +62,18 @@ def permission_assignment_to_dict(value):
 
 def assignment_fields(cls, data):
     resource = data.get(cls.FIELD_RESOURCE)
+    if resource is not None:
+        resource = permission_resource_from_dict(PermissionResource, resource)
     columns = data.get(cls.FIELD_COLUMNS)
-    return (None if resource is None else permission_resource_from_dict(PermissionResource, resource),
-            data.get(cls.FIELD_ACCESS), data.get(cls.FIELD_PRINCIPAL),
-            None if columns is None else permission_columns_from_dict(PermissionColumns, columns),
-            data.get(cls.FIELD_EXPIRE_TIME))
+    if columns is not None:
+        columns = PermissionColumns(columns.get(PermissionColumns.FIELD_COLUMN_NAMES),
+                                    columns.get(PermissionColumns.FIELD_EXCLUDED_COLUMN_NAMES))
+    return (resource, data.get(cls.FIELD_ACCESS), data.get(cls.FIELD_PRINCIPAL),
+            columns, data.get(cls.FIELD_EXPIRE_TIME))
 
 
 def permission_assignment_from_dict(cls, data):
-    # Like Java's Jackson constructor, listing a grant preserves server values.
-    # Incoming grant requests pass the same fields through the validating constructor.
-    expire_time = data.get(cls.FIELD_EXPIRE_TIME)
-    if expire_time is not None and not isinstance(expire_time, str):
-        raise TypeError("expireTime must be a string, got {!r}.".format(expire_time))
-    assignment = cls.__new__(cls)
-    (assignment._resource, assignment._access, assignment._principal,
-     assignment._columns, assignment._expire_time) = assignment_fields(cls, data)
-    return assignment
+    return cls._from_response_fields(*assignment_fields(cls, data))
 
 
 def policy_fields_to_dict(value):
@@ -108,9 +81,12 @@ def policy_fields_to_dict(value):
     row_filter = value.get_row_filter()
     column_mask = value.get_column_mask()
     if row_filter is not None:
-        result[value.FIELD_ROW_FILTER] = row_filter_to_dict(row_filter)
+        result[value.FIELD_ROW_FILTER] = {row_filter.FIELD_PREDICATE: row_filter.get_predicate()}
     if column_mask is not None:
-        result[value.FIELD_COLUMN_MASK] = column_mask_to_dict(column_mask)
+        result[value.FIELD_COLUMN_MASK] = {
+            column_mask.FIELD_ON_COLUMN: column_mask.get_on_column(),
+            column_mask.FIELD_TRANSFORM: column_mask.get_transform(),
+        }
     result[value.FIELD_PRINCIPAL] = value.get_principal()
     return result
 
@@ -118,9 +94,12 @@ def policy_fields_to_dict(value):
 def policy_fields_from_dict(cls, data):
     row_filter = data.get(cls.FIELD_ROW_FILTER)
     column_mask = data.get(cls.FIELD_COLUMN_MASK)
-    return (None if row_filter is None else row_filter_from_dict(RowFilter, row_filter),
-            None if column_mask is None else column_mask_from_dict(ColumnMask, column_mask),
-            data.get(cls.FIELD_PRINCIPAL))
+    if row_filter is not None:
+        row_filter = RowFilter(row_filter.get(RowFilter.FIELD_PREDICATE))
+    if column_mask is not None:
+        column_mask = ColumnMask(column_mask.get(ColumnMask.FIELD_ON_COLUMN),
+                                 column_mask.get(ColumnMask.FIELD_TRANSFORM))
+    return row_filter, column_mask, data.get(cls.FIELD_PRINCIPAL)
 
 
 def data_policy_to_dict(value):
