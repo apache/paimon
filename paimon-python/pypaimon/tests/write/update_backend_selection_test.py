@@ -52,7 +52,7 @@ with patch('pypaimon.execution.native.write.native_update.create_native_shard_up
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
     prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2,
-                                    stream=False, plan=None, configured=None)
+                                    stream=False, plan=None, owner=None)
     assert shard.arrow_reader() is core.arrow_reader.return_value
     data = object()
     try:

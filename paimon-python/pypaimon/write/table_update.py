@@ -31,7 +31,6 @@ from pypaimon.table.table import Table
 from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId, create_row_id_update_execution
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
 
@@ -43,11 +42,15 @@ class TableUpdate:
         self.table = table
         self.commit_user = commit_user
         self.update_cols = None
-        self._configured = None
         self.projection = None
 
     def with_update_type(self, update_cols: List[str]):
-        self.update_cols, self._configured = self.table._write.configure_update(self, update_cols)
+        """Select columns for matched rows. Omit the projection to update all columns.
+
+        An explicit empty projection is invalid for upserts. MERGE clauses
+        specify their own assignments independently of this selection.
+        """
+        self.update_cols = self.table._write.configure_update(self, update_cols)
         return self
 
     def with_read_projection(self, projection: List[str]):
@@ -58,44 +61,10 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
+        from pypaimon.execution.common.row_id import create_shard_update_execution
         return create_shard_update_execution(
             self.table, self.projection, self.update_cols, self.commit_user,
-            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), configured=self._configured)
-
-    def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[BatchCommitMessage]:
-        return self.table._write.row_update(self, commit_identifier).update_by_arrow_with_row_id(table)
-
-    def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[BatchCommitMessage]:
-        request = TableUpsertByKey(self.table, self.commit_user, commit_identifier)
-        operation = self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
-        return operation.upsert()
-
-    def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
-                    commit_identifier: int) -> List[BatchCommitMessage]:
-        from pypaimon.table.data_evolution_merge_into import merge_into
-        return merge_into(self.table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-                          commit_user=self.commit_user, commit_identifier=commit_identifier)
-
-    def _update_by_predicate(
-            self, predicate: Optional[Predicate], assignments: Mapping[str, Any],
-            commit_identifier: int, read_columns: Optional[Sequence[str]] = None) -> List[BatchCommitMessage]:
-        """Shared implementation for SQL-like ``UPDATE ... WHERE ...``.
-
-        ``predicate`` identifies the target rows. Assignment values may be
-        literals or callables receiving one matched logical file group as an
-        Arrow table.
-        """
-        operation = self.table._write.predicate_update(
-            self, predicate, assignments, commit_identifier, read_columns)
-        return operation.update(assignments, read_columns)
-
-    def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[BatchCommitMessage]:
-        operation = self.table._write.predicate_delete(self, predicate, commit_identifier)
-        return operation.delete()
-
-    def _delete_by_row_id(self, row_ids: RowIdInput, commit_identifier: int) -> List[BatchCommitMessage]:
-        operation = self.table._write.row_id_delete(self, commit_identifier)
-        return operation.delete_by_row_id(row_ids)
+            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate), owner=self)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -106,11 +75,11 @@ class BatchTableUpdate(TableUpdate):
             self, _precomputed_files_info=None) -> TableUpdateByRowId:
         """Create a row-id updater using this batch update's commit user."""
         return create_row_id_update_execution(
-            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info)
+            self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER, _precomputed_files_info, owner=self)
 
     def update_by_arrow_with_row_id(self, table: pa.Table) -> List[BatchCommitMessage]:
         """Apply column updates keyed by ``_ROW_ID`` to existing rows."""
-        return self._update_by_arrow_with_row_id(table, BATCH_COMMIT_IDENTIFIER)
+        return self.table._write.row_update(self, BATCH_COMMIT_IDENTIFIER).update_by_arrow_with_row_id(table)
 
     def update_by_arrow_batches_with_row_id(self, tables: Iterable[pa.Table]) -> List[BatchCommitMessage]:
         """Apply row-id updates from batches using one target-file index.
@@ -124,7 +93,9 @@ class BatchTableUpdate(TableUpdate):
 
     def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[BatchCommitMessage]:
         """Upsert an Arrow table or rows into an append-only table by key."""
-        return self._upsert_by_key(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
+        return self.table._write.upsert(
+            self, rows, upsert_keys, self.update_cols,
+            commit_identifier=BATCH_COMMIT_IDENTIFIER)
 
     def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[BatchCommitMessage]:
         """Backward-compatible Arrow entry point for upsert_by_key."""
@@ -137,23 +108,19 @@ class BatchTableUpdate(TableUpdate):
             read_columns: Optional[Sequence[str]] = None,
     ) -> List[BatchCommitMessage]:
         """Update rows using literal or Arrow callable assignments."""
-        return self._update_by_predicate(
-            predicate,
-            assignments,
-            BATCH_COMMIT_IDENTIFIER,
-            read_columns,
-        )
+        return self.table._write.predicate_update(
+            self, predicate, assignments, BATCH_COMMIT_IDENTIFIER, read_columns)
 
     def delete_by_predicate(
             self,
             predicate: Optional[Predicate],
     ) -> List[BatchCommitMessage]:
         """Delete rows matching ``predicate`` using deletion vectors."""
-        return self._delete_by_predicate(predicate, BATCH_COMMIT_IDENTIFIER)
+        return self.table._write.predicate_delete(self, predicate, BATCH_COMMIT_IDENTIFIER)
 
     def delete_by_row_id(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow ``_ROW_ID`` values using deletion vectors."""
-        return self._delete_by_row_id(row_ids, BATCH_COMMIT_IDENTIFIER)
+        return self.table._write.row_id_delete(self, row_ids, BATCH_COMMIT_IDENTIFIER)
 
     def merge_into(
             self,
@@ -164,13 +131,10 @@ class BatchTableUpdate(TableUpdate):
             when_not_matched: Sequence = (),
     ) -> List[BatchCommitMessage]:
         """Prepare batch MERGE INTO commit messages."""
-        return self._merge_into(
-            source,
-            on,
-            when_matched,
-            when_not_matched,
-            BATCH_COMMIT_IDENTIFIER,
-        )
+        from pypaimon.execution.common.merge_inputs import prepare_merge
+        return prepare_merge(
+            self.table, source, on, when_matched, when_not_matched, self.commit_user,
+            BATCH_COMMIT_IDENTIFIER, stream=False, owner=self)
 
 
 class StreamTableUpdate(TableUpdate):
@@ -183,7 +147,8 @@ class StreamTableUpdate(TableUpdate):
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
         return create_row_id_update_execution(
-            self.table, self.commit_user, commit_identifier, _precomputed_files_info)
+            self.table, self.commit_user, commit_identifier, _precomputed_files_info,
+            stream=True, owner=self)
 
     def update_by_arrow_with_row_id(
             self, table: pa.Table, commit_identifier: int
@@ -191,14 +156,15 @@ class StreamTableUpdate(TableUpdate):
         """Apply column updates keyed by ``_ROW_ID`` to existing rows,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._update_by_arrow_with_row_id(table, commit_identifier)
+        return self.table._write.row_update(self, commit_identifier).update_by_arrow_with_row_id(table)
 
     def upsert_by_key(
             self, rows, upsert_keys: List[str], commit_identifier: int,
     ) -> List[BatchCommitMessage]:
         """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_key(rows, upsert_keys, commit_identifier)
+        return self.table._write.upsert(
+            self, rows, upsert_keys, self.update_cols, commit_identifier=commit_identifier)
 
     def upsert_by_arrow_with_key(
             self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
@@ -216,9 +182,8 @@ class StreamTableUpdate(TableUpdate):
         """Update rows using literal or Arrow callable assignments,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._update_by_predicate(
-            predicate, assignments, commit_identifier, read_columns
-        )
+        return self.table._write.predicate_update(
+            self, predicate, assignments, commit_identifier, read_columns)
 
     def delete_by_predicate(
             self,
@@ -228,7 +193,7 @@ class StreamTableUpdate(TableUpdate):
         """Delete rows matching ``predicate`` using deletion vectors,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._delete_by_predicate(predicate, commit_identifier)
+        return self.table._write.predicate_delete(self, predicate, commit_identifier)
 
     def delete_by_row_id(
             self,
@@ -238,7 +203,7 @@ class StreamTableUpdate(TableUpdate):
         """Delete rows by ``_ROW_ID`` using deletion vectors,
         tagging the produced commit messages with ``commit_identifier``."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._delete_by_row_id(row_ids, commit_identifier)
+        return self.table._write.row_id_delete(self, row_ids, commit_identifier)
 
     def merge_into(
             self,
@@ -251,13 +216,10 @@ class StreamTableUpdate(TableUpdate):
     ) -> List[BatchCommitMessage]:
         """Prepare stream MERGE INTO commit messages."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._merge_into(
-            source,
-            on,
-            when_matched,
-            when_not_matched,
-            commit_identifier,
-        )
+        from pypaimon.execution.common.merge_inputs import prepare_merge
+        return prepare_merge(
+            self.table, source, on, when_matched, when_not_matched, self.commit_user,
+            commit_identifier, stream=True, owner=self)
 
 
 class ShardTableUpdator:
@@ -265,12 +227,14 @@ class ShardTableUpdator:
 
     def __init__(self, table, projection: Optional[List[str]],
                  write_cols: List[str], commit_user, shard_num: int, total_shard_count: int):
+        from pypaimon.execution.common.row_id import create_shard_update_execution
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
 
     @staticmethod
     def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        return Range.sort_and_merge_overlap([file.row_id_range() for file in files], True, False)
+        from pypaimon.execution.python.write.table_update import compute_from_files
+        return compute_from_files(files)
 
     def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
         return self._execution.arrow_reader()
@@ -283,14 +247,3 @@ class ShardTableUpdator:
 
     def update_by_arrow_batch(self, data: pa.RecordBatch):
         return self._execution.update_by_arrow_batch(data)
-
-
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, configured=None):
-    """Validate builder, direct and worker requests before capturing files."""
-    if not 0 <= shard < shard_count:
-        raise ValueError('Shard index must be smaller than a positive shard count')
-    if columns == []:
-        raise ValueError('Shard update columns must not be empty')
-    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
-                                     stream=stream, plan=plan, configured=configured)

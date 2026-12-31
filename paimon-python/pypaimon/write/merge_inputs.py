@@ -18,12 +18,14 @@
 
 """Compatibility imports for MERGE input helpers."""
 
-from pypaimon.execution.common.merge_inputs import (
-    _has_selected_read_view, _is_self_merge, _is_table_like, _normalize_on, _normalize_set_spec,
-    _prepare_clauses, _same_table, _validate_source_columns,
-)
+from pypaimon.execution.common.merge_inputs import _has_selected_read_view, _is_self_merge, _is_table_like, _same_table
 
-__all__ = [
-    '_has_selected_read_view', '_is_self_merge', '_is_table_like', '_normalize_on', '_normalize_set_spec',
-    '_prepare_clauses', '_same_table', '_validate_source_columns',
-]
+_PYTHON_HELPERS = ('_normalize_on', '_normalize_set_spec', '_prepare_clauses', '_validate_source_columns')
+__all__ = ['_has_selected_read_view', '_is_self_merge', '_is_table_like', '_same_table', *_PYTHON_HELPERS]
+
+
+def __getattr__(name):
+    if name in _PYTHON_HELPERS:
+        from pypaimon.execution.python.write import merge_inputs
+        return getattr(merge_inputs, name)
+    raise AttributeError(name)
