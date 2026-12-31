@@ -20,7 +20,6 @@
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Callable, Tuple
 
 
@@ -40,13 +39,6 @@ class SearchTask:
 
     def execute(self, *dependency_results):
         return self.operation(self.context, self.item, *dependency_results)
-
-    def worker_args(self):
-        """Return the task constructor, shared context and per-task payload.
-
-        Dependencies are scheduled separately. The worker receives their results.
-        """
-        return partial(type(self), self.operation), self.context, self.item
 
 
 class SearchTaskExecutor(ABC):

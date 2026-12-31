@@ -43,8 +43,7 @@ def require_ray():
         raise ImportError("Ray vector search requires pypaimon[ray].") from error
 
 
-def _execute_task(restore, context, payload, *dependencies):
-    task = restore(context, payload)
+def _execute_task(task, *dependencies):
     return task.execute(*dependencies)
 
 
@@ -126,7 +125,6 @@ class RaySearchTaskExecutor(SearchTaskExecutor):
 
         remaining = iter(enumerate(tasks))
         remote = ray.remote(_execute_task).options(**self._remote_args)
-        contexts = {}
         dependencies = {}
         pending = {}
         buffered = {}
@@ -136,18 +134,13 @@ class RaySearchTaskExecutor(SearchTaskExecutor):
         cancelled = self._cancellations.cancellation_events()
 
         def submit(task):
-            restore, context, payload = task.worker_args()
-            identity = id(context)
-            if identity not in contexts:
-                # Keep the object as well: context identity must not be reused.
-                contexts[identity] = (context, ray.put(context))
             refs = []
             for dependency in task.dependencies:
                 if dependency not in dependencies:
                     dependencies[dependency] = submit(dependency)
                 refs.append(dependencies[dependency])
             # Top-level dependencies resolve before Ray allocates the worker.
-            return remote.remote(restore, contexts[identity][1], payload, *refs)
+            return remote.remote(task, *refs)
 
         try:
             while True:

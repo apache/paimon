@@ -98,9 +98,9 @@ def test_route_failure_cancels_sibling_ray_tasks():
     waiting = Event()
     submitted, cancelled = [], []
 
-    def submit(restore, context, item, *dependencies):
-        submitted.append(item)
-        return item
+    def submit(task, *dependencies):
+        submitted.append(task.item)
+        return task.item
 
     remote = SimpleNamespace(remote=submit)
     remote.options = lambda **kwargs: remote
@@ -118,8 +118,7 @@ def test_route_failure_cancels_sibling_ray_tasks():
             raise ValueError("route failed")
         return list(executor.map([SearchTask(None, None, item) for item in range(3)]))
 
-    with patch.object(ray, "put", return_value=None), \
-            patch.object(ray, "remote", return_value=remote), \
+    with patch.object(ray, "remote", return_value=remote), \
             patch.object(ray, "wait", side_effect=wait), \
             patch.object(ray, "cancel", side_effect=cancelled.append), \
             pytest.raises(ValueError, match="route failed"):

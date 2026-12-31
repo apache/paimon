@@ -70,28 +70,18 @@ def add_rows(table, vectors, start=0):
                         "embedding": vectors}, schema=SCHEMA))
 
 
-def test_worker_executes_opaque_tasks_with_one_shared_input(ray_cluster):
+def test_worker_executes_opaque_tasks_directly(ray_cluster):
     class Task:
-        dependencies = ()
+        def __init__(self, value, dependencies=()):
+            self.value = value
+            self.dependencies = dependencies
 
-        def __init__(self, values, offset):
-            self.values = values
-            self.offset = offset
+        def execute(self, *results):
+            return self.value + sum(results)
 
-        def worker_args(self):
-            return type(self), self.values, self.offset
-
-        def execute(self):
-            return self.values[self.offset]
-
-        def __reduce__(self):
-            raise AssertionError("Only the worker arguments should be transported")
-
-    values = bytes(range(256)) * 4096
-    tasks = [Task(values, offset) for offset in (2, 0, 1)]
-    with patch.object(ray, "put", wraps=ray.put) as put:
-        assert list(RaySearchTaskExecutor(2).map(tasks, ordered=True)) == [(0, 2), (1, 0), (2, 1)]
-        put.assert_called_once_with(values)
+    shared = Task(10)
+    tasks = [Task(2, (shared,)), Task(0), Task(1, (shared,))]
+    assert list(RaySearchTaskExecutor(2).map(tasks, ordered=True)) == [(0, 12), (1, 0), (2, 11)]
 
 
 @pytest.mark.execution_defaults
@@ -114,11 +104,9 @@ def test_native_ray_workers_execute_sdk_search_tasks(tmp_path, ray_cluster):
     class RecordingExecutor:
         def map(self, tasks, *, ordered):
             assert ordered and all(type(task) is sdk.SearchTask for task in tasks)
-            with patch.object(ray, "put", wraps=ray.put) as put:
-                for ordinal, result in scheduler.map(tasks, ordered=ordered):
-                    assert type(result) is sdk.SearchTaskResult
-                    yield ordinal, result
-                assert put.call_count == 1
+            for ordinal, result in scheduler.map(tasks, ordered=ordered):
+                assert type(result) is sdk.SearchTaskResult
+                yield ordinal, result
 
     assert reader.read_plan(plan, executor=RecordingExecutor()).row_ids() == expected
     cancelled = Event()
@@ -523,11 +511,11 @@ def test_single_vector_top_k_in_either_split_order(table, ray_cluster, first_val
 def test_slow_first_task_bounds_completed_results(ordered, early_close):
     submitted, completed, consumed, cancelled = [], [], [], []
 
-    def submit(restore, context, item, *dependencies):
+    def submit(task, *dependencies):
         # A slow prefix must not allow all later tasks/results to accumulate.
         assert len(submitted) - len(consumed) < 3
-        submitted.append(item)
-        return item
+        submitted.append(task.item)
+        return task.item
 
     def wait(refs, **kwargs):
         # Complete the newest task first, delaying the first submitted task.
@@ -537,8 +525,7 @@ def test_slow_first_task_bounds_completed_results(ordered, early_close):
 
     remote = SimpleNamespace(remote=submit)
     remote.options = lambda **kwargs: remote
-    with patch.object(ray, "put", return_value=None), \
-            patch.object(ray, "remote", return_value=remote), \
+    with patch.object(ray, "remote", return_value=remote), \
             patch.object(ray, "wait", side_effect=wait), \
             patch.object(ray, "get", side_effect=lambda ref: ref), \
             patch.object(ray, "cancel", side_effect=cancelled.append):
