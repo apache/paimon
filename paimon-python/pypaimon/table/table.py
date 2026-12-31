@@ -19,10 +19,10 @@ from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, TYPE_CHECKING, Union
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.table.sink import BatchWriteBuilder
-from pypaimon.table.source import ReadBuilder
 
 if TYPE_CHECKING:
+    from pypaimon.table.sink import BatchWriteBuilder
+    from pypaimon.table.source import ReadBuilder
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.manifest.reader import ManifestListReader, ManifestFileReader, IndexManifestFileReader
@@ -283,7 +283,7 @@ class Table(ABC):
         raise self._unsupported("changelog expiration")
 
     @abstractmethod
-    def new_read_builder(self) -> ReadBuilder:
+    def new_read_builder(self) -> "ReadBuilder":
         """Return a builder for batch scans and reads."""
 
     def new_stream_read_builder(self) -> "StreamReadBuilder":
@@ -291,7 +291,7 @@ class Table(ABC):
         from pypaimon.read.stream_read_builder import StreamReadBuilder
         return StreamReadBuilder(self)
 
-    def new_batch_write_builder(self) -> BatchWriteBuilder:
+    def new_batch_write_builder(self) -> "BatchWriteBuilder":
         raise self._unsupported("batch write")
 
     def new_stream_write_builder(self) -> "StreamWriteBuilder":

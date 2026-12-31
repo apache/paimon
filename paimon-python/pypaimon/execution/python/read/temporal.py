@@ -26,10 +26,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.execution.python.read.auth_support import resolve_auth_result
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.temporal import (
     _ROW_ID, _aggregate_output_type, _arrow_rows, _checked_plan, _linear_output_type,
@@ -157,7 +157,7 @@ def _plan_with_internal_row_id(
     scan = builder.new_scan()
     if empty:
         auth_result = resolve_auth_result(
-            scan._execution._query_auth_fn, scan._read_type)
+            scan._execution._query_auth_fn, scan._request.read_type)
         masking = _masking_rules([auth_result])
         if _ROW_ID in masking:
             raise ValueError(

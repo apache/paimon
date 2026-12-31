@@ -23,7 +23,7 @@ from copy import copy
 from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split, read_splits
+from pypaimon.execution.native.read.split_adapter import read_split, read_splits
 from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -33,7 +33,16 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
-    row_id_index = NativeRowIdReadIndex
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex(splits)
+
+    @staticmethod
+    def take_indices(found, requested):
+        from pypaimon_rust import RowIdReadIndex
+        from pypaimon.utils.arrow_utils import as_array
+        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
 
     @staticmethod
     def selected_row_count(table, split):
@@ -58,10 +67,9 @@ class NativeReadBuilder(ReadBuilder):
 
         return builder, materialize, parallelism
 
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.native.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.native.read.builder import _native_read_builder
+        return _native_read_builder(self.table).new_indexed_lookup(key)
 
     @staticmethod
     def system_table_type(table):
@@ -74,9 +82,15 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def frame_locator(table, snapshot, plan):
-        # Core applies frame predicates directly in the snapshot scan.
-        return None
+    def window_index(row_ids, group_starts):
+        import pyarrow as pa
+        from pypaimon_rust.data import WindowIndex
+        return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
+
+    @staticmethod
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.native.read.plan import FrameReader
+        return FrameReader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -94,14 +108,11 @@ class NativeReadBuilder(ReadBuilder):
         return NativeTableScan(scan)
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def stream_scan(table, **options):
         from pypaimon.execution.native.runtime import propagate_fork_safety_error
         try:
             from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
-            return StreamTableScan(
-                scan.table, predicate=scan.predicate, read_type=scan._read_type,
-                poll_interval_ms=poll_interval_ms, bucket_filter=scan._bucket_filter,
-                consumer_id=scan._consumer_id)
+            return StreamTableScan(table, **options)
         except Exception as error:
             propagate_fork_safety_error(error)
             raise
@@ -251,7 +262,8 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        return self._write.NativeBatchWriteBuilder(self)
+        from pypaimon.write.write_builder import BatchWriteBuilder
+        return BatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
@@ -314,9 +326,22 @@ class RustTable(Table):
         self._require_file_store("snapshots")
         return _snapshot(self._native_table().latest_snapshot())
 
+    def pin_read_view(self):
+        if self.is_snapshot_pinned():
+            return self
+        self._require_file_store("snapshots")
+        return self.copy_with_snapshot(self._native_table().resolve_snapshot())
+
+    def _pin_latest_snapshot(self):
+        snapshot = self._native_table().latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
+
     def resolve_snapshot(self):
         self._require_file_store("snapshots")
         if self.is_snapshot_pinned():
+            from pypaimon_rust.datafusion import Snapshot
+            if isinstance(self._read_snapshot, Snapshot):
+                self._read_snapshot = _snapshot(self._read_snapshot)
             return self._read_snapshot
         return _snapshot(self._native_table().resolve_snapshot())
 

@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import ConfigResponse
 from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
@@ -38,7 +39,6 @@ from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSn
 from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution'])
@@ -76,7 +76,7 @@ def _write(table, values):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(pa.table({'id': pa.array(values, pa.int64())}))
         commit.commit(writer.prepare_commit())
     finally:

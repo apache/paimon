@@ -34,7 +34,21 @@ from unittest import mock
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import range_join
 
-rjmod = importlib.import_module("pypaimon.ray.range_join")
+rjmod = importlib.import_module("pypaimon.execution.python.read.range_distribution")
+
+
+def _bounds(planner, key):
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    if isinstance(planner, NativeTableScan):
+        plan = planner.plan()
+        return [(s, *(pair or (None, None))) for s, pair in zip(plan.splits(), plan.split_min_max(key))]
+    return planner.ranged_splits(key)
+
+
+def _plan_bounds(name, options, projection, key):
+    from pypaimon.ray.range_join import _range_scan
+    scan, schema_id = _range_scan(CatalogFactory.create(options).get_table(name), projection, None)
+    return _bounds(scan, key), schema_id
 
 
 def test_orc_char_bounds_keep_matching_range():
@@ -49,7 +63,7 @@ def test_orc_char_bounds_keep_matching_range():
     split = SimpleNamespace(files=[file])
     lo, hi = _split_key_range(split, 0, pa.string(), {})
     assert (lo, hi) == (None, None)
-    assert rjmod._overlaps(lo, hi, "AB", "AB ")
+    assert list(rjmod._span(lo, hi, ["AB", "AB "])) == [0, 1, 2]
     file.external_path = None
     assert _split_key_range(split, 0, pa.string(), {}) == ("AB  ", "AB  ")
 
@@ -91,6 +105,22 @@ class RayRangeJoinTest(unittest.TestCase):
             wb.new_commit().commit(w.prepare_commit())
             w.close()
         return name
+
+    def test_named_groups_use_matching_half_open_intervals(self):
+        from pypaimon.ray.range_join import _range_scan
+
+        def scan(name, key):
+            schema = pa.schema([(key, pa.int64())])
+            self._table(name, schema, [pa.table({key: [v]}, schema=schema) for v in (1, 2)],
+                        options={"source.split.target-size": "1 b", "metadata.stats-mode": "full"})
+            return _range_scan(self.catalog.get_table(name), [key], None)[0]
+
+        left = scan("default.rj_cut_left", "k")
+        right = scan("default.rj_cut_right", "fk")
+        groups = left.group_by_range(right, "k", "fk", 2, 512)
+        self.assertEqual([(g.lower, g.upper) for g in groups], [(None, 2), (2, None)])
+        for group in groups:
+            self.assertEqual((len(group.left), len(group.right)), (1, 1))
 
     def test_range_join_matches_global_join(self):
         loc = pa.schema([("k", pa.int64()), ("row_id", pa.int64())])
@@ -383,7 +413,7 @@ class RayRangeJoinTest(unittest.TestCase):
             pa.Table.from_pydict({"k": [10, 20, 15]}, schema=schema)],
             options={"metadata.stats-mode": "none"})
         with mock.patch("pyarrow.parquet.read_metadata") as read_metadata:
-            ranged, _ = rjmod._plan_ranged_splits(name, self.catalog_options, None, "k")
+            ranged, _ = _plan_bounds(name, self.catalog_options, None, "k")
         read_metadata.assert_not_called()
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(None, None)])
 
@@ -397,13 +427,13 @@ class RayRangeJoinTest(unittest.TestCase):
                         side_effect=AssertionError("footer should not be read")), \
                 mock.patch("pypaimon_rust.Split.data_files",
                            side_effect=AssertionError("materialized file metadata")):
-            ranged, _ = rjmod._plan_ranged_splits(
+            ranged, _ = _plan_bounds(
                 "default.rj_manifest", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
 
         planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()._execution
         for _ in range(2):
-            bounds = planner.ranged_splits("k")
+            bounds = _bounds(planner, "k")
             self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])
 
     @pytest.mark.execution_defaults
@@ -434,7 +464,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
         with mock.patch("pyarrow.parquet.read_metadata",
                         side_effect=AssertionError("footer should not be read")):
-            ranged, _ = rjmod._plan_ranged_splits(
+            ranged, _ = _plan_bounds(
                 "default.rj_key_stats", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
 
@@ -451,7 +481,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
         with mock.patch("pyarrow.parquet.read_metadata",
                         side_effect=AssertionError("footer should not be read")):
-            ranged, _ = rjmod._plan_ranged_splits(
+            ranged, _ = _plan_bounds(
                 name, self.catalog_options, None, "renamed")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(3, 9)])
 
@@ -497,14 +527,14 @@ class RayRangeJoinTest(unittest.TestCase):
         self._table("default.rj_agg", schema, [
             pa.Table.from_pydict({"id": [1, 2], "g": [10, 20]}, schema=schema)],
             primary_keys=["id"], options={"bucket": "1"})
-        ranged, _ = rjmod._plan_ranged_splits(
+        ranged, _ = _plan_bounds(
             "default.rj_agg", self.catalog_options, None, "g")
         self.assertTrue(ranged)
         self.assertTrue(all(lo is None and hi is None for _, lo, hi in ranged))
 
     def test_masked_range_col_untrusted(self):
         from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-        from pypaimon.read.query_auth_split import QueryAuthSplit
+        from pypaimon.table.source.query_auth_split import QueryAuthSplit
 
         schema = pa.schema([("k", pa.int64())])
         name = "default.rj_masked"

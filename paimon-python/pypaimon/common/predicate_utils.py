@@ -21,10 +21,23 @@ from typing import Dict, List, Optional, Set, Union
 
 import pyarrow
 
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals, _unwrap_encoded_scalar
+from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import DataField
+
+
+_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
+if hasattr(pyarrow, "RunEndEncodedScalar"):
+    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
+
+
+def unwrap_encoded_scalar(value):
+    # as_py() can turn a valid encoded timestamp into pandas.NaT.
+    # Custom extension scalar classes can give their storage a different meaning.
+    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
+        value = value.value
+    return value
 
 
 def normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
@@ -49,7 +62,7 @@ def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predic
         values = []
         has_submicro_time = False
         for value in literals:
-            value = _unwrap_encoded_scalar(value)
+            value = unwrap_encoded_scalar(value)
             if (isinstance(value, pyarrow.Time64Scalar) and value.is_valid
                     and value.type == pyarrow.time64('ns') and TimeLiterals.to_nanos(value) % 1000):
                 has_submicro_time = True
@@ -239,3 +252,14 @@ def predicate_matches_physical_names(predicate: Optional[Predicate]) -> bool:
     if predicate.method in ('and', 'or'):
         return all(predicate_matches_physical_names(child) for child in predicate.literals or [])
     return not predicate.field_path or predicate.field_path == [predicate.field]
+
+
+def partition_selector(table, selector):
+    """Capture partition specs now and let the selected backend bind them."""
+    if isinstance(selector, dict):
+        return dict(selector) or None
+    if selector is not None and (
+            not table.partition_keys or not predicate_matches_physical_names(selector)
+            or not predicate_field_names(selector).issubset(table.partition_keys)):
+        raise ValueError('Partition filter must reference only partition keys of a partitioned table')
+    return normalize_scalar_literals(selector)

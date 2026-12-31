@@ -29,7 +29,7 @@ import pytest
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -109,8 +109,7 @@ def _make_scan(auth_result, read_type, table):
     scan._execution = PythonTableScan(scan, lambda select: auth_result)
     table.identifier = "db.t"
     scan.table = table
-    scan._file_scanner = None
-    scan._scan_configuration = ScanRequest(read_type=read_type)
+    scan._request = ScanRequest(read_type=read_type)
     return scan
 
 
@@ -122,12 +121,12 @@ def _make_read(table, read_type, nested_name_paths=None):
     read.predicate = None
     read.output_projection = None
     if nested_name_paths:
-        from pypaimon.read.read_type import project_read_type
+        from pypaimon.common.read_projection import project_read_type
         read.read_type = project_read_type(table.fields, nested_name_paths)
     from pypaimon.execution.python.read.projection import reader_adapter
     adapter, paths = reader_adapter(read.read_type, table.fields)
     if nested_name_paths:
-        from pypaimon.read.read_type import OutputProjection
+        from pypaimon.common.read_projection import OutputProjection
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
     read._execution = PythonTableRead.__new__(PythonTableRead)
     vars(read._execution).update(

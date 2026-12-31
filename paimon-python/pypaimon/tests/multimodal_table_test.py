@@ -28,7 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -2034,8 +2034,10 @@ class MultimodalTableTest(unittest.TestCase):
             thread.start()
             try:
                 uri = "http://127.0.0.1:%d/object" % server.server_port
-                with patch("pypaimon.execution.native.write.native_blob_rows._BlobRowReader.new_input_stream",
-                           side_effect=AssertionError("standard input opened in Python")):
+                with patch("pypaimon.table.row.blob.BlobRef.new_input_stream",
+                           side_effect=AssertionError("HTTP reference opened in Python")), patch(
+                        "pypaimon.table.row.blob.BlobData.new_input_stream",
+                        side_effect=AssertionError("ordinary bytes opened as a stream")):
                     store.put_object("http", uri=uri, offset=2, length=4)
                     store.put_object("open", uri=uri + "/open", offset=2)
                     store.put_object("inline", body=b"bytes")
@@ -4332,13 +4334,13 @@ class MultimodalTableTest(unittest.TestCase):
         snapshot = users.raw_table.snapshot_manager().get_latest_snapshot().id
         backend = Mock()
         error = OSError("native execution failed")
-        backend.update.side_effect = error
-        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
+        backend.update_by_predicate.side_effect = error
+        with patch.object(native_update, "create_native_predicate_update", return_value=(backend, None)), patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
                 users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "bad"})
-        backend.update.assert_called_once()
+        backend.update_by_predicate.assert_called_once()
         self.assertIs(failure.exception, error)
         self.assertEqual(snapshot, users.raw_table.snapshot_manager().get_latest_snapshot().id)
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]

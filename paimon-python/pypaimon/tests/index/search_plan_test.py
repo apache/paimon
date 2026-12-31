@@ -26,7 +26,7 @@ import pytest
 import pyarrow as pa
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
@@ -332,7 +332,7 @@ def test_plan_is_query_independent_and_pickle_preserves_native_sources(table, fa
     assert callable(plan._splits)
     restored = pickle.loads(captured)
     assert callable(restored._splits)
-    assert isinstance(restored._native_plan, type(plan._native_plan))
+    assert isinstance(restored._splits.plan, type(plan._splits.plan))
     if family == 'full-text':
         builder.with_query('content', text.match_query('lake'))
     elif family == 'batch':

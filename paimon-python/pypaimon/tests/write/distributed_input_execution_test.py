@@ -26,7 +26,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.dynamic_bucket import DynamicBucketAssigner
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter, FixedBucketInputRouter
 
 
@@ -74,7 +74,7 @@ def test_ray_fixed_grouping_executes_input_router_without_python_extractor(tmp_p
 def test_daft_fixed_and_dynamic_routing_do_not_construct_python_extractors(tmp_path, forbid_python_execution):
     daft = pytest.importorskip('daft')
     from pypaimon.daft.daft_datasink import make_dynamic_routing_udf, make_fixed_bucket_udf
-    from pypaimon.index.dynamic_bucket import to_signed_int32
+    from pypaimon.execution.python.write.dynamic_bucket import to_signed_int32
     from pypaimon.execution.python.write.dynamic_bucket import compute_assigner
 
     table = _table(tmp_path, '4')
@@ -164,10 +164,10 @@ def test_selected_python_dynamic_assigner_validates_real_live_buckets(tmp_path):
     # A real data file without its HASH index must still fail validation. The
     # selected Python assigner obtains complete live metadata from its own
     # scanner even though the original table requests Native writes.
-    with patch('pypaimon.execution.python.write.dynamic_bucket.IndexFileHandler') as indexes, \
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries') as indexes, \
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python assigner entered Native')) as native_plan:
-        indexes.return_value.scan.return_value = []
+        indexes.return_value = []
         assigner = DynamicBucketAssigner(table, 1, 1, 0, 1, -1, snapshot=snapshot)
         with pytest.raises(RuntimeError, match='no complete HASH index.*0'):
             assigner.assign(('p',), 0, 123)

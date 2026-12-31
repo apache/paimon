@@ -189,3 +189,136 @@ def test_upsert_accepts_named_rows_and_arrow_batches(table_factory, representati
     finally:
         commit.close()
     assert _rows(table) == rows
+
+
+def test_reused_dict_keeps_each_upsert_key_and_value(table_factory):
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}, {'id': 2, 'value': 20, 'score': 200}])
+
+    def rows():
+        row = {}
+        for i in (1, 2, 3):
+            row.update(id=i, value=i * 100, score=i)
+            yield row
+
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().upsert_by_key(rows(), ['id'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(table) == [dict(id=i, value=i * 100, score=i) for i in (1, 2, 3)]
+
+
+def test_direct_arrow_upsert_deduplicates_update_projection(table_factory):
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
+
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
+    builder = table.new_batch_write_builder()
+    upsert = TableUpsertByKey(table, builder.commit_user, BATCH_COMMIT_IDENTIFIER)
+    data = pa.table({'id': [1], 'value': [33]}, schema=pa.schema(list(schema)[:2]))
+    commit = builder.new_commit()
+    try:
+        commit.commit(upsert.upsert(data, ['id'], ['value', 'value']))
+    finally:
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'value': 33, 'score': 100}]
+
+
+@pytest.mark.parametrize('partitioned', [False, True])
+def test_invalid_append_type_does_not_stage_matched_rows(tmp_path, table_factory, partitioned):
+    table, schema = table_factory(partitioned=partitioned)
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100, 'p': 1}])
+    before = set(tmp_path.rglob('*.parquet'))
+
+    def batch(key, value):
+        data = {'id': pa.array([key], pa.int32()), 'value': value}
+        if partitioned:
+            data['p'] = pa.array([key], pa.int32())
+        return pa.record_batch(data)
+
+    rows = [batch(1, pa.array([100], pa.int32())), batch(2, ['bad'])]
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    with pytest.raises(ValueError, match='schema|incompatible'):
+        update.upsert_by_key(iter(rows), ['id'])
+    assert set(tmp_path.rglob('*.parquet')) == before
+
+
+@pytest.mark.parametrize('keys', [[], ['missing']])
+def test_invalid_upsert_keys_precede_generator_consumption(table_factory, keys):
+    table, _ = table_factory()
+
+    def rows():
+        raise AssertionError("consumed an invalid upsert")
+        yield
+
+    with pytest.raises(ValueError, match='empty|missing'):
+        table.new_batch_write_builder().new_update().upsert_by_key(rows(), keys)
+
+
+def test_upsert_batches_keep_missing_fields_across_match_and_append(table_factory):
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
+    batches = [pa.RecordBatch.from_pylist([row], schema=pa.schema([schema.field(k) for k in row]))
+               for row in [{'id': 1, 'score': -1}, {'id': 2, 'score': 200}, {'id': 1, 'value': 11}]]
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().with_update_type(['value']).upsert_by_key(iter(batches), ['id'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(table) == [{'id': 1, 'value': 11, 'score': 100}, {'id': 2, 'value': None, 'score': 200}]
+    assert _append_shapes(messages) == {('id', 'score')}
+
+
+@pytest.mark.parametrize('arrow', [False, True])
+def test_invalid_append_in_later_partition_stages_nothing(tmp_path, table_factory, arrow):
+    table, schema = table_factory(partitioned=True)
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100, 'p': 1}])
+    before = set(tmp_path.rglob('*.parquet'))
+    rows = [{'id': 1, 'value': 11, 'p': 1}, {'id': 2, 'value': 22, 'p': 2}, {'id': 3, 'score': 33, 'p': 2}]
+    if arrow:
+        rows = [pa.RecordBatch.from_pylist([row], schema=pa.schema([schema.field(k) for k in row]))
+                for row in rows]
+    with pytest.raises(ValueError, match='same field set'):
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(rows, ['id'])
+    assert set(tmp_path.rglob('*.parquet')) == before
+
+
+@pytest.mark.python_only
+def test_upsert_reuses_match_snapshot_when_key_changes_before_write(table_factory):
+    from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
+    baseline = table.latest_snapshot().id
+    lookup = PythonTableUpsert._build_key_to_row_ids_map
+
+    def concurrent_change(execution, *args):
+        result = lookup(execution, *args)
+        other = table.new_batch_write_builder()
+        data = pa.table({'_ROW_ID': [0], 'id': pa.array([9], pa.int32()), 'value': pa.array([111], pa.int32())})
+        messages = other.new_update().with_update_type(['id', 'value']).update_by_arrow_with_row_id(data)
+        commit = other.new_commit()
+        try:
+            commit.commit(messages)
+        finally:
+            commit.close()
+        return result
+
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['value'])
+    with patch.object(PythonTableUpsert, '_build_key_to_row_ids_map', concurrent_change):
+        messages = update.upsert_by_key([{'id': 1, 'value': 99}], ['id'])
+    assert messages and all(message.check_from_snapshot == baseline for message in messages)
+    commit = builder.new_commit()
+    try:
+        with pytest.raises(RuntimeError, match="multiple 'MERGE INTO'"):
+            commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(table) == [{'id': 9, 'value': 111, 'score': 100}]

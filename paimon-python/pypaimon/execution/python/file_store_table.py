@@ -21,6 +21,8 @@ from pypaimon.utils import path_options
 from pypaimon.snapshot import time_travel_util
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.execution.python.read.window_index import PythonWindowIndex
+from pypaimon.execution.python.read.split_adapter import read_split, read_splits
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -39,12 +41,14 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+    window_index = PythonWindowIndex
+    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
 
     @staticmethod
     def selected_row_count(table, split):
         use_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                    or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-        return normalize_file_slices(split, use_ids).merged_row_count()
+        return normalize_file_slices(read_split(table, split), use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):
@@ -62,10 +66,9 @@ class PythonReadBuilder(ReadBuilder):
 
         return builder, materialize, None
 
-    @staticmethod
-    def indexed_lookup():
-        from pypaimon.execution.python.read import indexed_lookup
-        return indexed_lookup
+    def new_indexed_lookup(self, key):
+        from pypaimon.execution.python.read.indexed_lookup import new_indexed_lookup
+        return new_indexed_lookup(self.table, key)
 
     @staticmethod
     def system_table_type(table):
@@ -77,9 +80,9 @@ class PythonReadBuilder(ReadBuilder):
         return read_system_table(read, splits)
 
     @staticmethod
-    def frame_locator(table, snapshot, plan):
-        from pypaimon.execution.python.read.lerobot import _FrameLocator
-        return _FrameLocator(table, snapshot, plan.splits())
+    def frame_reader(table, snapshot, columns):
+        from pypaimon.execution.python.read.lerobot import frame_reader
+        return frame_reader(table, snapshot, columns)
 
     @staticmethod
     def episode_reader():
@@ -92,37 +95,17 @@ class PythonReadBuilder(ReadBuilder):
         return PythonTableRead(read)
 
     @staticmethod
-    def _partition_selector(table, selector):
-        if isinstance(selector, dict):
-            from pypaimon.execution.python.partition_spec import partition_spec_filter
-            return partition_spec_filter(table, selector)
-        return ReadBuilder._partition_selector(table, selector)
-
-    @staticmethod
     def create_scan(scan):
         from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         validate_scan_options(scan.table)
-        # A shared ReadBuilder or a direct TableScan can supply a raw spec.
-        if isinstance(scan.partition_predicate, dict):
-            scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
         return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
-    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+    def stream_scan(table, **options):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        execution = AsyncStreamingTableScan(
-            table=scan.table,
-            predicate=scan.predicate,
-            poll_interval_ms=poll_interval_ms,
-            bucket_filter=scan._bucket_filter,
-            prefetch_enabled=prefetch_enabled,
-            diff_threshold=diff_threshold,
-            consumer_id=scan._consumer_id
-        )
-        execution._read_type = scan._read_type
-        return execution
+        return AsyncStreamingTableScan(table, **options)
 
 
 class FileStoreTable(Table):
@@ -411,7 +394,7 @@ class FileStoreTable(Table):
     _read_builder_type = PythonReadBuilder
 
     def _row_id_index(self, splits):
-        return self._read_builder_type.row_id_index(splits)
+        return self._read_builder_type.row_id_index(read_splits(self, splits))
 
     def new_read_builder(self) -> 'ReadBuilder':
         return self._read_builder_type(self)
@@ -517,6 +500,10 @@ class FileStoreTable(Table):
             table._read_snapshot = snapshot
             return table
         return self._copy_with_snapshot(snapshot)
+
+    def _pin_latest_snapshot(self):
+        snapshot = self.latest_snapshot()
+        return None if snapshot is None else self._copy_with_snapshot(snapshot)
 
     def _copy_with_snapshot(self, snapshot):
         """Keep one resolved read view, including tag metadata and empty tables."""

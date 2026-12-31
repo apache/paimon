@@ -24,11 +24,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.split import is_native_split
+from pypaimon.table.source.split import is_native_split
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -525,7 +525,7 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
 def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
+    from pypaimon.common.split_serializer import deserialize_split_v1, serialize_split_v1
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog

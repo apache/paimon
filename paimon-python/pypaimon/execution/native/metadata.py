@@ -194,11 +194,13 @@ class RustSnapshotManager(SnapshotPaths):
 def _native_snapshot(snapshot):
     if snapshot is None:
         return None
+    from pypaimon_rust.datafusion import Snapshot
+    if isinstance(snapshot, Snapshot):
+        return snapshot
     if '_source' in vars(snapshot):
         native, original = snapshot._source
         if original == snapshot:
             return native
-    from pypaimon_rust.datafusion import Snapshot
     return Snapshot._from_json(JSON.to_json(snapshot))
 
 

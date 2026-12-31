@@ -16,7 +16,7 @@
 # limitations under the License.
 ################################################################################
 
-from pypaimon.read.split import Split, _DelegatingSplit, _SelectedSplit, is_native_split
+from pypaimon.table.source.split import PlannedSplit, _DelegatingSplit, _SelectedSplit, is_native_split
 
 
 def split_auth(split):
@@ -37,21 +37,17 @@ def column_masking(split):
 
 class QueryAuthSplit(_DelegatingSplit):
 
-    def __init__(self, split: Split, auth_result):
+    def __init__(self, split: PlannedSplit, auth_result):
         self._split = split
         self._auth_result = auth_result
 
     @property
-    def split(self) -> Split:
+    def split(self) -> PlannedSplit:
         return self._split
 
     @property
     def auth_result(self):
         return self._auth_result
-
-    @property
-    def row_count(self) -> int:
-        return self._split.row_count
 
     def merged_row_count(self):
         if self._auth_result is not None and self._auth_result.filter:

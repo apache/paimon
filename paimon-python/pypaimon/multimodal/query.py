@@ -22,6 +22,8 @@ import pyarrow as pa
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
+from pypaimon.common.projection_parser import resolve_projection_columns
+from pypaimon.common.read_projection import project_columns, table_read_fields
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
 from pypaimon.table.special_fields import SpecialFields
@@ -419,7 +421,8 @@ class ScanQuery:
         columns = []
         scalar_indices = []
         blob_indices = {}
-        for alias, path in read_builder._resolve_projection_columns(projection):
+        fields = table_read_fields(read_builder.table)
+        for alias, path in resolve_projection_columns(fields, projection):
             name = path[0]
             if name in all_blobs:
                 # A MAP BLOB key also yields a descriptor. Only fetch whole BLOB columns.
@@ -429,7 +432,7 @@ class ScanQuery:
             else:
                 scalar_indices.append(len(columns))
             columns.append((alias, path))
-        read_builder._with_projection_columns(columns)
+        read_builder._set_projection(*project_columns(fields, columns))
         return scalar_indices, blob_indices
 
     def _coerce_predicate(self, predicate, method):
@@ -450,7 +453,7 @@ class _PreFilterQuery(ScanQuery):
 
     def _for_execution(self):
         query = copy(self)
-        query._table = self._table.copy_with_snapshot(self._table.resolve_snapshot())
+        query._table = self._table.pin_read_view()
         return query
 
     def to_arrow(self):

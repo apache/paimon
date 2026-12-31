@@ -22,12 +22,11 @@ import io
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.tests.write.blob_write_test import _table, _read
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -90,14 +89,14 @@ def test_custom_uri_reader_keeps_native_writer(tmp_path):
     factory.sources['custom://source'] = b'prefix' + payload + b'suffix'
     try:
         assert writer.with_blob_uri_reader_factory(factory) is writer
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         descriptor = BlobDescriptor('custom://source', 6, len(payload)).serialize()
         writer.write_arrow(pa.Table.from_pylist([
             {'id': 1, 'large': descriptor, 'small': b'inline'},
             {'id': 2, 'large': descriptor, 'small': None},
         ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         assert _read(table) == [
             {'id': 1, 'large': payload, 'small': b'inline'},
             {'id': 2, 'large': payload, 'small': None},
@@ -151,7 +150,7 @@ def test_scoped_application_factory_preserves_native_and_live_row_sources(tmp_pa
                 schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
         commit.commit(messages, 7) if stream else commit.commit(messages)
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         assert sorted(factory.selected) == sorted([source.as_uri(), 'custom://source'])
         assert factory.created == ['custom://source']
         assert max(factory.requests) == 3
@@ -195,8 +194,7 @@ def test_application_factory_selection_errors_do_not_fall_back_to_native_io(tmp_
                                    schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         assert caught.value is error
         assert selected == [source.as_uri()]
-        assert writer._native_writer is not None
-        assert writer._blob_rows.readers == {}
+        assert is_native_writer(writer)
     finally:
         writer.close()
     assert not list(tmp_path.rglob('*.blob'))
@@ -231,7 +229,7 @@ def test_custom_readers_copy_scalar_and_collection_windows(tmp_path, stream):
         assert factory.opened == ['custom://source'] * 3
         assert factory.closed == factory.opened
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
             assert all(length <= 3 for length in factory.requests)
         assert [_payload_at(descriptor) for name, descriptor in received
                 if name == 'payload' and descriptor is not None] == [b'PAYLOAD', b'']
@@ -282,7 +280,7 @@ def test_custom_reader_exceptions_are_not_retried_and_streams_close(tmp_path, op
             with pytest.raises(RuntimeError) as caught:
                 writer.write_arrow(data)
         assert caught.value is failure
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         assert factory.opened == factory.closed
         expected = (RuntimeError, 'one-time committing') if operation == 'close' else (
             ValueError, 'cannot be reused')
@@ -319,7 +317,7 @@ def test_reader_factory_replacement_clear_and_native_rows(tmp_path):
         writer.with_blob_uri_reader_factory(factory)
         writer.write_row(GenericRow([
             2, BlobDescriptor('custom://source', 6, 7).serialize(), None], table.fields))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
         assert factory.opened == factory.closed == ['custom://source']
         assert _read(table) == [{'id': 2, 'large': b'PAYLOAD', 'small': None}]
@@ -344,7 +342,7 @@ def test_managed_blob_copies_use_the_configured_reader_factory(tmp_path, mode):
         writer.write_arrow(_input(table, values))
         messages = writer.prepare_commit()
         commit.commit(messages)
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         if mode == 'pending':
             import pyarrow.parquet as pq
             from pypaimon.table.row.blob import Blob

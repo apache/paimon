@@ -17,8 +17,6 @@
 
 from typing import Optional
 
-import pyarrow as pa
-
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.table_write import BatchTableWrite
 from pypaimon.write.write_builder import BatchWriteBuilder
@@ -26,6 +24,8 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
     """Write builder for fixed-bucket batches on a postpone table."""
+
+    _fixed_bucket = True
 
     def __init__(self, table):
         if BucketMode.from_table(table) != BucketMode.POSTPONE_MODE:
@@ -37,24 +37,25 @@ class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
 
     def with_bucket_plan(self, bucket_plan):
         """Use a precomputed partition bucket plan."""
+        self._context = None
         self._bucket_plan = bucket_plan
         return self
 
     def new_write(self):
-        return self._new_writer(
-            self.static_partition,
-            fixed_bucket=True, bucket_plan=self._bucket_plan,
-            restore_snapshot_id=self.restore_snapshot_id)
+        return PostponeFixedBucketBatchTableWrite(
+            self.table, self.commit_user, self.static_partition, self._bucket_plan,
+            _context=self.table._write.write_context(self))
 
 
 class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
     """Batch writer which plans postpone rows before routing new partitions."""
 
-    def __init__(self, table, commit_user, static_partition: Optional[dict] = None, bucket_plan=None):
-        self._initialize(table, commit_user, static_partition, fixed_bucket=True, bucket_plan=bucket_plan)
+    _fixed_bucket = True
 
-    def write_arrow(self, table: pa.Table, bucket=None):
-        return super().write_arrow(table, bucket)
+    def __init__(self, table, commit_user, static_partition: Optional[dict] = None, bucket_plan=None, *,
+                 _context=None):
+        self._bucket_plan = bucket_plan
+        super().__init__(table, commit_user, static_partition, _context=_context)
 
     def _distributed_write_options(self, *, overwrite=False):
-        return self._execution._distributed_write_options(overwrite=overwrite)
+        return self.table._write.distributed_write_options(self, overwrite)

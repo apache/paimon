@@ -18,12 +18,6 @@
 
 """Row-ID routing for the selected table execution."""
 
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
-def capture_row_id_plan(table, plan=None):
-    """Reuse a matching scan or capture complete file groups in the selected backend."""
-    if plan is not None:
-        from pypaimon.read.plan import plan_snapshot_id
-        snapshot = table.resolve_snapshot()
-        if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
-            raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    return table._write.create_row_id_plan(table, plan)
+__all__ = ["capture_row_id_plan"]

@@ -25,9 +25,9 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
@@ -101,7 +101,6 @@ def _read(catalog, options):
     if is_rust_table(table):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
-        assert scan.file_scanner.plan_files() is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 

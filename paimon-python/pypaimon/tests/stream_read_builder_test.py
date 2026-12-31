@@ -23,11 +23,10 @@ import pytest
 
 from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 
 from pypaimon.read.stream_read_builder import StreamReadBuilder
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan as PythonStreamScan
-from pypaimon.read.streaming_table_scan import StreamTableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 
 
@@ -160,7 +159,7 @@ class TestConsumerIdPassthrough:
         scan = builder.new_streaming_scan()
 
         assert scan._consumer_id == "test-consumer"
-        assert scan._execution._consumer_manager is not None
+        assert scan._consumer_manager is not None
 
     def test_new_streaming_scan_no_consumer_by_default(self, mock_scan_table):
         """Without with_consumer_id(), scan should have no consumer."""
@@ -169,7 +168,7 @@ class TestConsumerIdPassthrough:
         scan = builder.new_streaming_scan()
 
         assert scan._consumer_id is None
-        assert scan._execution._consumer_manager is None
+        assert scan._consumer_manager is None
 
 
 if __name__ == '__main__':
@@ -193,7 +192,7 @@ class TestStreamFactory:
         native = MagicMock()
         native.plan.side_effect = failure
         with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=native):
-            scan = StreamTableScan(mock_scan_table)
+            scan = StreamReadBuilder(mock_scan_table).new_streaming_scan()
         with patch('pypaimon.execution.python.read.streaming_table_scan.FileScanner') as python_planner:
             with pytest.raises(LookupError) as caught:
                 scan.plan()

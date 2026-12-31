@@ -37,7 +37,7 @@ from pypaimon.daft.daft_explain import (
 from pypaimon.daft.daft_compat import has_file_range_reads
 from pypaimon.daft.daft_datasource import PaimonDataSource
 from pypaimon.daft.daft_paimon import _explain_table
-from pypaimon.read.explain import ExplainResult, ExplainSplitInfo
+from pypaimon.diagnostics.explain import ExplainResult, ExplainSplitInfo
 from pypaimon.schema.schema_change import SchemaChange
 
 

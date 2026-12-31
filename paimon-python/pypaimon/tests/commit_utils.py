@@ -58,3 +58,34 @@ def python_message(message):
 
 def python_messages(messages):
     return [python_message(message) for message in messages]
+
+
+def is_native_writer(writer):
+    try:
+        from pypaimon_rust import BatchTableWrite, StreamTableWrite
+    except ImportError:
+        return False
+    return isinstance(writer._execution, (BatchTableWrite, StreamTableWrite))
+
+
+def is_native_commit(execution):
+    try:
+        from pypaimon_rust import BatchTableCommit, StreamTableCommit
+    except ImportError:
+        return False
+    return isinstance(execution, (BatchTableCommit, StreamTableCommit))
+
+
+def writer_with_core(table, core, partition=None, *, stream=False, fixed=False, plan=None):
+    """Inject a test SDK writer at the builder boundary."""
+    from unittest.mock import Mock
+    from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+    from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+
+    context = Mock()
+    context.builder.new_write.return_value = core
+    if fixed:
+        return PostponeFixedBucketBatchTableWrite(table, 'job', partition, plan, _context=context)
+    if stream:
+        return StreamTableWrite(table, 'job', _context=context)
+    return BatchTableWrite(table, 'job', partition, _context=context)

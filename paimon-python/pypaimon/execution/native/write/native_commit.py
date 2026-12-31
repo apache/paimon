@@ -17,6 +17,7 @@
 
 """Publish native messages and import explicitly constructed Python messages."""
 
+from contextlib import contextmanager
 from functools import cached_property
 
 from pypaimon.write.commit_callback import CommitCallbackContext
@@ -53,15 +54,43 @@ def validate_file_store_messages(table, messages):
             message.partition, message.bucket))
 
 
-def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
+@contextmanager
+def commit_errors():
+    try:
+        yield
+    except Exception as error:
+        converted = native_commit_error(error)
+        if converted is error:
+            raise
+        raise converted from error
+
+
+def prepare_native_commit(owner, messages):
+    """Prepare the wire bridge before any snapshot mutation starts."""
+    from pypaimon.table.sink import BatchTableCommit
+
+    if owner._execution is None:
+        batch = isinstance(owner, BatchTableCommit)
+        owner._execution = create_native_commit(
+            owner.table, owner.commit_user, owner.overwrite_partition, batch=batch,
+            context=vars(owner).get('_write_context'))
+        owner._callbacks_registered = False
+    native_messages = to_native_commit_messages(owner.table, messages)
+    # Callbacks may be registered after the native committer is created.
+    # The public commit lifecycle owns callback closure in either execution path.
+    if owner._commit_callbacks and not owner._callbacks_registered:
+        owner._execution.add_commit_callback(native_commit_callback(owner.table, owner._commit_callbacks))
+        owner._callbacks_registered = True
+    return owner._execution, native_messages
+
+
+def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):
     """Use the same table and snapshot publisher as the native writer."""
-    native_table = _native_table(table)
-    if batch or overwrite_partition is not None:
-        builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
-        if overwrite_partition is not None:
-            builder = builder.with_overwrite(overwrite_partition)
-        return builder.new_commit()
-    return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
+    if context is None:
+        from pypaimon.execution.native.write.builder import _WriteContext
+        context = _WriteContext(_native_table(table), not batch and overwrite_partition is None,
+                                commit_user, overwrite_partition)
+    return context.builder.new_commit()
 
 
 def to_native_commit_messages(table, messages, *, conflict_check=False):
@@ -70,6 +99,10 @@ def to_native_commit_messages(table, messages, *, conflict_check=False):
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import staged_files
         return staged_files(messages)
+
+    from pypaimon.execution.common.commit import NativeIncrements
+    if isinstance(messages, NativeIncrements):
+        return messages
 
     def convert(message):
         if isinstance(message, NativeCommitMessage):
@@ -102,11 +135,9 @@ def native_commit_error(error):
 
 def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
-    from pypaimon.execution.native.write.commit import NativeTableCommit
-
     converted = to_native_commit_messages(table, messages, conflict_check=True)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    return NativeTableCommit(native, is_batch=True), converted
+    return native, converted
 
 
 class _NativeCommitContext(CommitCallbackContext):

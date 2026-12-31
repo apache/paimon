@@ -31,7 +31,7 @@ import pytest
 pytest.importorskip("torch")
 
 from pypaimon.execution.python.read.table_read import PythonTableRead  # noqa: E402
-from pypaimon.read.datasource.torch_dataset import (  # noqa: E402
+from pypaimon.torch.dataset import (  # noqa: E402
     TorchBatchIterDataset, TorchIterDataset, TorchShuffledIterDataset)
 
 
@@ -105,15 +105,13 @@ class _HookedBatchDataset(TorchBatchIterDataset):
 
 
 def test_torch_adapters_preserve_public_identity_pickle_and_runtime_hooks():
-    from pypaimon.torch import dataset as torch_dataset
-    assert TorchBatchIterDataset is torch_dataset.TorchBatchIterDataset
     dataset = _HookedBatchDataset(_Reader(), ['unselected'], 'pyarrow', 1)
     dataset.events = []
     dataset.marker = 'public state'
     restored = pickle.loads(pickle.dumps(dataset))
 
     assert isinstance(restored, TorchBatchIterDataset)
-    assert TorchBatchIterDataset.__module__ == 'pypaimon.read.datasource.torch_dataset'
+    assert TorchBatchIterDataset.__module__ == 'pypaimon.torch.dataset'
     assert [batch.column(0).to_pylist() for batch in restored] == [[7], [11]]
     assert restored.events == [
         ('splits', 'public state'), ('prepare', 0), ('read', ['selected'])]
@@ -235,7 +233,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
                         raise AssertionError('Unexpected backend import: ' + fullname)
 
             sys.meta_path.insert(0, BlockBackends())
-            from pypaimon.read.datasource.torch_dataset import (
+            from pypaimon.torch.dataset import (
                 TorchDataset, TorchIterDataset, TorchBatchIterDataset,
                 TorchShuffledIterDataset, TorchShuffledBatchIterDataset)
 
@@ -276,7 +274,7 @@ def test_torch_dataset_adapters_do_not_import_either_execution_backend():
             shuffled_batches = TorchShuffledBatchIterDataset(
                 reader, [1], batch_format='pyarrow', batch_size=1)
             assert sum(batch.num_rows for batch in shuffled_batches) == 2
-            assert TorchIterDataset.__module__ == 'pypaimon.read.datasource.torch_dataset'
+            assert TorchIterDataset.__module__ == 'pypaimon.torch.dataset'
             assert not any(name == 'pypaimon_rust'
                 or name.startswith('pypaimon.execution.python')
                 or name.startswith('pypaimon.execution.native')

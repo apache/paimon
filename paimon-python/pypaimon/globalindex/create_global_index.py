@@ -23,7 +23,6 @@ from typing import Dict, List, Optional, Sequence, Union
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.index_request import IndexRequest
 from pypaimon.globalindex.index_types import BTREE_IDENTIFIER
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.table.sink import BatchCommitMessage
 
 
@@ -56,18 +55,7 @@ def create_global_index(
         options=options,
         extra_fields=extra_fields,
     )
-    messages = builder.build(
-        execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
-    if not messages:
-        return 0
-
-    write_builder = table.new_batch_write_builder()
-    commit = write_builder.new_commit()
-    try:
-        commit.commit(messages)
-    finally:
-        commit.close()
-    return sum(message.added_index_count() for message in messages)
+    return builder._build(execution, concurrency, ray_remote_args, execute=True)
 
 
 class GlobalIndexBuilder(IndexRequest):
@@ -84,6 +72,8 @@ class GlobalIndexBuilder(IndexRequest):
         *,
         extra_fields=None,
     ):
+        from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+
         super().__init__(table, index_column, index_type, partition_filter, partitions)
         self._user_options = dict(options or {})
         if self._index_type in VINDEX_IDENTIFIERS:
@@ -95,6 +85,9 @@ class GlobalIndexBuilder(IndexRequest):
                 dict(extra_fields) if isinstance(extra_fields, Mapping) else extra_fields)
 
     def build(self, *, execution="local", concurrency=None, ray_remote_args=None) -> List[BatchCommitMessage]:
+        return self._build(execution, concurrency, ray_remote_args, execute=False)
+
+    def _build(self, execution, concurrency, ray_remote_args, *, execute):
         if execution not in ("local", "ray"):
             raise ValueError("execution must be 'local' or 'ray'.")
         if execution == "local" and (concurrency is not None or ray_remote_args is not None):
@@ -102,10 +95,8 @@ class GlobalIndexBuilder(IndexRequest):
         if execution == "ray":
             from pypaimon.ray.global_index_build import validate_build_options
             concurrency, ray_remote_args = validate_build_options(concurrency, ray_remote_args)
-        partition_filter = self._resolve_partition_filter()
-        return build_global_index(
-            self, partition_filter, execution=execution, concurrency=concurrency,
-            ray_remote_args=ray_remote_args)
+        return self._run(self._table._write.build_global_index, execute=execute, execution=execution,
+                         concurrency=concurrency, ray_remote_args=ray_remote_args)
 
 
 def _vector_procedure_options(table, options):
@@ -119,15 +110,3 @@ def _vector_procedure_options(table, options):
         return {key: value for key, value in options.items()
                 if value is None or value != table_values.get(key)}
     return options
-
-
-def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
-    if partition_filter is not None:
-        constant = partition_filter.constant_value()
-        if constant is False:
-            return []
-        if constant is True:
-            partition_filter = None
-
-    return request._table._write.build_global_index(
-        request, partition_filter, execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)

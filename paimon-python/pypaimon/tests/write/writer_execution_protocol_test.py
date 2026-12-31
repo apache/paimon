@@ -17,7 +17,6 @@
 
 """Writer executors share operations and keep mode-specific public boundaries."""
 
-import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -25,40 +24,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.tests.commit_utils import message_files, python_messages, writer_with_core
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-from pypaimon.execution.native.write.native_write import (
-    NativeBatchTableWrite, NativePostponeFixedBucketTableWrite,
-    NativeStreamTableWrite, NativeTableWrite, create_native_write,
-)
 
 pytestmark = pytest.mark.python_only
-
-
-def _parameters(method):
-    return [parameter.replace(annotation=inspect.Parameter.empty)
-            for parameter in inspect.signature(method).parameters.values()]
-
-
-@pytest.mark.parametrize('operation', [
-    'write_arrow', 'write_arrow_batch', 'write_row', 'write_pandas',
-    'with_write_type', 'with_blob_consumer', 'with_blob_uri_reader_factory',
-    'roll_before_group_if_needed', 'prepare_commit', 'close', 'abort',
-])
-def test_bound_writer_executors_share_operation_parameters(operation):
-    assert _parameters(getattr(PythonTableWrite, operation)) == _parameters(getattr(NativeStreamTableWrite, operation))
-
-
-@pytest.mark.parametrize('python, native', [
-    (BatchTableWrite, NativeBatchTableWrite),
-    (StreamTableWrite, NativeStreamTableWrite),
-])
-def test_public_writer_prepare_signatures_match(python, native):
-    assert inspect.signature(python.prepare_commit) == inspect.signature(native.prepare_commit)
-    assert inspect.signature(NativePostponeFixedBucketTableWrite.prepare_commit) == inspect.signature(
-        BatchTableWrite.prepare_commit)
 
 
 def _table(tmp_path, native=False):
@@ -72,20 +43,16 @@ def _table(tmp_path, native=False):
 @pytest.mark.parametrize('stream', [False, True])
 def test_writer_factory_selects_a_concrete_mode_without_python_execution(tmp_path, stream):
     table = _table(tmp_path, native=True)
-    core = Mock()
+    from pypaimon_rust import BatchTableWrite as BatchWriter, StreamTableWrite as StreamWriter
     with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                side_effect=AssertionError('Native constructed Python execution')):
-        with patch('pypaimon.execution.native.write.native_write._native_table') as load:
-            handle = load.return_value
-            builder = handle.new_stream_write_builder if stream else handle.new_batch_write_builder
-            builder.return_value.with_commit_user.return_value.new_write.return_value = core
-            writer = create_native_write(table, 'writer', stream=stream)
-        assert not hasattr(writer, '_execution')
-        assert type(writer) is (NativeStreamTableWrite if stream else NativeBatchTableWrite)
-        assert isinstance(writer, NativeTableWrite)
-        assert writer._native_writer is not None
-        writer.close()
-    core.close.assert_called_once_with()
+        builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+        writer = builder.new_write()
+        try:
+            assert type(writer) is (StreamTableWrite if stream else BatchTableWrite)
+            assert type(writer._execution) is (StreamWriter if stream else BatchWriter)
+        finally:
+            writer.close()
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -97,7 +64,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
         tmp_path, native, args, kwargs):
     table = _table(tmp_path, native)
     core = Mock()
-    writer = (NativeBatchTableWrite(table, 'writer', None, core) if native else
+    writer = (writer_with_core(table, core) if native else
               table.new_batch_write_builder().new_write())
     try:
         prepare = Mock(side_effect=AssertionError('invalid prepare started'))
@@ -109,7 +76,6 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
             writer.prepare_commit(*args, **kwargs)
         prepare.assert_not_called()
         assert not hasattr(writer, 'batch_committed')
-        assert writer._batch_committed is False
     finally:
         writer.close()
 
@@ -119,7 +85,7 @@ def test_batch_prepare_rejects_every_argument_before_mutating_either_backend(
 def test_stream_prepare_requires_one_signed_identifier_before_io(tmp_path, native, args):
     table = _table(tmp_path, native)
     core = Mock()
-    writer = (NativeStreamTableWrite(table, 'writer', None, core) if native else
+    writer = (writer_with_core(table, core, stream=True) if native else
               table.new_stream_write_builder().new_write())
     try:
         with pytest.raises((TypeError, OverflowError)):
@@ -159,8 +125,8 @@ def test_bound_python_writer_uses_executor_helpers_and_live_context():
 def test_internal_prepare_validates_the_identifier_before_file_preparation(native, identifier):
     source = Mock()
     if native:
-        execution = object.__new__(NativeStreamTableWrite)
-        execution._native_writer = source
+        execution = object.__new__(StreamTableWrite)
+        execution._execution = source
     else:
         execution = PythonTableWrite()
         execution.file_store_write = source
@@ -233,6 +199,12 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
         writer.close()
 
 
+class UnreadBlob:
+    @property
+    def new_input_stream(self):
+        raise AssertionError('An ignored or invalid row reached BLOB encoding')
+
+
 @pytest.mark.parametrize('values, missing', [
     ({'pt': 1, 'value': None}, 'value'),
     ({'pt': 1, 'value': 333}, 'id'),
@@ -241,9 +213,8 @@ def test_invalid_row_fails_before_encoding_or_staging(row_table, values, missing
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['unused', 'value', 'id'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('payload was encoded')):
-            with pytest.raises(ValueError, match=missing):
-                writer.write_row(_named_row(row_table, dict(values, unused=b'payload')))
+        with pytest.raises(ValueError, match=missing):
+            writer.write_row(_named_row(row_table, dict(values, unused=UnreadBlob())))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -254,8 +225,7 @@ def test_ignored_row_does_not_encode_or_stage_payloads(row_table):
     writer = row_table.new_stream_write_builder().new_write()
     try:
         writer.with_write_type(['id', 'unused'])
-        with patch.object(writer._blob_rows, 'to_batch', side_effect=AssertionError('ignored payload was encoded')):
-            writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': b'payload'}, RowKind.UPDATE_BEFORE))
+        writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222, 'unused': UnreadBlob()}, RowKind.UPDATE_BEFORE))
         assert writer.prepare_commit(1) == []
     finally:
         writer.close()
@@ -265,14 +235,15 @@ def test_unpartitioned_rows_only_call_the_write_interface(tmp_path):
     table = _table(tmp_path, True)
     core = Mock(spec_set=['with_write_type', 'input_schema', 'write_row', 'close'])
     core.input_schema.return_value = pa.schema([('id', pa.int32())])
-    writer = NativeStreamTableWrite(table, 'rows', None, core)
+    writer = writer_with_core(table, core, stream=True)
     try:
         writer.with_write_type(['id'])
-        writer.write_row(_named_row(table, {'id': 1}))
-        writer.write_row(_named_row(table, {'id': 2}))
+        rows = [_named_row(table, {'id': i}) for i in (1, 2)]
+        for row in rows:
+            writer.write_row(row)
         core.with_write_type.assert_called_once_with(['id'])
-        core.input_schema.assert_called_once_with()
-        assert core.write_row.call_args_list == [call({'id': 1}, 0), call({'id': 2}, 0)]
+        core.input_schema.assert_not_called()
+        assert core.write_row.call_args_list == [call(row) for row in rows]
     finally:
         writer.close()
 

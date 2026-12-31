@@ -20,8 +20,8 @@
 from typing import List, Optional, Sequence
 
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
@@ -66,10 +66,9 @@ def indexed_row_ranges(
     index_field_id: int,
     index_type: str,
 ) -> List[Range]:
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
     ranges = []
-    for entry in IndexFileHandler(table).scan(snapshot):
+    for entry in table.metadata_reader().index_entries(snapshot):
         if getattr(entry, "kind", 0) != 0:
             continue
         if (partition_filter is not None

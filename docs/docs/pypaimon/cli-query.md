@@ -722,13 +722,6 @@ Output:
   4  Data lake platforms like Paimon handle large-...
 ```
 
-**Note:** The table must have a full-text index built on the target column. PyPaimon uses
-the tokenizer settings stored in the index metadata and requires the full-text extra for
-full-text reads:
-
-```shell
-pip install 'pypaimon[full-text]'
-```
-
-See
-[Global Index](../multimodal-table/global-index) for how to create full-text indexes.
+Create a [full-text index](../multimodal-table/global-index/full-text) on
+the target column before searching. PyPaimon uses the tokenizer settings
+stored in the index.

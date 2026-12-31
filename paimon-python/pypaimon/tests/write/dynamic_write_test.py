@@ -21,12 +21,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.rust_table import RustTable
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.tests.commit_utils import message_files, python_message, python_messages
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 SCHEMA = pa.schema([('id', pa.int64()), ('p', pa.string()), ('v', pa.string())])
 
@@ -48,17 +46,17 @@ def _batch(ids, p='a', value='v'):
 
 
 def _indexes(table):
-    return IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    return table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
 
 
 def _write(table, batch):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+    assert is_native_writer(writer) == isinstance(table, RustTable)
     try:
         writer.write_arrow_batch(batch)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         messages = writer.prepare_commit()
         commit.commit(messages)
         return messages
@@ -133,7 +131,7 @@ def test_stream_dynamic_index_checkpoints(tmp_path, rest_client):
     table = _table(tmp_path, {'dynamic-bucket.max-buckets': '1'}, rest_client)
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         for checkpoint, ids in enumerate(([1, 2], [2], [3]), 1):
             writer.write_arrow_batch(_batch(ids, value=str(checkpoint)))
@@ -163,7 +161,7 @@ def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
     table = _table(tmp_path, {'index-file-in-data-file-dir': str(bucket_local).lower()})
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([1]))
     messages = writer.prepare_commit()
     entry = python_message(messages[0]).index_adds[0]
@@ -208,7 +206,7 @@ def test_rejects_incomplete_hash_index(tmp_path, missing_all):
     builder.new_commit().commit(messages)
     writer.close()
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         with pytest.raises(Exception, match='complete HASH index'):
             writer.write_arrow_batch(_batch([2], value='update'))
@@ -230,7 +228,7 @@ def test_dynamic_overwrite_resets_only_replaced_indexes(
     previous_b = next(e.index_file.file_name for e in _indexes(table) if e.partition.values == ['b'])
     builder = table.new_batch_write_builder().overwrite({'p': 'a'})
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow_batch(_batch([4], 'a'))
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()

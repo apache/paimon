@@ -23,14 +23,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
+from pypaimon_rust import TableUpdateByRowId as RustTableUpdateByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.runtime import native_runtime_available
 
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -48,7 +47,7 @@ def test_row_sidecar_options_keep_batch_and_stream_writes_native(tmp_path, strea
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pydict({'id': [1, 2], 'value': ['a', 'b']}, schema=schema))
         messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
@@ -199,7 +198,7 @@ def test_sidecars_keep_updates_native_and_apply_deletion_vectors(tmp_path, strea
     data = pa.table({'_ROW_ID': [5, 7], 'value': ['changed-5', 'changed-7']})
     if incremental:
         updater = update.new_update_by_row_id(1) if stream else update.new_update_by_row_id()
-        assert isinstance(updater, NativeTableUpdateByRowId)
+        assert isinstance(updater, RustTableUpdateByRowId)
         messages = updater.update_columns(data, ['value'])
     else:
         with patch.object(TableUpdateByRowId, 'update_columns',
@@ -253,7 +252,7 @@ def test_sidecars_store_logical_nested_map_and_variant_values(tmp_path, layout):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     assert is_rust_table(table)
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
@@ -306,7 +305,7 @@ def test_dedicated_blob_writers_keep_java_sidecar_exclusion(tmp_path, blob_type)
         values = [b'a', None]
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.table({'id': [1, 2], 'payload': values}, schema=schema))
         messages = writer.prepare_commit()
@@ -403,7 +402,7 @@ def test_sidecars_materialize_inline_blob_references(tmp_path, option):
     reference = BlobDescriptor(str(source), 6, len(payload)).serialize()
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.table({
             'id': list(range(100)), 'value': ['v%d' % i for i in range(100)],

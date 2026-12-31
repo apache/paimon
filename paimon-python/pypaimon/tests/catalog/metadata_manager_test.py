@@ -24,7 +24,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import python_split
-from pypaimon.read.split import split_files, split_partition
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -367,7 +367,7 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
 def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     pytest.importorskip('torch')
     from pypaimon.execution.native.read.table_read import NativeTableRead
-    from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+    from pypaimon.torch.dataset import TorchIterDataset
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
                          partition_keys=["pt"])
@@ -415,7 +415,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
             assert next(batches)["id"].to_pylist() == [10, 20]
     assert restored.stats().to_dict() == plan.stats().to_dict()
     splits = restored.splits()
-    from pypaimon.read.datasource.split_provider import estimate_split_size
+    from pypaimon.ray.split_provider import estimate_split_size
     assert estimate_split_size(splits[0]) == (2 * splits[0].total_size() + 2) // 3
     splits[0].row_ranges().clear()
     assert splits[0].row_ranges() == [(0, 1)]
@@ -425,11 +425,14 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(splits)))["id"].to_pylist() == [20]
     index = table._row_id_index(splits)
-    assert index.take([0]).equals(pa.array([1]))
+    from pypaimon_rust import RowIdReadIndex
+    assert isinstance(index, RowIdReadIndex)
+    assert index.row_ids_at([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
         indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
-        assert index.read(indexed_read, index.take([0])).to_pylist() == [{"id": 20, "_ROW_ID": 1}]
+        data = indexed_read._execution.read_row_ids(index, index.row_ids_at([0]))
+        assert data.to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):

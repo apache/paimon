@@ -38,7 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.multimodal import video_options
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
@@ -4884,8 +4884,7 @@ class LeRobotImportTest(unittest.TestCase):
         # reader reuses the file index captured when the dataset was opened.
         if is_rust_table(table.raw_table):
             self.assertEqual(1, len(scan_calls))
-            self.assertIsNotNone(scan_calls[0].predicate)
-            self.assertIsNone(dataset.reader._frame_locator)
+            self.assertIsNotNone(scan_calls[0]._request.read_predicate)
         else:
             self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)

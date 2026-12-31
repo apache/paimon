@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.table.row.offset_row import OffsetRow

@@ -15,12 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List
+from typing import Iterable, List
 
 import pyarrow as pa
 
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
+
+
+def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
+                                   stream=None, owner=None):
+    """Select one incremental updater before capturing target files."""
+    return table._write.create_row_id_update(
+        table, commit_user, commit_identifier, precomputed, stream=stream, owner=owner)
 
 
 class TableUpdateByRowId:
@@ -49,12 +56,7 @@ class TableUpdateByRowId:
         """Apply the same values to every target row ID."""
         return self.update_rows_columns([row], [row_ids], column_names)
 
-    def update_rows_columns(self, rows: List, row_ids_by_row: List[List[int]],
+    def update_rows_columns(self, rows: Iterable, row_ids_by_row: List[List[int]],
                             column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage one set of column values per group of target row IDs."""
         return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)
-
-
-def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
-    """Select one incremental updater before capturing target files."""
-    return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

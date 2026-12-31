@@ -23,13 +23,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.read.read_support import _add_row_kind_to_schema
+from pypaimon.common.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 pytestmark = [pytest.mark.execution_defaults,
@@ -71,7 +71,7 @@ def variant_table(tmp_path, request):
         builder = table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()
         try:
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
             writer.write_arrow(data.slice(offset, 2))
             commit.commit(writer.prepare_commit())
         finally:

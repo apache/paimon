@@ -29,9 +29,8 @@ from pypaimon.execution.python.globalindex.index_freshness import key_indexes_ar
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, append_video_columns
 from pypaimon.multimodal.video_clip import VideoClipDescriptor
 from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
@@ -90,7 +89,7 @@ class EpisodeVideoIndex:
             return (file.index_type == "btree" and meta and not meta.extra_field_ids
                     and meta.index_field_id in ids)
 
-        files = [e.index_file for e in IndexFileHandler(table).scan(snapshot, relevant)]
+        files = [e.index_file for e in table.metadata_reader().index_entries(snapshot, relevant)]
         if not files:
             return None
         predicate = table.new_read_builder().new_predicate_builder().equal("dataset_id", dataset_id)

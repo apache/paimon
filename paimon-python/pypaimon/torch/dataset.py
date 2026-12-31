@@ -34,13 +34,13 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.plan import is_native_plan
-from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking, split_auth
-from pypaimon.read.read_support import close_read_source
-from pypaimon.read.scan_distribution import shard_range
+from pypaimon.table.source.indexed_split import IndexedSplit
+from pypaimon.table.source.plan import is_native_plan
+from pypaimon.table.source.query_auth_split import QueryAuthSplit, column_masking, split_auth
+from pypaimon.common.read_support import close_read_source
+from pypaimon.utils.sharding import shard_range
 from pypaimon.common.read_projection import OutputProjection
-from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
+from pypaimon.table.source.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
@@ -61,8 +61,8 @@ def _with_row_id(read):
     while hidden in aliases:
         hidden = '_' + hidden
     columns.append((hidden, [row_id.name]))
-    return TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
-                     output_projection=OutputProjection(columns, named=True))
+    return TableRead(**read._read_options(
+        read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
 
 
 def _row_id(value):
@@ -207,12 +207,8 @@ class TorchDataset(Dataset):
                     table_read._execution.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
-                row_id_read = TableRead(
-                    table_read.table,
-                    table_read.predicate,
-                    [SpecialFields.ROW_ID],
-                    limit=table_read.limit,
-                )
+                row_id_read = TableRead(**table_read._read_options(
+                    read_type=[SpecialFields.ROW_ID], include_row_kind=False, output_projection=None))
                 row_id_table = row_id_read.to_arrow(splits)
                 self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(
@@ -263,11 +259,11 @@ class TorchDataset(Dataset):
         return isinstance(split, DataSplit)
 
     def _compact_row_id_index(self):
-        if self.table_read.predicate is not None:
+        if self.table_read.predicate is not None or self._row_id_index.position_count() is None:
             return None
         self._has_auth_splits = False
         if is_native_plan(self.splits):
-            return self._row_id_index.positions()
+            return self._row_id_index
         for split in self.splits:
             auth = split_auth(split)
             if auth is not None:
@@ -277,7 +273,7 @@ class TorchDataset(Dataset):
             deletion_files = (split.deletion_files() if is_native_split(split) else split.data_deletion_files) or []
             if any(deletion is not None for deletion in deletion_files):
                 return None
-        return self._row_id_index.positions()
+        return self._row_id_index
 
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
@@ -299,7 +295,7 @@ class TorchDataset(Dataset):
             Total number of rows across all splits
         """
         if self._row_ids is not None:
-            size = len(self._row_ids)
+            size = len(self._row_ids) if isinstance(self._row_ids, pa.Array) else self._row_ids.position_count()
             limit = self.table_read.limit
             return size if limit is None else min(size, max(0, limit))
         return 0 if self._data is None else self._data.num_rows
@@ -336,7 +332,9 @@ class TorchDataset(Dataset):
 
         if self._data is not None:
             return self._read_cached_positions(normalized)
-        return self._read_row_ids(self._row_ids.take(normalized))
+        row_ids = (self._row_ids.take(normalized) if isinstance(self._row_ids, pa.Array)
+                   else self._row_ids.row_ids_at(normalized))
+        return self._read_row_ids(row_ids)
 
     def _read_cached_positions(self, positions):
         data = self._data.take(positions)
@@ -955,11 +953,3 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
                 rows, self.buffer_size, self._shuffle_seed(worker_id))
         finally:
             close_read_source(rows, sys.exc_info()[1])
-
-
-# Keep pickled datasets readable on workers using the original import paths.
-TorchBatchIterDataset.__module__ = 'pypaimon.read.datasource.torch_dataset'
-TorchDataset.__module__ = 'pypaimon.read.datasource.torch_dataset'
-TorchIterDataset.__module__ = 'pypaimon.read.datasource.torch_dataset'
-TorchShuffledBatchIterDataset.__module__ = 'pypaimon.read.datasource.torch_dataset'
-TorchShuffledIterDataset.__module__ = 'pypaimon.read.datasource.torch_dataset'

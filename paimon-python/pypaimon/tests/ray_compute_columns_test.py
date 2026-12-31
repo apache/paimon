@@ -367,7 +367,7 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
         from pypaimon.ray.compute_columns import _prepare_shard
 
         if is_rust_table(context[0]):
-            from pypaimon.execution.native.write.native_update import NativeShardTableUpdator as Updater
+            from pypaimon_rust import ShardTableUpdator as Updater
         else:
             from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater
         with patch.object(Updater, "update_by_arrow_batch", side_effect=OSError("shard write failed")):

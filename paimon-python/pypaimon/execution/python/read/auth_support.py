@@ -26,7 +26,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
 from pypaimon.common.predicate_utils import predicate_field_names
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -99,10 +99,6 @@ def _authorization_fields(table):
     if table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         fields = SpecialFields.row_type_with_row_tracking(fields)
     return {field.name for field in fields}
-
-
-def authorization_columns(table, read_type, predicate=None, partition_predicate=None):
-    return query_auth_columns(read_type, predicate, partition_predicate, _authorization_fields(table))
 
 
 def authorize(table, query_auth_fn, read_type, predicate=None, partition_predicate=None):

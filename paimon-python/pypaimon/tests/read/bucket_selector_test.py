@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.split_utils import split_bucket
-from pypaimon.read.split import split_files, split_partition
+from pypaimon.table.source.split import split_files, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -147,8 +147,8 @@ def test_composite_bucket_keys_preserve_java_clause_boundaries(rest_catalog, cas
 
 
 @pytest.mark.parametrize('explicit', [False, True])
-@pytest.mark.parametrize('configure_scanner', [False, True])
-def test_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explicit, configure_scanner):
+@pytest.mark.parametrize('with_limit', [False, True])
+def test_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explicit, with_limit):
     catalog, _ = rest_catalog
     schema = pa.schema([('pt', pa.int32()), ('id', pa.int32())])
     table, _ = _create(catalog, schema, ['pt'], [], {'bucket': '-1'})
@@ -159,9 +159,9 @@ def test_partition_pruning_is_not_repeated_on_python_splits(rest_catalog, explic
         reader.with_partition_filter(selector)
     else:
         reader.with_filter(selector)
+    if with_limit:
+        reader.with_limit(2)
     scan = reader.new_scan()
-    if configure_scanner:
-        scan.file_scanner.limit = 2
     with patch('pypaimon.execution.python.read.scanner.file_scanner.evaluate',
                side_effect=AssertionError('Python partition test')), \
             patch('pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',

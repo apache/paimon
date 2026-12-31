@@ -59,7 +59,7 @@ def _append(table, ids):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("native", [False, True])
 def test_update_builder_reads_original_row_ids_from_worker_plan(tmp_path, native):
-    from pypaimon.read.plan import plan_snapshot_id
+    from pypaimon.table.source.plan import plan_snapshot_id
 
     table = _create_table(tmp_path, **{'native.enabled': native})
     _append(table, [10, 20])
@@ -182,18 +182,18 @@ def test_single_group_uses_the_captured_index(table):
 
 
 @pytest.mark.execution_defaults
-def test_reused_file_scanner_keeps_the_receiving_projection(table):
+def test_scans_keep_their_projections_after_column_update(table):
     _append(table, [1, 2])
     write = table.new_batch_write_builder()
     update = write.new_update().new_update_by_row_id()
     write.new_commit().commit(update.update_columns(pa.table({'_ROW_ID': [0], 'v': [9]}), ['v']))
 
-    source = table.new_read_builder().with_projection(['id']).new_scan()
-    builder = table.new_read_builder().with_projection(['v'])
-    scan = builder.new_scan()
-    scan.file_scanner = source.file_scanner
+    builder = table.new_read_builder().with_projection(['id'])
+    source = builder.new_scan()
+    reader = builder.new_read()
+    scan = builder.with_projection(['v']).new_scan()
     assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
-    assert [field.name for field in source._scan_request().read_type] == ['id']
+    assert reader.to_arrow(source.plan())['id'].to_pylist() == [1, 2]
 
 
 @pytest.mark.execution_defaults
@@ -372,7 +372,7 @@ def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
-    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+    with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Unexpected split conversion')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_splits',
                   side_effect=AssertionError('Python index loaded')):
@@ -404,7 +404,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     assert wire is captured
     assert wire.snapshot_id() == captured.snapshot_id()
     update.new_update_by_row_id.assert_called_once_with()
-    assert operation.writer is update.new_update_by_row_id.return_value
+    assert operation is update.new_update_by_row_id.return_value
 
 
 @pytest.mark.execution_defaults
@@ -446,7 +446,7 @@ def test_captured_split_requires_the_complete_group(table):
     captured = capture_row_id_plan(table)
     from dataclasses import replace
     unrelated = replace(captured.plan().splits()[0].files[0], file_name='not-captured.parquet')
-    from pypaimon.read.split import DataSplit
+    from pypaimon.table.source.split import DataSplit
     split = DataSplit(files=[unrelated], partition=captured.plan().splits()[0].partition, bucket=0)
     with pytest.raises(ValueError, match='complete captured'):
         captured.for_split(split)
@@ -473,9 +473,9 @@ def test_capture_routes_complete_file_groups_for_index_selection(table):
 
 def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.table.source.indexed_split import IndexedSplit
     from pypaimon.execution.python.read.plan import Plan
-    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
     from pypaimon.utils.range import Range
 
     _append(table, [1, 2])
@@ -506,9 +506,9 @@ def test_mutation_plan_retains_bucket_and_external_layout(table, layout, authori
     from dataclasses import replace
     from pypaimon_rust import Plan, Split
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-    from pypaimon.read.split import DataSplit
-    from pypaimon.read.split_serializer import serialize_split_v1
+    from pypaimon.table.source.query_auth_split import QueryAuthSplit
+    from pypaimon.table.source.split import DataSplit
+    from pypaimon.common.split_serializer import serialize_split_v1
     from pypaimon.table.source.deletion_file import DeletionFile
     from pypaimon.tests.split_utils import python_split
 
@@ -538,3 +538,24 @@ def test_mutation_plan_retains_bucket_and_external_layout(table, layout, authori
         assert transported.auth_result() is None
     assert transported.deletion_files() == native.deletion_files()
     assert [file.path for file in transported.files()] == [file.path for file in native.files()]
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+def test_preplanned_ray_worker_keeps_update_mode_and_task_limit(tmp_path, native):
+    pytest.importorskip("ray")
+    from ray import cloudpickle
+
+    table = _create_table(tmp_path, **{'native.enabled': native})
+    _append(table, [10, 20])
+    builder = table.new_read_builder().for_update().with_projection(['id', '_ROW_ID'])
+    plan = builder.new_scan().plan()
+    driver = builder.new_read()
+    with patch('pypaimon.ray.datasource.create_ray_dataset', side_effect=lambda provider, **kwargs: provider):
+        provider = driver.to_ray(plan)
+    factory = cloudpickle.loads(cloudpickle.dumps(provider.reader_factory(1)))
+    worker = factory()
+    assert worker.update_read
+    assert worker.to_arrow(plan).to_pydict() == {'id': [10], '_ROW_ID': [0]}
+    assert driver.limit is None
+    assert driver.to_arrow(plan).to_pydict() == {'id': [10, 20], '_ROW_ID': [0, 1]}

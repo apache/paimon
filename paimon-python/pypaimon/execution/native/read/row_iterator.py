@@ -19,7 +19,7 @@
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
-from pypaimon.read.read_type import (
+from pypaimon.common.read_projection import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow
@@ -74,6 +74,7 @@ def native_rows(batches, table, fields):
         blob_field_indices=blob_field_indices(fields),
         descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
         vector_field_indices=vector_field_indices(fields))
+    row.fields = fields
     for batch in batches:
         for values in iter_rows(batch):
             row.replace(values)

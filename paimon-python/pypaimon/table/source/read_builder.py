@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from pypaimon.common.predicate import Predicate
     from pypaimon.common.predicate_builder import PredicateBuilder
-    from pypaimon.read.plan import ScanPlan
+    from pypaimon.table.source.plan import ScanPlan
     from pypaimon.schema.data_types import DataField
 
 
@@ -52,7 +52,7 @@ class TableRead(ABC):
     def to_arrow_batch_reader(self, splits) -> "pyarrow.RecordBatchReader":
         """Return a batch reader. Implementations can override this to stream the splits."""
         import pyarrow
-        from pypaimon.read.plan import resolve_read_input
+        from pypaimon.table.source.plan import resolve_read_input
         table = self.to_arrow(resolve_read_input(splits))
         return pyarrow.ipc.RecordBatchReader.from_batches(table.schema, table.to_batches())
 

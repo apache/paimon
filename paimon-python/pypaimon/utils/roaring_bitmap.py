@@ -75,31 +75,36 @@ class _RoaringBitmap:
         from pypaimon.utils.range import Range
         return Range._from_sorted(self)
 
+    def _operand(self, other):
+        # Native search results and caller-created bitmaps can be combined.
+        data = other._data
+        return data if type(self._data) is type(data) else type(self._data)(data)
+
     def intersection_cardinality(self, other: '_RoaringBitmap') -> int:
         """Count common rows without materializing a new bitmap."""
-        return self._data.intersection_cardinality(other._data)
+        return self._data.intersection_cardinality(self._operand(other))
 
     @classmethod
     def and_(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
         """Return the intersection of two bitmaps."""
-        return cls._wrap(a._data & b._data)
+        return cls._wrap(a._data & a._operand(b))
 
     @classmethod
     def or_(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
         """Return the union of two bitmaps."""
-        return cls._wrap(a._data | b._data)
+        return cls._wrap(a._data | a._operand(b))
 
     @classmethod
     def remove_all(cls, a: '_RoaringBitmap', b: '_RoaringBitmap') -> '_RoaringBitmap':
-        return cls._wrap(a._data - b._data)
+        return cls._wrap(a._data - a._operand(b))
 
     def remove_all_inplace(self, other: '_RoaringBitmap') -> None:
         """Remove all values contained in ``other`` from this bitmap, in place."""
-        self._data -= other._data
+        self._data -= self._operand(other)
 
     def or_inplace(self, other: '_RoaringBitmap') -> None:
         """Add all values from another bitmap in place."""
-        self._data |= other._data
+        self._data |= self._operand(other)
 
     def serialize(self) -> bytes:
         """Serialize the bitmap to bytes."""
@@ -115,7 +120,7 @@ class _RoaringBitmap:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, type(self)):
             return False
-        return self._data == other._data
+        return self._data == self._operand(other)
 
     def __hash__(self) -> int:
         return hash(tuple(self._data))

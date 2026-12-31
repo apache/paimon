@@ -15,11 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from functools import cached_property
 from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import cached_property
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
@@ -30,8 +30,8 @@ from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.execution.common.row_input import (
     require_columns,
     row_to_named_values,
-    validate_write_columns,
 )
+from pypaimon.execution.python.write.row_utils import validate_write_columns
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
@@ -93,7 +93,10 @@ class PythonTableWrite:
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         if bucket is not None:
             return self._write_precomputed_bucket(data, bucket)
-        data = self._prepare_arrow_data(data)
+        return self.write_prepared_arrow_batch(self._prepare_arrow_data(data))
+
+    def write_prepared_arrow_batch(self, data: pa.RecordBatch):
+        """Route an already validated batch without filtering or casting it twice."""
         if data.num_rows == 0:
             return
 
@@ -145,7 +148,7 @@ class PythonTableWrite:
         if not isinstance(self.row_key_extractor, DynamicBucketRowKeyExtractor):
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
-        from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
+        from pypaimon.execution.python.write.dynamic_bucket import MAX_DYNAMIC_BUCKETS
         upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
                        else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:
@@ -284,7 +287,13 @@ class PythonTableWrite:
             if abort is not None:
                 abort()
 
+    _batch_committed = False
+
     def _prepare_commit(self, commit_identifier):
+        if not self.stream:
+            if self._batch_committed:
+                raise RuntimeError('BatchTableWrite only supports one-time committing.')
+            self._batch_committed = True
         return self.prepare_commit(commit_identifier)
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:

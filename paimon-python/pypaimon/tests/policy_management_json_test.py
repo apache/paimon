@@ -104,7 +104,15 @@ class PolicyManagementJsonTest(unittest.TestCase):
         request = ListPoliciesRequest(
             table_resource(), PolicyType.COLUMN_MASKING, "analyst", "email", None, 25)
 
-        self.assertEqual(" \t", request.with_page_token(" \t").get_page_token())
+        page = request.with_page_token(" \t")
+        self.assertIs(type(page), type(request))
+        self.assertEqual(" \t", page.get_page_token())
+        self.assertEqual(25, page.get_max_results())
+        self.assertIsNone(request.get_page_token())
+        self.assertEqual(request.get_resource(), page.get_resource())
+        self.assertEqual(PolicyType.COLUMN_MASKING, page.get_type())
+        self.assertEqual("email", page.get_column())
+        self.assertEqual("analyst", page.get_principal())
         with self.assertRaisesRegex(ValueError, "COLUMN_MASKING"):
             ListPoliciesRequest(table_resource(), None, None, "email", None, 25)
         with self.assertRaisesRegex(ValueError, "at most 1000"):

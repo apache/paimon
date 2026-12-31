@@ -144,7 +144,6 @@ class DataEvolutionGlobalIndexScanner:
            caller to avoid a duplicate ``get_latest_snapshot`` REST round-trip
            (the caller usually already fetched it for manifest scanning).
         """
-        from pypaimon.index.index_file_handler import IndexFileHandler
 
         if index_files is not None:
             index_files = list(index_files)
@@ -188,8 +187,7 @@ class DataEvolutionGlobalIndexScanner:
             return global_index_meta.index_field_id in filter_field_ids
 
         snapshot = _resolve_snapshot(table, snapshot)
-        index_file_handler = IndexFileHandler(table=table)
-        entries = index_file_handler.scan(snapshot, index_file_filter)
+        entries = table.metadata_reader().index_entries(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
 
         if len(scanned_index_files) == 0:

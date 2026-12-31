@@ -23,17 +23,18 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.utils.arrow_utils import convert_rows_to_arrow_batch
 from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.projection import extract_array, reader_adapter
 from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.object.object_split import ObjectSplit
-from pypaimon.read.read_type import OutputProjection, project_read_type
-from pypaimon.read.variant_read_type import with_variant_extractions
+from pypaimon.common.read_projection import OutputProjection, project_read_type
+from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 
@@ -44,7 +45,7 @@ from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 ])
 def test_convert_rows_preserves_positional_columns_and_shape(rows, names, expected):
     schema = pa.schema([(name, pa.int32()) for name in names], metadata={'source': 'test'})
-    batch = TableRead.convert_rows_to_arrow_batch(rows, schema)
+    batch = convert_rows_to_arrow_batch(rows, schema)
     assert batch.schema.equals(schema, check_metadata=True)
     assert batch.num_rows == len(rows)
     assert [column.to_pylist() for column in batch.columns] == expected
@@ -68,7 +69,6 @@ def _table_read(limit=None):
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
     read.include_row_kind = False
     read.update_read = False
-    read._row_kind_column = '_row_kind'
     read.output_projection = None
     read.table.fields = read.read_type
     read._adapter_read_type = read.read_type

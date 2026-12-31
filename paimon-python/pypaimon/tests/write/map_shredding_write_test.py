@@ -17,7 +17,7 @@
 
 """Native MAP shared-shredding writes must preserve Java's physical contract."""
 
-from pypaimon.tests.commit_utils import message_files, python_message
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
@@ -30,7 +30,6 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding, parse_shared_shredding_metadata
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.table.row.generic_row import GenericRow
 
 pytestmark = pytest.mark.execution_defaults
@@ -61,9 +60,9 @@ def _table(tmp_path, mode='append', policy='lru', extra=None, value_type=None):
 def _write(table, schema, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
-        with patch('pypaimon.execution.python.write.builder.new_writer',
+        with patch('pypaimon.execution.python.write.builder.create_write_execution',
                    side_effect=AssertionError('Python writer fallback')):
             for row in rows:
                 writer.write_arrow(pa.Table.from_pylist([row], schema=schema))
@@ -191,11 +190,11 @@ def test_map_nested_values_and_sliced_input(tmp_path, mode, value_type, value):
     ]
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     try:
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema).slice(1, 3))
         writer.write_row(GenericRow([rows[-1][name] for name in schema.names], table.fields))
-        assert writer._native_writer is not None
+        assert is_native_writer(writer)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
@@ -233,7 +232,7 @@ def test_pk_map_merge_and_input_changelog(tmp_path, engine):
 def test_map_abort_removes_rolled_files(tmp_path):
     table, schema = _table(tmp_path, extra={'target-file-row-num': '1'})
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite)
+    assert is_native_writer(writer)
     writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'p', 'metrics': [('a', 1)]}], schema=schema))
     writer.abort()
     assert not list(tmp_path.rglob('*.parquet'))

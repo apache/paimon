@@ -16,7 +16,7 @@
 # under the License.
 from typing import Any, Dict
 
-from pypaimon.management.java_string import is_blank, utf8_length
+from pypaimon.common.java_string import is_blank, utf8_length
 
 
 class RowFilter:
@@ -35,8 +35,10 @@ class RowFilter:
         return self._predicate
 
     def to_dict(self) -> Dict[str, Any]:
-        return {self.FIELD_PREDICATE: self._predicate}
+        from pypaimon.execution.python.rest.management import row_filter_to_dict
+        return row_filter_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RowFilter":
-        return cls(data.get(cls.FIELD_PREDICATE))
+        from pypaimon.execution.python.rest.management import row_filter_from_dict
+        return row_filter_from_dict(cls, data)

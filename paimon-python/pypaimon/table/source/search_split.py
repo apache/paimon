@@ -15,12 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Compatibility imports from pypaimon.torch.dataset."""
+class SearchSplit:
+    """Load optional transport fields on first access, preserving mutable dataclass values."""
 
-from pypaimon.torch.dataset import (
-    TorchBatchIterDataset, TorchDataset, TorchIterDataset, TorchShuffledBatchIterDataset,
-    TorchShuffledIterDataset, _default_to_tensor, _resolve_distributed_context,
-)
-
-__all__ = ['TorchBatchIterDataset', 'TorchDataset', 'TorchIterDataset', 'TorchShuffledBatchIterDataset',
-           'TorchShuffledIterDataset', '_default_to_tensor', '_resolve_distributed_context']
+    def __getattr__(self, name):
+        source = vars(self).get('_fields')
+        if source is None or name not in self.__dataclass_fields__:
+            raise AttributeError(name)
+        value = source(name)
+        vars(self)[name] = value
+        return value

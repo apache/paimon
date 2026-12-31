@@ -32,7 +32,7 @@ from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelis
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
-from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.auth_transform import _collect_all_field_refs_from_transform
 from pypaimon.execution.python.read.arrow_predicate import compile_row_filter
 from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
@@ -41,8 +41,9 @@ from pypaimon.execution.python.read.merge_engine_support import (
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
 from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
-from pypaimon.globalindex.indexed_split import has_nested_selection
-from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
+from pypaimon.table.source.indexed_split import has_nested_selection
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.table.source.query_auth_split import QueryAuthSplit, split_auth
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
     RecordReaderToBatchAdapter, BatchToRecordReaderAdapter,
@@ -50,16 +51,16 @@ from pypaimon.execution.python.read.reader.auth_masking_reader import (
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
-from pypaimon.read.read_support import _add_row_kind_to_schema, _resolve_blob_parallelism, close_read_source
+from pypaimon.common.read_support import _add_row_kind_to_schema, _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
-from pypaimon.read.constants import ROW_KIND_COLUMN
+from pypaimon.common.read_projection import ROW_KIND_COLUMN, output_fields
 from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 logger = logging.getLogger(__name__)
@@ -159,7 +160,8 @@ class PythonTableRead:
 
     @staticmethod
     def supports_row_id_projection(read):
-        return not read.include_row_kind and not read.nested_name_paths
+        projection = read.output_projection
+        return not read.include_row_kind and (projection is None or not projection.nested_name_paths())
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
@@ -181,13 +183,23 @@ class PythonTableRead:
             return fetch(ranges, limit, _session=session)
         return fetch(ranges, limit)
 
+    def read_row_ids(self, index, row_ids, *, blob_parallelism=None):
+        from pypaimon.table.special_fields import SpecialFields
+
+        requested = pyarrow.array(row_ids, type=pyarrow.int64())
+        data = self.request.to_arrow(index.select(requested), blob_parallelism=blob_parallelism)
+        id_column = SpecialFields.ROW_ID.name
+        projection = self.request.output_projection
+        if projection is not None:
+            id_column = next(name for name, path in projection.columns if path == [id_column])
+        return data.take(index.take_indices(data.column(id_column), requested))
+
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(row_ids, pyarrow.Array):
             row_ids = row_ids.to_pylist()
         splits = dataset._row_id_index.select(row_ids, exact=True)
-        if isinstance(dataset._row_ids, _RowIdRangeIndex):
+        if dataset._row_ids is dataset._row_id_index:
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)
             if rows is not None:
@@ -296,6 +308,7 @@ class PythonTableRead:
         return self._rows(splits, self._split_reader(splits, self.include_row_kind))
 
     def _rows(self, splits, create_reader):
+        fields = output_fields(self.read_type, self.output_projection)
         limit = self.limit
         count = 0
         for split in splits:
@@ -319,6 +332,8 @@ class PythonTableRead:
                         vector_field_indices=getattr(reader, 'vector_field_indices', None))
                 for batch in iter(reader.read_batch, None):
                     for row in iter(batch.next, None):
+                        if isinstance(row, OffsetRow):
+                            row.fields = fields
                         yield row
                         count += 1
                         if limit is not None and count >= limit:
@@ -733,7 +748,7 @@ class PythonTableRead:
                 table=self.table,
                 predicate=predicate,
                 read_type=scan_read_type,
-                split=split,
+                split=normalize_file_slices(split, True) if isinstance(split, SlicedSplit) else split,
                 row_tracking_enabled=True,
                 nested_name_paths=(
                     None if outer_extract_name_paths
@@ -961,7 +976,7 @@ class PythonTableRead:
             schema = read_arrow_schema(effective_read_type)
             reader = RecordReaderToBatchAdapter(reader, schema, include_row_kind=include_row_kind)
             if getattr(reader, 'blob_field_indices', None) is None:
-                from pypaimon.read.read_type import (
+                from pypaimon.common.read_projection import (
                     blob_field_indices, descriptor_field_indices_for_table,
                     vector_field_indices)
                 reader.file_io = self.table.file_io
@@ -1096,7 +1111,3 @@ def _has_blob_payloads(read) -> bool:
         return True
     inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()
     return any(field.name in inline_fields for field in read._scan_read_type)
-
-
-# Older TableRead pickles stored this layout separately from the executor.
-PythonReadState = PythonTableRead

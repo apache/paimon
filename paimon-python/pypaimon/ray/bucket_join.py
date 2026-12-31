@@ -29,7 +29,6 @@ from pypaimon.ray.join_common import (
     get_table as _shared_get_table,
     key_type as _key_type,
     norm_on as _norm,
-    pin_latest_snapshot,
     read_splits,
 )
 # The table cache now lives in join_common; keep the old name for callers/tests.
@@ -50,18 +49,12 @@ def _get_table(table_id, catalog_options, schema_id=None):
     return _shared_get_table(table_id, catalog_options, schema_id, "bucket_join")
 
 
-def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total_buckets):
-    """Plan the manifest and group splits by bucket (driver-side).
-
-    Returns ``(by_bucket, schema_id)``: the schema id of the table instance that
-    built this plan, so workers validate against the schema the plan was made with
-    (not a possibly-newer one loaded earlier by the caller).
-    """
-    table = _get_table(table_id, catalog_options)  # fresh, latest schema
+def _plan_splits_by_bucket(table, projection, expected_total_buckets):
+    """Validate and plan from the same table loaded by the driver."""
     schema_id = table.schema().id
     if table.options.get(CoreOptions.BUCKET) != expected_total_buckets:
         raise ValueError("Bucket count changed before planning (rescale in progress)")
-    table = pin_latest_snapshot(table)
+    table = table._pin_latest_snapshot()
     if table is None:
         return {}, schema_id
     rb = table.new_read_builder()
@@ -164,9 +157,9 @@ def bucket_join(
     # Plan each side's manifest once (driver-side, split metadata only -- the join
     # results stay distributed below), then dispatch per-bucket splits to the tasks.
     left_by_bucket, l_schema_id = _plan_splits_by_bucket(
-        left, catalog_options, left_projection, lcount)
+        ltable, left_projection, lcount)
     right_by_bucket, r_schema_id = _plan_splits_by_bucket(
-        right, catalog_options, right_projection, rcount)
+        rtable, right_projection, rcount)
 
     def _join_bucket(left_splits, right_splits):
         left_t = _read_splits(left, catalog_options, left_projection, left_splits, l_schema_id)

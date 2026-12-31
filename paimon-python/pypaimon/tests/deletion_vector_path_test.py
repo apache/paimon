@@ -17,7 +17,7 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.tests.split_utils import split_deletions
 from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId

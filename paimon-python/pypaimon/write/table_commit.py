@@ -18,10 +18,14 @@
 from typing import Dict, List, Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
 from pypaimon.table.sink import BatchCommitMessage
+
+
+def messages_for_commit(table, messages):
+    from pypaimon.execution.common.commit import messages_for_commit as prepare
+    return prepare(table, messages)
 
 
 class TableCommit:
@@ -50,21 +54,6 @@ class TableCommit:
         """Register a callback to be invoked after each successful commit."""
         self._commit_callbacks.append(callback)
 
-    def _commit(
-            self,
-            commit_messages: List[BatchCommitMessage],
-            commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
-            snapshot_properties: Optional[Dict[str, str]] = None):
-        """Publish prepared messages while preserving files on any failure."""
-        from pypaimon.execution.common.commit import prepare_publication
-        identifier = validate_commit_identifier(commit_identifier)
-        messages = prepare_publication(self, commit_messages)
-        if messages is None:
-            return
-        # Publication may already have succeeded when commit raises. Never abort on error.
-        execution, messages = self._prepare(messages)
-        return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
-
     def _prepare(self, messages):
         return self.table._write.prepare_commit(self, messages)
 
@@ -79,18 +68,8 @@ class TableCommit:
         return execution.abort(messages)
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self._execution is not None:
-                self._execution.close()
-        finally:
-            for callback in self._commit_callbacks:
-                try:
-                    callback.close()
-                except Exception:
-                    pass
+        from pypaimon.execution.common.commit import close_commit
+        close_commit(self)
 
 
 class BatchTableCommit(TableCommit, sink.BatchTableCommit):
@@ -105,24 +84,18 @@ class BatchTableCommit(TableCommit, sink.BatchTableCommit):
             commit_messages: List[BatchCommitMessage],
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit once, attaching optional properties to the snapshot."""
-        self._check_committed()
-        self._commit(
-            commit_messages,
-            BATCH_COMMIT_IDENTIFIER,
-            snapshot_properties=snapshot_properties)
+        from pypaimon.execution.common.commit import claim_batch, publish
+        claim_batch(self)
+        publish(self, commit_messages, BATCH_COMMIT_IDENTIFIER, snapshot_properties)
 
     def truncate_table(self) -> None:
         """Truncate the entire table, deleting all data."""
-        self._check_committed()
-        return self._prepare([])[0].truncate_table(BATCH_COMMIT_IDENTIFIER)
+        from pypaimon.execution.common.commit import claim_batch
+        claim_batch(self)
+        return self._prepare([])[0].truncate_table()
 
     def truncate_partitions(self, partitions: List[Dict[str, str]]) -> None:
-        return self._prepare([])[0].truncate_partitions(partitions, BATCH_COMMIT_IDENTIFIER)
-
-    def _check_committed(self):
-        if self._batch_committed:
-            raise RuntimeError("BatchTableCommit only supports one-time committing.")
-        self._batch_committed = True
+        return self._prepare([])[0].truncate_partitions(partitions)
 
 
 class StreamTableCommit(TableCommit):
@@ -142,12 +115,5 @@ class StreamTableCommit(TableCommit):
             commit_identifier: int,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Commit a stream checkpoint with optional snapshot properties."""
-        self._commit(
-            commit_messages,
-            commit_identifier,
-            snapshot_properties=snapshot_properties)
-
-
-def messages_for_commit(table, messages):
-    from pypaimon.execution.common.commit import messages_for_commit as prepare
-    return prepare(table, messages)
+        from pypaimon.execution.common.commit import publish
+        publish(self, commit_messages, commit_identifier, snapshot_properties)

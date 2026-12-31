@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.split_utils import split_bucket
-from pypaimon.read.split import split_partition
+from pypaimon.table.source.split import split_partition
 from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert

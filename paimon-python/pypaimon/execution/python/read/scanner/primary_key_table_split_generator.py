@@ -26,7 +26,7 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.interval_partition import IntervalPartition
 from pypaimon.execution.python.read.scan_distribution import java_file_name_shard
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator
-from pypaimon.read.split import Split
+from pypaimon.table.source.split import Split
 
 
 class PrimaryKeyTableSplitGenerator(AbstractSplitGenerator):

@@ -17,12 +17,11 @@
 
 """Indexed frame-row reader used by :class:`PaimonDatasetReader`."""
 
-from pypaimon.read.plan import plan_snapshot_id, policy_splits
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
-from pypaimon.read.split import is_native_split
 
 
+_FRAME_AUTH_ERROR = (
+    "PaimonLeRobotDataset does not support query authorization filters or column masking.")
 _MISSING_FRAME_INDEX = (
     "PaimonLeRobotDataset requires a readable global index on the frame 'index' column.")
 
@@ -32,11 +31,11 @@ class _PaimonTableFrameReader:
 
     def __init__(self, frames_table, *, columns, require_index=False):
         self._require_index = require_index
-        self._table, snapshot, plan = _indexed_read_table(frames_table, columns)
+        self._table, snapshot = _indexed_read_table(frames_table)
         self.snapshot_id = snapshot.id
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
-        self._locator = self._table._read_builder_type.frame_locator(self._table, snapshot, plan)
+        self._locator = self._table._read_builder_type.frame_reader(self._table, snapshot, columns)
 
     def read_indices(self, indices, columns):
         return self._read_predicate(
@@ -65,44 +64,20 @@ class _PaimonTableFrameReader:
 
     def _read_predicate(self, predicate, columns):
         builder = self._table.new_read_builder().with_projection(columns)
-        if self._locator is not None:
-            return self._locator.read(builder, predicate, self._require_index)
-        builder = builder.with_filter(predicate)
-        plan = builder.new_scan().plan()
-        if self._require_index:
-            from pypaimon.globalindex.indexed_split import IndexedSplit
-            if any(split.row_ranges() is None if is_native_split(split) else
-                   not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
-                   for split in plan.splits()):
-                raise RuntimeError(_MISSING_FRAME_INDEX)
-        return builder.new_read().to_arrow(plan)
+        return self._locator.read(builder, predicate, self._require_index)
 
     def close(self):
-        if self._locator is not None:
-            self._locator.close()
+        self._locator.close()
 
 
-def _indexed_read_table(raw_table, projection):
+def _indexed_read_table(raw_table):
     read_table = raw_table.copy({
         CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
     })
     snapshot = read_table.resolve_snapshot()
     if snapshot is None:
         raise ValueError("Paimon LeRobot frames table has no snapshot.")
-    read_table = read_table.copy_with_snapshot(snapshot)
-    plan = read_table.new_read_builder().with_projection(
-        projection).new_scan().plan()
-    policies = policy_splits(plan, read_table)
-    if any(auth and (auth.filter or auth.column_masking) for auth in map(split_auth, policies)):
-        raise ValueError(
-            "PaimonLeRobotDataset does not support query authorization "
-            "filters or column masking.")
-    snapshot_id = plan_snapshot_id(plan)
-    if snapshot_id is None:
-        raise ValueError("Paimon LeRobot frames table has no snapshot.")
-    if snapshot_id != snapshot.id:
-        raise ValueError("LeRobot frame snapshot changed after planning.")
-    return read_table, snapshot, plan
+    return read_table.copy_with_snapshot(snapshot), snapshot
 
 
 def _index_predicate(table, indices):

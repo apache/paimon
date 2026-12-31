@@ -264,3 +264,19 @@ def test_backend_close_can_reenter_public_close_and_reader_can_reopen():
         assert reader.vector_metric() == 'l2'
         reader.close()
         replacement.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize('flags', [[], ['-O']])
+def test_range_reader_requires_one_index_file_even_with_optimization(flags):
+    script = """
+from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+for size in (0, 2):
+    files = [GlobalIndexIOMeta(str(i), 1) for i in range(size)]
+    try:
+        VindexVectorGlobalIndexReader(None, '/indexes', files)
+    except ValueError:
+        continue
+    raise AssertionError('invalid shard accepted')
+"""
+    subprocess.run([sys.executable] + flags + ['-c', script], check=True, timeout=30)

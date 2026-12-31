@@ -29,7 +29,6 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 
 
@@ -357,7 +356,7 @@ class BlobStore:
             row = dict(target["columns"])
             row.update(columns)
             row[self.key_column] = key
-            rows.append(self._row_to_generic_row(row))
+            rows.append(row)
             row_ids_by_row.append([target["row_id"]])
 
         write_builder = self._raw_table.new_batch_write_builder()
@@ -421,12 +420,6 @@ class BlobStore:
         return PutObjectResult(
             key=row[self.key_column],
             size=_blob_size(blob),
-        )
-
-    def _row_to_generic_row(self, row: Mapping[str, object]) -> GenericRow:
-        return GenericRow(
-            [row.get(field.name) for field in self._raw_table.fields],
-            self._raw_table.fields,
         )
 
     def _read_rows(

@@ -23,15 +23,14 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import is_native_writer, message_files
 from pypaimon.tests.split_utils import split_raw
-from pypaimon.read.split import split_files
-from pypaimon.tests.commit_utils import message_files
+from pypaimon.table.source.split import split_files
 from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.table.row.projected_row import ProjectedRow
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 @pytest.fixture(
@@ -89,11 +88,7 @@ def new_builder(table, fixed=False):
 
 
 def assert_backend(writer, native):
-    assert isinstance(writer, NativeTableWrite) == native
-    if native:
-        assert writer._native_writer is not None
-        from pypaimon_rust import BatchTableWrite, StreamTableWrite
-        assert isinstance(writer._native_writer, (BatchTableWrite, StreamTableWrite))
+    assert is_native_writer(writer) == native
 
 
 def physical_rows(table, messages):

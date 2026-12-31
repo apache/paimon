@@ -71,8 +71,8 @@ class AsyncStreamingTableScan(StreamCursor):
         follow_up_scanner: Optional[FollowUpScanner] = None,
         bucket_filter: Optional[Callable[[int], bool]] = None,
         prefetch_enabled: bool = True,
-        diff_threshold: int = 10,
-        consumer_id: Optional[str] = None
+        consumer_id: Optional[str] = None,
+        read_type=None
     ):
         """Initialize the streaming table scan."""
         self.table = table
@@ -81,10 +81,6 @@ class AsyncStreamingTableScan(StreamCursor):
 
         # Bucket filter for parallel consumption
         self._bucket_filter = bucket_filter
-
-        # Retain the constructor argument without replacing physical stream
-        # events with a net snapshot diff when a consumer falls behind.
-        self._diff_threshold = diff_threshold
 
         # Prefetching configuration
         self._prefetch_enabled = prefetch_enabled
@@ -100,7 +96,7 @@ class AsyncStreamingTableScan(StreamCursor):
 
         # Consumer management for persisting streaming progress
         self._consumer_id = consumer_id
-        self._read_type = None
+        self._read_type = read_type
         self._query_auth_fn = self.table.catalog_environment.table_query_auth(
             self.table.options, self.table.identifier)
         self._consumer_manager = (
@@ -119,11 +115,9 @@ class AsyncStreamingTableScan(StreamCursor):
         self._missing_snapshot_polls = 0
 
     def checkpoint(self):
-        """Return the next snapshot to consume, without acknowledging it."""
         return self._next_snapshot_id
 
     def watermark(self):
-        """Return the watermark of the last successfully planned frame."""
         return self._watermark
 
     def _restore(self, next_snapshot_id):

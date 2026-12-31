@@ -36,7 +36,7 @@ from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.read.split import split_files
+from pypaimon.table.source.split import split_files
 from pypaimon.tests.write import authorized_update_test as auth_test
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.ray import (
@@ -3770,14 +3770,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             ),
         )
 
-        from pypaimon.index.index_file_handler import IndexFileHandler
         snapshot = table.snapshot_manager().get_latest_snapshot()
         indexed_ranges = {
             (
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in IndexFileHandler(table).scan(snapshot)
+            for entry in table.metadata_reader().index_entries(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 

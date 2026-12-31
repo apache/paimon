@@ -30,7 +30,6 @@ ray = pytest.importorskip("ray")
 pytest.importorskip("paimon_vindex")
 
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.tests import ray_vector_search_test as fixtures
 from pypaimon.tests.ray_vector_search_test import add_rows, VECTORS
@@ -43,7 +42,7 @@ OPTIONS = {"global-index.row-count-per-shard": "3", "ivf-flat.nlist": "1"}
 
 
 def index_files(table):
-    return [entry.index_file for entry in IndexFileHandler(table.raw_table).scan(
+    return [entry.index_file for entry in table.raw_table.metadata_reader().index_entries(
         table.raw_table.snapshot_manager().get_latest_snapshot())
         if entry.index_file.index_type == "ivf-flat"]
 

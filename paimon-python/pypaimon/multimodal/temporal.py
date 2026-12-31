@@ -27,7 +27,7 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon.snapshot import time_travel_util
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.multimodal.query import ScanQuery
@@ -708,25 +708,18 @@ def _metadata_batches(query, on, by, batch_size):
         _metadata_builders(query, on, by))
     if getattr(query, "_temporal_empty", False):
         return
-    reader = read_builder.new_read()._to_managed_arrow_batch_reader(splits)
-    try:
-        pending = []
-        pending_rows = 0
+    read = read_builder.new_read()
+    reader = read._to_managed_arrow_batch_reader(splits)
+
+    def validated():
         for batch in reader:
-            metadata = pa.Table.from_batches([batch]).select(output_columns)
-            _validate_metadata(query, metadata, key_columns)
-            start = 0
-            while start < len(metadata):
-                size = min(batch_size - pending_rows, len(metadata) - start)
-                pending.append(metadata.slice(start, size))
-                pending_rows += size
-                start += size
-                if pending_rows == batch_size:
-                    yield pa.concat_tables(pending)
-                    pending = []
-                    pending_rows = 0
-        if pending:
-            yield pa.concat_tables(pending)
+            metadata = batch.select(output_columns)
+            _validate_metadata(query, pa.Table.from_batches([metadata]), key_columns)
+            yield metadata
+
+    try:
+        for batch in read._execution.rebatch(validated(), batch_size):
+            yield pa.Table.from_batches([batch])
     finally:
         reader.close()
 
@@ -820,7 +813,7 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._row_id_index.read(self._read, row_ids)
+            arrow = self._read._execution.read_row_ids(self._row_id_index, row_ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.
