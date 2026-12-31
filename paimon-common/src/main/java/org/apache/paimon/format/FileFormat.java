@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.CoreOptions.normalizeFileFormat;
 
@@ -62,6 +63,20 @@ public abstract class FileFormat {
      */
     public abstract FormatReaderFactory createReaderFactory(
             RowType dataSchemaRowType, RowType projectedRowType, @Nullable List<Predicate> filters);
+
+    /**
+     * Create a {@link FormatReaderFactory} from the type, with projection pushed down.
+     *
+     * <p>Formats that do not inspect {@code dataSchemaRowType} can override this method to avoid
+     * constructing and validating the full-width {@link RowType} when only a subset of fields is
+     * projected.
+     */
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        return createReaderFactory(dataSchemaRowType.get(), projectedRowType, filters);
+    }
 
     /** Create a {@link FormatWriterFactory} from the type. */
     public abstract FormatWriterFactory createWriterFactory(RowType type);

@@ -28,10 +28,12 @@ import org.apache.paimon.casting.CastedRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateReplaceVisitor;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
@@ -45,11 +47,11 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
+import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -130,6 +132,9 @@ public class SchemaEvolutionUtil {
      * filters, reset its field index, name and type, and ignore predicate if the field is not
      * exist.
      *
+     * <p>Precondition: field names in {@code tableFields} and physical field IDs in {@code
+     * dataFields} are unique (enforced by {@link TableSchema} and {@link RowType}).
+     *
      * @param tableFields the table fields
      * @param dataFields the underlying data fields
      * @param filters the filters
@@ -142,16 +147,71 @@ public class SchemaEvolutionUtil {
             List<DataField> dataFields,
             List<Predicate> filters,
             boolean keepNewFieldFilter) {
-        if (filters == null) {
+        if (filters == null || filters.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        Set<String> referencedFieldNames = new HashSet<>();
+        PredicateVisitor<Void> fieldNameCollector =
+                new PredicateVisitor<Void>() {
+                    @Override
+                    public Void visit(LeafPredicate predicate) {
+                        predicate
+                                .fieldRefOptional()
+                                .ifPresent(fieldRef -> referencedFieldNames.add(fieldRef.name()));
+                        return null;
+                    }
+
+                    @Override
+                    public Void visit(CompoundPredicate predicate) {
+                        for (Predicate child : predicate.children()) {
+                            child.visit(this);
+                        }
+                        return null;
+                    }
+                };
+        for (Predicate predicate : filters) {
+            predicate.visit(fieldNameCollector);
+        }
+        if (referencedFieldNames.isEmpty()) {
             return Collections.emptyList();
         }
 
         Map<String, DataField> nameToTableFields =
-                tableFields.stream().collect(Collectors.toMap(DataField::name, f -> f));
-        LinkedHashMap<Integer, DataField> idToDataFields = new LinkedHashMap<>();
-        dataFields.forEach(f -> idToDataFields.put(f.id(), f));
-        List<Predicate> dataFilters = new ArrayList<>(filters.size());
+                new HashMap<>((int) (referencedFieldNames.size() / 0.75f) + 1);
+        for (DataField field : tableFields) {
+            if (referencedFieldNames.contains(field.name())) {
+                nameToTableFields.put(field.name(), field);
+                if (nameToTableFields.size() == referencedFieldNames.size()) {
+                    break;
+                }
+            }
+        }
 
+        Map<Integer, DataField> idToDataFields =
+                new HashMap<>((int) (nameToTableFields.size() / 0.75f) + 1);
+        Map<Integer, Integer> idToDataIndex =
+                new HashMap<>((int) (nameToTableFields.size() / 0.75f) + 1);
+        if (!nameToTableFields.isEmpty()) {
+            Set<Integer> targetFieldIds =
+                    new HashSet<>((int) (nameToTableFields.size() / 0.75f) + 1);
+            for (DataField field : nameToTableFields.values()) {
+                targetFieldIds.add(field.id());
+            }
+            for (int i = 0; i < dataFields.size(); i++) {
+                DataField field = dataFields.get(i);
+                int fieldId = field.id();
+                if (targetFieldIds.contains(fieldId)) {
+                    idToDataFields.put(fieldId, field);
+                    idToDataIndex.put(fieldId, i);
+                    if (idToDataFields.size() == targetFieldIds.size()) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        List<Predicate> dataFilters = new ArrayList<>(filters.size());
         PredicateReplaceVisitor visitor =
                 predicate -> {
                     Optional<FieldRef> fieldRefOptional = predicate.fieldRefOptional();
@@ -168,6 +228,7 @@ public class SchemaEvolutionUtil {
                         return keepNewFieldFilter ? Optional.of(predicate) : Optional.empty();
                     }
 
+                    int dataIndex = idToDataIndex.get(dataField.id());
                     return CastExecutors.castLiteralsWithEvolution(
                                     predicate.literals(), fieldRef.type(), dataField.type())
                             .map(
@@ -175,7 +236,7 @@ public class SchemaEvolutionUtil {
                                             new LeafPredicate(
                                                     predicate.function(),
                                                     dataField.type(),
-                                                    indexOf(dataField, idToDataFields),
+                                                    dataIndex,
                                                     dataField.name(),
                                                     literals));
                 };
@@ -184,19 +245,6 @@ public class SchemaEvolutionUtil {
             predicate.visit(visitor).ifPresent(dataFilters::add);
         }
         return dataFilters;
-    }
-
-    private static int indexOf(DataField dataField, LinkedHashMap<Integer, DataField> dataFields) {
-        int index = 0;
-        for (Map.Entry<Integer, DataField> entry : dataFields.entrySet()) {
-            if (dataField.id() == entry.getKey()) {
-                return index;
-            }
-            index++;
-        }
-
-        throw new IllegalArgumentException(
-                String.format("Can't find data field %s", dataField.name()));
     }
 
     /**

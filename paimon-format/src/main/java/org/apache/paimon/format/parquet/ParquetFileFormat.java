@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.format.parquet.ParquetFileFormatFactory.IDENTIFIER;
 
@@ -99,6 +100,18 @@ public class ParquetFileFormat extends FileFormat implements SupportsFieldMetada
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
+        return new ParquetReaderFactory(options, projectedRowType, readBatchSize, filters);
+    }
+
+    @Override
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        if (getClass() != ParquetFileFormat.class) {
+            return super.createReaderFactoryWithLazyDataSchema(
+                    dataSchemaRowType, projectedRowType, filters);
+        }
         return new ParquetReaderFactory(options, projectedRowType, readBatchSize, filters);
     }
 

@@ -45,6 +45,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -104,6 +105,18 @@ public class BlobFileFormat extends FileFormat {
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
+        return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType);
+    }
+
+    @Override
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        if (getClass() != BlobFileFormat.class) {
+            return super.createReaderFactoryWithLazyDataSchema(
+                    dataSchemaRowType, projectedRowType, filters);
+        }
         return new BlobFormatReaderFactory(blobAsDescriptor, projectedRowType);
     }
 

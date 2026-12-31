@@ -49,6 +49,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.apache.avro.file.DataFileConstants.SNAPPY_CODEC;
 
@@ -88,6 +89,18 @@ public class AvroFileFormat extends FileFormat {
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
+        return new AvroBulkFormat(projectedRowType);
+    }
+
+    @Override
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        if (getClass() != AvroFileFormat.class) {
+            return super.createReaderFactoryWithLazyDataSchema(
+                    dataSchemaRowType, projectedRowType, filters);
+        }
         return new AvroBulkFormat(projectedRowType);
     }
 

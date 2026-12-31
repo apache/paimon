@@ -26,6 +26,11 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
+import org.apache.paimon.fileindex.FileIndexFormat;
+import org.apache.paimon.fileindex.FileIndexResult;
+import org.apache.paimon.fileindex.FileIndexWriter;
+import org.apache.paimon.fileindex.bitmap.BitmapFileIndex;
+import org.apache.paimon.fileindex.bitmap.BitmapFileIndexFactory;
 import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FormatReaderContext;
@@ -36,14 +41,18 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataTypes;
@@ -57,12 +66,18 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.paimon.data.BinaryRow.EMPTY_ROW;
@@ -839,12 +854,12 @@ class DataEvolutionSplitReadTest {
     private static final class CountingFileIO extends LocalFileIO {
 
         private final LocalFileIO fileIO;
-        private final Path countedPath;
+        private final Set<Path> countedPaths;
         private final AtomicLong bytesRead = new AtomicLong();
 
-        private CountingFileIO(LocalFileIO fileIO, Path countedPath) {
+        private CountingFileIO(LocalFileIO fileIO, Path... countedPaths) {
             this.fileIO = fileIO;
-            this.countedPath = countedPath;
+            this.countedPaths = new HashSet<>(Arrays.asList(countedPaths));
         }
 
         private long bytesRead() {
@@ -854,7 +869,7 @@ class DataEvolutionSplitReadTest {
         @Override
         public SeekableInputStream newInputStream(Path path) throws IOException {
             SeekableInputStream input = fileIO.newInputStream(path);
-            if (!countedPath.equals(path)) {
+            if (!countedPaths.contains(path)) {
                 return input;
             }
             return new SeekableInputStream() {
@@ -934,6 +949,373 @@ class DataEvolutionSplitReadTest {
             }
             writer.close();
         }
+    }
+
+    @Test
+    public void testEvaluateFileIndexFastPathSkipsFilesWithoutIndex() throws Exception {
+        Path tableRoot = new Path(tempDir.toUri().toString(), "file-index-fast-path");
+        Options options = new Options();
+        options.set(CoreOptions.FILE_FORMAT, "parquet");
+        options.set(CoreOptions.ROW_TRACKING_ENABLED, true);
+        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);
+        CoreOptions coreOptions = new CoreOptions(options);
+
+        LocalFileIO fileIO = LocalFileIO.create();
+        SchemaManager realSchemaManager = new FileSystemSchemaManager(fileIO, tableRoot);
+        TableSchema tableSchema =
+                realSchemaManager.createTable(
+                        Schema.newBuilder()
+                                .column("f0", DataTypes.INT())
+                                .column("f1", DataTypes.INT())
+                                .options(options.toMap())
+                                .build());
+
+        AtomicInteger schemaLookups = new AtomicInteger();
+        SchemaManager countingSchemaManager =
+                new FileSystemSchemaManager(fileIO, tableRoot) {
+                    @Override
+                    public TableSchema schema(long id) {
+                        schemaLookups.incrementAndGet();
+                        return super.schema(id);
+                    }
+                };
+
+        FileStorePathFactory pathFactory =
+                new FileStorePathFactory(
+                        tableRoot,
+                        RowType.of(),
+                        coreOptions.partitionDefaultName(),
+                        CoreOptions.FILE_FORMAT.defaultValue(),
+                        CoreOptions.DATA_FILE_PREFIX.defaultValue(),
+                        CoreOptions.CHANGELOG_FILE_PREFIX.defaultValue(),
+                        CoreOptions.PARTITION_GENERATE_LEGACY_NAME.defaultValue(),
+                        CoreOptions.FILE_SUFFIX_INCLUDE_COMPRESSION.defaultValue(),
+                        CoreOptions.FILE_COMPRESSION.defaultValue(),
+                        null,
+                        null,
+                        CoreOptions.ExternalPathStrategy.NONE,
+                        null,
+                        false,
+                        null);
+
+        DataEvolutionSplitRead splitRead =
+                new DataEvolutionSplitRead(
+                        fileIO,
+                        countingSchemaManager,
+                        tableSchema,
+                        tableSchema.logicalRowType(),
+                        coreOptions,
+                        pathFactory);
+
+        Predicate filterF0 = new PredicateBuilder(tableSchema.logicalRowType()).equal(0, 10);
+        Predicate filterF1 = new PredicateBuilder(tableSchema.logicalRowType()).equal(1, 200);
+        List<Predicate> filters = Arrays.asList(filterF0, filterF1);
+        DataFilePathFactory dataFilePathFactory =
+                pathFactory.createDataFilePathFactory(EMPTY_ROW, 0);
+
+        DataFileMeta noIndexFile1 =
+                createFile("data-1.parquet", 0L, 2L, 1L, Collections.singletonList("data-1.row"));
+        DataFileMeta noIndexFile2 =
+                createFile("data-2.parquet", 0L, 2L, 2L, Collections.emptyList());
+
+        Method evalSingle =
+                DataEvolutionSplitRead.class.getDeclaredMethod(
+                        "evaluateFileIndex",
+                        List.class,
+                        DataFileMeta.class,
+                        DataFilePathFactory.class);
+        evalSingle.setAccessible(true);
+        Method evalGroup =
+                DataEvolutionSplitRead.class.getDeclaredMethod(
+                        "evaluateFileIndexes", List.class, List.class, DataFilePathFactory.class);
+        evalGroup.setAccessible(true);
+
+        // Single file without index short-circuits to REMAIN without fetching schema.
+        FileIndexResult singleResult =
+                (FileIndexResult)
+                        evalSingle.invoke(splitRead, filters, noIndexFile1, dataFilePathFactory);
+        assertEquals(FileIndexResult.REMAIN, singleResult);
+        assertEquals(0, schemaLookups.get());
+
+        // Merged group where no file has a file index short-circuits before winningFieldIds().
+        List<?> groupNoIndexResults =
+                (List<?>)
+                        evalGroup.invoke(
+                                splitRead,
+                                filters,
+                                Arrays.asList(noIndexFile2, noIndexFile1),
+                                dataFilePathFactory);
+        assertTrue(groupNoIndexResults.isEmpty());
+        assertEquals(0, schemaLookups.get());
+
+        // Merged group where older file has an embedded bitmap index on (f0, f1) and newer file
+        // overwrote f1 WITHOUT a file index: stale f1 index must NOT prune, while winning f0 index
+        // MUST prune.
+        BitmapFileIndex bitmapIndex = new BitmapFileIndex(DataTypes.INT(), new Options());
+        FileIndexWriter f0Writer = bitmapIndex.createWriter();
+        f0Writer.write(10);
+        f0Writer.write(20);
+        FileIndexWriter f1Writer = bitmapIndex.createWriter();
+        f1Writer.write(100);
+        f1Writer.write(101);
+        ByteArrayOutputStream indexOut = new ByteArrayOutputStream();
+        try (FileIndexFormat.Writer writer = FileIndexFormat.createWriter(indexOut, 1)) {
+            writer.writeIndex("f0", BitmapFileIndexFactory.BITMAP_INDEX, f0Writer::writeTo);
+            writer.writeIndex("f1", BitmapFileIndexFactory.BITMAP_INDEX, f1Writer::writeTo);
+            writer.finish();
+        }
+
+        DataFileMeta olderIndexedFile =
+                DataFileMeta.forAppend(
+                        "data-old.parquet",
+                        1000L,
+                        2L,
+                        SimpleStats.EMPTY_STATS,
+                        0L,
+                        1L,
+                        tableSchema.id(),
+                        Collections.emptyList(),
+                        indexOut.toByteArray(),
+                        FileSource.APPEND,
+                        null,
+                        null,
+                        0L,
+                        Arrays.asList("f0", "f1"));
+        DataFileMeta newerOverwriteNoIndex =
+                DataFileMeta.forAppend(
+                        "data-new.parquet",
+                        1000L,
+                        2L,
+                        SimpleStats.EMPTY_STATS,
+                        2L,
+                        3L,
+                        tableSchema.id(),
+                        Collections.emptyList(),
+                        null,
+                        FileSource.APPEND,
+                        null,
+                        null,
+                        0L,
+                        Collections.singletonList("f1"));
+
+        // Filter on overwritten f1 = 200 (absent from older file's index) must NOT skip because
+        // newerOverwriteNoIndex won f1.
+        List<?> overwrittenOnlyResults =
+                (List<?>)
+                        evalGroup.invoke(
+                                splitRead,
+                                Collections.singletonList(filterF1),
+                                Arrays.asList(newerOverwriteNoIndex, olderIndexedFile),
+                                dataFilePathFactory);
+        assertTrue(overwrittenOnlyResults.isEmpty());
+
+        // Filter on winning f0 = 10 matches row 0 via older file's bitmap index (and skips
+        // newerOverwriteNoIndex during evaluation).
+        List<?> mixedResults =
+                (List<?>)
+                        evalGroup.invoke(
+                                splitRead,
+                                filters,
+                                Arrays.asList(newerOverwriteNoIndex, olderIndexedFile),
+                                dataFilePathFactory);
+        assertEquals(1, mixedResults.size());
+        Field resultField = mixedResults.get(0).getClass().getDeclaredField("result");
+        resultField.setAccessible(true);
+        FileIndexResult mixedEntryResult = (FileIndexResult) resultField.get(mixedResults.get(0));
+        assertTrue(mixedEntryResult instanceof BitmapIndexResult);
+        assertEquals(RoaringBitmap32.bitmapOf(0), ((BitmapIndexResult) mixedEntryResult).get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMergedGroupFullyDeletedByDeletionVectorSkipsReadingDataFiles(boolean bitmap64)
+            throws Exception {
+        int rowCount = 100;
+        Path tableRoot =
+                new Path(
+                        tempDir.toUri().toString(),
+                        "merged-dv-skip-" + (bitmap64 ? "bitmap64" : "bitmap32"));
+        Options options = new Options();
+        options.set(CoreOptions.FILE_FORMAT, "parquet");
+        options.set(CoreOptions.ROW_TRACKING_ENABLED, true);
+        options.set(CoreOptions.DATA_EVOLUTION_ENABLED, true);
+        CoreOptions coreOptions = new CoreOptions(options);
+        FileStorePathFactory pathFactory =
+                new FileStorePathFactory(
+                        tableRoot,
+                        RowType.of(),
+                        coreOptions.partitionDefaultName(),
+                        CoreOptions.FILE_FORMAT.defaultValue(),
+                        CoreOptions.DATA_FILE_PREFIX.defaultValue(),
+                        CoreOptions.CHANGELOG_FILE_PREFIX.defaultValue(),
+                        CoreOptions.PARTITION_GENERATE_LEGACY_NAME.defaultValue(),
+                        CoreOptions.FILE_SUFFIX_INCLUDE_COMPRESSION.defaultValue(),
+                        CoreOptions.FILE_COMPRESSION.defaultValue(),
+                        null,
+                        null,
+                        CoreOptions.ExternalPathStrategy.NONE,
+                        null,
+                        false,
+                        null);
+
+        Schema schema =
+                Schema.newBuilder()
+                        .column("f0", DataTypes.INT())
+                        .column("f1", DataTypes.STRING())
+                        .options(options.toMap())
+                        .build();
+        Path bucketPath = pathFactory.bucketPath(EMPTY_ROW, 0);
+        Path basePath = new Path(bucketPath, "data-base.parquet");
+        Path updatePath = new Path(bucketPath, "data-update.parquet");
+        LocalFileIO rawFileIO = new LocalFileIO();
+        rawFileIO.mkdirs(bucketPath);
+
+        SchemaManager schemaManager = new FileSystemSchemaManager(rawFileIO, tableRoot);
+        TableSchema tableSchema = schemaManager.createTable(schema);
+        RowType fullRowType = tableSchema.logicalRowType();
+        RowType updateRowType = fullRowType.project("f0");
+
+        // Write older base file (f0, f1) and newer file overwriting f0, neither with a file index.
+        writeFormatFile(rawFileIO, basePath, fullRowType, rowCount, "parquet");
+        FileFormat parquetFormat = FileFormat.fromIdentifier("parquet", new Options());
+        try (PositionOutputStream out = rawFileIO.newOutputStream(updatePath, false)) {
+            FormatWriter writer =
+                    parquetFormat.createWriterFactory(updateRowType).create(out, "zstd");
+            for (int i = 0; i < rowCount; i++) {
+                writer.addElement(GenericRow.of(2000 + i));
+            }
+            writer.close();
+        }
+
+        DataFileMeta baseFile =
+                DataFileMeta.forAppend(
+                        "data-base.parquet",
+                        rawFileIO.getFileStatus(basePath).getLen(),
+                        rowCount,
+                        SimpleStats.EMPTY_STATS,
+                        0L,
+                        rowCount - 1L,
+                        tableSchema.id(),
+                        Collections.emptyList(),
+                        null,
+                        FileSource.APPEND,
+                        null,
+                        null,
+                        0L,
+                        Arrays.asList("f0", "f1"));
+        DataFileMeta updateFile =
+                DataFileMeta.forAppend(
+                        "data-update.parquet",
+                        rawFileIO.getFileStatus(updatePath).getLen(),
+                        rowCount,
+                        SimpleStats.EMPTY_STATS,
+                        rowCount,
+                        rowCount * 2L - 1L,
+                        tableSchema.id(),
+                        Collections.emptyList(),
+                        null,
+                        FileSource.APPEND,
+                        null,
+                        null,
+                        0L,
+                        Collections.singletonList("f0"));
+
+        Predicate filter = new PredicateBuilder(fullRowType).equal(0, 2042);
+
+        // 1. Fully deleted merged group must return empty and read 0 bytes from both data files.
+        DeletionVector fullyDeleted =
+                bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();
+        for (int pos = 0; pos < rowCount; pos++) {
+            fullyDeleted.delete(pos);
+        }
+        Path fullDvPath = new Path(bucketPath, "full.dv");
+        long fullDvSize;
+        try (PositionOutputStream out = rawFileIO.newOutputStream(fullDvPath, false);
+                DataOutputStream dos = new DataOutputStream(out)) {
+            fullDvSize = fullyDeleted.serializeTo(dos);
+        }
+        CountingFileIO fullCountingIO = new CountingFileIO(rawFileIO, basePath, updatePath);
+        DataSplit fullDeletedSplit =
+                DataSplit.builder()
+                        .withPartition(EMPTY_ROW)
+                        .withBucket(0)
+                        .withBucketPath(bucketPath.toString())
+                        .withDataFiles(Arrays.asList(baseFile, updateFile))
+                        .withDataDeletionFiles(
+                                Arrays.asList(
+                                        new DeletionFile(
+                                                fullDvPath.toString(),
+                                                0,
+                                                fullDvSize,
+                                                fullyDeleted.getCardinality()),
+                                        null))
+                        .rawConvertible(false)
+                        .build();
+        DataEvolutionSplitRead fullRead =
+                (DataEvolutionSplitRead)
+                        new DataEvolutionSplitRead(
+                                        fullCountingIO,
+                                        schemaManager,
+                                        tableSchema,
+                                        fullRowType,
+                                        coreOptions,
+                                        pathFactory)
+                                .withFilter(filter);
+        List<String> fullDeletedRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = fullRead.createReader(fullDeletedSplit)) {
+            reader.forEachRemaining(
+                    row -> fullDeletedRows.add(row.getInt(0) + ":" + row.getString(1)));
+        }
+        assertEquals(Collections.emptyList(), fullDeletedRows);
+        assertEquals(0L, fullCountingIO.bytesRead());
+
+        // 2. Deleting 99 of 100 rows (leaving row 42 alive) must return the exact merged row.
+        DeletionVector almostDeleted =
+                bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();
+        for (int pos = 0; pos < rowCount; pos++) {
+            if (pos != 42) {
+                almostDeleted.delete(pos);
+            }
+        }
+        Path partialDvPath = new Path(bucketPath, "partial.dv");
+        long partialDvSize;
+        try (PositionOutputStream out = rawFileIO.newOutputStream(partialDvPath, false);
+                DataOutputStream dos = new DataOutputStream(out)) {
+            partialDvSize = almostDeleted.serializeTo(dos);
+        }
+        CountingFileIO partialCountingIO = new CountingFileIO(rawFileIO, basePath, updatePath);
+        DataSplit partialDeletedSplit =
+                DataSplit.builder()
+                        .withPartition(EMPTY_ROW)
+                        .withBucket(0)
+                        .withBucketPath(bucketPath.toString())
+                        .withDataFiles(Arrays.asList(baseFile, updateFile))
+                        .withDataDeletionFiles(
+                                Arrays.asList(
+                                        new DeletionFile(
+                                                partialDvPath.toString(),
+                                                0,
+                                                partialDvSize,
+                                                almostDeleted.getCardinality()),
+                                        null))
+                        .rawConvertible(false)
+                        .build();
+        DataEvolutionSplitRead partialRead =
+                (DataEvolutionSplitRead)
+                        new DataEvolutionSplitRead(
+                                        partialCountingIO,
+                                        schemaManager,
+                                        tableSchema,
+                                        fullRowType,
+                                        coreOptions,
+                                        pathFactory)
+                                .withFilter(filter);
+        List<String> partialRows = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = partialRead.createReader(partialDeletedSplit)) {
+            reader.forEachRemaining(row -> partialRows.add(row.getInt(0) + ":" + row.getString(1)));
+        }
+        assertEquals(Collections.singletonList("2042:row-42"), partialRows);
+        assertTrue(partialCountingIO.bytesRead() > 0L);
     }
 
     private static DataFileMeta createFile(

@@ -43,6 +43,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -76,6 +77,18 @@ public class VideoFileFormat extends FileFormat {
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
+        return new VideoFormatReaderFactory(projectedRowType);
+    }
+
+    @Override
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        if (getClass() != VideoFileFormat.class) {
+            return super.createReaderFactoryWithLazyDataSchema(
+                    dataSchemaRowType, projectedRowType, filters);
+        }
         return new VideoFormatReaderFactory(projectedRowType);
     }
 

@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Supplier;
 
 /** JSON {@link FileFormat}. */
 public class JsonFileFormat extends FileFormat {
@@ -57,6 +58,18 @@ public class JsonFileFormat extends FileFormat {
             RowType dataSchemaRowType,
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
+        return new JsonReaderFactory(projectedRowType, options);
+    }
+
+    @Override
+    public FormatReaderFactory createReaderFactoryWithLazyDataSchema(
+            Supplier<RowType> dataSchemaRowType,
+            RowType projectedRowType,
+            @Nullable List<Predicate> filters) {
+        if (getClass() != JsonFileFormat.class) {
+            return super.createReaderFactoryWithLazyDataSchema(
+                    dataSchemaRowType, projectedRowType, filters);
+        }
         return new JsonReaderFactory(projectedRowType, options);
     }
 
