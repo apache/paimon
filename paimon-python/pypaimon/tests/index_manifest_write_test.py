@@ -194,6 +194,23 @@ class IndexManifestWriteTest(unittest.TestCase):
             manifest.combine_changes(name, [self._entry("part-1", 2)], [])
         self.assertIsNone(manifest.combine_deletes(name, [replace(e, kind=1) for e in (first, second)]))
 
+    def test_legacy_duplicate_adds_are_normalized_before_deleting(self):
+        manifest = IndexManifestFile(self._table())
+        entry = self._entry('part-1', 1)
+        name = manifest.write([entry, entry])
+        self.assertEqual([entry], manifest.read(name))
+        delete = replace(entry, kind=1)
+        self.assertIsNone(manifest.combine_deletes(name, [delete]))
+        with self.assertRaisesRegex(RuntimeError, 'does not exist'):
+            manifest.combine_deletes(name, [delete, delete])
+
+        for other in (replace(entry, bucket=1), delete):
+            conflict = manifest.write([entry, other])
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.read(conflict)
+            with self.assertRaisesRegex(RuntimeError, 'metadata does not match'):
+                manifest.combine_deletes(conflict, [delete])
+
     def test_write_read_roundtrip(self):
         imf = IndexManifestFile(self._table())
         name = imf.write([self._entry('idx-a', 1), self._entry('idx-b', 2)])

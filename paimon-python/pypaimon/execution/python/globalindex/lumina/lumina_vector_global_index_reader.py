@@ -28,14 +28,6 @@ import numpy as np
 
 from pypaimon.execution.python.globalindex.batch_vector_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.globalindex.index_types import (
-    LUMINA_IDENTIFIER, LUMINA_VECTOR_ANN_IDENTIFIER, LUMINA_IDENTIFIERS,
-)
-
-__all__ = [
-    "LuminaVectorGlobalIndexReader", "LUMINA_IDENTIFIER", "LUMINA_VECTOR_ANN_IDENTIFIER", "LUMINA_IDENTIFIERS",
-]
-
 
 MIN_SEARCH_LIST_SIZE = 16
 

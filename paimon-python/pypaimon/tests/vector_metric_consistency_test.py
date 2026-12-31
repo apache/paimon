@@ -43,6 +43,59 @@ def _scores(result):
     return {row_id: getter(row_id) for row_id in result.results()}
 
 
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('family', ['ivf-flat', 'lumina', 'lumina-vector-ann'])
+@pytest.mark.parametrize('batch', [False, True])
+def test_partition_pruning_keeps_metric_from_scan_snapshot(tmp_path, family, batch):
+    from pypaimon import CatalogFactory
+    from pypaimon.execution.python.globalindex.lumina.lumina_index_meta import LuminaIndexMeta
+    from pypaimon.globalindex import GlobalIndexBuilder
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+    from pypaimon.tests.search_task_execution_test import MapExecutor
+
+    vindex = pytest.importorskip('paimon_vindex')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
+    table = indexes._create(catalog, schema=schema, partitioned=True, options={'vector-index.search-mode': 'full'})
+    indexes._append(table, [{'id': 0, 'pt': 0, 'embedding': [1., 0.]}], schema)
+    messages = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options={
+        'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'cosine'}).build()
+    if family != 'ivf-flat':
+        # Only the serialized Lumina metadata is needed. The ANN payload must never be searched.
+        for file in indexes._message_files(messages):
+            file.index_type = family
+            file.global_index_meta.index_meta = LuminaIndexMeta(
+                {'distance.metric': 'cosine', 'index.dimension': '2'}).serialize()
+    indexes._commit(table, messages)
+    indexes._append(table, [
+        {'id': 1, 'pt': 1, 'embedding': [0.2, 0.]},
+        {'id': 2, 'pt': 1, 'embedding': [1., 0.2]},
+    ], schema)
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', 1)
+    builder = (table.new_batch_vector_search_builder().with_query_vectors([[1., 0.]] * 2) if batch else
+               table.new_vector_search_builder().with_query_vector([1., 0.]))
+    builder = builder.with_vector_column('embedding').with_limit(1).with_filter(predicate)
+    plan = builder.new_vector_search_scan().scan()
+    split, = plan.splits()
+    assert isinstance(split, RawVectorSearchSplit)
+    assert split.index_type == family
+    assert table.drop_global_index('embedding', family) == 1
+
+    def run_tasks(tasks, ordered=False):
+        for ordinal, task in enumerate(tasks):
+            yield ordinal, task.execute()
+
+    with patch.object(vindex.VectorIndexReader, 'optimize_for_search', side_effect=AssertionError('ANN search')):
+        for executor in (None, MapExecutor(run_tasks)):
+            if batch:
+                results = builder.new_batch_vector_search_read().read_batch_plan(plan, executor)
+            else:
+                results = [builder.new_vector_search_read().read_plan(plan, executor)]
+            # Both L2 and inner product would rank row 2 first.
+            assert [_scores(result) for result in results] == [{1: 1.0}] * (2 if batch else 1)
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("execution", ["local", "ray"])
 @pytest.mark.parametrize("category, second_metric, expected, index_opens", [

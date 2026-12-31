@@ -419,10 +419,8 @@ class FileStoreCommit:
                     from pypaimon.execution.python.write.global_index_update_checker import (
                         apply_global_index_update_action,
                     )
-                    deletes = apply_global_index_update_action(
+                    attempt_index_deletes = attempt_index_deletes + apply_global_index_update_action(
                         self.table, latest_snapshot, updated_columns, attempt_index_deletes)
-                    attempt_index_deletes = attempt_index_deletes + [
-                        entry for message in deletes for entry in message.index_deletes]
 
                 # Callers opt in when the operation records an empty snapshot.
                 if (not allow_empty_commit and not commit_entries and not changelog_entries
@@ -692,6 +690,9 @@ class FileStoreCommit:
             # staged IDs against the exact schema recorded by this attempt,
             # rather than relying only on the coordinator's earlier check.
             snapshot_schema = self.table.schema_manager.latest()
+            if index_adds:
+                from pypaimon.execution.python.globalindex.sorted_index_schema import validate_sorted_index_adds
+                validate_sorted_index_adds(snapshot_schema, self.table.schema_manager.get_schema, index_adds)
             if update_files:
                 validate_row_id_update_fields(snapshot_schema, self.table.schema_manager.get_schema, update_files)
             snapshot_data = Snapshot(

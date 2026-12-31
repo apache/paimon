@@ -27,7 +27,9 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import (
     GlobalIndexEvaluation,
     GlobalIndexEvaluator,
 )
-from pypaimon.execution.python.globalindex.sorted_index_schema import incompatible_sorted_runs, sorted_run
+from pypaimon.execution.python.globalindex.sorted_index_schema import (
+    SORTED_INDEX_IDENTIFIERS, incompatible_sorted_runs, sorted_run,
+)
 from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
@@ -38,9 +40,6 @@ from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage 
 from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
-
-
-_SUPPORTED_SCALAR_INDEX_TYPES = frozenset(('btree', 'bitmap'))
 
 
 class CompositeIndexReadError(RuntimeError):
@@ -521,7 +520,7 @@ def is_supported_scalar_index(index_file):
     meta = index_file.global_index_meta
     return (
         meta is not None
-        and index_file.index_type in _SUPPORTED_SCALAR_INDEX_TYPES
+        and index_file.index_type in SORTED_INDEX_IDENTIFIERS
         # Composite BTree keys cannot use scalar readers or their coverage.
         and not (index_file.index_type == 'btree' and meta.extra_field_ids)
     )

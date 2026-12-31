@@ -38,6 +38,7 @@ from pypaimon.execution.python.read.search.primary_key_index_read import (
     _include_row_ids,
     _indexed_payloads,
     _localized_candidates,
+    search_indexed_candidates,
 )
 from pypaimon.execution.python.read.search.primary_key_vector_scan import (
     PrimaryKeyVectorScan,
@@ -253,8 +254,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             table = _search_table(schema)
             with self.subTest(mode=mode), self.assertRaisesRegex(
                     NotImplementedError, "only supports the FAST"):
-                PrimaryKeyFullTextRead(
-                    table, 1, field, "paimon", definition=None)
+                PrimaryKeyFullTextRead(table, 1, field, "paimon")
 
     def test_scored_result_uses_file_local_positions(self):
         partition = GenericRow([], [])
@@ -311,7 +311,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         ]
         deleted = {"first.parquet": {1}}
 
-        include = _include_row_ids(split, sources, deleted)
+        include = _include_row_ids(split, sources, deleted, {"first.parquet", "second.parquet"})
 
         # first[2] maps to payload row 2; second[0,1] map to rows 4 and 5.
         self.assertEqual([2, 4, 5], list(include))
@@ -338,11 +338,36 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 table.file_io.new_input_stream.assert_not_called()
                 self.assertEqual([4, 5], list(include))
 
+    def test_pk_search_consumes_each_payload_before_evaluating_the_next(self):
+        from pypaimon.globalindex.global_index_reader import _completed_future
+        from pypaimon.table.source.search_types import PrimaryKeyVectorSearchSplit
+
+        files = [PrimaryKeyIndexSourceFile(name, 1) for name in ("a", "b")]
+        payloads = tuple(SimpleNamespace(global_index_meta=SimpleNamespace(
+            source_meta=PrimaryKeyIndexSourceMeta(1, [file]).serialize())) for file in files)
+        split = PrimaryKeyVectorSearchSplit(DataSplit(files, GenericRow([], []), 0), payloads, (), {})
+        plan = SimpleNamespace(splits=lambda: [split])
+        consumed = []
+
+        def evaluate(count, payload, include):
+            ordinal = 0 if payload is payloads[0] else 1
+            self.assertEqual(ordinal, len(consumed))
+
+            def rows():
+                consumed.append(ordinal)
+                return [0]
+
+            return _completed_future(SimpleNamespace(results=rows, score_getter=lambda: lambda row: float(ordinal)))
+
+        hits = search_indexed_candidates(None, plan, 1, evaluate)
+        self.assertEqual([0, 1], consumed)
+        self.assertEqual(["b"], [hit.data_file_name for hit in hits])
+
     def test_empty_pk_vector_ranges_mean_no_candidates(self):
         split = SimpleNamespace(row_ranges_by_file={"data.parquet": tuple()})
         source = PrimaryKeyIndexSourceFile("data.parquet", 3)
 
-        include = _include_row_ids(split, [source], {})
+        include = _include_row_ids(split, [source], {}, {source.file_name})
 
         self.assertEqual([], list(include))
 
@@ -631,7 +656,7 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         ]
         deleted = {"second.parquet": {1}}
 
-        include = _include_row_ids(split, sources, deleted)
+        include = _include_row_ids(split, sources, deleted, {kept.file_name})
         # first.parquet (local rows 0..3) is pruned; second.parquet[0, 2] map to local rows 4 and 6.
         self.assertEqual([4, 6], list(include))
 

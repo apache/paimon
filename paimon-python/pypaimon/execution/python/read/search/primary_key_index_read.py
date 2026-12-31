@@ -17,7 +17,6 @@
 
 """Apply primary-key file visibility before ranking full-text and vector hits."""
 
-from concurrent.futures import wait
 from heapq import nsmallest
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
@@ -26,21 +25,18 @@ from pypaimon.execution.python.read.search.primary_key_splits import _partition_
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
-_UNSET = object()
-
 
 def search_indexed_candidates(table, plan, limit, evaluate):
-    futures = []
-    contexts = []
-    for split in plan.splits():
-        for payload, source, include in _indexed_payloads(table, split):
-            row_count = sum(file.row_count for file in source.source_files)
-            futures.append(evaluate(row_count, payload, include))
-            contexts.append((split, source, include))
-    wait(futures)
-    candidates = (hit for future, context in zip(futures, contexts)
-                  for hit in _localized_candidates(future.result(), *context))
-    return _top_k(candidates, limit)
+    # Both readers complete the search in evaluate(). Consume each result
+    # before constructing the next payload's bitmap.
+    def candidates():
+        for split in plan.splits():
+            for payload, source, include in _indexed_payloads(table, split):
+                row_count = sum(file.row_count for file in source.source_files)
+                result = evaluate(row_count, payload, include).result()
+                yield from _localized_candidates(result, split, source, include)
+
+    return _top_k(candidates(), limit)
 
 
 def _localized_candidates(result, split, source_meta, include_row_ids):
@@ -115,28 +111,19 @@ def _indexed_payloads(table, split):
             yield payload, meta, include
 
 
-def _active_file_names(split):
-    data_split = getattr(split, "data_split", None)
-    if data_split is None:
-        return None
-    return {data_file.file_name for data_file in data_split.files}
-
-
 def _position_allowed(split, file_name, position):
     ranges = split.row_ranges_by_file.get(file_name)
     return ranges is None or any(row_range.contains(position) for row_range in ranges)
 
 
-def _include_row_ids(split, source_files, deleted_positions, active_files=_UNSET):
+def _include_row_ids(split, source_files, deleted_positions, active_files):
     """Map live, pre-filtered physical positions to payload-local row ids."""
-    if active_files is _UNSET:
-        active_files = _active_file_names(split)
     include = RoaringBitmap64()
     deleted_ids = RoaringBitmap64()
     offset = 0
     filtered = False
     for source in source_files:
-        if active_files is not None and source.file_name not in active_files:
+        if source.file_name not in active_files:
             filtered = True
             offset += source.row_count
             continue

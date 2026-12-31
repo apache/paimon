@@ -45,12 +45,7 @@ class NativeFullTextIndexOptions:
             if key.startswith(_FULL_TEXT_OPTION_PREFIX):
                 key = key[len(_FULL_TEXT_OPTION_PREFIX):]
                 config[key] = full_text_option_value(value)
-        return NativeFullTextIndexOptions._from_config(config)
-
-    @staticmethod
-    def _from_config(config):
-        return NativeFullTextIndexOptions(
-            {str(key): full_text_option_value(value) for key, value in config.items()})
+        return NativeFullTextIndexOptions(config)
 
     def serialize(self) -> bytes:
         return json.dumps(self._options, separators=(",", ":")).encode("utf-8")
