@@ -42,6 +42,7 @@ import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.operation.FileStoreScan;
 import org.apache.paimon.operation.ManifestsReader;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.stats.StatsTestUtils;
@@ -2100,9 +2101,39 @@ public class DataEvolutionCompactCoordinatorTest {
         // The adjacent dedicated file starting at 108 must not prevent this boundary.
         assertThat(task.planOutputRanges(400))
                 .containsExactly(new Range(100, 107), new Range(108, 109));
+        assertThat(task.plannedOutputFileCount(splitLargeFileOptions(400))).isEqualTo(2);
         // A cut immediately before a dedicated file is also safe.
         assertThat(task.planOutputRanges(300))
                 .containsExactly(new Range(100, 102), new Range(103, 107), new Range(108, 109));
+        assertThat(task.plannedOutputFileCount(splitLargeFileOptions(300))).isEqualTo(3);
+    }
+
+    @Test
+    public void testCountMoreThanIntegerMaxPlannedOutputFiles() {
+        long rowCount = Integer.MAX_VALUE + 10L;
+        List<DataFileMeta> files =
+                Collections.singletonList(
+                        createDataFileMeta("file.parquet", 0L, rowCount, 0, rowCount));
+        CoreOptions options = splitLargeFileOptions(1);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW, files, Collections.emptyList(), false);
+        assertThat(task.plannedOutputFileCount(options)).isEqualTo(rowCount);
+
+        task =
+                new DataEvolutionNormalCompactTask(
+                        BinaryRow.EMPTY_ROW,
+                        files,
+                        Collections.singletonList(new Range(rowCount - 4, rowCount - 2)),
+                        false);
+        assertThat(task.plannedOutputFileCount(options)).isEqualTo(rowCount - 2);
+    }
+
+    private CoreOptions splitLargeFileOptions(long targetSize) {
+        return new CoreOptions(
+                new Options()
+                        .set(CoreOptions.DATA_EVOLUTION_COMPACTION_SPLIT_LARGE_FILES, true)
+                        .set(CoreOptions.TARGET_FILE_SIZE, MemorySize.ofBytes(targetSize)));
     }
 
     @Test
