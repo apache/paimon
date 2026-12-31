@@ -116,12 +116,16 @@ class ScanQuery:
             self, uri, mode=mode, blob_mode=blob_mode,
             storage_options=storage_options, blob_parallelism=blob_parallelism)
 
-    def _configured_read_builder(self, table=None):
-        read_builder = (
-            self._table if table is None else table
-        ).new_read_builder()
+    def _apply_filters(self, builder):
         if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+            builder.with_filter(self._predicate)
+        if self._row_ids is not None:
+            from pypaimon.utils.arrow_utils import as_array
+            builder._with_row_ids(as_array(self._row_ids))
+        return builder
+
+    def _configured_read_builder(self, table=None):
+        read_builder = self._apply_filters((self._table if table is None else table).new_read_builder())
         projection = self._effective_projection()
         if projection is not None:
             read_builder = read_builder.with_projection(projection)
@@ -350,10 +354,7 @@ class ScanQuery:
     def _descriptor_scan(self):
         table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         builder = self._configured_read_builder(table)
-        scan = builder.new_scan()
-        if self._row_ids is not None:
-            scan.with_row_ranges(self._row_ids)
-        return builder, scan
+        return builder, builder.new_scan()
 
     def _prepare_blob_read(self, columns, parallelism):
         names = self._resolve_blob_columns(columns)
@@ -366,9 +367,7 @@ class ScanQuery:
         read_table = self._table.copy({
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true" if as_descriptor else "false"
         })
-        read_builder = read_table.new_read_builder()
-        if self._predicate is not None:
-            read_builder = read_builder.with_filter(self._predicate)
+        read_builder = self._apply_filters(read_table.new_read_builder())
         # TableRead adds any filter-only fields to the scan and removes them from the output.
         scalar_indices, blob_indices = self._project_blob_columns(read_builder, blob_cols)
         if self._limit is not None:

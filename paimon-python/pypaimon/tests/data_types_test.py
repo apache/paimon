@@ -377,7 +377,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         # TIMESTAMP(0) -> pyarrow 's'; Avro's coarsest timestamp is millis, which
         # holds seconds losslessly and matches Java AvroSchemaConverter (precision<=3).
@@ -423,7 +423,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         table = pa.table({"values": pa.array(values, type=list_type)})
         with tempfile.TemporaryDirectory() as directory:
@@ -447,7 +447,7 @@ class DataTypesTest(unittest.TestCase):
 
         import fastavro
 
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         if not hasattr(time, "tzset"):
             self.skipTest("time.tzset is unavailable on this platform")

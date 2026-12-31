@@ -40,7 +40,7 @@ from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingFileIO,
     CachingInputStream,
 )
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
 
 class _CountingLocalFileIO(LocalFileIO):
@@ -1000,7 +1000,7 @@ class CachingFileIOTest(unittest.TestCase):
 
     def test_write_parquet_when_enable_local_cache(self):
         import pyarrow as pa
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         delegate = LocalFileIO()
         cache = LocalDiskCacheManager(self.cache_dir, 2 ** 63 - 1, block_size=64)

@@ -214,13 +214,12 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
     assert closed == [True]
 
 
-def test_python_vector_executor_never_selects_the_native_vindex_facade():
+def test_python_vector_executor_opens_the_python_reader_directly():
     from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
 
     expected = object()
     with patch('pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader.'
-               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create, \
-            patch.dict(sys.modules, {'pypaimon.globalindex.vindex_reader': None}):
+               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create:
         assert _create_vector_reader('ivf-flat', 'io', 'path', ['meta'], {'nprobe': '2'}) is expected
     create.assert_called_once_with('io', 'path', ['meta'], {'nprobe': '2'}, metric_only=False)
 

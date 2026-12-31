@@ -36,6 +36,13 @@ from pypaimon.tag.tag import Tag
 class NativeReadBuilder(ReadBuilder):
     schema_for_fields = staticmethod(arrow_schema)
 
+    def with_filter(self, predicate):
+        # A self-MERGE plan already carries the SDK filter, including on Ray workers.
+        if self._update_read and isinstance(predicate, dict):
+            self._predicate = predicate
+            return self
+        return super().with_filter(predicate)
+
     @staticmethod
     def row_id_index(splits):
         from pypaimon_rust import RowIdReadIndex

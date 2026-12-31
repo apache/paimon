@@ -24,7 +24,6 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.write.write_routing_test import SCHEMA, _writer_table
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
 _OPERATIONS = ['batch-write', 'stream-write', 'commit', 'upsert', 'row-id-updater', 'update', 'batch-update',
@@ -64,11 +63,11 @@ def _operation(tmp_path, operation):
         else:
             module = 'pypaimon.execution.native.write.native_update.'
             if operation == 'upsert':
-                upsert = TableUpsertByKey(table, 'test', 7)
+                upsert = table.new_stream_write_builder().new_update()
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert', pure))
                 factory = 'upsert_by_key'
-                invoke = lambda: upsert.upsert(data, ['id'])
+                invoke = lambda: upsert.upsert_by_key(data, ['id'], 7)
             elif operation in ('row-id-updater', 'direct-row-id-updater'):
                 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 

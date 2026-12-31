@@ -597,7 +597,7 @@ class FileIOTest(unittest.TestCase):
             target_dir = os.path.join(temp_dir, "target_dir")
             normal_file = os.path.join(temp_dir, "normal_file.txt")
             
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
             local_file_io = LocalFileIO(f"file://{temp_dir}", Options({}))
             os.makedirs(target_dir)
             self.assertFalse(

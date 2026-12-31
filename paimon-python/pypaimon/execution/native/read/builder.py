@@ -87,7 +87,7 @@ def _configure_native_read_builder(builder, predicate, limit, projection,
     elif projection is not None:
         builder = builder.with_projection(projection)
     if predicate is not None:
-        builder = builder.with_filter(_predicate_to_native(predicate))
+        builder = builder.with_filter(predicate if isinstance(predicate, dict) else _predicate_to_native(predicate))
     if limit is not None:
         builder = builder.with_limit(limit)
     if include_row_kind:

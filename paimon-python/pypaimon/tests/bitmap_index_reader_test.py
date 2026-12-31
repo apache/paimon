@@ -28,7 +28,7 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.schema.data_types import AtomicType
 

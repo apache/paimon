@@ -181,7 +181,7 @@ def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path)
 
 def test_row_id_plan_restores_typed_partition_after_split_materialization(tmp_path):
     from datetime import date
-    from pypaimon.write.row_id_plan import capture_row_id_plan
+    from pypaimon.execution.common.row_id import capture_row_id_plan
 
     day = date(2025, 1, 1)
     data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})

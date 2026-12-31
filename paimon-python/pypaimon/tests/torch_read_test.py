@@ -732,7 +732,7 @@ class TorchReadTest(unittest.TestCase):
         from threading import Barrier, Event
 
         from pypaimon.common.options import Options
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
         from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
@@ -1254,10 +1254,18 @@ class TorchReadTest(unittest.TestCase):
 
         read_builder = table.new_read_builder().with_projection(
             ['user_id', 'behavior'])
-        splits = read_builder.new_scan().plan().splits()
+        plan = read_builder.new_scan().plan()
+        splits = plan.splits()
         self.assertGreater(len(splits), 1)
         table_read = read_builder.new_read()
         expected = table_read.to_arrow(splits).to_pylist()
+        from pypaimon.table.source.plan import is_native_plan
+        if is_native_plan(plan):
+            with patch.object(type(plan), 'splits', side_effect=AssertionError('expanded captured splits')):
+                lazy = table_read.to_torch(plan, streaming=False)
+                self.assertEqual(len(lazy), len(expected))
+                self.assertEqual(lazy[0], expected[0])
+            lazy.close()
 
         with patch.object(
                 TableRead, 'to_arrow', side_effect=AssertionError(

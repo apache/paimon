@@ -159,9 +159,14 @@ class PythonTableRead:
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
     @staticmethod
-    def supports_row_id_projection(read):
+    def lookup_index(read, splits):
+        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+        from pypaimon.execution.python.read.split_adapter import read_splits
+
         projection = read.output_projection
-        return not read.include_row_kind and (projection is None or not projection.nested_name_paths())
+        if read.include_row_kind or (projection and projection.nested_name_paths()):
+            return None
+        return PythonRowIdReadIndex.for_lookup(read_splits(read.table, splits))
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):

@@ -340,7 +340,7 @@ class BlobStore:
             table_commit.close()
 
     def _commit_column_updates(self, updates: Sequence[tuple]) -> None:
-        from pypaimon.write.row_id_plan import capture_row_id_plan
+        from pypaimon.execution.common.row_id import capture_row_id_plan
 
         update_columns = self._column_update_names(updates)
         targets, plan = self._read_update_targets(

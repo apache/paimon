@@ -522,21 +522,17 @@ class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
     def test_empty_row_id_filter_skips_vector_index_load(self):
-        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LuminaVectorGlobalIndexReader,
         )
         from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
             PythonVindexVectorGlobalIndexReader,
         )
-        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
-        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+        from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
 
         args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
         batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
-        for reader in (VindexVectorGlobalIndexReader(*args),
-                       PythonVindexVectorGlobalIndexReader(*args),
-                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+        for reader in (PythonVindexVectorGlobalIndexReader(*args),
                        LuminaVectorGlobalIndexReader(*args)):
             with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
                     reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
@@ -564,7 +560,7 @@ class VectorOptionsTest(unittest.TestCase):
     """VectorSearch options compatibility."""
 
     def test_shard_filters_share_inclusive_offsets(self):
-        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.execution.python.read.search.batch_vector_search import BatchVectorSearch
         from pypaimon.globalindex.full_text_search import FullTextSearch
 
         first = (1 << 32) - 2

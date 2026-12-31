@@ -40,6 +40,17 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    def _with_row_ids(self, ids):
+        if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
+            return super()._with_row_ids(ids)
+        # Ordinary Python append readers evaluate row IDs as a residual filter.
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.table.special_fields import SpecialFields
+        fields = self.table.fields + [SpecialFields.ROW_ID]
+        selection = PredicateBuilder(fields).is_in(SpecialFields.ROW_ID.name, ids.to_pylist())
+        return self.with_filter(PredicateBuilder.and_predicates([self._predicate, selection])
+                                if self._predicate is not None else selection)
+
     row_id_index = PythonRowIdReadIndex
     window_index = PythonWindowIndex
     take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
