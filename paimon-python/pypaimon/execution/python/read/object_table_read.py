@@ -44,7 +44,7 @@ def _list_files_recursive(file_io, directory: str, prefix=None) -> list:
     results = []
     try:
         infos = file_io.list_status(directory)
-    except Exception:
+    except FileNotFoundError:
         return results
 
     local_root = None
