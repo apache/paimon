@@ -48,10 +48,13 @@ def read_cached_blobs(dataset, refs):
 
 
 def read_torch_rows(dataset, row_ids):
+    plan = dataset._row_id_index.select(row_ids, exact=True)
     read = dataset.table_read
     if read.limit is not None:
-        # The dataset has already applied its positional limit.
-        from pypaimon.read.table_read import TableRead
-        read = TableRead(**read._read_options(limit=None))
+        # The dataset already applied the positional limit. Reuse one unlimited reader.
+        if not hasattr(dataset, '_row_id_read'):
+            from pypaimon.read.table_read import TableRead
+            dataset._row_id_read = TableRead(**read._read_options(limit=None))
+        read = dataset._row_id_read
     return read._read_row_ids(
-        dataset._row_id_index, row_ids, blob_parallelism=dataset._blob_parallelism).to_pylist()
+        plan, row_ids, blob_parallelism=dataset._blob_parallelism).to_pylist()

@@ -1126,13 +1126,11 @@ def _with_row_id(read):
         read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
 
 
-def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+def read_row_ids(read, splits, row_ids, *, blob_parallelism=None):
     from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
-    from pypaimon.table.source.plan import SplitPlan
     from pypaimon.table.special_fields import SpecialFields
 
     requested = pyarrow.array(row_ids, type=pyarrow.int64())
-    splits = index if isinstance(index, SplitPlan) else index.select(requested)
     name = SpecialFields.ROW_ID.name
     if any(field.name == name for field in read.read_type):
         # Temporal reads already carry the ID and a decoded row-group cache.

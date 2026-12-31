@@ -430,13 +430,14 @@ def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
 
 
 @pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("kind", ["vector", "batch", "text"])
-def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind):
+def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind, native):
     from contextlib import closing
     import pickle
     import pyarrow as pa
 
-    catalog = _golden_catalog(tmp_path, **{"native.enabled": True})
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": native})
     if kind == "text":
         from pypaimon.tests.vector_search_filter_test import match_query
         table = catalog.get_table("default.test_pk_full_text_golden")
@@ -472,9 +473,14 @@ def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind):
         return reader.read_batch(items) if kind == "batch" else [reader.read(items)]
 
     expected = reader.read_batch_plan(plan) if kind == "batch" else [reader.read_plan(plan)]
+    assert all(r.snapshot_id == plan.snapshot_id and r.positions for r in expected)
+    assert all(r.snapshot_id == 0 and not r.positions for r in results([]))
+    if kind != "text":
+        with pytest.raises(ValueError, match="captured plan"):
+            results(splits)
+        return
     actual = results(splits)
     assert [r.snapshot_id for r in actual] == [plan.snapshot_id] * len(expected)
     assert [r.positions for r in actual] == [r.positions for r in expected]
-    assert all(r.snapshot_id == 0 and not r.positions for r in results([]))
     with pytest.raises(ValueError, match="share a captured snapshot"):
         results(splits + scan.scan().splits())

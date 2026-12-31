@@ -53,6 +53,9 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         validate_query_vectors([self._query_vector])
         return DistributedPrimaryKeyVectorRead(self, executor)
 
+    def read(self, splits):
+        return self.read_plan(PrimaryKeyVectorScanPlan._from_splits(splits))
+
     def read_plan(self, plan, executor=None):
         if executor is not None:
             return self._with_executor(executor).read_plan(plan)

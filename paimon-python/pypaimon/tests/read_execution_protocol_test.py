@@ -565,12 +565,31 @@ def test_point_reads_reuse_native_reader_and_restore_it_on_worker(tmp_path):
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
     read = builder.new_read()
-    index = table._row_id_index(plan)
     with patch.object(native_builder, 'read_type_json', side_effect=AssertionError('serialized flat fields')), \
             patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
         for ids in ([2, 0, 2], [1], [2, 2]):
-            assert read._read_row_ids(index, ids).to_pydict() == {'id': [i + 1 for i in ids]}
+            assert read._read_row_ids(plan, ids).to_pydict() == {'id': [i + 1 for i in ids]}
         assert create.call_count == 1
         restored = pickle.loads(pickle.dumps(read))
-        assert restored._read_row_ids(index, [2]).to_pydict() == {'id': [3]}
+        assert restored._read_row_ids(plan, [2]).to_pydict() == {'id': [3]}
+        assert create.call_count == 2
+
+
+@pytest.mark.parametrize('evolution', [False, True])
+def test_limited_torch_reader_reused_for_point_reads(tmp_path, evolution):
+    pytest.importorskip('torch')
+    from pypaimon.execution.native.read import builder as native_builder
+
+    table = _table(tmp_path, native=True, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': str(evolution).lower()})
+    builder = table.new_read_builder().with_projection(['id']).with_limit(2)
+    dataset = builder.new_read().to_torch(builder.new_scan().plan())
+    with patch.object(native_builder, 'prepare_read', wraps=native_builder.prepare_read) as create:
+        assert len(dataset) == 2
+        for i in [1, 0, 1, 0, 1]:
+            assert dataset[i] == {'id': i + 1}
+        assert dataset.__getitems__([1, 0, 1]) == [{'id': 2}, {'id': 1}, {'id': 2}]
+        assert create.call_count == 1
+        restored = pickle.loads(pickle.dumps(dataset))
+        assert restored[1] == {'id': 2}
         assert create.call_count == 2

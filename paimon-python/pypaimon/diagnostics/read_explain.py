@@ -28,6 +28,12 @@ from pypaimon.table.bucket_mode import BucketMode
 
 
 def explain(builder, verbose: bool = False) -> ExplainResult:
+    result, _ = explain_with_splits(builder, verbose)
+    return result
+
+
+def explain_with_splits(builder, verbose=True):
+    """Return the execution inputs alongside diagnostics from a single planning pass."""
     table = builder.table
     scan = builder.new_scan()
     plan, summary = scan.table._read.planner.explain(scan._execution)
@@ -35,6 +41,7 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
     projection = None
     if builder.output_projection() is not None or builder.read_type() != table.fields:
         projection = [field.name for field in builder._output_fields()]
+    splits = plan.splits() if verbose else None
     return ExplainResult(
         table_identifier=str(table.identifier.get_full_name()),
         is_primary_key_table=bool(table.is_primary_key_table),
@@ -46,9 +53,9 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
         predicate=render_predicate(builder._predicate) if builder._predicate is not None else None,
         projection=projection,
         limit=builder._limit,
-        splits=[_split_info(split, table) for split in plan.splits()] if verbose else None,
+        splits=[_split_info(split, table) for split in splits] if verbose else None,
         **summary,
-    )
+    ), splits
 
 
 def _split_info(split, table):
@@ -69,7 +76,6 @@ def _split_info(split, table):
         deletion_file_count=deletion_count,
         file_paths=[f.file_path for f in files] if native else list(getattr(split, 'file_paths', []) or []),
         data_files=list(files),
-        _source_split=split,
     )
 
 

@@ -354,17 +354,8 @@ class NativeSearchRead:
 
     def _split_plan(self, splits):
         if self._primary_key:
-            from pypaimon.table.source.split import is_native_split
-            splits = list(splits)
-            snapshot_id = None
-            for split in splits:
-                data = split.data_split
-                current = data.snapshot_id() if is_native_split(data) else data.snapshot_id
-                if current is None or (snapshot_id is not None and current != snapshot_id):
-                    raise ValueError("Primary-key search splits must share a captured snapshot")
-                snapshot_id = current
             cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
-            return cls(snapshot_id or 0, splits)
+            return cls._from_splits(splits)
         snapshot = self._table.resolve_snapshot()
         return (FullTextScanPlan if self._full_text else VectorSearchScanPlan)(splits, snapshot)
 

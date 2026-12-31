@@ -47,6 +47,9 @@ class PrimaryKeyFullTextRead(DataEvolutionFullTextRead):
         self._definition = definition
         super().__init__(table, limit, text_column, query, partition_filter)
 
+    def read(self, splits):
+        return self.read_plan(PrimaryKeyFullTextScanPlan._from_splits(splits))
+
     def read_plan(self, plan, executor=None):
         if executor is not None:
             return self._with_executor(executor).read_plan(plan)

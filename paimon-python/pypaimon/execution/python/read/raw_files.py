@@ -199,3 +199,28 @@ def _has_incompatible_file_schema(
         if cache[schema_id]:
             return True
     return False
+
+
+def raw_file_reader(table, columns):
+    from pypaimon.schema.data_types import is_array_blob_type, is_blob_type, is_map_blob_type
+    from pypaimon.table.source.split import DataSplit
+
+    blobs = {f.name for f in table.fields
+             if is_blob_type(f.type) or is_array_blob_type(f.type) or is_map_blob_type(f.type)}
+    cache = {}
+
+    def files(split):
+        if (not isinstance(split, DataSplit) or split.is_streaming
+                or any(d is not None for d in split.data_deletion_files or ())):
+            return None
+        if blobs:
+            if columns is None or table.is_primary_key_table:
+                return None
+            selected = _blob_native_covering_files(split.files, columns, blobs, table.partition_keys)
+        else:
+            selected = split.files if split.raw_convertible else None
+        if selected and not _has_incompatible_file_schema(table, [f.schema_id for f in selected], columns, cache):
+            return selected
+        return None
+
+    return files

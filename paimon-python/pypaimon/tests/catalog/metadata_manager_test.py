@@ -118,13 +118,13 @@ def test_native_prefilters_follow_raw_splits_after_edits(table):
 
 def test_default_reader_does_not_serialize_a_full_projection(table):
     from pypaimon.execution.native.read import builder
-    with patch.object(builder, "runtime_read_type", wraps=builder.runtime_read_type) as convert:
+    with patch.object(builder, "read_type_json", wraps=builder.read_type_json) as convert:
         read = table.new_read_builder()
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
         convert.assert_not_called()
         read.with_read_type(list(table.fields))
         assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
-        convert.assert_called_once()
+        convert.assert_not_called()
 
 
 def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
@@ -367,7 +367,7 @@ def test_format_explain_details_keep_unknown_row_counts(tmp_path):
 def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     pytest.importorskip('torch')
     from pypaimon.execution.native.read import table_read as native_read_api
-    from pypaimon.torch.dataset import TorchIterDataset
+    from pypaimon.execution.python.read import torch_prefetch
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
                          partition_keys=["pt"])
@@ -377,7 +377,7 @@ def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
     reader = builder.with_limit(2).new_read()
     dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
     read_batches = native_read_api.read_batches
-    with patch.object(TorchIterDataset, '_iter_rows', side_effect=AssertionError("Python prefetch")), \
+    with patch.object(torch_prefetch, 'prefetch_rows', side_effect=AssertionError("Python prefetch")), \
             patch.object(native_read_api, 'read_batches', autospec=True, side_effect=read_batches) as read:
         assert [row['id'] for row in dataset] == expected
         read.assert_called_once()
@@ -431,7 +431,8 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
         indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
-        data = indexed_read._read_row_ids(index, index.row_ids_at([0]))
+        ids = index.row_ids_at([0])
+        data = indexed_read._read_row_ids(index.select(ids), ids)
         assert data.to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 

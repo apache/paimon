@@ -84,10 +84,9 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
                 for ann, raw in zip(indexed, exact)]
 
     def _read_batch(self, splits, snapshot):
-        if splits and snapshot is None:
-            raise ValueError("PK batch search requires a captured plan; use read_batch_plan().")
-        return self.read_batch_plan(PrimaryKeyVectorScanPlan(
-            0 if snapshot is None else snapshot.id, splits, snapshot))
+        if snapshot is None:
+            return self.read_batch_plan(PrimaryKeyVectorScanPlan._from_splits(splits))
+        return self.read_batch_plan(PrimaryKeyVectorScanPlan(snapshot.id, splits, snapshot))
 
     def _search_indexed_candidates(self, plan, indexed_limit):
         candidates = [[] for _ in self._query_vectors]

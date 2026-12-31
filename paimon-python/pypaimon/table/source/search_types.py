@@ -150,6 +150,14 @@ class PrimaryKeyVectorSearchSplit(SearchSplit):
 
 
 class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
+    @classmethod
+    def _from_splits(cls, splits):
+        # Only an empty result is independent of the captured vector scan.
+        if list(splits):
+            raise ValueError("Primary-key vector search requires a captured plan. "
+                             "Use read_plan() or read_batch_plan().")
+        return cls(0, [])
+
     def __init__(self, snapshot_id, splits, snapshot=None):
         if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
@@ -166,6 +174,20 @@ class PrimaryKeyFullTextSearchSplit(SearchSplit):
 
 
 class PrimaryKeyFullTextScanPlan(FullTextScanPlan):
+    @classmethod
+    def _from_splits(cls, splits):
+        from pypaimon.table.source.split import is_native_split
+
+        splits = list(splits)
+        snapshot_id = None
+        for split in splits:
+            data = split.data_split
+            current = data.snapshot_id() if is_native_split(data) else data.snapshot_id
+            if current is None or (snapshot_id is not None and current != snapshot_id):
+                raise ValueError("Primary-key search splits must share a captured snapshot")
+            snapshot_id = current
+        return cls(snapshot_id or 0, splits)
+
     def __init__(self, snapshot_id, splits, snapshot=None):
         if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')

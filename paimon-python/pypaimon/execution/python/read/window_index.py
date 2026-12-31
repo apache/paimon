@@ -32,22 +32,26 @@ class WindowSelection:
     is_pad: pa.FixedSizeListArray
 
 
+@dataclass(frozen=True)
 class PythonWindowIndex:
+    row_ids: pa.Int64Array
+    groups: pa.RecordBatch
+    anchors: pa.RecordBatch
+
     @staticmethod
     def plan(index, bounds, *, stride, boundary, anchor_row_ids):
-        return _WindowPlanner(index, bounds, stride, boundary, anchor_row_ids)
-
-    def __init__(self, row_ids, group_starts):
-        self.row_ids = row_ids
-        self.group_starts = group_starts
+        plan = _WindowPlanner(index, bounds, stride, boundary, anchor_row_ids)
+        return PythonWindowIndex(plan.row_ids, plan.groups, plan.anchors)
 
     def select(self, anchors, offsets, *, padding="edge"):
         positions, indices, is_pad = {}, [], []
+        starts = self.groups["start"].to_numpy()
+        ids = self.row_ids.to_numpy()
         for anchor in anchors:
             anchor = int(anchor)
-            next_group = bisect_right(self.group_starts, anchor)
-            first = int(self.group_starts[next_group - 1])
-            end = (int(self.group_starts[next_group]) if next_group < len(self.group_starts)
+            next_group = bisect_right(starts, anchor)
+            first = int(starts[next_group - 1])
+            end = (int(starts[next_group]) if next_group < len(starts)
                    else len(self.row_ids))
             for delta in offsets:
                 pos = anchor + delta
@@ -56,7 +60,7 @@ class PythonWindowIndex:
                 if padding == "constant" and pos != clipped:
                     indices.append(None)
                 else:
-                    row_id = int(self.row_ids[clipped])
+                    row_id = int(ids[clipped])
                     indices.append(positions.setdefault(row_id, len(positions)))
         return WindowSelection(
             pa.array(list(positions), type=pa.int64()),

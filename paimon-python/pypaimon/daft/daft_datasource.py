@@ -123,16 +123,6 @@ class _ReadPushdownState:
     source_limit: int | None
 
 
-@dataclass(frozen=True, slots=True)
-class _ReaderRouting:
-    reader_mode: str
-    fallback_reason: str | None
-
-    @property
-    def use_native_reader(self) -> bool:
-        return self.reader_mode == READER_MODE_NATIVE_PARQUET
-
-
 def _options_to_dict(options: Any) -> dict[str, Any]:
     if options is None:
         return {}
@@ -462,9 +452,6 @@ class PaimonDataSource(DataSource):
         )
         self._warehouse_scheme = urlparse(warehouse).scheme
 
-        self._file_format = table.options.file_format().lower()
-        self._is_parquet = self._file_format == PAIMON_FILE_FORMAT_PARQUET
-
         self._partition_field_arrow_types = {
             name: pa_schema.field(name).type for name in table.partition_keys
         }
@@ -524,14 +511,13 @@ class PaimonDataSource(DataSource):
         plan = read_builder.new_scan().plan()
 
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
-        cache = {}
+        raw_files = read_table._read.raw_file_reader(read_table, read_pushdowns.task_columns)
 
         for split in plan.splits():
             if self._partition_filter_skips_split(split, pushdowns, pv_cache):
                 continue
 
-            _, native_files = self._route_split(
-                read_table, split, read_pushdowns.task_columns, cache)
+            native_files = self._parquet_files(raw_files(split), split)
             if native_files is not None:
                 task_schema = (self._project_schema(read_pushdowns.task_columns)
                                if self._has_blob_columns else self._schema)
@@ -593,8 +579,9 @@ class PaimonDataSource(DataSource):
         read_pushdowns = self._read_pushdown_state(read_table, pushdowns)
         read_builder = self._scan_read_builder(read_table, read_pushdowns)
 
-        paimon_scan = read_builder.explain(verbose=True)
-        split_details = paimon_scan.splits or []
+        from pypaimon.diagnostics.read_explain import explain_with_splits
+        paimon_scan, sources = explain_with_splits(read_builder)
+        raw_files = read_table._read.raw_file_reader(read_table, read_pushdowns.task_columns)
 
         native_split_count = 0
         native_file_count = 0
@@ -603,61 +590,38 @@ class PaimonDataSource(DataSource):
         fallback_reasons: dict[str, int] = {}
         explained_splits: list[PaimonReaderSplitExplain] | None = [] if verbose else None
         pv_cache: dict[tuple[tuple[str, Any], ...], RecordBatch | None] = {}
-        cache = {}
 
-        for split in split_details:
+        for source, split in zip(sources, paimon_scan.splits):
             if self._partition_filter_skips_explain_split(split, pushdowns, pv_cache):
                 continue
 
-            routing, native_files = self._route_split(
-                read_table, split._source_split, read_pushdowns.task_columns, cache, detail=split,
-                has_auth=paimon_scan.has_auth)
-            blob_native_files = native_files if self._has_blob_columns else None
-
-            # For a blob-native split only the covering parquet files are read
-            # natively; report their counts so the verbose per-split detail
-            # matches the native_parquet_file_count aggregate (the skipped
-            # .blob / .vector files must not appear as natively read). The
-            # Paimon split row_count sums every bunch file, so it double-counts
-            # the same rows across the parquet and .blob bunches; the parquet
-            # reader only returns the covering files' rows.
-            split_file_count = split.file_count
-            split_file_size = split.file_size
-            split_file_paths = split.file_paths
-            split_row_count = split.row_count
-
-            if routing.use_native_reader or blob_native_files is not None:
+            candidates = None if paimon_scan.has_auth else raw_files(source)
+            files = self._parquet_files(candidates, source)
+            if files:
                 native_split_count += 1
-                if blob_native_files is not None:
-                    split_file_count = len(blob_native_files)
-                    split_file_size = sum(f.file_size for f in blob_native_files)
-                    split_file_paths = [
-                        f.path if is_native_split(split._source_split) else self._data_file_path(f)
-                        for f in blob_native_files
-                    ]
-                    split_row_count = sum(f.row_count for f in blob_native_files)
-                native_file_count += split_file_count
+                native_file_count += len(files)
                 reader_mode = READER_MODE_NATIVE_PARQUET
                 fallback_reason = None
             else:
                 fallback_split_count += 1
-                fallback_file_count += split_file_count
-                reader_mode = routing.reader_mode
-                fallback_reason = routing.fallback_reason
-                reason = routing.fallback_reason or "unknown"
-                fallback_reasons[reason] = fallback_reasons.get(reason, 0) + 1
+                fallback_file_count += split.file_count
+                reader_mode = READER_MODE_PYPAIMON_FALLBACK
+                fallback_reason = self._fallback_reason(
+                    split, paimon_scan.has_auth, candidates, read_pushdowns.task_columns)
+                fallback_reasons[fallback_reason] = fallback_reasons.get(fallback_reason, 0) + 1
 
             if explained_splits is not None:
                 explained_splits.append(
                     PaimonReaderSplitExplain(
                         partition=split.partition,
                         bucket=split.bucket,
-                        file_count=split_file_count,
-                        row_count=split_row_count,
-                        file_size=split_file_size,
+                        file_count=len(files) if files else split.file_count,
+                        row_count=sum(f.row_count for f in files) if files else split.row_count,
+                        file_size=sum(f.file_size for f in files) if files else split.file_size,
                         reader_mode=reader_mode,
                         fallback_reason=fallback_reason,
-                        file_paths=split_file_paths,
+                        file_paths=[f.path if is_native_split(source) else self._data_file_path(f)
+                                    for f in files] if files else split.file_paths,
                     )
                 )
 
@@ -684,91 +648,29 @@ class PaimonDataSource(DataSource):
             splits=explained_splits,
         )
 
-    def _route_split(self, table, split, columns, cache, *, detail=None, has_auth=False):
-        """Use the same physical files for task creation and verbose explain."""
-        native = is_native_split(split)
-        if native:
-            raw = split.raw_convertible()
-            deletions = split.deletion_files()
-            has_auth = has_auth or split.auth_result() is not None
-        elif isinstance(split, DataSplit):
-            raw, deletions = split.raw_convertible, split.data_deletion_files
-        elif detail is not None:
-            return self._reader_routing(detail.raw_convertible, detail.has_deletion_vectors, has_auth), None
-        else:
-            return self._reader_routing(False, False), None
-        deleted = any(d is not None for d in deletions or ())
-        routing = self._reader_routing(raw, deleted, has_auth)
-        if not self._is_parquet or deleted or has_auth:
-            return routing, None
-        if self._has_blob_columns:
-            if columns is None or table.is_primary_key_table:
-                return routing, None
-            blobs = self._scalar_blob_column_names | self._array_blob_column_names | self._map_blob_column_names
-            if blobs.intersection(columns):
-                return routing, None
-        elif not raw:
-            return routing, None
-
-        if native:
-            if table._table_type_name in (table.FORMAT_TABLE, table.OBJECT_TABLE) or split.row_ranges() is not None:
-                return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, "table reader required"), None
-            if "schema" not in cache:
-                cache["schema"] = table._native_table().schema()
-            files = split.convert_to_raw_files(cache["schema"], columns)
-            parquet = all(f.file_format == PAIMON_FILE_FORMAT_PARQUET for f in files or ())
-        else:
-            from pypaimon.execution.python.read.raw_files import (
-                _blob_native_covering_files, _has_incompatible_file_schema,
-            )
-            files = (_blob_native_covering_files(split.files, columns, blobs, table.partition_keys)
-                     if self._has_blob_columns else split.files)
-            parquet = all(f.file_name.endswith(".parquet") for f in files or ())
-            if files and _has_incompatible_file_schema(table, [f.schema_id for f in files], columns, cache):
-                files = None
-        if not parquet:
-            return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, "non-parquet format"), None
+    @staticmethod
+    def _parquet_files(files, split):
         if not files:
-            return self._reader_routing(raw, deleted, has_auth, has_incompatible_schema=True), None
-        return _ReaderRouting(READER_MODE_NATIVE_PARQUET, None), files
+            return None
+        if is_native_split(split):
+            return files if all(f.file_format == PAIMON_FILE_FORMAT_PARQUET for f in files) else None
+        return files if all(f.file_name.endswith(".parquet") for f in files) else None
 
-    def _reader_routing(
-        self,
-        raw_convertible: bool,
-        has_deletion_vectors: bool,
-        has_auth: bool = False,
-        has_incompatible_schema: bool = False,
-    ) -> _ReaderRouting:
-        can_use_native_reader = (
-            self._is_parquet
-            and not self._has_blob_columns
-            and raw_convertible
-            and not has_deletion_vectors
-            and not has_auth
-            and not has_incompatible_schema
-        )
-        if can_use_native_reader:
-            return _ReaderRouting(READER_MODE_NATIVE_PARQUET, None)
-
-        if not self._is_parquet:
-            reason = "non-parquet format"
-        elif has_incompatible_schema:
-            reason = "schema evolution requires PyPaimon normalization"
-        elif self._has_blob_columns:
-            reason = "blob columns present"
-        elif has_auth:
-            reason = "query auth active"
-        elif has_deletion_vectors:
-            reason = "deletion vectors present"
-        elif not raw_convertible:
-            reason = (
-                "LSM merge required"
-                if self._table.is_primary_key_table
-                else "data-evolution merge required"
-            )
-        else:
-            reason = "data-evolution merge required"
-        return _ReaderRouting(READER_MODE_PYPAIMON_FALLBACK, reason)
+    def _fallback_reason(self, split, has_auth, candidates, columns):
+        if candidates:
+            return "non-parquet format"
+        if has_auth:
+            return "query auth active"
+        if split.has_deletion_vectors:
+            return "deletion vectors present"
+        if self._has_blob_columns:
+            blobs = self._scalar_blob_column_names | self._array_blob_column_names | self._map_blob_column_names
+            if columns is None or blobs.intersection(columns):
+                return "blob columns present"
+            return "schema evolution requires PyPaimon normalization"
+        if not split.raw_convertible:
+            return "LSM merge required" if self._table.is_primary_key_table else "data-evolution merge required"
+        return "schema evolution requires PyPaimon normalization"
 
     def _partition_filter_skips_split(
         self,

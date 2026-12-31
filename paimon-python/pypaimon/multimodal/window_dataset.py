@@ -187,7 +187,6 @@ class ContiguousWindowDataset(Dataset):
             self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._reads = {}
         self._row_id_index = None
-        self._window_index = None
         self._read_groups = {}
         for name, offsets in self.frame_offsets.items():
             padding = "constant" if self.boundary == "pad" and name in self.pad_values else "edge"
@@ -206,12 +205,6 @@ class ContiguousWindowDataset(Dataset):
             for name in self._video_columns
         }
         self._checkpoint_identity = None
-
-    def _get_window_index(self):
-        if self._window_index is None:
-            self._window_index = self._table._read.window_index(
-                self._row_ids, self._group_starts)
-        return self._window_index
 
     @classmethod
     def from_query(cls, query, **kwargs):
@@ -243,7 +236,6 @@ class ContiguousWindowDataset(Dataset):
                 setattr(dataset, name, list(getattr(context, name)))
             for name in ("frame_offsets", "column_transforms", "pad_values"):
                 setattr(dataset, name, dict(getattr(context, name)))
-            dataset._window_index = context._get_window_index()
             datasets.append(dataset)
         return datasets
 
@@ -273,7 +265,7 @@ class ContiguousWindowDataset(Dataset):
         groups = self._anchor_groups[indices]
         starts = self._anchor_starts[indices]
         anchors = self._group_starts[groups] + starts
-        index = self._get_window_index()
+        index = self._window_index
         reads = {}
         for (offsets, padding), columns in self._read_groups.items():
             selection = index.select(anchors, offsets, padding=padding)
@@ -290,11 +282,13 @@ class ContiguousWindowDataset(Dataset):
 
     def __getstate__(self):
         # Reuse split metadata in workers, but rebuild process-local readers.
-        local = ("_reads", "_row_id_index", "_window_index", "_read_groups", "_video_collators", "_checkpoint_identity")
+        local = ("_reads", "_row_id_index", "_read_groups", "_video_collators", "_checkpoint_identity",
+                 "_row_ids", "_group_starts", "_group_lengths", "_group_keys", "_group_first_orders")
         return {name: value for name, value in self.__dict__.items() if name not in local}
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._bind_groups()
         self._reset_read_state()
 
     def state_dict(self):
@@ -469,16 +463,20 @@ class ContiguousWindowDataset(Dataset):
         # Legacy windows schedule the entire horizon even for anchor-only columns.
         if self.window_size is not None:
             maximum = max(maximum, self.window_size - 1)
-        plan = self._table._read.plan_windows(
+        self._window_index = self._table._read.plan_windows(
             index, (minimum, maximum), stride=self.stride, boundary=self.boundary,
             anchor_row_ids=None if anchor_row_ids is None else as_array(_anchor_ids(anchor_row_ids)))
-        self._row_ids = plan.row_ids.to_numpy()
-        self._group_starts = plan.groups["start"].to_numpy()
-        self._group_lengths = plan.groups["length"].to_numpy()
-        self._group_keys = plan.groups["key"].to_pylist()
-        self._group_first_orders = plan.groups["order"].to_numpy()
-        self._anchor_groups = plan.anchors["group"].to_numpy()
-        self._anchor_starts = plan.anchors["start"].to_numpy()
+        self._bind_groups()
+        self._anchor_groups = self._window_index.anchors["group"].to_numpy()
+        self._anchor_starts = self._window_index.anchors["start"].to_numpy()
+
+    def _bind_groups(self):
+        groups = self._window_index.groups
+        self._row_ids = self._window_index.row_ids.to_numpy()
+        self._group_starts = groups["start"].to_numpy()
+        self._group_lengths = groups["length"].to_numpy()
+        self._group_keys = groups["key"].to_pylist()
+        self._group_first_orders = groups["order"].to_numpy()
 
     def _read_rows(self, row_ids, columns=None):
         """Read projected rows by ID from the pinned snapshot.
@@ -506,7 +504,7 @@ class ContiguousWindowDataset(Dataset):
 
         # __getitems__ already coalesced IDs across overlapping windows.
         arrow = self._reads[key]._read_row_ids(
-            self._row_id_index, row_ids, blob_parallelism=self.blob_parallelism)
+            self._row_id_index.select(row_ids), row_ids, blob_parallelism=self.blob_parallelism)
         rows = arrow.to_pylist()
         for name in columns:
             collator = self._video_collators.get(name)

@@ -451,3 +451,8 @@ def test_explicit_native_split_list_uses_plan_for_ray_tasks(catalog_options):
     assert len(tasks) == 2
     assert sum(task.metadata.num_rows for task in tasks) == 20
     assert sum(task.metadata.size_bytes for task in tasks) == sum(split.total_size() for split in splits)
+
+    selected.splits().clear()
+    assert not selected.read_input()
+    assert RayDatasource(selected).estimate_inmemory_data_size() == 0
+    assert RayDatasource(selected).get_read_tasks(2) == []

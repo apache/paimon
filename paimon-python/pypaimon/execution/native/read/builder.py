@@ -105,6 +105,15 @@ def plan_windows(index, bounds, **kwargs):
     return WindowIndex.plan(index, bounds, **kwargs)
 
 
+def raw_file_reader(table, columns):
+    if table._table_type_name in (table.FORMAT_TABLE, table.OBJECT_TABLE):
+        return lambda split: None
+    builder = _native_read_builder(table)
+    if columns is not None:
+        builder.with_projection(columns)
+    return builder.new_read().raw_files
+
+
 def selected_row_count(table, split):
     from pypaimon.execution.native.read.split_adapter import read_split
     return read_split(table, split).merged_row_count()
@@ -141,12 +150,6 @@ def system_table_type(table):
 def read_system_table(read, splits):
     from pypaimon.execution.native.read.system_table import read_system_table
     return read_system_table(read, splits)
-
-
-def window_index(row_ids, group_starts):
-    import pyarrow as pa
-    from pypaimon_rust.data import WindowIndex
-    return WindowIndex(pa.array(row_ids, type=pa.int64()), pa.array(group_starts, type=pa.int64()))
 
 
 def frame_reader(table, snapshot, columns):

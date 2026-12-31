@@ -65,10 +65,10 @@ def to_arrow(read, splits, parallelism, blob_parallelism):
         return reader.read_all()
 
 
-def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+def read_row_ids(read, plan, row_ids, *, blob_parallelism=None):
     _resolve_blob_parallelism(blob_parallelism)
     from pypaimon.utils.arrow_utils import as_array
-    reader = read._execution.read_row_ids(index, as_array(pa.array(row_ids, type=pa.int64())),
+    reader = read._execution.read_row_ids(plan, as_array(pa.array(row_ids, type=pa.int64())),
                                           blob_parallelism=blob_parallelism)
     with pa.RecordBatchReader.from_stream(project_reader(reader, read)) as batches:
         return batches.read_all()
