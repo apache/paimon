@@ -489,9 +489,9 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     native_reader = pickle.loads(pickle.dumps(builder(pk_vector_table, filtered=False).new_vector_search_read()))
     with _native_only():
         actual = native_reader.read_plan(transported)
-        actual_from_splits = native_reader.read(transported.splits())
+        with pytest.raises(ValueError, match="captured plan"):
+            native_reader.read(transported.splits())
     _assert_results([actual], [expected])
-    _assert_results([actual_from_splits], [expected])
     assert vectors._rows(pk_vector_table, actual).column('id').to_pylist() == [3]
 
 

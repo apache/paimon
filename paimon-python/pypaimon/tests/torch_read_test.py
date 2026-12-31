@@ -884,6 +884,16 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
                          bounded.__getitems__([2, 8, 3, 2]))
 
+    def test_descriptor_cache_rejects_selected_rows_with_or_without_plan(self):
+        table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_ranges')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        plan = builder._with_row_ids(pa.array([2, 4, 8])).new_scan().plan()
+        read = builder.new_read()
+        for selected in (plan, plan.splits()):
+            with self.assertRaises(ValueError):
+                read.to_torch(selected, cache_blob_descriptors=True)
+            self.assertEqual([2, 4, 8], sorted(row['id'] for row in read.to_torch(selected)[:]))
+
     def test_share_descriptor_cache_with_spawned_worker(self):
         table, _, _ = self._map_blob_source('default.test_share_descriptor_cache')
         builder = table.new_read_builder().with_projection(['image', 'id'])
@@ -1151,7 +1161,7 @@ class TorchReadTest(unittest.TestCase):
         repeated = with_info.to_torch(splits).get_by_row_ids([7, 1, 7])
         repeated[0]['info'].clear()
         self.assertEqual(info, repeated[2]['info'])
-        with patch.object(reversed_view._row_id_read, 'to_arrow', side_effect=AssertionError('unexpected read')):
+        with patch.object(reversed_view, '_read_batch', side_effect=AssertionError('unexpected read')):
             for ids in ([0, 10], [-1]):
                 with self.assertRaises(KeyError):
                     reversed_view.get_by_row_ids(ids)
@@ -1401,7 +1411,7 @@ class TorchReadTest(unittest.TestCase):
             sorted(actual_ids),
         )
 
-    def test_non_streaming_row_tracking_without_data_evolution_materializes(self):
+    def test_non_streaming_row_tracking_without_data_evolution(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             options={'row-tracking.enabled': 'true'},
@@ -1420,6 +1430,13 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(
                 table_read, 'to_arrow', wraps=table_read.to_arrow) as read:
             dataset = table_read.to_torch(splits, streaming=False)
+            from pypaimon.table.source.split import is_native_split
+            if is_native_split(splits[0]):
+                read.assert_not_called()
+                self.assertIsNone(dataset._data)
+                self.assertEqual(expected, dataset[:])
+                self.assertEqual([expected[1], expected[0], expected[1]], dataset.get_by_row_ids([1, 0, 1]))
+                return
             read.assert_called_once_with(splits)
 
         self.assertIsInstance(dataset._data, pa.Table)

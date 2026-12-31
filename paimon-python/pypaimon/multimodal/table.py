@@ -715,21 +715,20 @@ class MultimodalTable:
         else:
             columns = list(columns)
 
-        row_id_name = SpecialFields.ROW_ID.name
-        # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
-        read_columns = list(dict.fromkeys([row_id_name, *columns]))
-        builder = table.new_read_builder().with_projection(read_columns)
-        plan = builder._with_row_ids(requested).new_scan().plan()
-        batch = builder.new_read().to_arrow(plan)
-
-        # Scans flatten nested paths and may omit unknown selectors. Restore
-        # names by position before looking up _ROW_ID or repeating columns.
-        if batch.num_columns != len(read_columns):
+        # Reserve the system field before a nested selector can take its name.
+        row_id = SpecialFields.ROW_ID.name
+        names = list(dict.fromkeys(columns))
+        if row_id in names:
+            names.remove(row_id)
+            names.insert(0, row_id)
+        names = names or [row_id]
+        builder = table.new_read_builder().with_projection(names)._with_row_ids(requested)
+        batch = builder.new_read()._read_row_ids(builder.new_scan().plan(), requested)
+        if batch.num_columns != len(names):
             raise KeyError("Could not resolve all requested columns: %s" % columns)
-        if batch.column_names != read_columns:
-            batch = batch.rename_columns(read_columns)
-        positions = builder.take_indices(batch.column(0), requested)
-        return batch.take(positions).select(columns)
+        if batch.column_names != names:
+            batch = batch.rename_columns(names)
+        return batch.select(columns)
 
     def video_clip(self, frames):
         """Bind ordered video-frame descriptors to this table for clip URLs."""

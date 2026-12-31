@@ -20,9 +20,7 @@ Module to read a Paimon table into PyTorch Dataset.
 """
 import operator
 import os
-import queue
 import sys
-import threading
 import warnings
 from collections import deque
 from typing import Any, Callable, Iterator, List, Optional
@@ -36,30 +34,10 @@ from torch.utils.data import Dataset, IterableDataset
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.read_support import close_read_source
 from pypaimon.utils.sharding import shard_range
-from pypaimon.common.read_projection import OutputProjection
 from pypaimon.table.source.split import PlannedSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
-
-
-def _with_row_id(read):
-    """Read the physical row ID last, independently of the user's visible columns."""
-    fields = list(read.read_type)
-    names = [field.name for field in fields]
-    row_id = SpecialFields.ROW_ID
-    if row_id.name not in names:
-        fields.append(row_id)
-    columns = ([(name, [name]) for name in names] if read.output_projection is None
-               else list(read.output_projection.columns))
-    # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
-    hidden = row_id.name
-    aliases = {name for name, _ in columns}
-    while hidden in aliases:
-        hidden = '_' + hidden
-    columns.append((hidden, [row_id.name]))
-    return TableRead(**read._read_options(
-        read_type=fields, limit=None, output_projection=OutputProjection(columns, named=True)))
 
 
 def _row_id(value):
@@ -208,7 +186,6 @@ class TorchDataset(Dataset):
         self._row_id_index = None
         table = table_read.table
         if (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
-                and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
                 and table._read.torch.supports_row_id_projection(table_read)):
             index = table._row_id_index(splits)
             if index.supports_lookup():
@@ -378,11 +355,7 @@ class TorchDataset(Dataset):
             requested = pa.array((_row_id(value) for value in row_ids), type=pa.int64())
         return self._read_row_ids(requested) if len(requested) else []
 
-    _row_id_read = None
-
     def _read_row_ids(self, row_ids):
-        if self._row_id_read is None:
-            self._row_id_read = _with_row_id(self.table_read)
         return self.table_read.table._read.torch.read_torch_rows(self, row_ids)
 
     def _normalize_index(self, index) -> int:
@@ -523,14 +496,6 @@ class TorchIterDataset(_BaseTorchIterDataset):
     rather than loading everything into memory upfront.
     """
 
-    _SENTINEL = 0
-    _ROW = 1
-    _ERR = 2
-    _PREFETCH_QUEUE_MAXSIZE = 512
-    _PREFETCH_PUT_TIMEOUT_SEC = 30.0
-    _PREFETCH_GET_TIMEOUT_SEC = 300.0
-    _PREFETCH_JOIN_TIMEOUT_SEC = 5.0
-
     def __init__(
         self,
         table_read: TableRead,
@@ -572,82 +537,17 @@ class TorchIterDataset(_BaseTorchIterDataset):
         worker_info = torch.utils.data.get_worker_info()
         splits_to_process = self._worker_splits(worker_info)
 
-        if self.prefetch_concurrency > 1 and self.table_read.table._read.supports_prefetch:
-            # A single ordered reader shares the row quota across all splits.
-            worker_iterator = self.table_read.table._read.reader.read_rows(
-                self.table_read, splits_to_process, self.prefetch_concurrency)
-        elif self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
-            yield from self._iter_rows(splits_to_process)
-            return
+        if self.prefetch_concurrency > 1:
+            yield from self.table_read.table._read.torch.prefetch_rows(self, splits_to_process)
         else:
-            worker_iterator = self.table_read.to_iterator(splits_to_process)
+            yield from self._row_dicts(self.table_read.to_iterator(splits_to_process))
+
+    def _row_dicts(self, worker_iterator):
         try:
             for offset_row in worker_iterator:
                 yield self._row_to_dict(offset_row)
         finally:
             close_read_source(worker_iterator, sys.exc_info()[1])
-
-    def _iter_rows(self, splits: List[PlannedSplit]):
-        n = min(self.prefetch_concurrency, len(splits))
-        if n == 0:
-            return
-        split_groups = [splits[i::n] for i in range(n)]
-
-        q = queue.Queue(maxsize=self._PREFETCH_QUEUE_MAXSIZE)
-        stop = threading.Event()
-
-        def put_item(tag: int, payload):
-            while not stop.is_set():
-                try:
-                    # A full queue must not hold a cancelled producer longer than
-                    # the join budget. Poll cancellation even when the configured
-                    # queue timeout is much longer than that budget.
-                    q.put((tag, payload), timeout=min(self._PREFETCH_PUT_TIMEOUT_SEC, 0.1))
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        def producer(split_group: List):
-            try:
-                source = self.table_read.to_iterator(split_group)
-                try:
-                    for offset_row in source:
-                        if stop.is_set():
-                            break
-                        row_dict = self._row_to_dict(offset_row)
-                        if not put_item(self._ROW, row_dict):
-                            break
-                finally:
-                    close_read_source(source, sys.exc_info()[1])
-                put_item(self._SENTINEL, None)
-            except Exception as e:
-                put_item(self._ERR, e)
-
-        threads = [threading.Thread(target=producer, args=(split_groups[i],), daemon=True)
-                   for i in range(n)]
-        for t in threads:
-            t.start()
-
-        try:
-            done = 0
-            while done < n:
-                try:
-                    tag, payload = q.get(timeout=self._PREFETCH_GET_TIMEOUT_SEC)
-                except queue.Empty:
-                    if stop.is_set():
-                        break
-                    continue
-                if tag == self._SENTINEL:
-                    done += 1
-                elif tag == self._ERR:
-                    raise payload
-                else:
-                    yield payload
-        finally:
-            stop.set()
-            for t in threads:
-                t.join(timeout=self._PREFETCH_JOIN_TIMEOUT_SEC)
 
 
 def _default_to_tensor(batch: pa.RecordBatch) -> dict:

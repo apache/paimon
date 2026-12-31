@@ -32,7 +32,7 @@ class _SearchScanPlan:
     """Keep a captured execution plan until the mutable split list is requested."""
 
     def __init__(self, splits, snapshot=None):
-        self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
+        self._splits = splits if callable(splits) or isinstance(splits, (list, tuple)) else list(splits)
         self._snapshot = snapshot
 
     def splits(self):
@@ -150,8 +150,18 @@ class PrimaryKeyVectorSearchSplit(SearchSplit):
 
 
 class PrimaryKeyVectorScanPlan(VectorSearchScanPlan):
+    @classmethod
+    def _from_splits(cls, splits, snapshot=None):
+        if snapshot is not None:
+            return cls(snapshot.id, splits, snapshot)
+        # Only an empty result is independent of the captured vector scan.
+        if splits:
+            raise ValueError("Primary-key vector search requires a captured plan. "
+                             "Use read_plan() or read_batch_plan().")
+        return cls(0, [])
+
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and snapshot.id != snapshot_id:
+        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id
@@ -166,8 +176,22 @@ class PrimaryKeyFullTextSearchSplit(SearchSplit):
 
 
 class PrimaryKeyFullTextScanPlan(FullTextScanPlan):
+    @classmethod
+    def _from_splits(cls, splits):
+        from pypaimon.table.source.split import is_native_split
+
+        splits = list(splits)
+        snapshot_id = None
+        for split in splits:
+            data = split.data_split
+            current = data.snapshot_id() if is_native_split(data) else data.snapshot_id
+            if current is None or (snapshot_id is not None and current != snapshot_id):
+                raise ValueError("Primary-key search splits must share a captured snapshot")
+            snapshot_id = current
+        return cls(snapshot_id or 0, splits)
+
     def __init__(self, snapshot_id, splits, snapshot=None):
-        if snapshot is not None and snapshot.id != snapshot_id:
+        if snapshot is not None and not callable(snapshot) and snapshot.id != snapshot_id:
             raise ValueError('Primary-key plan snapshot ID does not match its captured snapshot')
         super().__init__(splits, snapshot)
         self.snapshot_id = snapshot_id

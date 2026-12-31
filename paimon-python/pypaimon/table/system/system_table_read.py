@@ -23,6 +23,7 @@ import pyarrow
 
 from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Predicate
+from pypaimon.table.source.plan import resolve_read_input
 from pypaimon.table.source.split import Split
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.system.system_table_scan import SystemSplit
@@ -85,6 +86,7 @@ class SystemTableRead(TableRead):
         if predicate is not None and not isinstance(predicate, Predicate):
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
 
+        splits = resolve_read_input(splits)
         if splits and (len(splits) != 1 or not isinstance(splits[0], SystemSplit)):
             raise TypeError("SystemTableRead expects one SystemSplit")
         return self.system_table.base_table._read.read_system_table(self, splits)
