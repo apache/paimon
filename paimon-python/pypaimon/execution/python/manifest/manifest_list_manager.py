@@ -23,8 +23,7 @@ import fastavro
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.reader import ManifestListReader
 
-from pypaimon.execution.python.filesystem.caching_file_io import (
-    CachingInputStream, _open_input_stream_with_known_size)
+from pypaimon.execution.python.manifest.manifest_input import read_manifest_bytes
 from pypaimon.manifest.schema.manifest_file_meta import (
     MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -81,12 +80,7 @@ class ManifestListManager(ManifestListReader):
         manifest_files = []
 
         manifest_list_path = f"{self.manifest_path}/{manifest_list_name}"
-        with _open_input_stream_with_known_size(
-                self.file_io, manifest_list_path, file_size) as input_stream:
-            avro_bytes = input_stream.read()
-            if (isinstance(input_stream, CachingInputStream) and file_size is not None
-                    and file_size > 0 and len(avro_bytes) != file_size):
-                raise EOFError('Truncated manifest list {}'.format(manifest_list_path))
+        avro_bytes = read_manifest_bytes(self.table, self.file_io, manifest_list_path, file_size, 'manifest list')
         buffer = BytesIO(avro_bytes)
         reader = fastavro.reader(buffer)
         for record in reader:

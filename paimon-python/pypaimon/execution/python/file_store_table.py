@@ -489,6 +489,7 @@ class FileStoreTable(Table):
 
     def _copy_read_state(self, view):
         view._read_snapshot = self._read_snapshot
+        view._pinned_manifest_cache = getattr(self, '_pinned_manifest_cache', None)
 
     def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
         """Pin the snapshot without widening delta or file-filtered scans to full reads."""
@@ -525,6 +526,15 @@ class FileStoreTable(Table):
         from pypaimon.snapshot.time_travel_util import full_snapshot_options
         table = self.copy_without_time_travel(full_snapshot_options(self.table_schema.options, snapshot))
         table._read_snapshot = snapshot
+        # A new view owns its cache even when pinning the same snapshot again.
+        table._pinned_manifest_cache = None
+        if (snapshot is not None and table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+                and not table.options.query_auth_enabled):
+            from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+            from pypaimon.execution.python.manifest.manifest_input import PinnedManifestCache
+            # Do not bypass custom wrappers or duplicate a configured block cache.
+            if type(table.file_io) is OssFileIO:
+                table._pinned_manifest_cache = PinnedManifestCache(table.file_io)
         return table
 
     def _copy(self, options: dict, resolve_time_travel: bool) -> 'FileStoreTable':

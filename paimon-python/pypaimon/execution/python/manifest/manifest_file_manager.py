@@ -37,8 +37,7 @@ except ImportError:  # pragma: no cover - supported fastavro versions provide th
 
 from datetime import datetime, timezone
 
-from pypaimon.execution.python.filesystem.caching_file_io import (
-    CachingInputStream, _open_input_stream_with_known_size)
+from pypaimon.execution.python.manifest.manifest_input import read_manifest_bytes
 from pypaimon.execution.python.manifest.manifest_sidecar import (
     Query, read_sidecar, read_selected_bytes,
 )
@@ -254,12 +253,7 @@ class ManifestFileManager(ManifestFileReader):
             avro_bytes = read_selected_bytes(
                 self.file_io, manifest_file_path, selected_blocks, file_size)
         else:
-            with _open_input_stream_with_known_size(
-                    self.file_io, manifest_file_path, file_size) as input_stream:
-                avro_bytes = input_stream.read()
-                if (isinstance(input_stream, CachingInputStream) and file_size is not None
-                        and file_size > 0 and len(avro_bytes) != file_size):
-                    raise EOFError('Truncated manifest file {}'.format(manifest_file_path))
+            avro_bytes = read_manifest_bytes(self.table, self.file_io, manifest_file_path, file_size, 'manifest file')
         buffer = BytesIO(avro_bytes)
         records = _read_manifest_records(
             buffer, early_entry_filter, partition_filter,
