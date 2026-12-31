@@ -693,7 +693,7 @@ class ManifestListManagerTest(_ManifestManagerSetup):
             time_millis=1234567890, total_record_count=100, delta_record_count=10,
         )
 
-    def test_read_base_returns_only_base_manifest(self):
+    def test_read_base_and_delta_manifest_lists(self):
         manager = self._make_manager()
 
         base_meta = ManifestFileMeta(
@@ -710,10 +710,11 @@ class ManifestListManagerTest(_ManifestManagerSetup):
         manager.write("delta-manifest-list", [delta_meta])
 
         snapshot = self._make_snapshot("base-manifest-list", "delta-manifest-list")
-        result = manager.read_base(snapshot)
-
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].file_name, "manifest-base.avro")
+        self.assertEqual([m.file_name for m in manager.read_base(snapshot)], [base_meta.file_name])
+        self.assertEqual([m.file_name for m in manager.read_delta(snapshot)], [delta_meta.file_name])
+        self.assertEqual([m.file_name for m in manager.read_all(snapshot)],
+                         [base_meta.file_name, delta_meta.file_name])
+        self.assertEqual(manager.read_all(None), [])
 
     def test_scan_uses_manifest_sizes_without_file_status(self):
         for disk in (False, True):

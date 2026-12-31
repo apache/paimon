@@ -45,12 +45,6 @@ class ManifestLists(ManifestListReader):
                 meta.max_bucket, meta.min_level, meta.max_level, meta.total_buckets))
         return metas
 
-    def read_all(self, snapshot):
-        if snapshot is None:
-            return []
-        return (self.read(snapshot.base_manifest_list, snapshot.base_manifest_list_size)
-                + self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size))
-
 
 class Manifests(ManifestFileReader):
     def __init__(self, table):

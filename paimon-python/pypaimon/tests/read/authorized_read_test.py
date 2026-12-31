@@ -151,19 +151,27 @@ def test_authorized_worker_restores_historical_schema_without_scan_options(guard
 
 
 @completion_api
-@pytest.mark.parametrize('retained', ['tag', 'verified-view'])
-def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded_table, retained):
+@pytest.mark.parametrize('retained', ['tag', 'verified-view', 'historical-view'])
+def test_authorized_captured_snapshot_survives_expiration(guarded_table, retained):
     table, server = guarded_table
     batch = _read(python_table(table))
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
-    fixed = table.copy_with_snapshot(snapshot)
-    assert fixed.table_schema.id != snapshot.schema_id
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
-    if retained == 'tag':
-        table.tag_manager().create_tag(snapshot, 'before')
+    if retained == 'historical-view':
+        # Resolve through the catalog session, then restore the historical fields
+        # without planning the first read until after the snapshot file expires.
+        selected = table.copy({'scan.snapshot-id': str(snapshot.id)}).copy_with_latest_schema()
+        assert selected.table_schema.id != snapshot.schema_id
+        _, fixed = selected.metadata_reader().snapshot_view(snapshot.id)
+        assert fixed.table_schema.id == snapshot.schema_id
     else:
-        assert _read(fixed, ['id']).to_pylist() == [{'id': 2}]
+        fixed = table.copy_with_snapshot(snapshot)
+        assert fixed.table_schema.id != snapshot.schema_id
+        if retained == 'tag':
+            table.tag_manager().create_tag(snapshot, 'before')
+        else:
+            assert _read(fixed, ['id']).to_pylist() == [{'id': 2}]
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     writer = table.new_batch_write_builder().new_write()
     commit = table.new_batch_write_builder().new_commit()

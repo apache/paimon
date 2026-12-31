@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.utils.row_to_string import cast_row_to_string
 
 
@@ -27,8 +28,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    manifest_list_manager = table.manifest_list_reader()
-    manifests = manifest_list_manager.read_all(snapshot)
+    manifests = ManifestListManager(table).read_all(snapshot)
 
     file_names: List[str] = []
     file_sizes: List[int] = []

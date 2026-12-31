@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from pypaimon.execution.python.filesystem.caching_file_io import (
     CachingInputStream, _open_input_stream_with_known_size)
 from pypaimon.execution.python.manifest.avro import MANIFEST_ENTRY_SCHEMA, avro_codec
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.manifest.manifest_sidecar import (
     Query, read_sidecar, read_selected_bytes,
 )
@@ -162,7 +163,7 @@ class ManifestFileManager(ManifestFileReader):
         self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
-        manifests = self.table.manifest_list_reader().read_all(snapshot)
+        manifests = ManifestListManager(self.table).read_all(snapshot)
         return self.read_entries_parallel(manifests, drop_stats=drop_stats)
 
     def read_entries_parallel(self, manifest_files: List[ManifestFileMeta], manifest_entry_filter=None,

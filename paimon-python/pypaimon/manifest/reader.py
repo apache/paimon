@@ -33,10 +33,6 @@ class ManifestListReader(ABC):
     def read(self, manifest_list_name: str, file_size: Optional[int] = None) -> List["ManifestFileMeta"]:
         """Read a single manifest list."""
 
-    @abstractmethod
-    def read_all(self, snapshot: Optional["Snapshot"]) -> List["ManifestFileMeta"]:
-        """Return the base and delta manifests in snapshot order."""
-
 
 class ManifestFileReader(ABC):
     @abstractmethod
