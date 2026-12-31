@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.utils import path_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -35,7 +36,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=True)
+    entries = ManifestFileManager(table).read_snapshot(snapshot)
     deleted_record_counts = _deleted_record_counts(table, snapshot)
 
     partition_map: dict = {}

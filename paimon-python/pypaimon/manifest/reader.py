@@ -16,25 +16,14 @@
 # under the License.
 
 
-"""Read-only manifest interfaces exposed by Table."""
+"""Read-only index manifest interface exposed by Table."""
 
 from abc import ABC, abstractmethod
 from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-    from pypaimon.manifest.schema.manifest_entry import ManifestEntry
     from pypaimon.snapshot.snapshot import Snapshot
-
-
-class ManifestFileReader(ABC):
-    @abstractmethod
-    def read(self, manifest_file_name: str, *, drop_stats: bool = True) -> List["ManifestEntry"]:
-        """Read raw entries, including deletions, in file order."""
-
-    @abstractmethod
-    def read_snapshot(self, snapshot: "Snapshot", *, drop_stats: bool = True) -> List["ManifestEntry"]:
-        """Read the live data files after merging the snapshot's manifest entries."""
 
 
 class IndexManifestFileReader(ABC):

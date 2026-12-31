@@ -25,7 +25,6 @@ import fastavro
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.manifest.reader import ManifestFileReader
 
 try:
     from fastavro._read import (read_bytes as _read_bytes,
@@ -145,8 +144,8 @@ def _read_manifest_records(buffer, early_entry_filter, partition_filter,
             }, partition, True
 
 
-class ManifestFileManager(ManifestFileReader):
-    """Writer for manifest files in Avro format using unified FileIO."""
+class ManifestFileManager:
+    """Read and write Avro manifest files using the table's FileIO."""
 
     _AVRO_SYNC_INTERVAL = 16000
     _CHECK_ROLLING_RECORD_COUNT = 1000
@@ -163,6 +162,7 @@ class ManifestFileManager(ManifestFileReader):
         self._codec = avro_codec(table.options.get(py_options.MANIFEST_COMPRESSION))
 
     def read_snapshot(self, snapshot, *, drop_stats: bool = True) -> List[ManifestEntry]:
+        """Merge base and delta entries to return the snapshot's live data files."""
         manifests = ManifestListManager(self.table).read_all(snapshot)
         return self.read_entries_parallel(manifests, drop_stats=drop_stats)
 

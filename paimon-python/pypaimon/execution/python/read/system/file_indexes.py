@@ -21,6 +21,7 @@ from typing import Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.index.file_index_format import read_file_index_metadata
@@ -75,7 +76,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     columns = {name: [] for name in schema.names}
     snapshot = table.resolve_snapshot()
     if snapshot is not None:
-        entries = table.manifest_file_reader().read_snapshot(snapshot)
+        entries = ManifestFileManager(table).read_snapshot(snapshot)
         metadata = table.metadata_reader()
         for entry in entries:
             for row in _index_rows(table, metadata, entry, file_filter):

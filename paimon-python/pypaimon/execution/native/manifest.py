@@ -16,32 +16,12 @@
 # under the License.
 
 
-"""Physical metadata readers backed by the table's native FileIO."""
+"""Read index manifests through the table's native FileIO."""
 
-from pypaimon.execution.native.metadata import _native_snapshot
-from pypaimon.execution.native.read.file_scan import manifest_entries
-from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader
-from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.execution.native.file_metadata import index_file
-
-
-class Manifests(ManifestFileReader):
-    def __init__(self, table):
-        self.table = table
-        self.manifest_path = table.table_path.rstrip('/') + '/manifest'
-
-    def read(self, manifest_file_name, *, drop_stats=True):
-        native = self.table._native_table()
-        values = native.read_manifest(manifest_file_name, drop_stats=drop_stats)
-        return manifest_entries(self.table, values, native=native, drop_stats=drop_stats)
-
-    def read_snapshot(self, snapshot, *, drop_stats=True):
-        if snapshot is None:
-            return []
-        native = self.table._native_table()
-        entries = native.read_snapshot_entries(_native_snapshot(snapshot), drop_stats=drop_stats)
-        return manifest_entries(self.table, entries, native=native, drop_stats=drop_stats)
+from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
+from pypaimon.manifest.reader import IndexManifestFileReader
+from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
 class IndexManifests(IndexManifestFileReader):

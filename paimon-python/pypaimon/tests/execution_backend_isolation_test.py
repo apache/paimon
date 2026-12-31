@@ -101,6 +101,7 @@ sys.meta_path.insert(0, BlockOtherBackend())
 import pickle
 import pypaimon.multimodal as pm
 from pypaimon import CatalogFactory, Schema, Table
+from pypaimon.cli.cli_table import _manifest_rows, _read_manifest
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
@@ -142,10 +143,13 @@ class CustomTable(expected):
 custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
 assert not is_rust_table(custom)
 assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
-assert table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+manifest, = _manifest_rows(table, table.latest_snapshot(), ('delta',), 1)
+assert _read_manifest(table, manifest['file_name'])
 for name in SYSTEM_TABLES:
     read = load(name, table).new_read_builder()
     rows = read.new_read().to_arrow(read.new_scan().plan().splits())
+    if name == 'files':
+        assert rows.num_rows > 0
     assert rows.column_names == [field.name for field in read.read_type()]
 results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with_score().order_by_score().to_arrow()
 assert [t['id'][0].as_py() for t in results] == [0, 1]

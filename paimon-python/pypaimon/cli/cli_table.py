@@ -580,6 +580,19 @@ def cmd_table_list_manifests(args):
         sys.exit(1)
 
 
+def _read_manifest(table, name):
+    """Read a single physical file, preserving DELETE entries and their order."""
+    from pypaimon.table.table_factory import is_rust_table
+
+    if is_rust_table(table):
+        from pypaimon.execution.native.read.file_scan import manifest_entries
+        native = table._native_table()
+        return manifest_entries(table, native.read_manifest(name), native=native)
+
+    from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+    return ManifestFileManager(table).read(name, drop_stats=False)
+
+
 def cmd_table_manifest(args):
     """
     Execute the 'table manifest' command.
@@ -594,15 +607,13 @@ def cmd_table_manifest(args):
         name = args.file
         if not name or name in ('.', '..') or any(char in name for char in ('/', '\\', '\x00')):
             raise ValueError('--file must be a file name within the table manifest directory.')
-        manager = table.manifest_file_reader()
-        # Reading a single file preserves DELETE entries and their original order.
-        entries = manager.read(name, drop_stats=False)
         metadata = table.metadata_reader()
+        entries = _read_manifest(table, name)
         key_fields = {}
         result = {
             'table': args.table,
             'manifest_file': name,
-            'manifest_path': manager.manifest_path + '/' + name,
+            'manifest_path': metadata.path_factory().manifest_path() + '/' + name,
             'entries': [_manifest_entry_to_dict(table, entry, metadata, key_fields) for entry in entries],
         }
         result = _manifest_json_value(result)

@@ -21,7 +21,7 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
-def manifest_entries(table, entries, *, native=None, drop_stats=False):
+def manifest_entries(table, entries, *, native=None):
     if not entries:
         return []
     if native is None:
@@ -30,6 +30,6 @@ def manifest_entries(table, entries, *, native=None, drop_stats=False):
     result = []
     for entry, path in zip(entries, native.data_file_paths(entries)):
         partition = GenericRowDeserializer.from_bytes(entry.partition, fields)
-        file = data_file(entry.file, file_path=path, drop_stats=drop_stats)
+        file = data_file(entry.file, file_path=path)
         result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
     return result

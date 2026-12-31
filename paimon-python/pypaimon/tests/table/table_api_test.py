@@ -28,7 +28,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader
+from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.format import Format
@@ -290,6 +290,8 @@ def test_format_table_as_merge_source(catalog, tmp_path):
 
 
 def test_pinned_snapshot_and_history(catalog):
+    from pypaimon.table.system.system_table_loader import load
+
     table: Table = catalog.get_table("db.events")
     empty = table.copy_with_snapshot(None)
     _write(table)
@@ -301,8 +303,9 @@ def test_pinned_snapshot_and_history(catalog):
     reader = table.metadata_reader()
     assert reader.schema(latest.schema_id).fields == table.fields
     assert [snap.id for snap in reader.list_snapshots(limit=1)] == [first.resolve_snapshot().id]
-    assert len(table.manifest_file_reader().read_snapshot(first.resolve_snapshot())) == 1
-    assert len(table.manifest_file_reader().read_snapshot(latest)) == 2
+    for view, count in ((empty, 0), (first, 1), (table, 2)):
+        builder = load("files", view).new_read_builder()
+        assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).num_rows == count
 
 
 def test_snapshot_and_version_operations(catalog):
@@ -313,12 +316,9 @@ def test_snapshot_and_version_operations(catalog):
     _write(table)
     snapshot = table.latest_snapshot()
     assert table.snapshot(snapshot.id).id == snapshot.id
-    assert isinstance(table.manifest_file_reader(), ManifestFileReader)
     assert isinstance(table.index_manifest_file_reader(), IndexManifestFileReader)
-    assert len(table.manifest_file_reader().read_snapshot(snapshot)) == 1
     assert table.index_manifest_file_reader().read_snapshot(snapshot) == []
-    name, = _read(catalog.get_table("db.events$manifests"), ["file_name"])["file_name"]
-    assert len(table.manifest_file_reader().read(name)) == 1
+    assert _read(catalog.get_table("db.events$manifests"), ["num_added_files"]) == {"num_added_files": [1]}
     assert table.index_manifest_file_reader().read("missing") == []
     assert _read(Table.from_path(table.location()), ["id"]) == {"id": [7]}
 

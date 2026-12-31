@@ -28,7 +28,7 @@ def partition_row(data, fields):
     return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
 
 
-def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
+def data_file(value, *, bucket_path=None, file_path=None):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -43,7 +43,7 @@ def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
 
     key_stats = stats(value.key_stats)
     key_fields = key_stats.min_values.fields
-    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats)
+    value_stats = stats(value.value_stats)
     created = value.creation_time
     file = DataFileMeta(
         value.file_name, value.file_size, value.row_count,

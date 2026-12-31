@@ -71,7 +71,7 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
   index/                        Shared index metadata
   management/                   Permission and policy models, requests and catalog interfaces
-  manifest/                     Reader contracts and file metadata values
+  manifest/                     Index manifest reader and file metadata values
   snapshot/                     Snapshot values, paths, commit contract and selector names
   table/source/                 Scan plans, split models and source contracts
     plan.py                     Plan types and access to captured splits
@@ -148,7 +148,7 @@ pypaimon/
       catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      manifest.py               Adapt Rust manifest entries and index files
+      manifest.py               Read index manifests through Rust
       read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
@@ -221,10 +221,12 @@ reader uses native.enabled and requires the selected engine to be available.
 Batch and streaming builders share projection, filtering and reader creation.
 An explicit snapshot ID selects the historical fields using the snapshot already
 loaded by the metadata reader. Pinning the head preserves the current read schema.
-Native reads live file entries through Rust's snapshot reader. Use the
-`$manifests` system table to list data manifests. The CLI's `table list-manifests`
-command reads named lists directly through Rust or Python execution to retain
-base, delta and changelog labels. Python owns its Avro codecs and commit conflict merging.
+Use the `$files` system table for live data files and `$manifests` for data manifests.
+Native system tables read through Rust. Python execution merges snapshot entries
+in `ManifestFileManager`. The CLI reads physical metadata directly through the selected
+backend. `table list-manifests` retains base, delta and changelog labels, and
+`table manifest` preserves ADD and DELETE entries in file order.
+Python owns its Avro codecs and commit conflict merging.
 Scans retain Arrow row-ID chunks until execution. Rust compacts the IDs in each
 chunk and merges the ranges during planning.
 

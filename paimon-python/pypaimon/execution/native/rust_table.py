@@ -299,11 +299,6 @@ class RustTable(Table):
     def uuid(self):
         return self._native_table().uuid()
 
-    def manifest_file_reader(self):
-        from pypaimon.execution.native.manifest import Manifests
-        self._require_file_store("manifest file reads")
-        return Manifests(self)
-
     def index_manifest_file_reader(self):
         from pypaimon.execution.native.manifest import IndexManifests
         self._require_file_store("index manifest reads")

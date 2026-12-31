@@ -19,6 +19,7 @@ from typing import Any, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.utils.string_utils import render_object, render_value
 from pypaimon.utils.path import format_identifier
@@ -98,7 +99,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     if snapshot is None:
         return _empty_table()
 
-    entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
+    entries = ManifestFileManager(table).read_snapshot(snapshot, drop_stats=False)
 
     rows = {
         "partition": [],
