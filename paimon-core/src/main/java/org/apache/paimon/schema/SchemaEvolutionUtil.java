@@ -36,10 +36,12 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.ProjectedRow;
 
@@ -279,15 +281,20 @@ public class SchemaEvolutionUtil {
             return createMapCastExecutor(
                     (MapType) inputType, (MapType) targetType, fieldId, mergeFieldIds);
         } else {
-            // Older readers compared milliseconds even for lower precision merge fields.
-            if (mergeFieldIds.contains(fieldId)
-                    && inputType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)) {
-                if (targetType.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
-                        && DataTypeChecks.getPrecision(targetType) < 3) {
-                    targetType = DataTypes.TIMESTAMP_MILLIS();
-                } else if (targetType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
-                        && DataTypeChecks.getPrecision(targetType) < 3) {
-                    targetType = DataTypes.TIMESTAMP_LTZ_MILLIS();
+            if (mergeFieldIds.contains(fieldId)) {
+                if (inputType.isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
+                        && targetType.is(DataTypeFamily.CHARACTER_STRING)) {
+                    // Truncation or padding could turn distinct keys or sequence values into a tie.
+                    targetType = VarCharType.STRING_TYPE;
+                } else if (inputType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)) {
+                    // Older readers compared milliseconds even for lower precision merge fields.
+                    if (targetType.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(targetType) < 3) {
+                        targetType = DataTypes.TIMESTAMP_MILLIS();
+                    } else if (targetType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
+                            && DataTypeChecks.getPrecision(targetType) < 3) {
+                        targetType = DataTypes.TIMESTAMP_LTZ_MILLIS();
+                    }
                 }
             }
             return checkNotNull(

@@ -61,6 +61,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -239,6 +240,13 @@ final class GeneratedExpression {
                             timeZoneIndependent(target),
                             "Generated expressions cannot use TIMESTAMP WITH LOCAL TIME ZONE.");
                     FieldRef input = (FieldRef) source;
+                    if (input.type().isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
+                            && target.is(DataTypeFamily.CHARACTER_STRING)
+                            && !target.equalsIgnoreNullable(VarCharType.STRING_TYPE)) {
+                        // Generated keys must keep the full text used by earlier writers. Preserve
+                        // the declared type for validation and for enclosing expressions.
+                        return emit(new CastTransform(input, VarCharType.STRING_TYPE), target);
+                    }
                     if (input.type().is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
                             && target.is(DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE)
                             && DataTypeChecks.getPrecision(target) < 3) {

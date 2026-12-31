@@ -109,6 +109,107 @@ public class SchemaEvolutionTest {
 
     @ParameterizedTest
     @CsvSource({"nested_update, seq", "nested_partial_update, seq", "nested_update, k"})
+    public void testNestedArrayAfterSchemaEvolution(String function, String key) throws Exception {
+        DataType source = DataTypes.ARRAY(DataTypes.INT());
+        RowType item =
+                DataTypes.ROW(
+                        new DataField(2, "k", DataTypes.INT()),
+                        new DataField(3, "seq", source),
+                        new DataField(4, "payload", source));
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.ARRAY(item))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.items.aggregate-function", function)
+                        .option("fields.items.nested-key", key);
+        if (key.equals("k")) {
+            schema.option("fields.items.nested-sequence-field", "seq");
+        }
+        schemaManager.createTable(schema.build());
+        for (int i = 0; i < 2; i++) {
+            // Read the two files through separate schema mappings.
+            if (i == 1) {
+                schemaManager.commitChanges(SchemaChange.updateComment("v1"));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                GenericArray value = new GenericArray(new int[] {i == 0 ? 129 : 121});
+                GenericRow element = GenericRow.of(7, value, value);
+                write.write(GenericRow.of(1, new GenericArray(new Object[] {element})));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+        DataType target = DataTypes.VARCHAR(3);
+        schemaManager.commitChanges(
+                SchemaChange.updateColumnType(
+                        new String[] {"items", "element", "seq"}, target, true),
+                SchemaChange.updateColumnType(
+                        new String[] {"items", "element", "payload"}, target, true));
+        FileStoreTable evolved = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        List<String> values = new ArrayList<>();
+        forEachRemaining(
+                evolved,
+                null,
+                row -> {
+                    InternalArray items = row.getArray(1);
+                    for (int i = 0; i < items.size(); i++) {
+                        InternalRow element = items.getRow(i, 3);
+                        values.add(element.getString(1) + "/" + element.getString(2));
+                    }
+                });
+        if (key.equals("seq")) {
+            assertThat(values).containsExactlyInAnyOrder("[129]/[12", "[121]/[12");
+        } else {
+            assertThat(values).containsExactly("[129]/[12");
+        }
+    }
+
+    @Test
+    public void testArraySequenceAfterSchemaEvolution() throws Exception {
+        DataType source = DataTypes.ARRAY(DataTypes.INT());
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("seq", source)
+                        .column("payload", source)
+                        .primaryKey("id")
+                        .option("sequence.field", "seq")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .build());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        // A late delete must still sort before the insert when the old files are read.
+        for (int i = 0; i < 2; i++) {
+            try (StreamTableWrite write = table.newWrite(commitUser);
+                    TableCommitImpl commit = table.newCommit(commitUser)) {
+                GenericArray value = new GenericArray(new int[] {i == 0 ? 129 : 121});
+                write.write(
+                        GenericRow.ofKind(
+                                i == 0 ? RowKind.INSERT : RowKind.DELETE, 1, value, value));
+                commit.commit(i, write.prepareCommit(true, i));
+            }
+        }
+
+        DataType target = DataTypes.VARCHAR(3);
+        schemaManager.commitChanges(
+                SchemaChange.updateColumnType("seq", target),
+                SchemaChange.updateColumnType("payload", target));
+        table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        ReadBuilder read = table.newReadBuilder();
+        List<String> rows = new ArrayList<>();
+        read.newRead()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(row -> rows.add(row.getString(1) + "/" + row.getString(2)));
+        assertThat(rows).containsExactly("[129]/[12");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"nested_update, seq", "nested_partial_update, seq", "nested_update, k"})
     public void testNestedTimeAfterSchemaEvolution(String function, String key) throws Exception {
         DataType source = DataTypes.TIME(3);
         RowType item =

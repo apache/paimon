@@ -20,6 +20,7 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
@@ -32,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -159,6 +161,44 @@ class GeneratedColumnRowTest {
                 new GeneratedColumnRow(type, type).replaceRow(GenericRow.of(source, supplied));
         assertThat(explicit.getRow(1, 1).getArray(0).getInt(0)).isEqualTo(7);
         assertThat(explicit.getRow(1, 1).getArray(0).size()).isEqualTo(1);
+    }
+
+    @Test
+    void testGeneratedComplexCastsPreserveFullTextUnlessCastViaString() {
+        RowType type =
+                RowType.of(
+                        new DataField(0, "tags", DataTypes.ARRAY(DataTypes.INT())),
+                        new DataField(1, "attrs", DataTypes.MAP(DataTypes.INT(), DataTypes.INT())),
+                        new DataField(2, "pair", RowType.of(DataTypes.INT(), DataTypes.INT())),
+                        new DataField(3, "a", DataTypes.VARCHAR(3))
+                                .newGenerationExpression("CAST(tags AS VARCHAR(3))"),
+                        new DataField(4, "m", DataTypes.CHAR(10))
+                                .newGenerationExpression("CAST(attrs AS CHAR(10))"),
+                        new DataField(5, "r", DataTypes.VARCHAR(2))
+                                .newGenerationExpression("CAST(pair AS VARCHAR(2))"),
+                        new DataField(6, "prefix", DataTypes.VARCHAR(3))
+                                .newGenerationExpression(
+                                        "CAST(CAST(tags AS STRING) AS VARCHAR(3))"),
+                        new DataField(7, "padded", DataTypes.CHAR(10))
+                                .newGenerationExpression(
+                                        "CAST(CAST(attrs AS STRING) AS CHAR(10))"));
+        GeneratedColumnRow generator =
+                new GeneratedColumnRow(type, type.project("tags", "attrs", "pair"));
+        InternalRow result =
+                generator.replaceRow(
+                        GenericRow.of(
+                                new GenericArray(new int[] {123, 456}),
+                                new GenericMap(Collections.singletonMap(1, 2)),
+                                GenericRow.of(1, 2)));
+        assertThat(result.getString(3).toString()).isEqualTo("[123, 456]");
+        assertThat(result.getString(4).toString()).isEqualTo("{1 -> 2}");
+        assertThat(result.getString(5).toString()).isEqualTo("{1, 2}");
+        assertThat(result.getString(6).toString()).isEqualTo("[12");
+        assertThat(result.getString(7).toString()).isEqualTo("{1 -> 2}  ");
+        InternalRow empty = generator.replaceRow(GenericRow.of(null, null, null));
+        for (int i = 3; i < type.getFieldCount(); i++) {
+            assertThat(empty.isNullAt(i)).isTrue();
+        }
     }
 
     @Test
