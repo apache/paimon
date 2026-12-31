@@ -16,7 +16,7 @@
 # under the License.
 from typing import Any, Dict, Optional, Union
 
-from pypaimon.management.java_string import is_blank
+from pypaimon.common.java_string import is_blank
 from pypaimon.management.resource_type import ResourceType
 
 
@@ -64,20 +64,13 @@ class PermissionResource:
             raise ValueError("Policies can currently be attached only to TABLE resources.")
 
     def to_dict(self) -> Dict[str, Any]:
-        result = {self.FIELD_TYPE: self._type.name}
-        for name, value in ((self.FIELD_DATABASE, self._database),
-                            (self.FIELD_TABLE, self._table),
-                            (self.FIELD_FUNCTION, self._function),
-                            (self.FIELD_VIEW, self._view)):
-            if value is not None:
-                result[name] = value
-        return result
+        from pypaimon.execution.python.rest.management import permission_resource_to_dict
+        return permission_resource_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PermissionResource":
-        return cls(data.get(cls.FIELD_TYPE), data.get(cls.FIELD_DATABASE),
-                   data.get(cls.FIELD_TABLE), data.get(cls.FIELD_FUNCTION),
-                   data.get(cls.FIELD_VIEW))
+        from pypaimon.execution.python.rest.management import permission_resource_from_dict
+        return permission_resource_from_dict(cls, data)
 
     def __eq__(self, other):
         if not isinstance(other, PermissionResource):

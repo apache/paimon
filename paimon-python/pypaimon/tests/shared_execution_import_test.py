@@ -56,6 +56,27 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_native_management_records_do_not_load_python_rest():
+    pytest.importorskip('pypaimon_rust')
+    source = """
+import sys
+from pypaimon.execution.native.catalog import records
+from pypaimon.management.data_policy import DataPolicy
+from pypaimon.management.permission_assignment import PermissionAssignment
+from pypaimon.management.permission_resource import PermissionResource
+from pypaimon.management.resource_type import ResourceType
+from pypaimon.management.row_filter import RowFilter
+
+resource = PermissionResource(ResourceType.TABLE, 'db', 'orders', None, None)
+grant = PermissionAssignment(resource, 'select', 'analyst')
+policy = DataPolicy.row_filter(resource, RowFilter('id > 0'), 'analyst')
+assert records.assignment(records.native_assignment(grant)).get_access() == 'SELECT'
+assert records.policy(records.native_policy(policy)).get_row_filter().get_predicate() == 'id > 0'
+assert not any(name.startswith('pypaimon.execution.python.rest') for name in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', source], check=True, timeout=30)
+
+
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
 def test_loaded_fork_error_is_propagated_without_loading_native(link):
     from pypaimon.execution.native.runtime import propagate_fork_safety_error

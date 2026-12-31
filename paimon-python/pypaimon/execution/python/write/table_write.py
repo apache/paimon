@@ -145,7 +145,7 @@ class PythonTableWrite:
         if not isinstance(self.row_key_extractor, DynamicBucketRowKeyExtractor):
             if bucket_mode == BucketMode.HASH_DYNAMIC:
                 raise RuntimeError("Dynamic bucket extractor is not configured")
-        from pypaimon.index.dynamic_bucket import MAX_DYNAMIC_BUCKETS
+        from pypaimon.execution.python.write.dynamic_bucket import MAX_DYNAMIC_BUCKETS
         upper_bound = (MAX_DYNAMIC_BUCKETS if bucket_mode == BucketMode.HASH_DYNAMIC
                        else self.table.options.get(CoreOptions.BUCKET))
         if not 0 <= bucket < upper_bound:

@@ -21,7 +21,7 @@ from pypaimon.execution.native.read.builder import _predicate_to_native
 from pypaimon.execution.native.table import _native_table, _options_to_native
 
 
-def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+def _builder(builder, partition_filter):
     """Rust owns validation, snapshot selection, shard planning and file generation."""
     table = builder._table
     # Keep build parameters separate from schema defaults: alias precedence is
@@ -34,12 +34,21 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     native.with_options(options)
     if partition_filter is not None:
         native.with_partition_filter(_predicate_to_native(partition_filter))
+    return native
+
+
+def execute_native_global_index(builder, partition_filter):
+    return _builder(builder, partition_filter).execute()
+
+
+def build_native_global_index(builder, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+    native = _builder(builder, partition_filter)
     if execution == "ray":
         from pypaimon.ray.global_index_build import build_native_index
         # Planning may authorize and capture inputs; its errors must not select
         # another engine or restart a build that may already have side effects.
         plan = native.plan()
-        messages = build_native_index(table, plan, concurrency, ray_remote_args)
+        messages = build_native_index(builder._table, plan, concurrency, ray_remote_args)
         messages.extend(plan.replacement_messages())
         return messages
     return native.build()

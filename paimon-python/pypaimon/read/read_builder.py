@@ -20,8 +20,8 @@ from typing import Dict, List, Optional, Union, TYPE_CHECKING
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
-    ReadPredicateBuilder as _ReadPredicateBuilder, normalize_filter as _normalize_filter, normalize_scalar_literals,
-    predicate_field_names, predicate_matches_physical_names, validate_map_key_filter, validate_predicate_paths)
+    ReadPredicateBuilder as _ReadPredicateBuilder, normalize_filter as _normalize_filter, normalize_partition_predicate,
+    validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
@@ -73,11 +73,7 @@ class ReadBuilder(source.ReadBuilder):
     def _partition_selector(table, selector):
         if isinstance(selector, dict):
             return dict(selector) or None
-        if selector is not None and (
-                not table.partition_keys or not predicate_matches_physical_names(selector)
-                or not predicate_field_names(selector).issubset(table.partition_keys)):
-            raise ValueError('Partition filter must reference only partition keys of a partitioned table')
-        return normalize_scalar_literals(selector)
+        return normalize_partition_predicate(selector, table.partition_keys)
 
     def with_projection(
         self,

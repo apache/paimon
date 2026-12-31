@@ -22,7 +22,6 @@ from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.python.index.pk.primary_key_index_source_meta import (
     PrimaryKeyIndexSourceMeta)
 from pypaimon.execution.python.index.pk.primary_key_index_source_policy import (
@@ -59,7 +58,7 @@ class PrimaryKeyFullTextScan(FullTextScan):
             if isinstance(split, DataSplit):
                 source_splits.append(split)
 
-        entries = IndexFileHandler(table=scan_table).scan(
+        entries = scan_table.metadata_reader().index_entries(
             snapshot, lambda entry: _matches(
                 entry, self._definition.field_id,
                 self._definition.index_type, self._partition_filter))

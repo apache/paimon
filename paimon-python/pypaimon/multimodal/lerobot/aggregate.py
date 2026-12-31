@@ -34,7 +34,6 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
     _commit_messages, _prepare_dataset, _video_fps,
@@ -396,7 +395,7 @@ def _check_widened_frame_indexes(table, changes):
     if not widened:
         return
     fields = {field.id: field.name for field in table.fields if field.name in widened}
-    for entry in IndexFileHandler(table).scan(None):
+    for entry in table.metadata_reader().index_entries():
         index = entry.index_file
         meta = index.global_index_meta
         if index.index_type in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER) and meta is not None:

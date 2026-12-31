@@ -21,6 +21,15 @@ from collections import defaultdict
 from struct import Struct
 
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.globalindex.global_index_meta import CENTROID_INDEX_MAGIC
+
+
+def is_centroid_router(meta):
+    return meta.index_meta is not None and meta.index_meta.startswith(CENTROID_INDEX_MAGIC + b"\x01R")
+
+
+def has_centroid_scalar_fields(meta):
+    return bool(meta.extra_field_ids) and meta.is_centroid_index()
 
 
 _HEADER = Struct('>8sBciqq')
@@ -67,7 +76,7 @@ def centroid_routers(entries, retained):
             if key is None or key[:4] not in definitions:
                 continue
             meta = entry.index_file.global_index_meta
-            if meta.is_centroid_router():
+            if is_centroid_router(meta):
                 retained_routers[key] = meta
             elif meta.index_meta[9:10] == b'T':
                 types[key].add(_HEADER.unpack_from(meta.index_meta)[3])

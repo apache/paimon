@@ -15,16 +15,20 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Drop global index files from Python."""
+"""Shared request semantics for creating and dropping global indexes."""
 
 from typing import List, Optional, Sequence, Union
 
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.predicate_utils import normalize_partition_predicate
 
 
 class IndexRequest:
     def __init__(self, table, index_column, index_type, partition_filter, partitions):
+        if partition_filter is not None and partitions is not None:
+            raise ValueError("partition_filter and partitions are mutually exclusive.")
         self._table = table
         self._index_columns = _normalize_index_columns(index_column)
         self._index_type = index_type.lower().strip()
@@ -40,12 +44,30 @@ class IndexRequest:
                     % (column, self._table.identifier)
                 )
 
+    def _run(self, operation, empty, **kwargs):
+        from pypaimon.snapshot.time_travel_util import INCREMENTAL_SCAN_KEYS, SCAN_KEYS
+
+        options = self._table.options.to_map()
+        mode = self._table.options.get(CoreOptions.SCAN_MODE)
+        if (self._table.is_snapshot_pinned()
+                or any(options.get(key) is not None for key in SCAN_KEYS + INCREMENTAL_SCAN_KEYS)
+                or mode not in (StartupMode.DEFAULT, StartupMode.LATEST, StartupMode.LATEST_FULL, StartupMode.FULL)):
+            raise ValueError("Global index changes require a full view of the branch head.")
+
+        selection = self._resolve_partition_filter()
+        if selection is not None:
+            constant = selection.constant_value()
+            if constant is False:
+                return empty
+            if constant is True:
+                selection = None
+        return operation(self, selection, **kwargs)
+
     def _resolve_partition_filter(self) -> Optional[Predicate]:
         if self._partition_filter is not None:
-            from pypaimon.common.predicate_utils import rewrite_predicate_indices
-
-            self._table.new_read_builder().with_partition_filter(self._partition_filter)
-            return rewrite_predicate_indices(self._partition_filter, self._table.partition_keys_fields)
+            if not isinstance(self._partition_filter, Predicate):
+                raise ValueError("partition_filter requires a Predicate. Pass partition specs via partitions.")
+            return normalize_partition_predicate(self._partition_filter, self._table.partition_keys)
         if self._partitions is None:
             return None
 
@@ -56,6 +78,10 @@ class IndexRequest:
         predicate_builder = PredicateBuilder(self._table.partition_keys_fields)
         partition_predicates = []
         for partition in partitions:
+            if not isinstance(partition, dict):
+                raise ValueError("Each index partition spec must be a dictionary.")
+            if not partition:
+                raise ValueError("An index partition spec cannot be empty.")
             sub_predicates = []
             for key, value in partition.items():
                 if key not in self._table.partition_keys:
@@ -68,10 +94,23 @@ class IndexRequest:
                     sub_predicates.append(predicate_builder.is_null(key))
                 else:
                     sub_predicates.append(predicate_builder.equal(key, value))
-            if sub_predicates:
-                partition_predicates.append(
-                    predicate_builder.and_predicates(sub_predicates))
+            partition_predicates.append(predicate_builder.and_predicates(sub_predicates))
+        if not partition_predicates:
+            return predicate_builder.always_false()
         return predicate_builder.or_predicates(partition_predicates)
+
+
+def commit_index_changes(table, messages, *, drop=False, dry_run=False) -> int:
+    if not messages:
+        return 0
+    count = sum(m.deleted_index_count() if drop else m.added_index_count() for m in messages)
+    if not dry_run:
+        commit = table.new_batch_write_builder().new_commit()
+        try:
+            commit.commit(messages)
+        finally:
+            commit.close()
+    return count
 
 
 def _normalize_index_columns(index_column: Union[str, Sequence[str]]) -> List[str]:

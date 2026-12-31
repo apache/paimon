@@ -70,7 +70,8 @@ pypaimon/
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
-  index/                        Shared index metadata and input routing
+  index/                        Shared index metadata
+  management/                   Permission and policy models, requests and catalog interfaces
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
@@ -235,8 +236,8 @@ requires a new grant. Explicit raw-file calls still require whole-table permissi
 
 Postpone bucket metadata is writer state. Native obtains it from the Core write
 builder, preserving per-file layout validation and write authorization without
-adding SELECT requirements. Shared input statistics and bucket arithmetic stay
-outside either backend.
+adding SELECT requirements. Shared input statistics stay outside either backend.
+Each backend owns its bucket arithmetic.
 
 Manifest-source and follow-up-scanner callbacks belong to Python execution
 internals. Public scanner configuration selects the existing snapshot, delta
@@ -292,11 +293,20 @@ group. The worker passes the complete group and its snapshot to the updater.
 Deletion vectors are shared within a partition and bucket, so deletes keep
 their bucket-level routing. Row IDs must be integers before any payload casts.
 
-Dynamic bucket HASH index publication and writer-owned pending state belong
-to the Python writer. The shared input bucket assigner remains in `index`:
-distributed producers use it to route inputs before either backend writes.
-`input_routing` and `bucket_planning` similarly serve both backends' input
-protocols without retaining a file writer or publishing data.
+Python dynamic bucket assignment, HASH index restoration and publication live
+in `execution/python/write`. The native input assigner uses Rust. Both backends
+expose index manifest entries through `table.metadata_reader().index_entries()`.
+Callers that have already selected a snapshot pass it to the reader.
+
+Local native global index changes use the Rust builder's `execute()` method.
+Explicit builders and Ray planning still produce staged messages. Python binds
+partition predicate positions to its partition row layout. Rust binds by name.
+The public sorted index metadata type delegates binary encoding to
+`execution/python/globalindex`. The Python manifest layer handles centroid groups.
+
+Permissions and policies share request validation and pagination. REST codecs
+live in `execution/python/rest/management.py`. Native catalogs convert the models
+directly to Rust records without loading the REST implementation.
 
 Shared option definitions use `ConfigOption` directly. Keep definitions needed
 by the shared table model or Native adapter in `common/options`. Python readers

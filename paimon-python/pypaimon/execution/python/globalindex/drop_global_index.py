@@ -19,8 +19,8 @@
 
 from typing import List
 
+from pypaimon.execution.python.manifest.centroid_index_groups import has_centroid_scalar_fields
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.write.commit_message import CommitMessage
 
@@ -41,11 +41,11 @@ def build_global_index_drop(self, partition_filter):
             return False
         if (_indexed_field_ids(global_meta) != target_field_ids
                 and not (target_field_ids == [global_meta.index_field_id]
-                         and global_meta.has_centroid_scalar_fields())):
+                         and has_centroid_scalar_fields(global_meta))):
             return False
         return partition_filter is None or evaluate(partition_filter, entry.partition)
 
-    entries = IndexFileHandler(self._table).scan(snapshot, should_delete)
+    entries = self._table.metadata_reader().index_entries(snapshot, should_delete)
     if not entries:
         return []
 

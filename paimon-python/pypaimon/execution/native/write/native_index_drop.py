@@ -15,18 +15,24 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Native global index deletion message preparation."""
+"""Stage or execute global index deletions in Rust."""
 
 
-def build_native_global_index_drop(builder, partition_filter):
-    from pypaimon.execution.native.table import (_native_table)
-    from pypaimon.execution.native.read.builder import (_predicate_to_native)
+def _builder(builder, partition_filter):
+    from pypaimon.execution.native.table import _native_table
+    from pypaimon.execution.native.read.builder import _predicate_to_native
 
     table = builder._table
     native = _native_table(table).new_global_index_drop_builder()
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     if partition_filter is not None:
         native.with_partition_filter(_predicate_to_native(partition_filter))
-    # Preparing deletion messages is read-only. Python retains explicit
-    # commit and dry-run ownership; failures must not remove index files.
-    return native.build()
+    return native
+
+
+def build_native_global_index_drop(builder, partition_filter):
+    return _builder(builder, partition_filter).build()
+
+
+def execute_native_global_index_drop(builder, partition_filter, dry_run):
+    return _builder(builder, partition_filter).with_dry_run(dry_run).execute()

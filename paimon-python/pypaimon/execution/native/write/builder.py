@@ -207,6 +207,16 @@ def build_global_index_drop(request, partition_filter):
     return prepare_native(build_native_global_index_drop, request, partition_filter)
 
 
+def execute_global_index(request, partition_filter):
+    from pypaimon.execution.native.write.native_index_build import execute_native_global_index
+    return prepare_native(execute_native_global_index, request, partition_filter)
+
+
+def execute_global_index_drop(request, partition_filter, *, dry_run):
+    from pypaimon.execution.native.write.native_index_drop import execute_native_global_index_drop
+    return prepare_native(execute_native_global_index_drop, request, partition_filter, dry_run)
+
+
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
     from pypaimon.execution.native.write.native_merge_into import create_native_merge_into
     return create_native_merge_into(

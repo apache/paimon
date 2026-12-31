@@ -16,7 +16,7 @@
 # under the License.
 from typing import FrozenSet
 
-from pypaimon.management.java_string import is_blank, java_length
+from pypaimon.common.java_string import is_blank, java_length
 from pypaimon.management.resource_type import ResourceType
 
 

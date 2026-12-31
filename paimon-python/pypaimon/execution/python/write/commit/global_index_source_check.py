@@ -18,6 +18,7 @@
 
 from collections import defaultdict
 
+from pypaimon.execution.python.manifest.centroid_index_groups import has_centroid_scalar_fields, is_centroid_router
 from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.utils.range import Range
 
@@ -29,7 +30,7 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
     sources = []
     for entry in detection.global_index_file_additions(index_entries):
         meta = entry.index_file.global_index_meta
-        if meta.is_centroid_index() and not meta.is_centroid_router():
+        if meta.is_centroid_index() and not is_centroid_router(meta):
             # The manifest requires the router's source snapshot to be the group's earliest.
             continue
         if not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
@@ -53,7 +54,7 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
         return conflict
     earliest = min(source_id for source_id, _ in sources)
     centroid_sources = [(source_id, entry) for source_id, entry in sources
-                        if entry.index_file.global_index_meta.is_centroid_router()]
+                        if is_centroid_router(entry.index_file.global_index_meta)]
     for snapshot_id in range(earliest + 1, latest_snapshot.id + 1):
         snapshot = snapshots.get(snapshot_id) or detection.snapshot_manager.get_snapshot_by_id(snapshot_id)
         if snapshot is None:
@@ -74,7 +75,6 @@ def check_global_index_sources(detection, latest_snapshot, merged_entries, delta
 
 
 def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, index_entries):
-    from pypaimon.index.index_file_handler import IndexFileHandler
 
     updates = [entry for entry in existing_row_changes if entry.kind == 0]
     deletes = [entry for entry in existing_row_changes if entry.kind == 1]
@@ -82,14 +82,14 @@ def check_retained_centroid_indexes(detection, snapshot, existing_row_changes, i
 
     def retained(entry):
         meta = entry.index_file.global_index_meta
-        return (meta is not None and meta.is_centroid_router() and entry.index_file.file_name not in removed
-                and (deletes or meta.has_centroid_scalar_fields()))
+        return (meta is not None and is_centroid_router(meta) and entry.index_file.file_name not in removed
+                and (deletes or has_centroid_scalar_fields(meta)))
 
-    sources = [(snapshot.id, entry) for entry in IndexFileHandler(detection.table).scan(snapshot, retained)]
+    sources = [(snapshot.id, entry) for entry in detection.table.metadata_reader().index_entries(snapshot, retained)]
     if deletes and sources and _check_column_changes(detection, sources, deletes) is not None:
         raise RuntimeError("Delete affects an active centroid index. Prepare the delete again or drop the index.")
     scalar_sources = [(source_id, entry) for source_id, entry in sources
-                      if entry.index_file.global_index_meta.has_centroid_scalar_fields()]
+                      if has_centroid_scalar_fields(entry.index_file.global_index_meta)]
     if updates and scalar_sources and _check_column_changes(detection, scalar_sources, updates) is not None:
         raise RuntimeError("Update affects an active centroid index with scalar fields. "
                            "Drop the index or use DROP_PARTITION_INDEX before updating.")

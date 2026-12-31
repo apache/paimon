@@ -450,6 +450,13 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         index_snapshots = []
 
         class _ScanTable:
+            def metadata_reader(self):
+                return self
+
+            def index_entries(self, selected_snapshot, entry_filter):
+                index_snapshots.append(selected_snapshot)
+                return []
+
             table_schema = schema
             fields = schema.fields
 
@@ -475,20 +482,10 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
                 copied_options.append(options)
                 return _ScanTable()
 
-        class _IndexHandler:
-            def __init__(self, table):
-                self.table = table
-
-            def scan(self, selected_snapshot, entry_filter):
-                index_snapshots.append(selected_snapshot)
-                return []
-
         with mock.patch(
                 "pypaimon.execution.python.read.search.primary_key_vector_scan."
                 "TimeTravelUtil.try_travel_to_snapshot",
-                return_value=snapshot), mock.patch(
-                "pypaimon.execution.python.read.search.primary_key_vector_scan.IndexFileHandler",
-                _IndexHandler):
+                return_value=snapshot):
             plan = PrimaryKeyVectorScan(
                 _Table(), schema.fields[0], index_type="vindex").scan()
 

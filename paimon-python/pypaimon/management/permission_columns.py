@@ -16,7 +16,7 @@
 # under the License.
 from typing import Any, Dict, Iterable, Optional, Tuple
 
-from pypaimon.management.java_string import is_blank
+from pypaimon.common.java_string import is_blank
 
 
 class PermissionColumns:
@@ -40,13 +40,13 @@ class PermissionColumns:
         return self._excluded_column_names
 
     def to_dict(self) -> Dict[str, Any]:
-        if self._column_names is not None:
-            return {self.FIELD_COLUMN_NAMES: list(self._column_names)}
-        return {self.FIELD_EXCLUDED_COLUMN_NAMES: list(self._excluded_column_names)}
+        from pypaimon.execution.python.rest.management import permission_columns_to_dict
+        return permission_columns_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PermissionColumns":
-        return cls(data.get(cls.FIELD_COLUMN_NAMES), data.get(cls.FIELD_EXCLUDED_COLUMN_NAMES))
+        from pypaimon.execution.python.rest.management import permission_columns_from_dict
+        return permission_columns_from_dict(cls, data)
 
     def __eq__(self, other):
         if not isinstance(other, PermissionColumns):

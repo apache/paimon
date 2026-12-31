@@ -25,7 +25,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files, python_message, python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
@@ -55,7 +54,7 @@ def _rows(table):
 
 def _indexes(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
-    return [entry for entry in IndexFileHandler(table).scan(snapshot)
+    return [entry for entry in table.metadata_reader().index_entries(snapshot)
             if entry.index_file.index_type == 'HASH']
 
 

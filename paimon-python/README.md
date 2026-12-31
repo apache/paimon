@@ -79,6 +79,43 @@ for the directory and `paths.index_file_path(index_file)` for a global index fil
 For a bucket index, use `paths.bucket_index_path(partition, bucket, index_file)`.
 Both file methods honor an explicit external location.
 
+## Migrating index and management code
+
+Use `table.metadata_reader().index_entries(snapshot, entry_filter)` in place of
+`IndexFileHandler(table).scan(snapshot, entry_filter)`. Both arguments are
+optional. Omit the snapshot to read the branch head or pass the captured
+snapshot to inspect the same index manifest throughout a read.
+
+Create and drop global indexes on a fresh table handle for the target branch.
+This also applies to `dry_run=True` and the explicit builders. A pinned view,
+a time travel selector or an incremental scan cannot be used for these operations.
+
+| Selection | Effect on create and drop |
+| --- | --- |
+| Omit both selection arguments | All partitions |
+| `partitions={"region": "us"}` or a list of such dictionaries | Matching partitions |
+| `partitions=[]` | No files, no commit and a count of zero |
+| `partition_filter=predicate` | Partitions matching a predicate on partition columns |
+| An empty dictionary, a dictionary in `partition_filter`, or both arguments together | `ValueError` |
+
+Local native calls to `create_global_index()` and `drop_global_index()` now
+execute in Rust and still return file counts. For a separate commit, use
+`GlobalIndexBuilder.build()` or `GlobalIndexDropper.build()` to obtain commit
+messages. Ray builds also stage their outputs before the driver commits them.
+A low-level range vector reader now raises `ValueError` for zero or multiple files.
+
+For direct imports of Python writer internals, replace `pypaimon.index.dynamic_bucket`
+with `pypaimon.execution.python.write.dynamic_bucket` for HASH index constants and
+bucket validation. Import `resolve_bucket_snapshot` and `bucket_read_builder` from
+`pypaimon.execution.python.write.bucket_metadata`. Use `MAX_DYNAMIC_BUCKETS - 1`
+for the maximum bucket ID.
+
+Permission and policy types, list request constructors, `with_page_token()`,
+`to_dict()` and `from_dict()` retain their public interfaces. The Java string
+helpers moved from `pypaimon.management.java_string` to `pypaimon.common.java_string`.
+
+## Predicates and execution backends
+
 Pass predicates built with `new_predicate_builder()` to `with_filter()` as before.
 For direct Python evaluation, import `evaluate`, `matches_stats` and
 `predicate_to_arrow` from `pypaimon.execution.python.read.predicate`.

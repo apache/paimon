@@ -3770,14 +3770,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             ),
         )
 
-        from pypaimon.index.index_file_handler import IndexFileHandler
         snapshot = table.snapshot_manager().get_latest_snapshot()
         indexed_ranges = {
             (
                 entry.index_file.global_index_meta.row_range_start,
                 entry.index_file.global_index_meta.row_range_end,
             )
-            for entry in IndexFileHandler(table).scan(snapshot)
+            for entry in table.metadata_reader().index_entries(snapshot)
         }
         self.assertEqual({(0, 1)}, indexed_ranges)
 

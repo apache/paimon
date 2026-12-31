@@ -217,16 +217,34 @@ def check_update_access(table):
     _authorize_update(table)
 
 
+def _index_partition_filter(request, predicate):
+    if predicate is None:
+        return None
+    from pypaimon.common.predicate_utils import rewrite_predicate_indices
+    return rewrite_predicate_indices(predicate, request._table.partition_keys_fields)
+
+
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
     return PythonGlobalIndexBuilder(request).build(
-        partition_filter, execution=execution, concurrency=concurrency,
+        _index_partition_filter(request, partition_filter), execution=execution, concurrency=concurrency,
         ray_remote_args=ray_remote_args)
 
 
 def build_global_index_drop(request, partition_filter):
     from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
-    return execute(request, partition_filter)
+    return execute(request, _index_partition_filter(request, partition_filter))
+
+
+def execute_global_index(request, partition_filter):
+    from pypaimon.globalindex.index_request import commit_index_changes
+    return commit_index_changes(request._table, build_global_index(request, partition_filter))
+
+
+def execute_global_index_drop(request, partition_filter, *, dry_run):
+    from pypaimon.globalindex.index_request import commit_index_changes
+    messages = build_global_index_drop(request, partition_filter)
+    return commit_index_changes(request._table, messages, drop=True, dry_run=dry_run)
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
