@@ -427,3 +427,60 @@ def test_java_primary_key_raw_vectors_match_scalar(python_catalog):
     assert actual == expected
     assert actual
     assert fast.call_count > 0
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("kind", ["vector", "batch", "text"])
+def test_search_splits_keep_captured_snapshot_after_append(tmp_path, kind, native):
+    from contextlib import closing
+    import pickle
+    import pyarrow as pa
+
+    catalog = _golden_catalog(tmp_path, **{"native.enabled": native})
+    if kind == "text":
+        from pypaimon.tests.vector_search_filter_test import match_query
+        table = catalog.get_table("default.test_pk_full_text_golden")
+        query = table.new_full_text_search_builder().with_query("content", match_query("Paimon")).with_limit(2)
+        scan = query.new_full_text_scan()
+        reader = query.new_full_text_read()
+    else:
+        table = catalog.get_table("default.test_pk_vector_golden").copy({
+            "ivf-flat.metric": "inner_product", "vector-index.search-mode": "full"})
+        vector = [1., 0., 0., 0.]
+        if kind == "batch":
+            query = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+                     .with_query_vectors([vector, vector]).with_limit(2))
+            reader = query.new_batch_vector_search_read()
+        else:
+            query = (table.new_vector_search_builder().with_vector_column("embedding")
+                     .with_query_vector(vector).with_limit(2))
+            reader = query.new_vector_search_read()
+        scan = query.new_vector_search_scan()
+    plan = scan.scan()
+    splits = pickle.loads(pickle.dumps(plan.splits()))
+    assert splits
+    if kind == "text":
+        write = table.new_batch_write_builder()
+        with closing(write.new_write()) as writer, closing(write.new_commit()) as commit:
+            writer.write_arrow(pa.table({"id": pa.array([9], pa.int32()), "content": ["Paimon"]}))
+            commit.commit(writer.prepare_commit())
+    else:
+        _append_unindexed_vector(table)
+    assert table.latest_snapshot().id > plan.snapshot_id
+
+    def results(items):
+        return reader.read_batch(items) if kind == "batch" else [reader.read(items)]
+
+    expected = reader.read_batch_plan(plan) if kind == "batch" else [reader.read_plan(plan)]
+    assert all(r.snapshot_id == plan.snapshot_id and r.positions for r in expected)
+    assert all(r.snapshot_id == 0 and not r.positions for r in results([]))
+    if kind != "text":
+        with pytest.raises(ValueError, match="captured plan"):
+            results(splits)
+        return
+    actual = results(splits)
+    assert [r.snapshot_id for r in actual] == [plan.snapshot_id] * len(expected)
+    assert [r.positions for r in actual] == [r.positions for r in expected]
+    with pytest.raises(ValueError, match="share a captured snapshot"):
+        results(splits + scan.scan().splits())

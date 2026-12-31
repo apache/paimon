@@ -105,11 +105,10 @@ class MultimodalTemporalTest(unittest.TestCase):
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         fetcher._row_id_index = PythonRowIdReadIndex([])
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        fetcher._read = mock.Mock(output_projection=None)
-        execution = PythonTableRead.__new__(PythonTableRead)
-        execution.request = fetcher._read
-        fetcher._read._read_row_ids = execution.read_row_ids
+        from functools import partial
+        from pypaimon.execution.python.read.table_read import read_row_ids
+        fetcher._read = mock.Mock(output_projection=None, read_type=[pa.field(temporal._ROW_ID, pa.int64())])
+        fetcher._read._read_row_ids = partial(read_row_ids, fetcher._read)
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
             temporal._ROW_ID: pa.array(ids, type=pa.int64()),

@@ -153,7 +153,8 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
 
         try (RecordReader<InternalRow> reader =
                 fileFormat()
-                        .createReaderFactory(rowType, rowType, java.util.Collections.emptyList())
+                        .createReaderFactory(
+                                () -> rowType, rowType, java.util.Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -362,7 +363,8 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         }
 
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, java.util.Collections.emptyList())
+                format.createReaderFactory(
+                                () -> rowType, rowType, java.util.Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -405,7 +407,7 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         List<Long> pks = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 fileFormat()
-                        .createReaderFactory(rowType, rowType, filters)
+                        .createReaderFactory(() -> rowType, rowType, filters)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -752,7 +754,7 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
         List<InternalRow> rows = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, Collections.emptyList())
+                format.createReaderFactory(() -> rowType, rowType, Collections.emptyList())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -829,7 +831,7 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         InternalRowSerializer serializer = new InternalRowSerializer(rowType);
         List<InternalRow> rows = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, filters)
+                format.createReaderFactory(() -> rowType, rowType, filters)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
@@ -873,7 +875,7 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         List<Timestamp> values = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
                 format.createReaderFactory(
-                                millisType,
+                                () -> millisType,
                                 millisType,
                                 Collections.singletonList(
                                         new PredicateBuilder(millisType).equal(0, target)))

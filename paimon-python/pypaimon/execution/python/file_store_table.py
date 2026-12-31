@@ -41,14 +41,13 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     from pypaimon.execution.python.read import table_read as reader
+    from pypaimon.execution.python.read.raw_files import raw_file_reader
     from pypaimon.execution.python.read.table_scan import PythonTableScan as planner
 
     prepare_read = reader.PythonTableRead
     torch = reader.PythonTableRead
-    supports_prefetch = False
     captures_scan_request = False
-    window_index = PythonWindowIndex
-    take_indices = staticmethod(PythonRowIdReadIndex.take_indices)
+    plan_windows = staticmethod(PythonWindowIndex.plan)
 
     def _with_row_ids(self, ids):
         if self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):

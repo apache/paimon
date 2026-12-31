@@ -117,7 +117,7 @@ class CsvSkipEmptyLinesTest {
 
         List<String> rows = new ArrayList<>();
         try (RecordReader<InternalRow> reader =
-                format.createReaderFactory(rowType, rowType, new ArrayList<>())
+                format.createReaderFactory(() -> rowType, rowType, new ArrayList<>())
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, path, fileIO.getFileSize(path), null, null))) {

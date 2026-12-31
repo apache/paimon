@@ -50,9 +50,7 @@ class PrimaryKeyVectorRead(DataEvolutionVectorRead):
         return DistributedPrimaryKeyVectorRead(self, executor)
 
     def _read(self, splits, snapshot):
-        if splits and snapshot is None:
-            raise ValueError("PK vector search requires a captured plan; use read_plan().")
-        return self.read_plan(PrimaryKeyVectorScanPlan(0 if snapshot is None else snapshot.id, splits, snapshot))
+        return self.read_plan(PrimaryKeyVectorScanPlan._from_splits(splits, snapshot))
 
     def read_plan(self, plan, executor=None):
         if executor is not None:

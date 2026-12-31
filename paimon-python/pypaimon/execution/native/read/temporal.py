@@ -19,7 +19,7 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.multimodal.temporal import _ROW_ID, _checked_plan, _time_search_keys as time_keys
+from pypaimon.multimodal.temporal import _checked_plan, _time_search_keys as time_keys
 
 
 def payload_reader():
@@ -40,7 +40,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
 
 def payload_read(query, plan_builder, read_projection, new_read, schema, visible_paths):
     plan = _plan(query, plan_builder)
-    builder = plan_builder.with_projection(list(dict.fromkeys([*read_projection, _ROW_ID])))
+    builder = plan_builder.with_projection(read_projection)
     return new_read(builder), plan, schema
 
 

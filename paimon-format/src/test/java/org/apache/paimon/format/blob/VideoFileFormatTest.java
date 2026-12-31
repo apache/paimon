@@ -209,7 +209,8 @@ public class VideoFileFormatTest {
         selection.add(3);
 
         VideoFileFormat format = new VideoFileFormat(BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE);
-        FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         FormatReaderContext context =
                 new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection, null);
         try (FileRecordReader<InternalRow> reader = readerFactory.createReader(context)) {
@@ -349,7 +350,8 @@ public class VideoFileFormatTest {
 
     private List<InternalRow> read(RoaringBitmap32 selection) throws IOException {
         VideoFileFormat format = new VideoFileFormat(BlobFormatWriter.DEFAULT_COPY_BUFFER_SIZE);
-        FormatReaderFactory readerFactory = format.createReaderFactory(null, rowType, null);
+        FormatReaderFactory readerFactory =
+                format.createReaderFactory(() -> rowType, rowType, null);
         FormatReaderContext context =
                 new FormatReaderContext(fileIO, file, fileIO.getFileSize(file), selection, null);
         List<InternalRow> rows = new ArrayList<>();

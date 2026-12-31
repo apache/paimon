@@ -86,15 +86,13 @@ class _SearchSplits:
 
 
 def _plan_from_native(native, full_text, primary_key):
+    splits = _SearchSplits(native, full_text)
+    snapshot = partial(_plan_snapshot, native)
     if primary_key:
         cls = PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan
-        snapshot = native.snapshot()
-        plan = cls(snapshot.id() if snapshot is not None else 0, [])
-    else:
-        plan = (FullTextScanPlan if full_text else VectorSearchScanPlan)([])
-    plan._splits = _SearchSplits(native, full_text)
-    plan._snapshot = partial(_plan_snapshot, native)
-    return plan
+        captured = native.snapshot()
+        return cls(captured.id() if captured is not None else 0, splits, snapshot)
+    return (FullTextScanPlan if full_text else VectorSearchScanPlan)(splits, snapshot)
 
 
 def _plan_snapshot(native):
@@ -355,10 +353,10 @@ class NativeSearchRead:
             raise ValueError('Distributed search supports only data-evolution tables')
 
     def _split_plan(self, splits):
-        snapshot = self._table.resolve_snapshot()
         if self._primary_key:
             cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
-            return cls(0 if snapshot is None else snapshot.id, splits, snapshot)
+            return cls._from_splits(splits)
+        snapshot = self._table.resolve_snapshot()
         return (FullTextScanPlan if self._full_text else VectorSearchScanPlan)(splits, snapshot)
 
 

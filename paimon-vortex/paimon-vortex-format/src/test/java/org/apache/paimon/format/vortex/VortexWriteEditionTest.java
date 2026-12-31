@@ -117,7 +117,7 @@ class VortexWriteEditionTest {
 
         long next = 0;
         try (FileRecordReader<InternalRow> reader =
-                format.createReaderFactory(ROW_TYPE, ROW_TYPE, null)
+                format.createReaderFactory(() -> ROW_TYPE, ROW_TYPE, null)
                         .createReader(
                                 new FormatReaderContext(
                                         fileIO, file, fileIO.getFileSize(file), null, null))) {
